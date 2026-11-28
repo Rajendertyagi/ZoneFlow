@@ -123,17 +123,23 @@ describe('VWP3 views & panels low-chrome treatment', () => {
 
   test('grouping uses surface contrast + elevation tokens and low-chrome hairlines', () => {
     expect(read(paths.home)).toContain('bg-zf-surface shadow-zf-1');
-    expect(read(paths.home)).toContain('border-[color:var(--zf-hairline)]');
+    // Profile rows are borderless: separation comes from gap + hover surface.
+    expect(read(paths.home)).toContain('hover:bg-zf-raised');
+    expect(read(paths.home)).not.toContain('border-b border-[color:var(--zf-hairline)]');
     expect(read(paths.home)).toContain("profile.selected ? 'bg-zf-accent/10' : ''");
 
-    expect(read(paths.editor)).toContain('bg-zf-surface shadow-zf-1'); // canvas frame
+    // Canvas frame is now the elevated bezel inside the recessed stage; the
+    // old `bg-zf-surface shadow-zf-1` frame is fully replaced, not retained.
+    expect(read(paths.editor)).toContain('bg-zf-bezel shadow-zf-2'); // canvas frame (bezel)
+    expect(read(paths.editor)).not.toContain('bg-zf-surface shadow-zf-1'); // old frame gone
     expect(read(paths.editor)).toContain('bg-zf-panel px-3 py-2 text-xs text-zf-accent shadow-zf-2'); // notice
 
-    expect(read(paths.profiles)).toContain('bg-zf-accent/10 ring-1 ring-inset ring-zf-accent/50');
+    expect(read(paths.profiles)).toContain('bg-zf-accent/10 shadow-zf-1');
     expect(read(paths.profiles)).toContain("'hover:bg-zf-raised'");
 
-    expect(read(paths.library)).toContain('border-[color:var(--zf-hairline)]');
+    // Library rows are borderless: separation comes from gap + hover surface.
     expect(read(paths.library)).toContain('hover:bg-zf-raised');
+    expect(read(paths.library)).not.toContain('border-b border-[color:var(--zf-hairline)]');
 
     expect(read(paths.inspector)).toContain('bg-zf-bg p-3 shadow-zf-1'); // launcher
     expect(read(paths.inspector)).toContain('leading-relaxed shadow-zf-1'); // log
@@ -243,11 +249,63 @@ describe('VWP3 views & panels low-chrome treatment', () => {
     }
   });
 
+  test('EditorView canvas is a recessed stage with bezel and taskbar strip', () => {
+    const editor = read(paths.editor);
+    // Outer well keeps the aspect-ratio caps and `my-auto` centering.
+    expect(editor).toContain('my-auto flex min-h-[320px]');
+    expect(editor).toContain('max-h-[calc((100vw_-_24px)*0.5625)]');
+    expect(editor).toContain('bg-zf-stage shadow-zf-inset-ring p-2');
+    // Inner elevated bezel wraps the canvas and the mode hint overlay.
+    expect(editor).toContain('relative h-full w-full overflow-hidden rounded-md bg-zf-bezel shadow-zf-2');
+    expect(editor).toContain('pointer-events-none absolute bottom-2 left-3');
+    // Bottom taskbar strip with its centered grip dot.
+    expect(editor).toContain('flex h-1.5 items-center justify-center bg-zf-taskbar');
+    expect(editor).toContain('h-1 w-6 rounded-full bg-zf-muted/40');
+  });
+
   test('pane widths and the 2/5 profiles split are unchanged', () => {
     const editor = read(paths.editor);
     expect(editor).toContain('w-60 shrink-0');
     expect(editor).toContain('w-80 shrink-0');
     expect(editor).toContain('h-2/5 min-h-0');
+  });
+
+  test('EditorView keeps every toolbar control across the three tiers', () => {
+    const editor = read(paths.editor);
+    // Every control survives the tier restructure — by visible label, or by
+    // aria-label/title for the icon-only Tier C buttons.
+    const controls = [
+      'Undo', 'Redo', 'Split ↔', 'Split ↕', 'Merge', 'Remove', 'ratio', 'Gap',
+      'Wizard', 'Assign app', 'Inspector', 'Preview', 'Revert',
+      'Disable layout', 'Enable layout', 'Save', 'Apply', 'Launch & Arrange',
+    ];
+    for (const control of controls) {
+      expect(editor, `EditorView is missing control "${control}"`).toContain(control);
+    }
+
+    // Tier C is flattened: no disclosure wrapper hides controls at any width.
+    expect(editor).not.toContain('<details');
+    expect(editor).not.toContain('<summary');
+    expect(editor).not.toContain('</details>');
+    expect(editor).not.toContain('</summary>');
+
+    // Inspector stays a short-label button (icon + text), not icon-only.
+    expect(editor).toContain('<PanelRight size={14} /> Inspector');
+
+    // Icon-only Tier C buttons keep a >=24x24 target and both tooltip attrs.
+    expect(editor).toContain('const btnIcon = `h-7 w-7 ${focusRing}`;');
+    const iconOnlyTitles: Record<string, string> = {
+      Wizard: 'Start from a template',
+      'Assign app': 'Assign an app to the selected zone',
+      Preview: 'Preview',
+      Revert: 'Revert',
+      'Disable layout': 'Disable layout',
+      'Enable layout': 'Enable layout',
+    };
+    for (const [label, title] of Object.entries(iconOnlyTitles)) {
+      expect(editor, `${label} missing aria-label`).toContain(`aria-label="${label}"`);
+      expect(editor, `${label} missing title`).toContain(`title="${title}"`);
+    }
   });
 
   test('icon-only buttons keep at least a 24x24 target', () => {

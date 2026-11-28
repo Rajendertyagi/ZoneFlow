@@ -52,23 +52,39 @@ const shellFiles = [
 describe('VWP2 shell & navigation low-chrome tokens', () => {
   test('app.css defines the elevation tokens with a dark base in both modes', () => {
     const css = read(appCssPath);
-    expect(css).toContain('--zf-shadow-color: rgb(15 23 42 / 0.16);');
-    expect(css).toContain('--zf-shadow-color: rgb(0 0 0 / 0.55);');
-    expect(css).toContain('--zf-shadow-1: 0 1px 2px var(--zf-shadow-color);');
-    expect(css).toContain('--zf-shadow-2: 0 4px 14px var(--zf-shadow-color);');
-    expect(css).toContain('--zf-shadow-3: 0 18px 48px var(--zf-shadow-color);');
+    expect(css).toContain('--zf-shadow-key: rgb(15 23 42 / 0.18);');
+    expect(css).toContain('--zf-shadow-ambient: rgb(15 23 42 / 0.10);');
+    expect(css).toContain('--zf-shadow-1: 0 1px 2px var(--zf-shadow-key), 0 2px 6px var(--zf-shadow-ambient);');
+    expect(css).toContain('--zf-shadow-2: 0 4px 10px var(--zf-shadow-key), 0 12px 28px var(--zf-shadow-ambient);');
+    expect(css).toContain('--zf-shadow-3: 0 12px 28px var(--zf-shadow-key), 0 32px 64px var(--zf-shadow-ambient);');
     expect(css).toContain('--zf-hairline: color-mix(in oklab, var(--foreground)');
-    // V4 directional separators (light + dark + @theme utility mappings).
-    expect(css).toContain('--zf-shadow-topbar: 0 1px 0 rgba(255,255,255,.04), 0 4px 12px rgba(15,23,42,.16);');
-    expect(css).toContain('--zf-shadow-rail: inset -1px 0 0 rgba(255,255,255,.05), 4px 0 14px rgba(15,23,42,.16);');
-    expect(css).toContain('--zf-shadow-inspector: inset 1px 0 0 rgba(255,255,255,.05), -4px 0 14px rgba(15,23,42,.16);');
-    expect(css).toContain('--zf-shadow-status: 0 -1px 0 rgba(255,255,255,.04), 0 -4px 12px rgba(15,23,42,.16);');
-    expect(css).toContain('--zf-shadow-inset-ring: inset 0 0 0 1px rgba(15,23,42,.12);');
-    expect(css).toContain('--zf-shadow-topbar: 0 1px 0 rgba(255,255,255,.05), 0 4px 12px rgba(0,0,0,.55);');
-    expect(css).toContain('--zf-shadow-rail: inset -1px 0 0 rgba(255,255,255,.05), 4px 0 14px rgba(0,0,0,.55);');
-    expect(css).toContain('--zf-shadow-inspector: inset 1px 0 0 rgba(255,255,255,.05), -4px 0 14px rgba(0,0,0,.55);');
-    expect(css).toContain('--zf-shadow-status: 0 -1px 0 rgba(255,255,255,.05), 0 -4px 12px rgba(0,0,0,.55);');
-    expect(css).toContain('--zf-shadow-inset-ring: inset 0 0 0 1px rgba(0,0,0,.55);');
+    // Derived surface tokens (light values + dark overrides) and their utilities.
+    expect(css).toContain('--zf-stage: color-mix(in oklab, var(--background) 92%, black 8%);');
+    expect(css).toContain('--zf-bezel: color-mix(in oklab, var(--card) 96%, white 4%);');
+    expect(css).toContain('--zf-taskbar: color-mix(in oklab, var(--zf-bezel) 88%, var(--muted) 12%);');
+    expect(css).toContain('--zf-stage: color-mix(in oklab, var(--background) 94%, black 6%);');
+    expect(css).toContain('--zf-bezel: color-mix(in oklab, var(--card) 92%, white 8%);');
+    for (const name of ['stage', 'bezel', 'taskbar']) {
+      expect(css, `missing @theme mapping for color-zf-${name}`).toContain(
+        `--color-zf-${name}: var(--zf-${name});`,
+      );
+    }
+    // V4 directional separators: pure dual-layer shadows, no inset white edge.
+    expect(css).toContain('--zf-shadow-topbar: 0 2px 6px var(--zf-shadow-key), 0 8px 20px var(--zf-shadow-ambient);');
+    expect(css).toContain('--zf-shadow-rail: 4px 0 10px var(--zf-shadow-key), 12px 0 28px var(--zf-shadow-ambient);');
+    expect(css).toContain('--zf-shadow-inspector: -4px 0 10px var(--zf-shadow-key), -12px 0 28px var(--zf-shadow-ambient);');
+    expect(css).toContain('--zf-shadow-status: 0 -2px 6px var(--zf-shadow-key), 0 -8px 20px var(--zf-shadow-ambient);');
+    expect(css).toContain('--zf-shadow-inset-ring: inset 0 2px 6px var(--zf-shadow-key), inset 0 1px 2px var(--zf-shadow-ambient);');
+    const directional = css.match(/--zf-shadow-(?:topbar|rail|inspector|status|inset-ring):[^;]+;/g) ?? [];
+    expect(directional.length).toBe(5);
+    for (const declaration of directional) {
+      expect(declaration).not.toContain('rgba(255,255,255');
+      expect(declaration).toContain('var(--zf-shadow-key)');
+      expect(declaration).toContain('var(--zf-shadow-ambient)');
+    }
+    // Dark-mode key/ambient overrides (the directional shadows inherit these).
+    expect(css).toContain('--zf-shadow-key: rgb(0 0 0 / 0.65);');
+    expect(css).toContain('--zf-shadow-ambient: rgb(0 0 0 / 0.40);');
     for (const name of ['topbar', 'rail', 'inspector', 'status', 'inset-ring']) {
       expect(css, `missing @theme mapping for shadow-zf-${name}`).toContain(
         `--shadow-zf-${name}: var(--zf-shadow-${name});`,
@@ -78,14 +94,25 @@ describe('VWP2 shell & navigation low-chrome tokens', () => {
 
   test('shadow base is dark in both modes and never derived from --foreground', () => {
     const css = read(appCssPath);
-    const shadowColorDeclarations = css.match(/--zf-shadow-color:[^;]+;/g) ?? [];
-    expect(shadowColorDeclarations.length).toBe(2);
-    for (const declaration of shadowColorDeclarations) {
+    const keyDeclarations = css.match(/--zf-shadow-key:[^;]+;/g) ?? [];
+    const ambientDeclarations = css.match(/--zf-shadow-ambient:[^;]+;/g) ?? [];
+    expect(keyDeclarations.length).toBe(2);
+    expect(ambientDeclarations.length).toBe(2);
+    for (const declaration of [...keyDeclarations, ...ambientDeclarations]) {
       expect(declaration).not.toContain('var(--foreground)');
       expect(declaration).toMatch(/rgb\(/);
     }
-    // The dark-mode override must be present and stronger (higher alpha).
-    expect(css).toMatch(/:root\.dark\s*\{[^}]*--zf-shadow-color:\s*rgb\(0 0 0 \/ 0\.55\)/s);
+    // Dark-mode overrides must be present and stronger (higher alpha) in both layers.
+    expect(css).toMatch(/:root\.dark\s*\{[^}]*--zf-shadow-key:\s*rgb\(0 0 0 \/ 0\.65\)/s);
+    expect(css).toMatch(/:root\.dark\s*\{[^}]*--zf-shadow-ambient:\s*rgb\(0 0 0 \/ 0\.40\)/s);
+    const alpha = (declaration: string): number =>
+      Number(declaration.match(/\/\s*([\d.]+)\)/)?.[1] ?? NaN);
+    const lightKey = keyDeclarations.find((d) => d.includes('15 23 42')) ?? '';
+    const darkKey = keyDeclarations.find((d) => d.includes('0 0 0')) ?? '';
+    const lightAmbient = ambientDeclarations.find((d) => d.includes('15 23 42')) ?? '';
+    const darkAmbient = ambientDeclarations.find((d) => d.includes('0 0 0')) ?? '';
+    expect(alpha(darkKey)).toBeGreaterThan(alpha(lightKey));
+    expect(alpha(darkAmbient)).toBeGreaterThan(alpha(lightAmbient));
   });
 
   test('elevation tokens are defined in app.css only, not in preset JSON or generated CSS', () => {

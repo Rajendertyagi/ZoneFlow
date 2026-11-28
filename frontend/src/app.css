@@ -95,39 +95,46 @@
   --color-zf-ok: var(--success);
   --color-zf-warn: var(--warning);
   --color-zf-error: var(--destructive);
+  --color-zf-stage: var(--zf-stage);
+  --color-zf-bezel: var(--zf-bezel);
+  --color-zf-taskbar: var(--zf-taskbar);
 }
 
-/* VWP2 elevation tokens. Shadows are structural, not per-preset identity, so
-   they are defined here in app.css ONLY — never in the preset JSON schema.
-   The shadow base is dark in BOTH modes and is deliberately NOT derived from
-   --foreground (near-white in dark mode, which would produce light glows
-   instead of natural shadows). Only the strength changes between modes.
-   --zf-hairline is a LINE, not a shadow: deriving it from --foreground gives a
-   subtle light edge in dark mode for purely visual separators. */
+/* Derived surface tokens. A recessed stage, an elevated bezel and a taskbar
+   strip give the canvas a monitor-like hierarchy without per-preset identity. */
 :root {
-  --zf-shadow-color: rgb(15 23 42 / 0.16);
-  --zf-shadow-1: 0 1px 2px var(--zf-shadow-color);
-  --zf-shadow-2: 0 4px 14px var(--zf-shadow-color);
-  --zf-shadow-3: 0 18px 48px var(--zf-shadow-color);
+  --zf-stage: color-mix(in oklab, var(--background) 92%, black 8%);
+  --zf-bezel: color-mix(in oklab, var(--card) 96%, white 4%);
+  --zf-taskbar: color-mix(in oklab, var(--zf-bezel) 88%, var(--muted) 12%);
+
+  /* Dual-layer elevation: a tight key shadow plus a wide ambient shadow.
+     Both layers are dark in BOTH modes and are deliberately NOT derived from
+     --foreground (near-white in dark mode, which would produce light glows
+     instead of natural shadows). Only the strength changes between modes.
+     --zf-hairline is a LINE, not a shadow: deriving it from --foreground gives a
+     subtle light edge in dark mode for purely visual separators. */
+  --zf-shadow-key: rgb(15 23 42 / 0.18);
+  --zf-shadow-ambient: rgb(15 23 42 / 0.10);
+  --zf-shadow-1: 0 1px 2px var(--zf-shadow-key), 0 2px 6px var(--zf-shadow-ambient);
+  --zf-shadow-2: 0 4px 10px var(--zf-shadow-key), 0 12px 28px var(--zf-shadow-ambient);
+  --zf-shadow-3: 0 12px 28px var(--zf-shadow-key), 0 32px 64px var(--zf-shadow-ambient);
   --zf-hairline: color-mix(in oklab, var(--foreground) 14%, transparent);
 
-  /* V4 directional separators. The light highlight edge is present in both
-     modes; the dark half follows the same light/dark strength as the elevation
-     shadows above. Defined here ONLY — never in preset JSON or generated CSS. */
-  --zf-shadow-topbar: 0 1px 0 rgba(255,255,255,.04), 0 4px 12px rgba(15,23,42,.16);
-  --zf-shadow-rail: inset -1px 0 0 rgba(255,255,255,.05), 4px 0 14px rgba(15,23,42,.16);
-  --zf-shadow-inspector: inset 1px 0 0 rgba(255,255,255,.05), -4px 0 14px rgba(15,23,42,.16);
-  --zf-shadow-status: 0 -1px 0 rgba(255,255,255,.04), 0 -4px 12px rgba(15,23,42,.16);
-  --zf-shadow-inset-ring: inset 0 0 0 1px rgba(15,23,42,.12);
+  /* V4 directional separators. Pure dual-layer shadows — no inset white edge
+     lines. The key/ambient variables above make these mode-aware automatically.
+     Defined here ONLY — never in preset JSON or generated CSS. */
+  --zf-shadow-topbar: 0 2px 6px var(--zf-shadow-key), 0 8px 20px var(--zf-shadow-ambient);
+  --zf-shadow-rail: 4px 0 10px var(--zf-shadow-key), 12px 0 28px var(--zf-shadow-ambient);
+  --zf-shadow-inspector: -4px 0 10px var(--zf-shadow-key), -12px 0 28px var(--zf-shadow-ambient);
+  --zf-shadow-status: 0 -2px 6px var(--zf-shadow-key), 0 -8px 20px var(--zf-shadow-ambient);
+  --zf-shadow-inset-ring: inset 0 2px 6px var(--zf-shadow-key), inset 0 1px 2px var(--zf-shadow-ambient);
 }
 
 :root.dark {
-  --zf-shadow-color: rgb(0 0 0 / 0.55);
-  --zf-shadow-topbar: 0 1px 0 rgba(255,255,255,.05), 0 4px 12px rgba(0,0,0,.55);
-  --zf-shadow-rail: inset -1px 0 0 rgba(255,255,255,.05), 4px 0 14px rgba(0,0,0,.55);
-  --zf-shadow-inspector: inset 1px 0 0 rgba(255,255,255,.05), -4px 0 14px rgba(0,0,0,.55);
-  --zf-shadow-status: 0 -1px 0 rgba(255,255,255,.05), 0 -4px 12px rgba(0,0,0,.55);
-  --zf-shadow-inset-ring: inset 0 0 0 1px rgba(0,0,0,.55);
+  --zf-stage: color-mix(in oklab, var(--background) 94%, black 6%);
+  --zf-bezel: color-mix(in oklab, var(--card) 92%, white 8%);
+  --zf-shadow-key: rgb(0 0 0 / 0.65);
+  --zf-shadow-ambient: rgb(0 0 0 / 0.40);
 }
 
 /* Tailwind utility mappings for the elevation levels above. The definitions
@@ -170,6 +177,32 @@
   button:not(:disabled),
   [role="button"]:not(:disabled) {
     cursor: pointer;
+  }
+
+  /* Thin, theme-aware scrollbars for every scrollable region. The Firefox
+     properties are not inherited, so they are applied universally; the WebKit
+     pseudo-elements are global by nature. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--muted-foreground) 45%, transparent) transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: color-mix(in oklab, var(--muted-foreground) 45%, transparent);
+    border-radius: 999px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
   }
 
   @media (prefers-reduced-motion: reduce) {

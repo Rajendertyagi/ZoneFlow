@@ -9,6 +9,7 @@
     renameProfile,
   } from '$lib/actions';
   import { getProfiles, isDirty, store } from '$lib/state/app.svelte';
+  import { thumbnailRects } from '$lib/state/profile-thumbnail';
   import { compactProfileLoadOptions } from '$lib/state/profile-switch';
   import { prompt } from '$lib/state/ui.svelte';
   import { Badge } from '$lib/components/ui/badge/index.js';
@@ -77,37 +78,48 @@
   <div class="min-h-0 flex-1 overflow-auto p-2">
     {#each profiles as profile (profile.name)}
       <div
-        class="group mb-1 rounded-md px-2.5 py-2 transition-colors motion-reduce:transition-none {profile.selected
-          ? 'bg-zf-accent/10 ring-1 ring-inset ring-zf-accent/50'
+        class="group mb-1 flex overflow-hidden rounded-md transition-colors motion-reduce:transition-none {profile.selected
+          ? 'bg-zf-accent/10 shadow-zf-1'
           : 'hover:bg-zf-raised'}"
       >
-        <button
-          type="button"
-          class={`flex w-full items-center gap-2 text-left ${focusRing}`}
-          onclick={() => void load(profile.name)}
-          title="Load ${profile.name} into the draft"
-        >
-          <span class="min-w-0 flex-1 truncate text-sm font-medium text-zf-text">{profile.name}</span>
-          <span class="shrink-0 font-mono text-xs text-zf-faint">{profile.zone_count}z</span>
-        </button>
-        <div class="mt-1.5 flex items-center gap-1">
-          {#if profile.applied}
-            <Badge class="bg-success/15 text-success !px-1.5 !py-0 !text-xs">applied</Badge>
-          {/if}
-          {#if profile.selected}
-            <Badge class="bg-transparent border border-input text-muted-foreground !px-1.5 !py-0 !text-xs">selected</Badge>
-          {/if}
-          <span class="ml-auto flex gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
-            <button type="button" title="Rename" aria-label={`Rename ${profile.name}`} class={`inline-flex h-6 w-6 items-center justify-center rounded p-1 text-zf-faint hover:bg-zf-raised hover:text-zf-text ${focusRing}`} onclick={() => void rename(profile.name)}>
-              <Pencil size={12} />
-            </button>
-            <button type="button" title="Duplicate" aria-label={`Duplicate ${profile.name}`} class={`inline-flex h-6 w-6 items-center justify-center rounded p-1 text-zf-faint hover:bg-zf-raised hover:text-zf-text ${focusRing}`} onclick={() => void duplicate(profile.name)}>
-              <Copy size={12} />
-            </button>
-            <button type="button" title="Delete" aria-label={`Delete ${profile.name}`} class={`inline-flex h-6 w-6 items-center justify-center rounded p-1 text-zf-faint hover:bg-zf-error/15 hover:text-zf-error ${focusRing}`} onclick={() => void deleteProfile(profile.name)}>
-              <Trash2 size={12} />
-            </button>
-          </span>
+        <span
+          class="w-[3px] shrink-0 rounded-full {profile.selected ? 'bg-zf-accent' : 'bg-zf-border'}"
+          aria-hidden="true"
+        ></span>
+        <div class="min-w-0 flex-1 px-2.5 py-2">
+          <button
+            type="button"
+            class={`flex w-full items-center gap-2 text-left ${focusRing}`}
+            onclick={() => void load(profile.name)}
+            title="Load ${profile.name} into the draft"
+          >
+            <svg viewBox="0 0 100 100" class="h-6 w-10 shrink-0 rounded-sm bg-zf-stage" aria-hidden="true">
+              {#each thumbnailRects(profile.zone_count) as r}
+                <rect x={r.x} y={r.y} width={r.w} height={r.h} fill="var(--color-zf-accent)" fill-opacity={0.18} stroke="var(--color-zf-accent)" stroke-width={2} />
+              {/each}
+            </svg>
+            <span class="min-w-0 flex-1 truncate text-sm font-medium text-zf-text">{profile.name}</span>
+            <span class="shrink-0 font-mono text-xs text-zf-faint">{profile.zone_count}z</span>
+          </button>
+          <div class="mt-1.5 flex items-center gap-1">
+            {#if profile.applied}
+              <Badge class="bg-success/15 text-success !px-1.5 !py-0 !text-xs">applied</Badge>
+            {/if}
+            {#if profile.selected}
+              <Badge class="bg-transparent border border-input text-muted-foreground !px-1.5 !py-0 !text-xs">selected</Badge>
+            {/if}
+            <span class="ml-auto flex gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
+              <button type="button" title="Rename" aria-label={`Rename ${profile.name}`} class={`inline-flex h-6 w-6 items-center justify-center rounded p-1 text-zf-faint hover:bg-zf-raised hover:text-zf-text ${focusRing}`} onclick={() => void rename(profile.name)}>
+                <Pencil size={12} />
+              </button>
+              <button type="button" title="Duplicate" aria-label={`Duplicate ${profile.name}`} class={`inline-flex h-6 w-6 items-center justify-center rounded p-1 text-zf-faint hover:bg-zf-raised hover:text-zf-text ${focusRing}`} onclick={() => void duplicate(profile.name)}>
+                <Copy size={12} />
+              </button>
+              <button type="button" title="Delete" aria-label={`Delete ${profile.name}`} class={`inline-flex h-6 w-6 items-center justify-center rounded p-1 text-zf-faint hover:bg-zf-error/15 hover:text-zf-error ${focusRing}`} onclick={() => void deleteProfile(profile.name)}>
+                <Trash2 size={12} />
+              </button>
+            </span>
+          </div>
         </div>
       </div>
     {/each}

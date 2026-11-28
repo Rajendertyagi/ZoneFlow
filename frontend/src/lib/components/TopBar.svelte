@@ -30,7 +30,7 @@
           onclick={() => navigate(item.view)}
           class={`inline-flex h-7 items-center gap-1.5 rounded px-2.5 text-sm font-medium transition-colors aria-[current=page]:bg-zf-accent aria-[current=page]:text-zf-accent-ink text-zf-muted hover:text-zf-text ${focusRing}`}
         >
-          <item.icon size={13} /> {item.label}
+          <item.icon size={14} /> {item.label}
         </button>
       {/each}
     </nav>
@@ -44,7 +44,7 @@
       class={`rounded p-1.5 text-zf-faint hover:bg-zf-raised hover:text-zf-text ${focusRing}`}
       onclick={onclose}
     >
-      <X size={15} />
+      <X size={14} />
     </button>
   </div>
 </header>

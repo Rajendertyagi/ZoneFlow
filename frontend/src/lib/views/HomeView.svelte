@@ -125,16 +125,16 @@
           <Badge class={`rounded-full text-xs ${enabledBadgeClass}`}>{enabled ? 'Layout enabled' : 'Layout disabled'}</Badge>
           {#if dirty}<Badge class="bg-warning/15 text-warning">Unsaved draft</Badge>{/if}
           <Button size="sm" class={`h-7 text-xs ${focusRing}`} onclick={() => navigate('editor')}>
-            <LayoutDashboard size={14} /> Open editor <ArrowRight size={13} />
+            <LayoutDashboard size={14} /> Open editor <ArrowRight size={14} />
           </Button>
         </div>
       </div>
 
       <div class="flex flex-wrap items-center gap-2 border-t border-zf-border bg-zf-bg/40 px-6 py-3">
-        <Button size="sm" variant="outline" disabled={!eligibility.allowed} title={eligibility.reason ?? 'Arrange running apps'} class={`h-7 text-xs ${focusRing}`} onclick={() => void doApply(false)}>
+        <Button size="sm" variant="secondary" disabled={!eligibility.allowed} title={eligibility.reason ?? 'Arrange running apps'} class={`h-7 text-xs hover:shadow-zf-1 ${focusRing}`} onclick={() => void doApply(false)}>
           <Play size={14} /> Apply
         </Button>
-        <Button size="sm" variant="outline" disabled={!eligibility.allowed} title={eligibility.reason ?? 'Launch missing apps and arrange'} class={`h-7 text-xs ${focusRing}`} onclick={() => void doApply(true)}>
+        <Button size="sm" variant="secondary" disabled={!eligibility.allowed} title={eligibility.reason ?? 'Launch missing apps and arrange'} class={`h-7 text-xs hover:shadow-zf-1 ${focusRing}`} onclick={() => void doApply(true)}>
           <Rocket size={14} /> Launch &amp; Arrange
         </Button>
         <Button size="sm" variant="ghost" class={`h-7 text-xs ${focusRing}`} onclick={() => void doPreview()}>
@@ -166,14 +166,14 @@
           <h3 class="text-sm font-semibold text-zf-text">Saved profiles</h3>
           <p class="text-xs text-zf-faint">Select changes only the selection · Apply arranges now</p>
         </div>
-        <Button size="sm" variant="outline" class={`h-7 text-xs ${focusRing}`} onclick={() => void newProfile()}>
+        <Button size="sm" variant="secondary" class={`h-7 text-xs hover:shadow-zf-1 ${focusRing}`} onclick={() => void newProfile()}>
           <Plus size={14} /> New profile
         </Button>
       </div>
 
       <div class="overflow-hidden rounded-lg bg-zf-surface shadow-zf-1">
         {#each profiles as profile (profile.name)}
-          <div class="flex flex-wrap items-center gap-3 border-b border-[color:var(--zf-hairline)] px-4 py-3 transition-colors last:border-0 hover:bg-zf-raised motion-reduce:transition-none {profile.selected ? 'bg-zf-accent/10' : ''}">
+          <div class="flex flex-wrap items-center gap-3 px-4 py-3 transition-colors hover:bg-zf-raised motion-reduce:transition-none {profile.selected ? 'bg-zf-accent/10' : ''}">
             <button type="button" class={`flex min-w-0 flex-1 items-center gap-3 text-left ${focusRing}`} onclick={() => void select(profile.name)} title="Select this profile without applying it">
               <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-zf-raised font-mono text-xs text-zf-accent">
                 {profile.name.slice(0, 2).toUpperCase()}
@@ -185,23 +185,23 @@
             </button>
             <div class="flex items-center gap-1.5">
               {#if profile.applied}<Badge class="bg-success/15 text-success !text-xs">applied</Badge>{/if}
-              {#if profile.selected}<Badge class="bg-transparent border border-input text-muted-foreground !text-xs">selected</Badge>{/if}
+              {#if profile.selected}<Badge class="bg-zf-accent/10 text-zf-accent !text-xs">selected</Badge>{/if}
             </div>
             <div class="flex items-center gap-1">
-              <Button size="sm" variant="outline" title="Apply this profile" class={`h-7 text-xs ${focusRing}`} onclick={() => void applyProfile(profile.name)}>
-                <Play size={13} /> Apply
+              <Button size="sm" variant="secondary" title="Apply this profile" class={`h-7 text-xs hover:shadow-zf-1 ${focusRing}`} onclick={() => void applyProfile(profile.name)}>
+                <Play size={14} /> Apply
               </Button>
               <Button size="sm" variant="ghost" title="Edit in the layout editor" class={`h-7 text-xs ${focusRing}`} onclick={() => void edit(profile.name)}>
-                <Pencil size={13} /> Edit
+                <Pencil size={14} /> Edit
               </Button>
               <Button size="icon" variant="ghost" title="Duplicate" aria-label={`Duplicate ${profile.name}`} class={`h-9 w-9 p-0 ${focusRing}`} onclick={() => void duplicate(profile.name)}>
-                <Copy size={13} />
+                <Copy size={14} />
               </Button>
               <Button size="sm" variant="ghost" title="Rename" class={`h-7 text-xs ${focusRing}`} onclick={() => void rename(profile.name)}>
-                <Type size={13} />
+                <Type size={14} />
               </Button>
               <Button size="sm" variant="ghost" title="Delete" class={`h-7 text-xs ${focusRing}`} onclick={() => void deleteProfile(profile.name)}>
-                <Trash2 size={13} />
+                <Trash2 size={14} />
               </Button>
             </div>
           </div>

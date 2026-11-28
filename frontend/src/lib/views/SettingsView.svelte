@@ -4,6 +4,7 @@
   import { refreshState } from '$lib/api/events';
   import { store } from '$lib/state/app.svelte';
   import { isValidHexColor } from '$lib/state/settings-helpers';
+  import { seedSettingsForm, settingsFormSignature } from '$lib/state/settings-form';
   import { toast } from '$lib/state/ui.svelte';
   import { errorMessage } from '$lib/state/workflow';
   import AppearanceSettings from '$lib/components/AppearanceSettings.svelte';
@@ -50,22 +51,14 @@
   $effect(() => {
     const snapshot = store.snapshot;
     if (!snapshot) return;
-    const nextSignature = JSON.stringify(snapshot.settings) +
-      JSON.stringify(snapshot.draft.auto_start) +
-      String(snapshot.auto_start_registered) +
-      snapshot.draft.close_action + snapshot.draft.gap;
+    const nextSignature = settingsFormSignature(snapshot);
     if (nextSignature === signature) return;
     signature = nextSignature;
-    settings = { ...snapshot.settings };
+    const seeded = seedSettingsForm(snapshot);
+    settings = seeded.settings;
+    options = seeded.options;
+    snapText = seeded.snapText;
     loaded = true;
-    options = {
-      // Seed the toggle from the real registry state, falling back to the
-      // config draft. `draft.auto_start` stays the target that save applies.
-      auto_start: snapshot.auto_start_registered ?? snapshot.draft.auto_start,
-      close_action: snapshot.draft.close_action,
-      gap: snapshot.draft.gap,
-    };
-    snapText = snapshot.settings.snap_points.join(', ');
   });
 
   function num(value: string, fallback: number): number {
@@ -101,7 +94,16 @@
   }
 
   function reset(): void {
-    signature = '';
+    const snapshot = store.snapshot;
+    if (!snapshot) return;
+    // Re-hydrate directly from the authoritative snapshot. `signature` is a
+    // plain (non-reactive) variable, so clearing it alone cannot re-trigger
+    // the $effect — this mirrors HotkeysView's reset() approach.
+    const seeded = seedSettingsForm(snapshot);
+    settings = seeded.settings;
+    options = seeded.options;
+    snapText = seeded.snapText;
+    signature = settingsFormSignature(snapshot);
   }
 </script>
 
@@ -146,14 +148,14 @@
               <div class="flex flex-col gap-1.5">
                 <Label class="text-xs text-muted-foreground" for="set-cols">Grid columns</Label>
                 <input id="set-cols" type="number" min="1" max="24" value={settings.grid_cols}
-                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm tabular-nums text-zf-text focus-visible:border-zf-accent {focusRing}"
                   onchange={(e) => (settings.grid_cols = num((e.currentTarget as HTMLInputElement).value, settings.grid_cols))} />
                 <p class="text-xs leading-relaxed text-zf-faint">Number of vertical columns in the snapping grid.</p>
               </div>
               <div class="flex flex-col gap-1.5">
                 <Label class="text-xs text-muted-foreground" for="set-rows">Grid rows</Label>
                 <input id="set-rows" type="number" min="1" max="24" value={settings.grid_rows}
-                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm tabular-nums text-zf-text focus-visible:border-zf-accent {focusRing}"
                   onchange={(e) => (settings.grid_rows = num((e.currentTarget as HTMLInputElement).value, settings.grid_rows))} />
                 <p class="text-xs leading-relaxed text-zf-faint">Number of horizontal rows in the snapping grid.</p>
               </div>
@@ -167,14 +169,14 @@
               <div class="flex flex-col gap-1.5">
                 <Label class="text-xs text-muted-foreground" for="set-min">Min zone %</Label>
                 <input id="set-min" type="number" min="1" max="50" step="0.5" value={settings.min_zone_pct}
-                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm tabular-nums text-zf-text focus-visible:border-zf-accent {focusRing}"
                   onchange={(e) => (settings.min_zone_pct = num((e.currentTarget as HTMLInputElement).value, settings.min_zone_pct))} />
                 <p class="text-xs leading-relaxed text-zf-faint">Smallest zone allowed, as a percent of the work area.</p>
               </div>
               <div class="flex flex-col gap-1.5">
                 <Label class="text-xs text-muted-foreground" for="set-gap">Zone gap %</Label>
                 <input id="set-gap" type="number" min="0" max="20" value={options.gap}
-                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm tabular-nums text-zf-text focus-visible:border-zf-accent {focusRing}"
                   onchange={(e) => (options.gap = num((e.currentTarget as HTMLInputElement).value, options.gap))} />
                 <p class="text-xs leading-relaxed text-zf-faint">Space left between neighboring zones, as a percent of the work area.</p>
               </div>
@@ -182,14 +184,14 @@
             <div class="flex flex-col gap-1.5">
               <Label class="text-xs text-muted-foreground" for="set-tol">Boundary tolerance %</Label>
               <input id="set-tol" type="number" min="0" max="10" step="0.1" value={settings.boundary_tolerance_pct}
-                class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm tabular-nums text-zf-text focus-visible:border-zf-accent {focusRing}"
                 onchange={(e) => (settings.boundary_tolerance_pct = num((e.currentTarget as HTMLInputElement).value, settings.boundary_tolerance_pct))} />
               <p class="text-xs leading-relaxed text-zf-faint">How close an edge must be to a guide before it snaps.</p>
             </div>
             <div class="flex flex-col gap-1.5">
               <Label class="text-xs text-muted-foreground" for="set-undo">Undo depth</Label>
               <input id="set-undo" type="number" min="1" max="200" value={settings.undo_depth}
-                class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm tabular-nums text-zf-text focus-visible:border-zf-accent {focusRing}"
                 onchange={(e) => (settings.undo_depth = num((e.currentTarget as HTMLInputElement).value, settings.undo_depth))} />
               <p class="text-xs leading-relaxed text-zf-faint">Maximum number of edits you can undo.</p>
             </div>
@@ -272,7 +274,7 @@
         <!-- Advanced engine tuning -->
         <section class="rounded-lg bg-zf-surface p-4 shadow-zf-1">
           <details class="group">
-            <summary class="cursor-pointer text-xs font-semibold uppercase tracking-wider text-zf-accent">
+            <summary class="cursor-pointer text-xs font-semibold uppercase tracking-wider text-zf-accent {focusRing}">
               Advanced
             </summary>
             <p class="mt-2 text-xs leading-relaxed text-zf-faint">
@@ -282,28 +284,28 @@
               <div class="flex flex-col gap-1.5">
                 <Label class="text-xs text-muted-foreground" for="set-retries">DWM snap retries</Label>
                 <input id="set-retries" type="number" min="0" max="20" value={settings.dwm_snap_retries}
-                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm tabular-nums text-zf-text focus-visible:border-zf-accent {focusRing}"
                   onchange={(e) => (settings.dwm_snap_retries = num((e.currentTarget as HTMLInputElement).value, settings.dwm_snap_retries))} />
                 <p class="text-xs leading-relaxed text-zf-faint">How many times Windows is asked to place a window before giving up.</p>
               </div>
               <div class="flex flex-col gap-1.5">
                 <Label class="text-xs text-muted-foreground" for="set-minwin">Minimum window size (px)</Label>
                 <input id="set-minwin" type="number" min="0" max="500" value={settings.min_window_px}
-                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm tabular-nums text-zf-text focus-visible:border-zf-accent {focusRing}"
                   onchange={(e) => (settings.min_window_px = num((e.currentTarget as HTMLInputElement).value, settings.min_window_px))} />
                 <p class="text-xs leading-relaxed text-zf-faint">Windows smaller than this are ignored when arranging.</p>
               </div>
               <div class="flex flex-col gap-1.5">
                 <Label class="text-xs text-muted-foreground" for="set-cap">App list cap</Label>
                 <input id="set-cap" type="number" min="10" max="2000" value={settings.app_list_cap}
-                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm tabular-nums text-zf-text focus-visible:border-zf-accent {focusRing}"
                   onchange={(e) => (settings.app_list_cap = num((e.currentTarget as HTMLInputElement).value, settings.app_list_cap))} />
                 <p class="text-xs leading-relaxed text-zf-faint">Maximum number of installed apps shown in the library.</p>
               </div>
               <div class="flex flex-col gap-1.5">
                 <Label class="text-xs text-muted-foreground" for="set-ttl">Running apps cache (seconds)</Label>
                 <input id="set-ttl" type="number" min="0" max="600" value={settings.running_apps_ttl_secs}
-                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                  class="h-9 rounded-md border border-zf-border bg-zf-bg px-3 text-sm tabular-nums text-zf-text focus-visible:border-zf-accent {focusRing}"
                   onchange={(e) => (settings.running_apps_ttl_secs = num((e.currentTarget as HTMLInputElement).value, settings.running_apps_ttl_secs))} />
                 <p class="text-xs leading-relaxed text-zf-faint">How long the running-app list is reused before it is refreshed.</p>
               </div>

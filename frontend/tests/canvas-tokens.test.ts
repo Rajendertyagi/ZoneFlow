@@ -197,6 +197,26 @@ describe('VWP4 canvas visual refinement', () => {
     expect(source).toContain('stroke-width={1.5}');
   });
 
+  test('ZoneRect badge is top-right and the label row is clipped before it', () => {
+    const source = read('ZoneRect.svelte');
+    // Badge moved to the top-right; label shares its row at the top-left.
+    expect(source).toContain('translate(${x + w - pad - badgeSize}, ${y + pad})');
+    expect(source).toContain('translate(${x + pad}, ${y + pad})');
+    // Narrow-zone truncation: one `pad` of clearance before the badge.
+    expect(source).toContain('labelMaxWidth = $derived(Math.max(0, w - badgeSize - pad * 3))');
+    expect(source).toContain('zf-label-clip-${zone.id}');
+    const clip = 'clip-path={`url(#zf-label-clip-${zone.id})`}';
+    expect(source.split(clip).length - 1, 'label and subtext must both be clipped').toBe(2);
+  });
+
+  test('ZoneRect shared divider grips carry tokenized stroke dashes', () => {
+    const source = read('ZoneRect.svelte');
+    expect(source).toContain("fill-opacity={rh.handle.kind === 'outer' ? 0.2 : 0.38}");
+    const dash = 'stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5}';
+    // Three dashes for each of the two divider axes.
+    expect(source.split(dash).length - 1).toBeGreaterThanOrEqual(6);
+  });
+
   test('SnapGuides resting guides are subtler than the snapped state', () => {
     const source = read('SnapGuides.svelte');
     expect(source).toContain('emphasized ? 0.22 : 0.08');

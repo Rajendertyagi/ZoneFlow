@@ -348,3 +348,90 @@ threshold. Dark mode passes. **Accepted as an exception, not fixed**, because:
   `canvas-tokens.test.ts`, not by text contrast thresholds.
 - **`text-[CanvasText]` in generated native-select files.** A CSS system colour
   keyword, not a font size or a theme token; it is not a contrast finding.
+
+---
+
+## UI polish 2026-11-29 — derived surfaces & new components
+
+This section is append-only. It records the WCAG 2.2 contrast calculation for
+the derived surface tokens (`--zf-stage`, `--zf-bezel`, `--zf-taskbar`) and the
+new UI-polish components, across all four preset/mode combinations.
+
+**Method:** the derived tokens are `color-mix(in oklab, …)` declarations in
+`app.css`. Their resolved values were read from the **running app** via browser
+computed styles (applying each token to an element's `background-color` and
+reading the result), then OKLab → sRGB converted and scored with the same WCAG
+relative-luminance formula used above. Thresholds: text **4.5:1**, non-text UI
+**3:1**. This is a computed check, not a human visual assessment.
+
+### Resolved surface colours
+
+| Combo | stage | bezel | taskbar |
+|---|---|---|---|
+| zoneflow-amber / light | rgb(221,222,225) | rgb(255,255,255) | rgb(253,254,254) |
+| zoneflow-amber / dark | rgb(6,9,17) | rgb(29,38,56) | rgb(27,36,54) |
+| caffeine / light | rgb(221,214,202) | rgb(255,250,243) | rgb(253,248,239) |
+| caffeine / dark | rgb(21,18,16) | rgb(56,50,44) | rgb(55,48,42) |
+
+### Text pairs on the new surfaces (4.5:1)
+
+| Pair | amber/light | amber/dark | caffeine/light | caffeine/dark |
+|---|---:|---:|---:|---:|
+| `foreground` / stage | 13.19 | 16.89 | 10.89 | 17.05 |
+| `muted-foreground` / stage | 5.63 | 7.85 | **4.44** | 7.40 |
+| `foreground` / bezel | 17.74 | 12.85 | 15.14 | 11.56 |
+| `muted-foreground` / bezel | 7.58 | 5.98 | 6.18 | 5.01 |
+| `foreground` / taskbar | 17.56 | 13.18 | 14.87 | 11.86 |
+| `muted-foreground` / taskbar | 7.50 | 6.13 | 6.06 | 5.14 |
+
+**Finding:** `muted-foreground` / stage is **4.44:1** in caffeine/light — 0.06
+below the 4.5:1 normal-text threshold. This pair is **not used for text**: the
+stage holds only the elevated bezel and the taskbar strip, neither of which
+renders text directly on the stage. Recorded as a finding, not hidden. If text
+is ever placed directly on the stage, this token pair must be revisited.
+
+### Non-text UI pairs (3:1)
+
+| Pair | amber/light | amber/dark | caffeine/light | caffeine/dark |
+|---|---:|---:|---:|---:|
+| accent / stage (thumbnail wireframe) | 3.73 | 9.27 | 3.95 | 8.66 |
+| accent / bezel | 5.02 | 7.05 | 5.49 | 5.87 |
+| accent / taskbar | 4.97 | 7.23 | 5.39 | 6.02 |
+| `muted-foreground` / `secondary` (Inspector `zone N` badge) | 6.74 | 5.75 | 5.04 | 5.10 |
+
+All non-text pairs pass 3:1. The Inspector badge pair also passes the stricter
+4.5:1 text threshold in all four combos.
+
+### Decorative exceptions
+
+- **Taskbar grip dot** (`bg-zf-muted/40` on `--zf-taskbar`) is a decorative
+  Windows-taskbar flourish, not a control or status indicator; it is exempt
+  from 3:1 and is intentionally low-chrome.
+- **3px profile accent indicator** and **thumbnail wireframes** use the accent
+  token, which passes 3:1 against every surface they sit on (table above).
+
+### Bug found and fixed during verification
+
+`--zf-taskbar` was initially authored as
+`color-mix(in oklab, var(--bezel) 88%, var(--muted) 12%)`. `--bezel` is **not a
+defined token** (the defined name is `--zf-bezel`), so the browser resolved
+`--zf-taskbar` to an empty value and the strip had no background. Fixed to
+`var(--zf-bezel)` in `app.css` and the exact-string guard in
+`shell-tokens.test.ts` was updated to match. The plan document was corrected
+too. This was caught by reading computed styles in the live app, not by the
+static tests — the static tests asserted the (wrong) literal string.
+
+### Live verification (2026-11-29)
+
+- **Viewports:** 800×600, 1024×768, 1440×900 — no horizontal or vertical
+  overflow at any size; all zones and all Tier C controls present.
+- **Themes:** all four combos applied correctly (`data-theme` + `.dark`); body
+  background/foreground changed as expected.
+- **Canvas:** badge renders top-right (`translate(1823, 29)`), label top-left
+  (`translate(29, 29)`) with `clip-path` applied — no overlap.
+- **Console:** 0 console errors/warnings across all interactions.
+- **Focus rings:** the `focusRing` classes are present in the DOM and enforced
+  by static guards. A visible `:focus-visible` outline could **not** be
+  confirmed via browser automation: synthetic `Tab` events did not activate the
+  `:focus-visible` pseudo-class (`matches(':focus-visible') === false`). This
+  remains a manual-verification item, not a claimed pass.

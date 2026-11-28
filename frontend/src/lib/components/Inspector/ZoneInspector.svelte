@@ -84,7 +84,7 @@
       <div class="flex items-center gap-2">
         <h3 class="text-sm font-semibold text-zf-text">Inspector</h3>
         {#if zone}
-          <Badge class="bg-transparent border border-input text-muted-foreground !px-1.5 !py-0 !text-xs">zone {zone.id}</Badge>
+          <Badge class="bg-zf-raised text-zf-muted !px-1.5 !py-0 !text-xs">zone {zone.id}</Badge>
         {/if}
       </div>
       {#if zone}
@@ -99,7 +99,7 @@
       class="inline-flex h-6 w-6 items-center justify-center rounded p-1 text-zf-faint hover:bg-zf-raised hover:text-zf-text"
       onclick={onclose}
     >
-      <X size={15} />
+      <X size={14} />
     </button>
   </div>
 

@@ -66,6 +66,10 @@
   // Wider grab strips improve discoverability; still display-only geometry.
   const handleSize = $derived(Math.max(12, workArea.w * 0.0075));
 
+  // The label shares its row with the top-right badge. Clip it one `pad` short
+  // of the badge so a long name can never run underneath it on narrow zones.
+  const labelMaxWidth = $derived(Math.max(0, w - badgeSize - pad * 3));
+
   // Dedicated 12px-step font for the zone info readout (best practice #3):
   // subSize (~9px) was too small and sat off the type scale.
   const infoFont = $derived(Math.max(12, workArea.h * 0.022));
@@ -191,6 +195,14 @@
   ondrop={(event) => onZoneDrop(zone, event)}
   style="cursor: grab"
 >
+  <!-- Per-zone clip for the label row. Defined inside the zone group so the
+       rect coordinates are local to the translated label group. -->
+  <defs>
+    <clipPath id={`zf-label-clip-${zone.id}`}>
+      <rect x={0} y={-labelSize} width={labelMaxWidth} height={labelSize * 4} />
+    </clipPath>
+  </defs>
+
   <!-- Tinted body -->
   <rect
     {x}
@@ -209,7 +221,7 @@
   <rect {x} {y} width={w} height={barH} fill={tint} fill-opacity={0.95} rx={barH / 2} />
 
   <!-- Number badge: opaque label background + high-contrast label foreground. -->
-  <g class="pointer-events-none" transform={`translate(${x + pad}, ${y + pad})`}>
+  <g class="pointer-events-none" transform={`translate(${x + w - pad - badgeSize}, ${y + pad})`}>
     <rect width={badgeSize} height={badgeSize} rx={badgeSize / 3} fill="var(--canvas-label-bg)" fill-opacity={0.95} stroke={tint} stroke-width={1} />
     <text
       x={badgeSize / 2}
@@ -224,8 +236,9 @@
 
   <!-- Label + executable. A thin canvas-label-bg halo keeps text readable over
        any zone tint without introducing a new colour or a visible box. -->
-  <g class="pointer-events-none" transform={`translate(${x + pad}, ${y + pad + badgeSize + pad * 0.6})`}>
+  <g class="pointer-events-none" transform={`translate(${x + pad}, ${y + pad})`}>
     <text
+      clip-path={`url(#zf-label-clip-${zone.id})`}
       fill="var(--canvas-label-fg)"
       font-size={labelSize}
       font-weight="600"
@@ -235,6 +248,7 @@
       paint-order="stroke">{zone.label || `Zone ${index + 1}`}</text
     >
     <text
+      clip-path={`url(#zf-label-clip-${zone.id})`}
       y={labelSize * 1.25}
       fill="var(--muted-foreground)"
       font-size={subSize}
@@ -296,7 +310,7 @@
       width={rh.w}
       height={rh.h}
       fill={rh.handle.kind === 'outer' ? 'var(--canvas-handle-outer)' : 'var(--canvas-handle-shared)'}
-      fill-opacity={rh.handle.kind === 'outer' ? 0.2 : 0.24}
+      fill-opacity={rh.handle.kind === 'outer' ? 0.2 : 0.38}
       stroke={rh.handle.kind === 'outer' ? 'var(--canvas-handle-outer)' : 'var(--canvas-handle-shared)'}
       stroke-opacity={0.85}
       stroke-width={1.5}
@@ -307,5 +321,16 @@
         onResizeStart(rh.handle, event);
       }}
     />
+    {#if rh.handle.kind === 'shared'}
+      {#if rh.handle.axis === 'v'}
+        <line x1={rh.x + rh.w * 0.2} y1={rh.y + rh.h / 3} x2={rh.x + rh.w * 0.8} y2={rh.y + rh.h / 3} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
+        <line x1={rh.x + rh.w * 0.2} y1={rh.y + rh.h / 2} x2={rh.x + rh.w * 0.8} y2={rh.y + rh.h / 2} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
+        <line x1={rh.x + rh.w * 0.2} y1={rh.y + (rh.h * 2) / 3} x2={rh.x + rh.w * 0.8} y2={rh.y + (rh.h * 2) / 3} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
+      {:else}
+        <line x1={rh.x + rh.w / 3} y1={rh.y + rh.h * 0.2} x2={rh.x + rh.w / 3} y2={rh.y + rh.h * 0.8} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
+        <line x1={rh.x + rh.w / 2} y1={rh.y + rh.h * 0.2} x2={rh.x + rh.w / 2} y2={rh.y + rh.h * 0.8} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
+        <line x1={rh.x + (rh.w * 2) / 3} y1={rh.y + rh.h * 0.2} x2={rh.x + (rh.w * 2) / 3} y2={rh.y + rh.h * 0.8} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
+      {/if}
+    {/if}
   {/each}
 </g>

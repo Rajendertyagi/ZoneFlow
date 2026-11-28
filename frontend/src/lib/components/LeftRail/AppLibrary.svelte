@@ -109,7 +109,7 @@
 
   <div class="flex min-h-0 flex-1 flex-col px-3 pt-2">
     {#snippet list()}
-      <div class="min-h-0 flex-1 overflow-y-auto rounded-md">
+      <div class="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto rounded-md">
         {#if loading}
           <p class="p-3 text-sm text-zf-faint">Loading…</p>
         {:else if filtered.length === 0}
@@ -121,9 +121,9 @@
               draggable="true"
               title={`Drag ${app.label} onto a zone`}
               ondragstart={(event) => onDragStart(event, app)}
-              class={`group flex min-h-9 cursor-grab items-center gap-3 border-b border-[color:var(--zf-hairline)] px-3 py-2 transition-colors last:border-0 hover:bg-zf-raised active:cursor-grabbing ${focusRing}`}
+              class={`group flex min-h-9 cursor-grab items-center gap-3 px-3 py-2 transition-colors hover:bg-zf-raised active:cursor-grabbing ${focusRing}`}
             >
-              <GripVertical size={16} class="shrink-0 text-zf-faint" />
+              <GripVertical size={14} class="shrink-0 text-zf-muted" />
               <span class="min-w-0 flex-1">
                 <span class="block line-clamp-2 break-words text-sm font-normal leading-snug text-zf-text">{app.label}</span>
                 <span class="block truncate font-mono text-xs leading-snug text-zf-faint">{app.exe}</span>
@@ -142,7 +142,7 @@
 
       <!-- P4: the section header and search stay pinned; only the list scrolls. -->
       <div class="relative my-2 shrink-0">
-        <Search size={13} class="absolute left-2.5 top-2.5 text-zf-faint" />
+        <Search size={14} class="absolute left-2.5 top-2.5 text-zf-muted" />
         <Input bind:value={query} placeholder="Search apps…" class="h-8 border border-border pl-8 text-xs focus-visible:border-primary" />
       </div>
 

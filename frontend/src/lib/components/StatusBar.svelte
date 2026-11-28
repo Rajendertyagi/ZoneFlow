@@ -35,20 +35,24 @@
 </script>
 
 <footer class="flex flex-wrap items-center gap-x-5 gap-y-2 shadow-zf-status bg-zf-surface px-5 py-2 text-xs text-zf-muted">
-  <span><span class="text-zf-faint">zones</span> <span class="font-mono text-zf-text">{zones.length}</span></span>
-  <span><span class="text-zf-faint">work area</span> <span class="font-mono text-zf-text">{workArea ? `${workArea.w}×${workArea.h}` : '—'}</span></span>
-  <span><span class="text-zf-faint">grid</span> <span class="font-mono text-zf-text">{gridCols}×{gridRows}</span></span>
-  <span><span class="text-zf-faint">selected</span> <span class="font-mono text-zf-text">{selectedId ?? '—'}</span></span>
-  <span><span class="text-zf-faint">layout</span> <span class={enabled ? 'text-zf-ok' : 'text-zf-error'}>{enabled ? 'enabled' : 'disabled'}</span></span>
+  <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+    <span><span class="text-zf-faint">zones</span> <span class="font-mono tabular-nums text-zf-text">{zones.length}</span></span>
+    <span><span class="text-zf-faint">work area</span> <span class="font-mono tabular-nums text-zf-text">{workArea ? `${workArea.w}×${workArea.h}` : '—'}</span></span>
+    <span><span class="text-zf-faint">grid</span> <span class="font-mono tabular-nums text-zf-text">{gridCols}×{gridRows}</span></span>
+    <span><span class="text-zf-faint">selected</span> <span class="font-mono tabular-nums text-zf-text">{selectedId ?? '—'}</span></span>
+  </div>
+  <div class="ml-auto flex flex-wrap items-center gap-x-5 gap-y-2">
+    <span><span class="text-zf-faint">layout</span> <span class={enabled ? 'text-zf-ok' : 'text-zf-error'}>{enabled ? 'enabled' : 'disabled'}</span></span>
 
-  {#if duplicates.length}
-    <span class="flex items-center gap-1 text-zf-warn" title="Only one window can be placed per app; the last zone wins.">
-      <AlertTriangle size={13} />
-      {duplicates.length} duplicate app assignment{duplicates.length > 1 ? 's' : ''}
+    {#if duplicates.length}
+      <span class="flex items-center gap-1 text-zf-warn" title="Only one window can be placed per app; the last zone wins.">
+        <AlertTriangle size={13} />
+        {duplicates.length} duplicate app assignment{duplicates.length > 1 ? 's' : ''}
+      </span>
+    {/if}
+
+    <span class="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs {connectionClass}">
+      <span aria-hidden="true">●</span> {connectionLabel}
     </span>
-  {/if}
-
-  <span class="ml-auto inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs {connectionClass}">
-    <span aria-hidden="true">●</span> {connectionLabel}
-  </span>
+  </div>
 </footer>
