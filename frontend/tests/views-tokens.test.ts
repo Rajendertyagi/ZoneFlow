@@ -328,22 +328,23 @@ describe('VWP3 views & panels low-chrome treatment', () => {
 
   test('EditorView canvas is a recessed stage with bezel and taskbar strip', () => {
     const editor = read(paths.editor);
-    // Outer well derives its ratio from the work area and is centered in the
-    // column with my-auto; no viewport-width cap or centering void remains.
-    expect(editor).toContain('max-h-full max-w-full');
-    expect(editor).toContain('min-h-0 flex-col overflow-hidden rounded-lg bg-zf-stage shadow-zf-inset-ring p-2');
-    expect(editor).toContain('style:aspect-ratio={`${workArea.w} / ${workArea.h}`}');
+    // One sizing model: `main` is a size container, and the stage width is the
+    // largest value that fits BOTH 100cqw and 100cqh (minus chrome) at the
+    // work-area ratio. No auto-width collapse, no viewport caps, no flex-1.
+    expect(editor).toContain('items-center justify-center p-3" style="container-type: size;"');
+    expect(editor).toContain('style:width={`min(100cqw, calc((100cqh - var(--zf-stage-chrome)) * ${workArea.w} / ${workArea.h}))`}');
+    expect(editor).toContain('flex flex-col overflow-hidden rounded-lg bg-zf-stage shadow-zf-inset-ring p-2');
     expect(editor).not.toContain('h-full w-full');
-    expect(editor).toContain('my-auto');
+    expect(editor).not.toContain('max-h-full max-w-full');
+    expect(editor).not.toContain('my-auto');
     expect(editor).not.toContain('max-h-[calc(');
     expect(editor).not.toContain('min-h-[320px]');
-    // The OUTER stage must not flex-1 (that would stretch it and letterbox the
-    // SVG into a void); the inner bezel below is still allowed to flex-1.
     const stageLine = editor.split('\n').find((line) => line.includes('bg-zf-stage')) ?? '';
     expect(stageLine).not.toContain('flex-1');
-    expect(stageLine).toContain('my-auto');
-    // Inner elevated bezel wraps the canvas and flexes to make room for the strip.
-    expect(editor).toContain('relative min-h-0 flex-1 w-full overflow-hidden rounded-md bg-zf-bezel shadow-zf-2');
+    expect(stageLine).not.toContain('min-h-0');
+    // The bezel carries the exact work-area ratio; it no longer flexes.
+    expect(editor).toContain('relative w-full overflow-hidden rounded-md bg-zf-bezel shadow-zf-2" style:aspect-ratio={`${workArea.w} / ${workArea.h}`}');
+    expect(read(resolve(src, 'app.css'))).toContain('--zf-stage-chrome: 2.75rem;');
     // Bottom taskbar strip with its centered grip dot.
     expect(editor).toContain('flex h-1.5 shrink-0 items-center justify-center bg-zf-taskbar');
     expect(editor).toContain('h-1 w-6 rounded-full bg-zf-muted/40');

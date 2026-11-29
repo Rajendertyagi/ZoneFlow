@@ -106,6 +106,10 @@
   --zf-stage: color-mix(in oklab, var(--background) 92%, black 8%);
   --zf-bezel: color-mix(in oklab, var(--card) 96%, white 4%);
   --zf-taskbar: color-mix(in oklab, var(--zf-bezel) 88%, var(--muted) 12%);
+  /* Vertical chrome below the bezel: taskbar strip (6px) + hint line (~20px)
+     + stage padding (16px). Subtracted from 100cqh so the bezel keeps the exact
+     work-area ratio without clipping the strip or hint. */
+  --zf-stage-chrome: 2.75rem;
 
   /* Dual-layer elevation: a tight key shadow plus a wide ambient shadow.
      Both layers are dark in BOTH modes and are deliberately NOT derived from
