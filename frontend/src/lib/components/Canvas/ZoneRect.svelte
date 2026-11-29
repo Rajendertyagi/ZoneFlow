@@ -209,7 +209,7 @@
        rect coordinates are local to the translated label group. -->
   <defs>
     <clipPath id={`zf-label-clip-${zone.id}`}>
-      <rect x={0} y={-labelSize} width={labelMaxWidth} height={labelSize * 4} />
+      <rect x={0} y={0} width={labelMaxWidth} height={labelSize * 2.5} />
     </clipPath>
   </defs>
 
@@ -252,6 +252,7 @@
       fill="var(--canvas-label-fg)"
       font-size={labelSize}
       font-weight="600"
+      dominant-baseline="hanging"
       stroke="var(--canvas-label-bg)"
       stroke-width={Math.max(2, labelSize * 0.18)}
       stroke-linejoin="round"
@@ -259,10 +260,11 @@
     >
     <text
       clip-path={`url(#zf-label-clip-${zone.id})`}
-      y={labelSize * 1.25}
+      y={labelSize * 1.1}
       fill="var(--muted-foreground)"
       font-size={subSize}
       font-family="var(--font-mono)"
+      dominant-baseline="hanging"
       stroke="var(--canvas-label-bg)"
       stroke-width={Math.max(1.5, subSize * 0.18)}
       stroke-linejoin="round"
@@ -332,14 +334,29 @@
       }}
     />
     {#if rh.handle.kind === 'shared'}
+      {@const cx = rh.x + rh.w / 2}
+      {@const cy = rh.y + rh.h / 2}
+      {@const pillW = rh.handle.axis === 'v' ? handleSize * 0.6 : Math.min(handleSize * 2.5, rh.w * 0.5)}
+      {@const pillH = rh.handle.axis === 'v' ? Math.min(handleSize * 2.5, rh.h * 0.5) : handleSize * 0.6}
+      <!-- Opaque pill gives the amber bars contrast against the amber bar. -->
+      <rect
+        x={cx - pillW / 2}
+        y={cy - pillH / 2}
+        width={pillW}
+        height={pillH}
+        rx={Math.max(1, 2 / scale)}
+        fill="var(--canvas-label-bg)"
+        fill-opacity={0.9}
+        class="pointer-events-none"
+      />
       {#if rh.handle.axis === 'v'}
-        <line x1={rh.x + rh.w * 0.2} y1={rh.y + rh.h / 3} x2={rh.x + rh.w * 0.8} y2={rh.y + rh.h / 3} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
-        <line x1={rh.x + rh.w * 0.2} y1={rh.y + rh.h / 2} x2={rh.x + rh.w * 0.8} y2={rh.y + rh.h / 2} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
-        <line x1={rh.x + rh.w * 0.2} y1={rh.y + (rh.h * 2) / 3} x2={rh.x + rh.w * 0.8} y2={rh.y + (rh.h * 2) / 3} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
+        <line x1={cx - pillW * 0.25} y1={cy - pillH * 0.25} x2={cx + pillW * 0.25} y2={cy - pillH * 0.25} stroke="var(--canvas-handle-shared)" stroke-opacity={0.95} stroke-width={Math.max(1.5, 2 / scale)} class="pointer-events-none" />
+        <line x1={cx - pillW * 0.25} y1={cy} x2={cx + pillW * 0.25} y2={cy} stroke="var(--canvas-handle-shared)" stroke-opacity={0.95} stroke-width={Math.max(1.5, 2 / scale)} class="pointer-events-none" />
+        <line x1={cx - pillW * 0.25} y1={cy + pillH * 0.25} x2={cx + pillW * 0.25} y2={cy + pillH * 0.25} stroke="var(--canvas-handle-shared)" stroke-opacity={0.95} stroke-width={Math.max(1.5, 2 / scale)} class="pointer-events-none" />
       {:else}
-        <line x1={rh.x + rh.w / 3} y1={rh.y + rh.h * 0.2} x2={rh.x + rh.w / 3} y2={rh.y + rh.h * 0.8} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
-        <line x1={rh.x + rh.w / 2} y1={rh.y + rh.h * 0.2} x2={rh.x + rh.w / 2} y2={rh.y + rh.h * 0.8} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
-        <line x1={rh.x + (rh.w * 2) / 3} y1={rh.y + rh.h * 0.2} x2={rh.x + (rh.w * 2) / 3} y2={rh.y + rh.h * 0.8} stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5} class="pointer-events-none" />
+        <line x1={cx - pillW * 0.25} y1={cy - pillH * 0.25} x2={cx - pillW * 0.25} y2={cy + pillH * 0.25} stroke="var(--canvas-handle-shared)" stroke-opacity={0.95} stroke-width={Math.max(1.5, 2 / scale)} class="pointer-events-none" />
+        <line x1={cx} y1={cy - pillH * 0.25} x2={cx} y2={cy + pillH * 0.25} stroke="var(--canvas-handle-shared)" stroke-opacity={0.95} stroke-width={Math.max(1.5, 2 / scale)} class="pointer-events-none" />
+        <line x1={cx + pillW * 0.25} y1={cy - pillH * 0.25} x2={cx + pillW * 0.25} y2={cy + pillH * 0.25} stroke="var(--canvas-handle-shared)" stroke-opacity={0.95} stroke-width={Math.max(1.5, 2 / scale)} class="pointer-events-none" />
       {/if}
     {/if}
   {/each}

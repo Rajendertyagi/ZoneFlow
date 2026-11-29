@@ -286,11 +286,11 @@
 
       <main class="relative flex min-h-0 min-w-0 flex-1 flex-col p-3">
         <!-- P5: size the frame to the work-area aspect ratio so the `meet`-scaled
-             SVG fills it instead of letterboxing into a void. The stage grows to
-             the available column height/width (max-h/max-w-full) and the ratio
-             keeps the bezel at the monitor's proportions; the bezel flexes to
-             leave room for the taskbar strip and the hint line below it. -->
-        <div class="relative mx-auto flex max-h-full max-w-full min-h-0 flex-1 flex-col overflow-hidden rounded-lg bg-zf-stage shadow-zf-inset-ring p-2" style:aspect-ratio={`${workArea.w} / ${workArea.h}`}>
+             SVG fills it instead of letterboxing into a void. The stage is centered
+             in the column (my-auto) and hugs the monitor ratio; max-h/max-w-full
+             keep it within the available space. The bezel flexes to leave room for
+             the taskbar strip and the hint line below it. -->
+        <div class="relative mx-auto my-auto flex max-h-full max-w-full min-h-0 flex-col overflow-hidden rounded-lg bg-zf-stage shadow-zf-inset-ring p-2" style:aspect-ratio={`${workArea.w} / ${workArea.h}`}>
           <div class="relative min-h-0 flex-1 w-full overflow-hidden rounded-md bg-zf-bezel shadow-zf-2">
             <ZoneCanvas
               bind:this={canvas}
@@ -315,7 +315,7 @@
     {#if !inspectorHidden}
       <!-- Wrapper-owned separation: ZoneInspector's aside intentionally has no
            directional elevation because it is only rendered inside this wrapper. -->
-      <div class="hidden w-80 shrink-0 shadow-zf-inspector xl:block">
+      <div class="hidden w-72 shrink-0 shadow-zf-inspector xl:block">
         <ZoneInspector zone={selectedZone} onclose={() => (inspectorHidden = true)} />
       </div>
     {/if}

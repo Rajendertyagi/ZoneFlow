@@ -146,7 +146,8 @@
                 <span class="text-xs font-medium text-zf-text">Full path (optional)</span>
                 <div
                   id="insp-path"
-                  class="break-all rounded-md bg-zf-bg px-3 py-2 font-mono text-xs text-zf-muted"
+                  title={zone.path}
+                  class="truncate rounded-md bg-zf-bg px-3 py-2 font-mono text-xs text-zf-muted"
                 >
                   {zone.path || '—'}
                 </div>
@@ -218,12 +219,12 @@
                   value={zone.notes}
                   rows="2"
                   placeholder="Non-executable notes"
-                  class="w-full rounded-md border border-zf-border bg-zf-surface px-3 py-2 text-xs text-zf-text placeholder:text-zf-faint focus-visible:border-zf-accent focus-visible:outline-none"
+                  class={`w-full rounded-md border border-zf-border bg-zf-surface px-3 py-2 text-xs text-zf-text placeholder:text-zf-faint focus-visible:border-zf-accent ${focusRing}`}
                   onchange={(e) => void commit({ notes: (e.currentTarget as HTMLTextAreaElement).value })}
                 ></textarea>
               </div>
               <Button
-                variant="outline"
+                variant="ghost"
                 size="sm"
                 disabled={!zone.exe}
                 class={`h-7 text-xs ${focusRing}`}
@@ -303,7 +304,7 @@
                   min="0"
                   max="5000"
                   value={zone.key_delay}
-                  class="h-9 w-full rounded-md border border-zf-border bg-zf-surface px-3 text-sm text-zf-text focus-visible:border-zf-accent focus-visible:outline-none"
+                  class={`h-9 w-full rounded-md border border-zf-border bg-zf-surface px-3 text-sm text-zf-text focus-visible:border-zf-accent ${focusRing}`}
                   onchange={(e) => void commit({ key_delay: Number((e.currentTarget as HTMLInputElement).value) || 0 })}
                 />
               </div>

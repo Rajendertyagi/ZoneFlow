@@ -209,12 +209,15 @@ describe('VWP4 canvas visual refinement', () => {
     expect(source.split(clip).length - 1, 'label and subtext must both be clipped').toBe(2);
   });
 
-  test('ZoneRect shared divider grips carry tokenized stroke dashes', () => {
+  test('ZoneRect shared divider grips carry a high-contrast tokenized pill and bars', () => {
     const source = read('ZoneRect.svelte');
     expect(source).toContain("fill-opacity={rh.handle.kind === 'outer' ? 0.2 : 0.38}");
-    const dash = 'stroke="var(--canvas-handle-shared)" stroke-opacity={0.9} stroke-width={1.5}';
-    // Three dashes for each of the two divider axes.
-    expect(source.split(dash).length - 1).toBeGreaterThanOrEqual(6);
+    // Opaque label-bg pill gives the amber bars contrast against the amber bar.
+    expect(source).toMatch(/fill="var\(--canvas-label-bg\)"\s+fill-opacity=\{0\.9\}/);
+    // Bars are counter-scaled and high-contrast against the pill.
+    const bar = 'stroke="var(--canvas-handle-shared)" stroke-opacity={0.95} stroke-width={Math.max(1.5, 2 / scale)}';
+    // Three bars for each of the two divider axes.
+    expect(source.split(bar).length - 1).toBeGreaterThanOrEqual(6);
   });
 
   test('SnapGuides resting guides are subtler than the snapped state', () => {
@@ -297,5 +300,25 @@ describe('editor-layout fixes (Issues 3 & 5)', () => {
     expect(source).toContain('translate(${x + w - pad - badgeSize - pad}, ${y + pad})');
     // labelMaxWidth reserves room for the SRC badge when merging.
     expect(source).toContain('mergeSource ? badgeSize * 2.5 + pad * 4 : badgeSize + pad * 3');
+  });
+});
+
+/**
+ * ZoneFlow canvas polish — Task A (Issues 1 & 3). Issue 1 hangs both label
+ * texts from their origin and top-anchors the clip so titles are never cut off
+ * at the zone's top edge; Issue 3 adds a high-contrast grip pill on shared
+ * dividers (asserted above). Geometry/pointer logic is deliberately untouched.
+ */
+describe('canvas polish (Task A: Issues 1 & 3)', () => {
+  test('ZoneRect label and subtext hang from their origin inside a top-anchored clip', () => {
+    const source = read('ZoneRect.svelte');
+    // Both the primary label and the executable subtext hang from the group
+    // origin so glyphs never extend above it and get clipped at the top edge.
+    expect(source.split('dominant-baseline="hanging"').length - 1).toBe(2);
+    // Subtext sits just below the hanging label (no overlap).
+    expect(source).toContain('y={labelSize * 1.1}');
+    // Clip starts at the group origin and leaves 2.5 label-heights of room so
+    // descenders on the .exe line have breathing room.
+    expect(source).toContain('<rect x={0} y={0} width={labelMaxWidth} height={labelSize * 2.5} />');
   });
 });

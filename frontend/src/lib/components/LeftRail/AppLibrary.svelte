@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { FolderOpen, RefreshCw, Search, Send } from '@lucide/svelte';
+  import { AppWindow, FolderOpen, RefreshCw, Search, Send } from '@lucide/svelte';
   import { api, type AppEntryDto } from '$lib/api/client';
   import { sourceAfterBrowse } from '$lib/state/app-source';
   import { toast } from '$lib/state/ui.svelte';
@@ -123,7 +123,7 @@
               ondragstart={(event) => onDragStart(event, app)}
               class={`group flex min-h-9 cursor-grab items-center gap-3 rounded-md px-3 py-2 transition-colors hover:bg-zf-raised hover:shadow-zf-1 active:cursor-grabbing ${focusRing}`}
             >
-              <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-zf-raised text-xs font-semibold text-zf-accent">{app.label.slice(0, 2).toUpperCase()}</span>
+              <AppWindow size={16} class="shrink-0 text-zf-faint transition-colors group-hover:text-zf-muted motion-reduce:transition-none" />
               <span class="min-w-0 flex-1">
                 <span class="block truncate text-sm font-normal leading-snug text-zf-text">{app.label}</span>
                 <span class="block truncate font-mono text-xs leading-snug text-zf-faint">{app.exe}</span>

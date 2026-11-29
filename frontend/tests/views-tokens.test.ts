@@ -198,10 +198,10 @@ describe('VWP3 views & panels low-chrome treatment', () => {
     expect(library).toContain('value="installed"');
     expect(library).toContain('value="running"');
 
-    // Issue 10 — compact monogram rows with rounded hover elevation.
+    // Issue 10 — compact rows with a lucide app-window icon and rounded hover elevation.
     expect(library).toContain('rounded-md px-3 py-2 transition-colors hover:bg-zf-raised hover:shadow-zf-1');
-    expect(library).toContain('app.label.slice(0, 2).toUpperCase()');
-    expect(library).toContain('h-7 w-7 shrink-0 items-center justify-center rounded-md bg-zf-raised');
+    expect(library).toContain('<AppWindow size={16}');
+    expect(library).toContain('group-hover:text-zf-muted');
     expect(library).not.toContain('GripVertical');
     expect(library).not.toContain('line-clamp-2 break-words');
 
@@ -225,6 +225,41 @@ describe('VWP3 views & panels low-chrome treatment', () => {
     for (const path of [paths.settings, paths.inspector, paths.appearance]) {
       expect(read(path), `${path} missing border border-border`).toContain('border border-border');
     }
+  });
+
+  test('Task D (Issue 5): Inspector leftovers — ghost button, truncating path, shared focus rings', () => {
+    const inspector = read(paths.inspector);
+
+    // Remove assignment is a ghost button. Scope the assertion to that button
+    // so other components may legitimately keep `variant="outline"`.
+    const removeAt = inspector.indexOf('Remove assignment');
+    expect(removeAt).toBeGreaterThan(-1);
+    const removeButton = inspector.slice(inspector.lastIndexOf('<Button', removeAt), removeAt);
+    expect(removeButton).toContain('variant="ghost"');
+    expect(removeButton).not.toContain('variant="outline"');
+    expect(removeButton).toContain('size="sm"');
+    expect(removeButton).toContain('disabled={!zone.exe}');
+    expect(removeButton).toContain('class={`h-7 text-xs ${focusRing}`}');
+    expect(removeButton).toContain('onclick={() => void unassignApp(zone)}');
+
+    // Full path truncates on one line with a hover title instead of wrapping
+    // mid-filename; the read-only chrome is otherwise unchanged.
+    expect(inspector).toContain('title={zone.path}');
+    expect(inspector).toContain('class="truncate rounded-md bg-zf-bg px-3 py-2 font-mono text-xs text-zf-muted"');
+    expect(inspector).not.toContain('break-all');
+
+    // Notes textarea and key-delay input use the shared focus ring instead of
+    // suppressing the outline; their borders/backgrounds/text are untouched.
+    expect(inspector).toContain('placeholder:text-zf-faint focus-visible:border-zf-accent ${focusRing}`}');
+    expect(inspector).toContain('px-3 text-sm text-zf-text focus-visible:border-zf-accent ${focusRing}`}');
+    const notesAt = inspector.indexOf('id="insp-notes"');
+    const notesBlock = inspector.slice(notesAt, inspector.indexOf('</textarea>', notesAt));
+    expect(notesBlock).toContain('${focusRing}');
+    expect(notesBlock).not.toContain('focus-visible:outline-none');
+    const delayAt = inspector.indexOf('id="insp-delay"');
+    const delayBlock = inspector.slice(delayAt, inspector.indexOf('/>', delayAt));
+    expect(delayBlock).toContain('${focusRing}');
+    expect(delayBlock).not.toContain('focus-visible:outline-none');
   });
 
   test('focus rings, keyboard helpers and reduced motion survive in UI primitives', () => {
@@ -293,15 +328,20 @@ describe('VWP3 views & panels low-chrome treatment', () => {
 
   test('EditorView canvas is a recessed stage with bezel and taskbar strip', () => {
     const editor = read(paths.editor);
-    // Outer well fills the available column and derives its ratio from the
-    // work area; no viewport-width cap or centering void remains.
+    // Outer well derives its ratio from the work area and is centered in the
+    // column with my-auto; no viewport-width cap or centering void remains.
     expect(editor).toContain('max-h-full max-w-full');
-    expect(editor).toContain('min-h-0 flex-1 flex-col overflow-hidden rounded-lg bg-zf-stage shadow-zf-inset-ring p-2');
+    expect(editor).toContain('min-h-0 flex-col overflow-hidden rounded-lg bg-zf-stage shadow-zf-inset-ring p-2');
     expect(editor).toContain('style:aspect-ratio={`${workArea.w} / ${workArea.h}`}');
     expect(editor).not.toContain('h-full w-full');
-    expect(editor).not.toContain('my-auto');
+    expect(editor).toContain('my-auto');
     expect(editor).not.toContain('max-h-[calc(');
     expect(editor).not.toContain('min-h-[320px]');
+    // The OUTER stage must not flex-1 (that would stretch it and letterbox the
+    // SVG into a void); the inner bezel below is still allowed to flex-1.
+    const stageLine = editor.split('\n').find((line) => line.includes('bg-zf-stage')) ?? '';
+    expect(stageLine).not.toContain('flex-1');
+    expect(stageLine).toContain('my-auto');
     // Inner elevated bezel wraps the canvas and flexes to make room for the strip.
     expect(editor).toContain('relative min-h-0 flex-1 w-full overflow-hidden rounded-md bg-zf-bezel shadow-zf-2');
     // Bottom taskbar strip with its centered grip dot.
@@ -320,7 +360,8 @@ describe('VWP3 views & panels low-chrome treatment', () => {
   test('pane widths and the capped profiles split are unchanged', () => {
     const editor = read(paths.editor);
     expect(editor).toContain('w-60 shrink-0');
-    expect(editor).toContain('w-80 shrink-0');
+    expect(editor).toContain('w-72 shrink-0');
+    expect(editor).not.toContain('w-80 shrink-0');
     expect(editor).toContain('max-h-[40%] shrink-0 overflow-y-auto');
     expect(editor).not.toContain('h-2/5');
   });
