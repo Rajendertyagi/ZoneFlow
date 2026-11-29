@@ -155,7 +155,7 @@ describe('VWP3 views & panels low-chrome treatment', () => {
     expect(editor).toContain('shadow-zf-topbar bg-zf-bg'); // action bar
     expect(editor).toContain('shadow-zf-rail bg-zf-surface'); // left rail
     expect(editor).toContain('shadow-zf-inspector'); // inspector pane separation
-    expect(editor).toContain('h-2/5 min-h-0 shadow-zf-1'); // profiles split
+    expect(editor).toContain('max-h-[40%] shrink-0 overflow-y-auto shadow-zf-1'); // profiles split
     expect(editor).not.toContain('border-b border-zf-border bg-zf-surface');
     expect(editor).not.toContain('border-b border-zf-border bg-zf-bg');
     expect(editor).not.toContain('border-r border-zf-border bg-zf-surface');
@@ -317,11 +317,12 @@ describe('VWP3 views & panels low-chrome treatment', () => {
     expect(hintAt).toBeGreaterThan(taskbarAt);
   });
 
-  test('pane widths and the 2/5 profiles split are unchanged', () => {
+  test('pane widths and the capped profiles split are unchanged', () => {
     const editor = read(paths.editor);
     expect(editor).toContain('w-60 shrink-0');
     expect(editor).toContain('w-80 shrink-0');
-    expect(editor).toContain('h-2/5 min-h-0');
+    expect(editor).toContain('max-h-[40%] shrink-0 overflow-y-auto');
+    expect(editor).not.toContain('h-2/5');
   });
 
   test('EditorView keeps every toolbar control across the two toolbar rows', () => {

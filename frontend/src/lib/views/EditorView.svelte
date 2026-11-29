@@ -105,7 +105,7 @@
   <!-- Three-pane workspace: rails · canvas (primary) · contextual inspector -->
   <div class="flex min-h-0 flex-1">
     <div class="hidden w-60 shrink-0 flex-col shadow-zf-rail bg-zf-surface lg:flex">
-      <div class="h-2/5 min-h-0 shadow-zf-1">
+      <div class="max-h-[40%] shrink-0 overflow-y-auto shadow-zf-1">
         <ProfilesPanel />
       </div>
       <div class="min-h-0 flex-1">
