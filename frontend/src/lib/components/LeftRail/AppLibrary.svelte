@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { FolderOpen, GripVertical, RefreshCw, Search, Send } from '@lucide/svelte';
+  import { FolderOpen, RefreshCw, Search, Send } from '@lucide/svelte';
   import { api, type AppEntryDto } from '$lib/api/client';
   import { sourceAfterBrowse } from '$lib/state/app-source';
   import { toast } from '$lib/state/ui.svelte';
@@ -90,7 +90,7 @@
 </script>
 
 <div class="flex h-full min-h-0 flex-col">
-  <div class="flex items-center justify-between border-b border-zf-border px-3 py-2">
+  <div class="flex items-center justify-between shadow-zf-topbar px-3 py-2">
     <div>
       <h3 class="text-xs font-semibold uppercase tracking-wider text-zf-text">Applications</h3>
       <p class="text-xs text-zf-muted">Reusable entries · drag onto a zone</p>
@@ -121,11 +121,11 @@
               draggable="true"
               title={`Drag ${app.label} onto a zone`}
               ondragstart={(event) => onDragStart(event, app)}
-              class={`group flex min-h-9 cursor-grab items-center gap-3 px-3 py-2 transition-colors hover:bg-zf-raised active:cursor-grabbing ${focusRing}`}
+              class={`group flex min-h-9 cursor-grab items-center gap-3 rounded-md px-3 py-2 transition-colors hover:bg-zf-raised hover:shadow-zf-1 active:cursor-grabbing ${focusRing}`}
             >
-              <GripVertical size={14} class="shrink-0 text-zf-muted" />
+              <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-zf-raised text-xs font-semibold text-zf-accent">{app.label.slice(0, 2).toUpperCase()}</span>
               <span class="min-w-0 flex-1">
-                <span class="block line-clamp-2 break-words text-sm font-normal leading-snug text-zf-text">{app.label}</span>
+                <span class="block truncate text-sm font-normal leading-snug text-zf-text">{app.label}</span>
                 <span class="block truncate font-mono text-xs leading-snug text-zf-faint">{app.exe}</span>
               </span>
             </div>
@@ -135,9 +135,9 @@
     {/snippet}
 
     <Tabs.Root bind:value={source} class="flex min-h-0 flex-1 flex-col">
-      <Tabs.List aria-label="Library sections" class="flex w-full shrink-0 gap-1 border-b border-border bg-transparent p-0">
-        <Tabs.Trigger value="installed" class={`px-3 py-2 ${focusRing}`}>Installed</Tabs.Trigger>
-        <Tabs.Trigger value="running" class={`px-3 py-2 ${focusRing}`}>Running</Tabs.Trigger>
+      <Tabs.List aria-label="Library sections" class="flex w-full shrink-0 gap-1 rounded-md bg-zf-bg p-0.5 shadow-zf-1">
+        <Tabs.Trigger value="installed" class={`rounded px-3 py-1.5 text-xs font-medium text-zf-muted data-[state=active]:bg-zf-surface data-[state=active]:text-zf-text data-[state=active]:shadow-zf-1 hover:text-zf-text ${focusRing}`}>Installed</Tabs.Trigger>
+        <Tabs.Trigger value="running" class={`rounded px-3 py-1.5 text-xs font-medium text-zf-muted data-[state=active]:bg-zf-surface data-[state=active]:text-zf-text data-[state=active]:shadow-zf-1 hover:text-zf-text ${focusRing}`}>Running</Tabs.Trigger>
       </Tabs.List>
 
       <!-- P4: the section header and search stay pinned; only the list scrolls. -->
@@ -151,8 +151,8 @@
     </Tabs.Root>
   </div>
 
-  <div class="flex flex-col gap-2 border-t border-zf-border p-3">
-    <Button variant="outline" size="sm" class={`h-7 text-xs ${focusRing}`} onclick={() => void browse()}>
+  <div class="flex flex-col gap-2 shadow-zf-status p-3">
+    <Button variant="secondary" size="sm" class={`h-7 text-xs hover:shadow-zf-1 ${focusRing}`} onclick={() => void browse()}>
       <FolderOpen size={14} /> Browse for .exe
     </Button>
     <Button variant="ghost" size="sm" disabled={!hasSelection} class={`h-7 text-xs ${focusRing}`} onclick={onpick} title={hasSelection ? '' : 'Select a zone first'}>

@@ -59,7 +59,7 @@
 </script>
 
 <div class="flex h-full min-h-0 flex-col">
-  <div class="flex items-center justify-between border-b border-zf-border px-3 py-2">
+  <div class="flex items-center justify-between shadow-zf-topbar px-3 py-2">
     <div>
       <h3 class="text-xs font-semibold uppercase tracking-wider text-zf-text">Profiles</h3>
       <p class="text-xs text-zf-faint">Click to load a draft for editing</p>
@@ -91,11 +91,11 @@
             type="button"
             class={`flex w-full items-center gap-2 text-left ${focusRing}`}
             onclick={() => void load(profile.name)}
-            title="Load ${profile.name} into the draft"
+            title={`Load ${profile.name} into the draft`}
           >
             <svg viewBox="0 0 100 100" class="h-6 w-10 shrink-0 rounded-sm bg-zf-stage" aria-hidden="true">
               {#each thumbnailRects(profile.zone_count) as r}
-                <rect x={r.x} y={r.y} width={r.w} height={r.h} fill="var(--color-zf-accent)" fill-opacity={0.18} stroke="var(--color-zf-accent)" stroke-width={2} />
+                <rect x={r.x} y={r.y} width={r.w} height={r.h} fill="var(--color-zf-accent)" fill-opacity="var(--zf-thumb-fill)" stroke="var(--color-zf-accent)" stroke-width={2.5} />
               {/each}
             </svg>
             <span class="min-w-0 flex-1 truncate text-sm font-medium text-zf-text">{profile.name}</span>
@@ -106,7 +106,7 @@
               <Badge class="bg-success/15 text-success !px-1.5 !py-0 !text-xs">applied</Badge>
             {/if}
             {#if profile.selected}
-              <Badge class="bg-transparent border border-input text-muted-foreground !px-1.5 !py-0 !text-xs">selected</Badge>
+              <Badge class="bg-zf-raised text-zf-muted !px-1.5 !py-0 !text-xs">selected</Badge>
             {/if}
             <span class="ml-auto flex gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
               <button type="button" title="Rename" aria-label={`Rename ${profile.name}`} class={`inline-flex h-6 w-6 items-center justify-center rounded p-1 text-zf-faint hover:bg-zf-raised hover:text-zf-text ${focusRing}`} onclick={() => void rename(profile.name)}>

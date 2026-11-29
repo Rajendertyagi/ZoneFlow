@@ -435,3 +435,23 @@ static tests — the static tests asserted the (wrong) literal string.
   confirmed via browser automation: synthetic `Tab` events did not activate the
   `:focus-visible` pseudo-class (`matches(':focus-visible') === false`). This
   remains a manual-verification item, not a claimed pass.
+
+### Editor-layout fix 2026-11-29 — new badge/thumbnail tokens
+
+- **Borderless `selected` badge** (`ProfilesPanel.svelte`): `text-zf-muted` on
+  `bg-zf-raised` = **6.74:1** (amber/light), **5.75:1** (amber/dark),
+  **5.04:1** (caffeine/light), **5.10:1** (caffeine/dark) — all pass 4.5:1.
+  The shadcn Badge base still emits `border border-transparent`, which is not a
+  visible line. `text-zf-accent` on `bg-zf-accent/10` was **rejected** (4.39:1
+  in amber/light) and `text-zf-accent` on `bg-zf-raised` was also rejected
+  (4.47:1) — both just below threshold.
+- **Thumbnail wireframes** (`--zf-thumb-fill`): 0.38 in light, 0.55 in dark,
+  applied to `var(--color-zf-accent)` over `bg-zf-stage`. This is a decorative
+  non-text graphic; the accent token passes 3:1 against the stage in all four
+  combos (3.73 / 9.27 / 3.95 / 8.66:1, table above). The higher dark-mode fill
+  was added because 0.18 rendered the 0z/2z thumbnails as near-empty boxes.
+- **Live layout checks:** at 1440×900 and 960×1400 the stage fills the column
+  (12px padding only at 960×1400 — no void), the taskbar strip and hint line
+  are fully visible, the hint is outside the bezel, zone labels render at
+  **13px on screen** at both sizes (counter-scaled from the 4K work area), and
+  there is no horizontal/vertical overflow. 0 console errors.

@@ -78,6 +78,7 @@
   const eligibility = $derived(actionEligibility(dirty, enabled));
   const selectedId = $derived(canvas?.getSelectedId() ?? null);
   const selectedZone = $derived(zones.find((z) => z.id === selectedId) ?? null);
+  const workArea = $derived(store.snapshot?.status.work_area ?? { w: 1920, h: 1080 });
 
   function showNotice(message: string): void {
     notice = message;
@@ -104,7 +105,7 @@
   <!-- Three-pane workspace: rails · canvas (primary) · contextual inspector -->
   <div class="flex min-h-0 flex-1">
     <div class="hidden w-60 shrink-0 flex-col shadow-zf-rail bg-zf-surface lg:flex">
-      <div class="h-2/5 min-h-0 border-b border-zf-border">
+      <div class="h-2/5 min-h-0 shadow-zf-1">
         <ProfilesPanel />
       </div>
       <div class="min-h-0 flex-1">
@@ -114,9 +115,9 @@
 
     <!-- Middle column: tool rows above the canvas -->
     <div class="flex min-h-0 min-w-0 flex-1 flex-col">
-      <!-- Canvas tools: three visual tiers. Every control stays in the DOM and
+      <!-- Canvas tools: two visual tiers. Every control stays in the DOM and
            keyboard-reachable at every breakpoint; grouping is visual only. -->
-      <!-- Tier A — primary actions -->
+      <!-- Row 1 — primary actions -->
       <div class="flex flex-wrap items-center gap-3 shadow-zf-topbar bg-zf-surface px-4 py-2">
         <div class="flex flex-wrap items-center gap-3 rounded-md bg-zf-raised p-1 shadow-zf-1">
           <ToggleGroup.Root
@@ -170,14 +171,27 @@
           <Button size="sm" variant="secondary" disabled={!eligibility.allowed} title={eligibility.reason ?? 'Launch missing apps and arrange'} aria-label="Launch & Arrange" class={`${btnSm} hover:shadow-zf-1`} onclick={() => void doApply(true)}>
             <Rocket size={14} /> Launch &amp; Arrange
           </Button>
-        </div>
 
-        <span class="ml-auto hidden items-center gap-1.5 text-xs text-zf-faint xl:flex">
-          drag dividers to resize · right-click for actions
-        </span>
+          <!-- Tier C controls folded into the primary row -->
+          <Button size="icon-sm" variant="secondary" title="Start from a template" aria-label="Wizard" class={`${btnIcon} hover:shadow-zf-1`} onclick={onwizard}>
+            <Sparkles size={14} />
+          </Button>
+          <Button size="icon-sm" variant="secondary" title="Assign an app to the selected zone" aria-label="Assign app" class={`${btnIcon} hover:shadow-zf-1`} onclick={() => onpick(selectedId)}>
+            <Scissors size={14} />
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            title="Toggle the contextual inspector"
+            class={btnSm}
+            onclick={() => (inspectorHidden = !inspectorHidden)}
+          >
+            <PanelRight size={14} /> Inspector
+          </Button>
+        </div>
       </div>
 
-      <!-- Tier B — compact editing controls -->
+      <!-- Row 2 — compact editing controls -->
       <div class="flex flex-wrap items-center gap-3 shadow-zf-topbar bg-zf-bg px-4 py-2">
         <div class="flex flex-wrap items-center gap-3 rounded-md bg-zf-raised p-1 shadow-zf-1">
           <ButtonGroup.Root orientation="horizontal" aria-label="Undo and redo">
@@ -235,28 +249,8 @@
               <Grid2x2 size={14} /> Gap
             </ToggleGroup.Item>
           </ToggleGroup.Root>
-        </div>
-      </div>
 
-      <!-- Tier C — flattened compact icon-only row. Inspector stays a short-label
-           button one click away; the rest carry title + aria-label tooltips. -->
-      <div class="flex flex-wrap items-center gap-3 bg-zf-surface px-4 py-2">
-        <div class="flex flex-wrap items-center gap-3 rounded-md bg-zf-raised p-1 shadow-zf-1">
-          <Button size="icon-sm" variant="secondary" title="Start from a template" aria-label="Wizard" class={`${btnIcon} hover:shadow-zf-1`} onclick={onwizard}>
-            <Sparkles size={14} />
-          </Button>
-          <Button size="icon-sm" variant="secondary" title="Assign an app to the selected zone" aria-label="Assign app" class={`${btnIcon} hover:shadow-zf-1`} onclick={() => onpick(selectedId)}>
-            <Scissors size={14} />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            title="Toggle the contextual inspector"
-            class={btnSm}
-            onclick={() => (inspectorHidden = !inspectorHidden)}
-          >
-            <PanelRight size={14} /> Inspector
-          </Button>
+          <!-- Tier C controls folded into the secondary row -->
           <Button size="icon-sm" variant="ghost" title="Preview" aria-label="Preview" class={btnIcon} onclick={() => void doPreview()}>
             <Eye size={14} />
           </Button>
@@ -291,13 +285,13 @@
       <ApplyResults />
 
       <main class="relative flex min-h-0 min-w-0 flex-1 flex-col p-3">
-        <!-- P5: cap the frame to the work-area aspect ratio (9/16 = 0.5625) so
-             the `meet`-scaled SVG fills it instead of letterboxing into a void.
-             `my-auto` centres the compact frame in the main column; min-h keeps
-             a usable floor. Sidebar widths are subtracted per breakpoint:
-             rail 240px (lg+), inspector 320px (xl+), p-3 padding 24px. -->
-        <div class="relative my-auto flex min-h-[320px] max-h-[calc((100vw_-_24px)*0.5625)] flex-1 flex-col overflow-hidden rounded-lg bg-zf-stage shadow-zf-inset-ring p-2 lg:max-h-[calc((100vw_-_264px)*0.5625)] xl:max-h-[calc((100vw_-_584px)*0.5625)]">
-          <div class="relative h-full w-full overflow-hidden rounded-md bg-zf-bezel shadow-zf-2">
+        <!-- P5: size the frame to the work-area aspect ratio so the `meet`-scaled
+             SVG fills it instead of letterboxing into a void. The stage grows to
+             the available column height/width (max-h/max-w-full) and the ratio
+             keeps the bezel at the monitor's proportions; the bezel flexes to
+             leave room for the taskbar strip and the hint line below it. -->
+        <div class="relative mx-auto flex max-h-full max-w-full min-h-0 flex-1 flex-col overflow-hidden rounded-lg bg-zf-stage shadow-zf-inset-ring p-2" style:aspect-ratio={`${workArea.w} / ${workArea.h}`}>
+          <div class="relative min-h-0 flex-1 w-full overflow-hidden rounded-md bg-zf-bezel shadow-zf-2">
             <ZoneCanvas
               bind:this={canvas}
               {mode}
@@ -307,12 +301,12 @@
               onassign={onCanvasAssign}
               onpick={(id) => onpick(id)}
             />
-            <div class="pointer-events-none absolute bottom-2 left-3 rounded bg-zf-bg/70 px-2 py-1 font-mono text-xs text-zf-muted">
-              {mode === 'draw' ? 'DRAW · drag on the grid to paint a zone' : 'LAYOUT · drag body to move · drag divider to resize'}
-            </div>
           </div>
-          <div class="flex h-1.5 items-center justify-center bg-zf-taskbar">
+          <div class="flex h-1.5 shrink-0 items-center justify-center bg-zf-taskbar">
             <span class="h-1 w-6 rounded-full bg-zf-muted/40"></span>
+          </div>
+          <div class="shrink-0 px-1 pt-1 text-center font-mono text-xs text-zf-faint">
+            {mode === 'draw' ? 'DRAW · drag on the grid to paint a zone' : 'LAYOUT · drag body to move · drag divider to resize'}
           </div>
         </div>
       </main>

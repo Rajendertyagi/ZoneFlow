@@ -101,6 +101,7 @@
     | { kind: 'draw'; pointerId: number; start: { x: number; y: number } };
 
   let svgEl: SVGSVGElement;
+  let uiScale = $state(1);
   let selectedId = $state<number | null>(null);
   let mergeMode = $state(false);
   let mergeSourceId = $state<number | null>(null);
@@ -119,6 +120,21 @@
   const boundaries = $derived(findSharedBoundaries(zones, settings.boundary_tolerance_pct));
   const outerHandles = $derived(zoneEdgeHandles(zones, boundaries, settings.boundary_tolerance_pct));
   const gapWidth = $derived(Math.max(2, snapshot?.draft.gap ?? 8));
+
+  // Counter-scale canvas text/geometry to the SVG's on-screen size. The viewBox
+  // is the work area in pixels but preserveAspectRatio="meet" shrinks it to fit
+  // the pane, so user units are smaller than CSS pixels. `getScreenCTM().a` is
+  // that screen-to-user scale; observe resizes to keep it current.
+  onMount(() => {
+    if (!svgEl) return;
+    const measure = () => {
+      uiScale = svgEl.getScreenCTM()?.a ?? 1;
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(svgEl);
+    return () => observer.disconnect();
+  });
 
   // A profile switch (create/load) must drop any stale local selection so the
   // blank canvas never reports a zone from the previous profile. Key off the
@@ -732,6 +748,7 @@
           {outerHandles}
           tolerance={settings.boundary_tolerance_pct}
           inset={showGap ? gapWidth / 2 : 0}
+          uiScale={uiScale}
           tint={settings.zone_tints[index % Math.max(1, settings.zone_tints.length)] ?? 'var(--primary)'}
           onBodyPointerDown={onBodyPointerDown}
           onResizeStart={onResizeStart}

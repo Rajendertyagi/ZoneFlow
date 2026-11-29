@@ -192,7 +192,7 @@ describe('VWP4 canvas visual refinement', () => {
 
   test('ZoneRect handles are larger and higher-contrast', () => {
     const source = read('ZoneRect.svelte');
-    expect(source).toContain('Math.max(12, workArea.w * 0.0075)');
+    expect(source).toContain('Math.min(12 / scale, Math.min(w, h) * 0.08)');
     expect(source).toContain('stroke-opacity={0.85}');
     expect(source).toContain('stroke-width={1.5}');
   });
@@ -203,7 +203,7 @@ describe('VWP4 canvas visual refinement', () => {
     expect(source).toContain('translate(${x + w - pad - badgeSize}, ${y + pad})');
     expect(source).toContain('translate(${x + pad}, ${y + pad})');
     // Narrow-zone truncation: one `pad` of clearance before the badge.
-    expect(source).toContain('labelMaxWidth = $derived(Math.max(0, w - badgeSize - pad * 3))');
+    expect(source).toContain('labelMaxWidth = $derived(Math.max(0, w - (mergeSource ? badgeSize * 2.5 + pad * 4 : badgeSize + pad * 3)))');
     expect(source).toContain('zf-label-clip-${zone.id}');
     const clip = 'clip-path={`url(#zf-label-clip-${zone.id})`}';
     expect(source.split(clip).length - 1, 'label and subtext must both be clipped').toBe(2);
@@ -252,5 +252,50 @@ describe('VWP4 canvas visual refinement', () => {
         expect(allowed.has(token), `${file} references unexpected token ${token}`).toBe(true);
       }
     }
+  });
+});
+
+/**
+ * Editor-layout fixes (Issues 3 & 5): counter-scaled canvas text at large work
+ * areas, and no overlap between the SRC merge badge and the zone number badge.
+ */
+describe('editor-layout fixes (Issues 3 & 5)', () => {
+  test('ZoneRect counter-scales all text/geometry by a guarded uiScale', () => {
+    const source = read('ZoneRect.svelte');
+    // Guarded scale: never divide by a raw/zero/NaN uiScale.
+    expect(source).toContain('Math.max(0.05, Number.isFinite(uiScale) ? uiScale : 1)');
+    expect(source).not.toContain('/ uiScale');
+    // All eight derived sizes are counter-scaled and clamped.
+    for (const derived of [
+      'labelSize = $derived(Math.min(13 / scale, w * 0.18))',
+      'subSize = $derived(Math.min(11 / scale, w * 0.15))',
+      'infoFont = $derived(Math.min(12 / scale, w * 0.16))',
+      'badgeSize = $derived(Math.min(20 / scale, w * 0.22, h * 0.22))',
+      'pad = $derived(Math.min(8 / scale, Math.min(w, h) * 0.06))',
+      'barH = $derived(Math.min(3 / scale, h * 0.02))',
+      'handleSize = $derived(Math.min(12 / scale, Math.min(w, h) * 0.08))',
+      'infoPad = $derived(8 / scale)',
+    ]) {
+      expect(source, `missing counter-scaled ${derived}`).toContain(derived);
+    }
+    // Visibility is decided on rendered (screen) size, not user units.
+    expect(source).toContain('w * scale >= 180 && h * scale >= 140 && infoLines.length > 0');
+  });
+
+  test('ZoneCanvas observes the SVG screen scale and passes it to ZoneRect', () => {
+    const source = read('ZoneCanvas.svelte');
+    expect(source).toContain('let uiScale = $state(1)');
+    expect(source).toContain('uiScale = svgEl.getScreenCTM()?.a ?? 1');
+    expect(source).toContain('new ResizeObserver(measure)');
+    expect(source).toContain('observer.disconnect()');
+    expect(source).toContain('uiScale={uiScale}');
+  });
+
+  test('SRC merge badge is offset left of the number badge and label clips for it', () => {
+    const source = read('ZoneRect.svelte');
+    // SRC group's right edge ends one `pad` left of the number badge's left edge.
+    expect(source).toContain('translate(${x + w - pad - badgeSize - pad}, ${y + pad})');
+    // labelMaxWidth reserves room for the SRC badge when merging.
+    expect(source).toContain('mergeSource ? badgeSize * 2.5 + pad * 4 : badgeSize + pad * 3');
   });
 });

@@ -20,6 +20,8 @@
     tolerance: number;
     /** Visual inset applied to the body when the gap preview is on (user units). */
     inset: number;
+    /** Screen-to-user-unit scale from the SVG CTM (the `a` of getScreenCTM). */
+    uiScale: number;
     tint: string;
     onBodyPointerDown: (zone: ZoneDto, event: PointerEvent) => void;
     onResizeStart: (handle: ResizeHandle, event: PointerEvent) => void;
@@ -42,6 +44,7 @@
     outerHandles,
     tolerance,
     inset,
+    uiScale,
     tint,
     onBodyPointerDown,
     onResizeStart,
@@ -58,23 +61,30 @@
   const w = $derived(Math.max(0, (zone.w / 100) * workArea.w - inset * 2));
   const h = $derived(Math.max(0, (zone.h / 100) * workArea.h - inset * 2));
 
-  const labelSize = $derived(Math.max(11, workArea.h * 0.026));
-  const subSize = $derived(Math.max(9, workArea.h * 0.017));
-  const badgeSize = $derived(Math.max(20, workArea.h * 0.032));
-  const pad = $derived(Math.max(8, workArea.h * 0.012));
-  const barH = $derived(Math.max(3, workArea.h * 0.006));
-  // Wider grab strips improve discoverability; still display-only geometry.
-  const handleSize = $derived(Math.max(12, workArea.w * 0.0075));
+  // The SVG viewBox is the work area in pixels, but preserveAspectRatio="meet"
+  // scales it down to fit the pane. Counter-scale text/geometry by the screen
+  // CTM scale so a 4K work area in a small pane still renders at readable px.
+  // Guard against zero/NaN so a missing CTM can never blow up the layout.
+  const scale = $derived(Math.max(0.05, Number.isFinite(uiScale) ? uiScale : 1));
 
-  // The label shares its row with the top-right badge. Clip it one `pad` short
-  // of the badge so a long name can never run underneath it on narrow zones.
-  const labelMaxWidth = $derived(Math.max(0, w - badgeSize - pad * 3));
+  const labelSize = $derived(Math.min(13 / scale, w * 0.18));
+  const subSize = $derived(Math.min(11 / scale, w * 0.15));
+  const badgeSize = $derived(Math.min(20 / scale, w * 0.22, h * 0.22));
+  const pad = $derived(Math.min(8 / scale, Math.min(w, h) * 0.06));
+  const barH = $derived(Math.min(3 / scale, h * 0.02));
+  // Wider grab strips improve discoverability; still display-only geometry.
+  const handleSize = $derived(Math.min(12 / scale, Math.min(w, h) * 0.08));
+
+  // The label shares its row with the top-right badge (and the SRC badge when
+  // merging). Clip it short of those badges so a long name can never run
+  // underneath them on narrow zones.
+  const labelMaxWidth = $derived(Math.max(0, w - (mergeSource ? badgeSize * 2.5 + pad * 4 : badgeSize + pad * 3)));
 
   // Dedicated 12px-step font for the zone info readout (best practice #3):
   // subSize (~9px) was too small and sat off the type scale.
-  const infoFont = $derived(Math.max(12, workArea.h * 0.022));
+  const infoFont = $derived(Math.min(12 / scale, w * 0.16));
   const infoLineH = $derived(infoFont * 1.3);
-  const infoPad = 8; // 8pt internal padding (best practice #1)
+  const infoPad = $derived(8 / scale); // 8pt internal padding (best practice #1)
 
   // Per-zone info readout (V3). Uses the authoritative zone percentages (not
   // the display-only `inset`) so the numbers reflect the real layout.
@@ -91,7 +101,7 @@
     const fit = Math.max(1, Math.floor((h - pad * 2 - infoFont) / infoLineH));
     return all.slice(0, Math.min(4, fit));
   });
-  const showInfo = $derived(w >= 180 && h >= 140 && infoLines.length > 0);
+  const showInfo = $derived(w * scale >= 180 && h * scale >= 140 && infoLines.length > 0);
 
   // Backing rect geometry: sized to the widest line and the visible line count,
   // with 8px internal padding. The last text baseline keeps a full line of
@@ -296,7 +306,7 @@
   {/if}
 
   {#if mergeSource}
-    <g class="pointer-events-none" transform={`translate(${x + w - pad}, ${y + pad})`}>
+    <g class="pointer-events-none" transform={`translate(${x + w - pad - badgeSize - pad}, ${y + pad})`}>
       <rect x={-badgeSize * 1.5} width={badgeSize * 1.5} height={badgeSize * 0.7} rx={badgeSize / 4} fill="var(--canvas-zone-merge)" />
       <text x={-badgeSize * 0.75} y={badgeSize * 0.35} fill="var(--primary-foreground)" font-size={badgeSize * 0.34} font-weight="700" text-anchor="middle" dominant-baseline="central">SRC</text>
     </g>

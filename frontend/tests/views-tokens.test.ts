@@ -155,7 +155,7 @@ describe('VWP3 views & panels low-chrome treatment', () => {
     expect(editor).toContain('shadow-zf-topbar bg-zf-bg'); // action bar
     expect(editor).toContain('shadow-zf-rail bg-zf-surface'); // left rail
     expect(editor).toContain('shadow-zf-inspector'); // inspector pane separation
-    expect(editor).toContain('h-2/5 min-h-0 border-b border-zf-border'); // profiles split
+    expect(editor).toContain('h-2/5 min-h-0 shadow-zf-1'); // profiles split
     expect(editor).not.toContain('border-b border-zf-border bg-zf-surface');
     expect(editor).not.toContain('border-b border-zf-border bg-zf-bg');
     expect(editor).not.toContain('border-r border-zf-border bg-zf-surface');
@@ -166,10 +166,52 @@ describe('VWP3 views & panels low-chrome treatment', () => {
     expect(inspector).not.toContain('border-l border-zf-border bg-zf-surface');
     expect(inspector).not.toContain('border-b border-zf-border px-4 py-3');
 
-    expect(read(paths.profiles)).toContain('border-b border-zf-border px-3 py-2');
-    expect(read(paths.library)).toContain('border-b border-zf-border px-3 py-2');
-    expect(read(paths.library)).toContain('border-t border-zf-border p-3');
+    expect(read(paths.profiles)).toContain('shadow-zf-topbar px-3 py-2');
+    expect(read(paths.library)).toContain('shadow-zf-topbar px-3 py-2');
+    expect(read(paths.library)).toContain('shadow-zf-status p-3');
     expect(read(paths.results)).toContain('border-t border-zf-border');
+  });
+
+  test('Task 4 (Issues 6-11): low-chrome rail details and segmented library tabs', () => {
+    const profiles = read(paths.profiles);
+    const library = read(paths.library);
+    const appCss = read(resolve(src, 'app.css'));
+
+    // Issue 6 — interpolated tooltip, not a literal `${...}` string.
+    expect(profiles).toContain('title={`Load ${profile.name} into the draft`}');
+    expect(profiles).not.toContain('title="Load ${profile.name} into the draft"');
+
+    // Issue 7 — the five hard 1px separators are shadow-based now.
+    expect(profiles).not.toContain('border-b border-zf-border px-3 py-2');
+    expect(library).not.toContain('border-b border-zf-border px-3 py-2');
+    expect(library).not.toContain('border-t border-zf-border p-3');
+    expect(library).not.toContain('border-b border-border bg-transparent p-0');
+
+    // Issue 8 — Browse is a secondary button with elevation on hover.
+    expect(library).toContain('variant="secondary" size="sm" class={`h-7 text-xs hover:shadow-zf-1 ${focusRing}`} onclick={() => void browse()}');
+    expect(library).not.toContain('variant="outline" size="sm"');
+
+    // Issue 9 — segmented tab track + active-state elevation. Bits UI emits
+    // `data-state="active"`, so `data-[state=active]:` is the matching variant.
+    expect(library).toContain('class="flex w-full shrink-0 gap-1 rounded-md bg-zf-bg p-0.5 shadow-zf-1"');
+    expect(library).toContain('data-[state=active]:bg-zf-surface data-[state=active]:text-zf-text data-[state=active]:shadow-zf-1');
+    expect(library).toContain('value="installed"');
+    expect(library).toContain('value="running"');
+
+    // Issue 10 — compact monogram rows with rounded hover elevation.
+    expect(library).toContain('rounded-md px-3 py-2 transition-colors hover:bg-zf-raised hover:shadow-zf-1');
+    expect(library).toContain('app.label.slice(0, 2).toUpperCase()');
+    expect(library).toContain('h-7 w-7 shrink-0 items-center justify-center rounded-md bg-zf-raised');
+    expect(library).not.toContain('GripVertical');
+    expect(library).not.toContain('line-clamp-2 break-words');
+
+    // Issue 11 — mode-aware thumbnail fill + borderless selected badge.
+    expect(appCss).toContain('--zf-thumb-fill: 0.38;');
+    expect(appCss).toContain('--zf-thumb-fill: 0.55;');
+    expect(profiles).toContain('fill-opacity="var(--zf-thumb-fill)"');
+    expect(profiles).toContain('stroke-width={2.5}');
+    expect(profiles).toContain('bg-zf-raised text-zf-muted !px-1.5 !py-0 !text-xs');
+    expect(profiles).not.toContain('bg-transparent border border-input text-muted-foreground');
   });
 
   test('input/select/textarea borders remain (accessibility affordance)', () => {
@@ -251,16 +293,28 @@ describe('VWP3 views & panels low-chrome treatment', () => {
 
   test('EditorView canvas is a recessed stage with bezel and taskbar strip', () => {
     const editor = read(paths.editor);
-    // Outer well keeps the aspect-ratio caps and `my-auto` centering.
-    expect(editor).toContain('my-auto flex min-h-[320px]');
-    expect(editor).toContain('max-h-[calc((100vw_-_24px)*0.5625)]');
-    expect(editor).toContain('bg-zf-stage shadow-zf-inset-ring p-2');
-    // Inner elevated bezel wraps the canvas and the mode hint overlay.
-    expect(editor).toContain('relative h-full w-full overflow-hidden rounded-md bg-zf-bezel shadow-zf-2');
-    expect(editor).toContain('pointer-events-none absolute bottom-2 left-3');
+    // Outer well fills the available column and derives its ratio from the
+    // work area; no viewport-width cap or centering void remains.
+    expect(editor).toContain('max-h-full max-w-full');
+    expect(editor).toContain('min-h-0 flex-1 flex-col overflow-hidden rounded-lg bg-zf-stage shadow-zf-inset-ring p-2');
+    expect(editor).toContain('style:aspect-ratio={`${workArea.w} / ${workArea.h}`}');
+    expect(editor).not.toContain('h-full w-full');
+    expect(editor).not.toContain('my-auto');
+    expect(editor).not.toContain('max-h-[calc(');
+    expect(editor).not.toContain('min-h-[320px]');
+    // Inner elevated bezel wraps the canvas and flexes to make room for the strip.
+    expect(editor).toContain('relative min-h-0 flex-1 w-full overflow-hidden rounded-md bg-zf-bezel shadow-zf-2');
     // Bottom taskbar strip with its centered grip dot.
-    expect(editor).toContain('flex h-1.5 items-center justify-center bg-zf-taskbar');
+    expect(editor).toContain('flex h-1.5 shrink-0 items-center justify-center bg-zf-taskbar');
     expect(editor).toContain('h-1 w-6 rounded-full bg-zf-muted/40');
+    // Mode hint is a slim line below the strip, never an overlay on the SVG.
+    expect(editor).toContain('DRAW · drag on the grid to paint a zone');
+    expect(editor).toContain('LAYOUT · drag body to move · drag divider to resize');
+    expect(editor).not.toContain('absolute bottom-2');
+    const taskbarAt = editor.indexOf('bg-zf-taskbar');
+    const hintAt = editor.indexOf('DRAW · drag on the grid to paint a zone');
+    expect(taskbarAt).toBeGreaterThan(-1);
+    expect(hintAt).toBeGreaterThan(taskbarAt);
   });
 
   test('pane widths and the 2/5 profiles split are unchanged', () => {
@@ -270,10 +324,10 @@ describe('VWP3 views & panels low-chrome treatment', () => {
     expect(editor).toContain('h-2/5 min-h-0');
   });
 
-  test('EditorView keeps every toolbar control across the three tiers', () => {
+  test('EditorView keeps every toolbar control across the two toolbar rows', () => {
     const editor = read(paths.editor);
-    // Every control survives the tier restructure — by visible label, or by
-    // aria-label/title for the icon-only Tier C buttons.
+    // Every control survives the row consolidation — by visible label, or by
+    // aria-label/title for the icon-only buttons.
     const controls = [
       'Undo', 'Redo', 'Split ↔', 'Split ↕', 'Merge', 'Remove', 'ratio', 'Gap',
       'Wizard', 'Assign app', 'Inspector', 'Preview', 'Revert',
@@ -283,7 +337,10 @@ describe('VWP3 views & panels low-chrome treatment', () => {
       expect(editor, `EditorView is missing control "${control}"`).toContain(control);
     }
 
-    // Tier C is flattened: no disclosure wrapper hides controls at any width.
+    // The three tiers are consolidated into at most two toolbar rows.
+    expect(editor.match(/shadow-zf-topbar/g)?.length ?? 0).toBeLessThanOrEqual(2);
+
+    // No disclosure wrapper hides controls at any width.
     expect(editor).not.toContain('<details');
     expect(editor).not.toContain('<summary');
     expect(editor).not.toContain('</details>');
@@ -292,7 +349,7 @@ describe('VWP3 views & panels low-chrome treatment', () => {
     // Inspector stays a short-label button (icon + text), not icon-only.
     expect(editor).toContain('<PanelRight size={14} /> Inspector');
 
-    // Icon-only Tier C buttons keep a >=24x24 target and both tooltip attrs.
+    // Icon-only buttons keep a >=24x24 target and both tooltip attrs.
     expect(editor).toContain('const btnIcon = `h-7 w-7 ${focusRing}`;');
     const iconOnlyTitles: Record<string, string> = {
       Wizard: 'Start from a template',
