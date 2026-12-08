@@ -87,7 +87,7 @@ fn strip_parentheticals(s: &str) -> String {
     out
 }
 
-fn clean_label(raw: &str) -> String {
+pub fn clean_label(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".exe") {
         s.truncate(s.len() - 4);
@@ -122,7 +122,7 @@ fn dedup_path_key(path: &str) -> String {
 /// built from the normalized full path; pathless entries use an `exe:` prefix
 /// built from the trimmed, lowercased exe name. The distinct prefixes guarantee
 /// a pathless entry can never collide with a path-bearing one.
-fn identity_key(exe: &str, path: &str) -> String {
+pub fn identity_key(exe: &str, path: &str) -> String {
     if path.trim().is_empty() {
         format!("exe:{}", exe.trim().to_lowercase())
     } else {
@@ -455,42 +455,205 @@ fn scan_lnk_dir(dir: &std::path::Path, depth: u32, out: &mut Vec<AppCandidate>) 
     }
 }
 
+/// NUL-terminated UTF-16 for Win32 string parameters.
+#[cfg(windows)]
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Split an `HKLM\...` / `HKCU\...` path into (hive handle, subpath, long
+/// hive name). The long name is what `reg query` printed as the map key
+/// prefix, so produced keys keep the old shape.
+#[cfg(windows)]
+fn split_registry_hive(
+    key: &str,
+) -> Option<(windows::Win32::System::Registry::HKEY, &str, &'static str)> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    if let Some(rest) = key.strip_prefix("HKLM\\") {
+        Some((HKEY_LOCAL_MACHINE, rest, "HKEY_LOCAL_MACHINE"))
+    } else if let Some(rest) = key.strip_prefix("HKCU\\") {
+        Some((HKEY_CURRENT_USER, rest, "HKEY_CURRENT_USER"))
+    } else {
+        None
+    }
+}
+
+/// Read one string value (`REG_SZ` / `REG_EXPAND_SZ`, returned unexpanded
+/// exactly as `reg query` printed it) from an open key. `None` for a
+/// missing value, a non-string type, an empty string, or any API error —
+/// the same "no entry" outcome the subprocess parser produced.
+#[cfg(windows)]
+fn query_reg_string(
+    hkey: windows::Win32::System::Registry::HKEY,
+    value_name: &str,
+) -> Option<String> {
+    use windows::Win32::System::Registry::{RegQueryValueExW, REG_EXPAND_SZ, REG_SZ};
+    let name_wide = wide_null(value_name);
+    let mut value_type = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+    let mut size: u32 = 0;
+    // SAFETY: a null data buffer with a size out-param is the documented
+    // size/type probe; `name_wide` outlives both calls.
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            windows::core::PCWSTR(name_wide.as_ptr()),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut size),
+        )
+    };
+    if status.is_err() || (value_type != REG_SZ && value_type != REG_EXPAND_SZ) || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` is exactly `size` bytes and stays alive for the call;
+    // `size` is updated to the bytes actually copied.
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            windows::core::PCWSTR(name_wide.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    buf.truncate(size as usize);
+    let units: Vec<u16> = buf
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let text = String::from_utf16_lossy(&units);
+    let text = text.trim_end_matches('\0').trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Recursive walk behind [`reg_values`]: record `value_name` at `path`
+/// when present, then recurse into every subkey (the old `reg query /s`
+/// was recursive too). Depth is capped well above the shallow Uninstall
+/// tree shape so a pathological key cannot recurse without bound.
+#[cfg(windows)]
+fn collect_reg_values(
+    hkey: windows::Win32::System::Registry::HKEY,
+    path: &str,
+    value_name: &str,
+    depth: u32,
+    out: &mut HashMap<String, String>,
+) {
+    use windows::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+    use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, KEY_READ};
+    if let Some(value) = query_reg_string(hkey, value_name) {
+        out.insert(path.to_string(), value);
+    }
+    if depth >= 32 {
+        return;
+    }
+    let mut index: u32 = 0;
+    loop {
+        let mut name_buf = [0u16; 256];
+        let mut name_len = name_buf.len() as u32;
+        // SAFETY: the buffer is valid for the call and `name_len` carries
+        // its capacity in, then the copied character count out.
+        let status = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS || status.is_err() {
+            break;
+        }
+        index += 1;
+        let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        let sub_wide = wide_null(&sub_name);
+        let mut sub_hkey = windows::Win32::System::Registry::HKEY::default();
+        // SAFETY: `sub_wide` outlives the open call; the returned handle is
+        // closed exactly once below after the recursive walk.
+        let opened = unsafe {
+            RegOpenKeyExW(
+                hkey,
+                windows::core::PCWSTR(sub_wide.as_ptr()),
+                None,
+                KEY_READ,
+                &mut sub_hkey,
+            )
+        };
+        if opened.is_err() {
+            continue;
+        }
+        collect_reg_values(
+            sub_hkey,
+            &format!("{path}\\{sub_name}"),
+            value_name,
+            depth + 1,
+            out,
+        );
+        // SAFETY: `sub_hkey` came from the successful open above and is
+        // closed exactly once here.
+        unsafe {
+            let _ = RegCloseKey(sub_hkey);
+        }
+    }
+}
+
 /// Read one registry value for every subkey of `key`, keyed by the full subkey
-/// path. `reg query /s /v <name>` prints the key path before each matching
-/// value, which lets us associate `DisplayIcon` / `InstallLocation` with the
-/// right `DisplayName` instead of guessing from the label.
+/// path. This lets us associate `DisplayIcon` / `InstallLocation` with the
+/// right `DisplayName` instead of guessing from the label. In-process
+/// registry reads replace the old `reg query /s /v <name>` subprocess
+/// (same recursive semantics, same full-path keys, same empty-on-error
+/// behaviour). This process is 64-bit, like `reg.exe`, so the default
+/// registry view matches: `HKLM\SOFTWARE` is the 64-bit view and the
+/// explicit `WOW6432Node` key covers 32-bit registrations.
 #[cfg(windows)]
 fn reg_values(key: &str, value_name: &str) -> HashMap<String, String> {
+    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, KEY_READ};
     let mut out = HashMap::new();
-    let Ok(output) = hidden_command("reg")
-        .args(["query", key, "/s", "/v", value_name])
-        .output()
-    else {
+    let Some((hive, subpath, hive_name)) = split_registry_hive(key) else {
         return out;
     };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut current_key = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("HKEY_") {
-            current_key = trimmed.to_string();
-            continue;
-        }
-        let Some((_, after)) = line.split_once(value_name) else {
-            continue;
-        };
-        let after = after.trim();
-        let value = if let Some(pos) = after.find("REG_EXPAND_SZ") {
-            &after[pos + "REG_EXPAND_SZ".len()..]
-        } else if let Some(pos) = after.find("REG_SZ") {
-            &after[pos + "REG_SZ".len()..]
-        } else {
-            continue;
-        };
-        let value = value.trim().to_string();
-        if !value.is_empty() && !current_key.is_empty() {
-            out.insert(current_key.clone(), value);
-        }
+    let subpath_wide = wide_null(subpath);
+    let mut hkey = windows::Win32::System::Registry::HKEY::default();
+    // SAFETY: `subpath_wide` outlives the open call; the returned handle is
+    // closed exactly once below.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            hive,
+            windows::core::PCWSTR(subpath_wide.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return out;
+    }
+    collect_reg_values(
+        hkey,
+        &format!("{hive_name}\\{subpath}"),
+        value_name,
+        0,
+        &mut out,
+    );
+    // SAFETY: `hkey` came from the successful open above and is closed
+    // exactly once here.
+    unsafe {
+        let _ = RegCloseKey(hkey);
     }
     out
 }
@@ -753,62 +916,6 @@ pub fn running_process_image_paths() -> Vec<String> {
     {
         Vec::new()
     }
-}
-
-/// Rust-side native file picker for `POST /api/apps/browse`. Returns at most
-/// one entry for the picked executable. `rfd` handles its own STA threading on
-/// Windows, so this is safe to call from the worker thread.
-pub fn browse() -> Vec<AppEntry> {
-    let Some(path) = rfd::FileDialog::new().pick_file() else {
-        return Vec::new();
-    };
-    let label = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Application")
-        .to_string();
-    let exe = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("app.exe")
-        .to_string();
-    let path = path.to_string_lossy().into_owned();
-    vec![AppEntry {
-        id: identity_key(&exe, &path),
-        label: clean_label(&label),
-        exe,
-        path,
-    }]
-}
-
-/// Rust-side native file picker for launcher scripts. Restricts the dialog to
-/// `*.bat;*.cmd` and returns the picked file's full path so the engine can
-/// execute it. The web frontend cannot do this with `<input type="file">`
-/// because browsers never expose full filesystem paths.
-pub fn browse_script() -> Vec<AppEntry> {
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("Batch scripts", &["bat", "cmd"])
-        .pick_file()
-    else {
-        return Vec::new();
-    };
-    let label = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Launcher")
-        .to_string();
-    let exe = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("launcher.bat")
-        .to_string();
-    let path = path.to_string_lossy().into_owned();
-    vec![AppEntry {
-        id: identity_key(&exe, &path),
-        label: clean_label(&label),
-        exe,
-        path,
-    }]
 }
 
 /* --------------------------------- tests --------------------------------- */

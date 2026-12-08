@@ -20,7 +20,7 @@ jobs:
   build:
     name: Format, lint, test and build
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -30,67 +30,39 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # Pinned to match rust-toolchain.toml (gpui-kit needs >= 1.100).
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
+      # .cargo/config.toml sets `rustc-wrapper = "sccache"`; install it so
+      # every cargo invocation in this job works.
+      - name: Install sccache
+        uses: taiki-e/install-action@sccache
 
-      # setup-bun caches the Bun executable itself; cache the package download
-      # cache separately so `bun install --frozen-lockfile` is fast on reruns.
-      - name: Cache Bun dependencies
-        uses: actions/cache@v6
-        with:
-          path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-${{ hashFiles('frontend/bun.lock') }}
-          restore-keys: ${{ runner.os }}-bun-
-
-      # --- Frontend: build the assets that rust-embed bakes into the exe ---
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: bun install --frozen-lockfile
-
-      - name: Frontend check
-        working-directory: frontend
-        run: bun run check
-
-      - name: Frontend tests
-        working-directory: frontend
-        run: bun test
-
-      - name: Build frontend
-        working-directory: frontend
-        run: bun run build
-
-      # rust-embed embeds the ROOT dist/ (see src/web/assets.rs), while Vite
-      # emits frontend/dist/. Mirror the fresh build into dist/ and clear the
-      # old contents first so stale hashed assets cannot linger in the exe.
-      - name: Sync embedded assets (frontend/dist -> dist)
-        shell: pwsh
-        run: |
-          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item -Recurse -Force frontend/dist/* dist/
-
-      # --- Rust checks + release build (AFTER fresh dist/ is in place) ---
       - name: Check formatting
         run: cargo fmt --check
 
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (headless)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
 
-      - name: Test
-        run: cargo test
+      - name: Clippy (GUI)
+        run: cargo clippy --features gui --all-targets -- -D warnings
+
+      - name: Test (headless)
+        run: cargo test --no-default-features
+
+      # Interaction tests for the GPUI shell. Windows has no headless
+      # renderer, so this is the practical UI harness.
+      - name: Test (GPUI)
+        run: cargo test --features gui-test
 
       # Advisory only: a fresh project (or a transitive dependency) may have
       # advisories on day one, so don't block the build on audit findings.
-      # Remove `continue-on-error` once the dependency tree is audited clean.
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
 
@@ -99,7 +71,7 @@ jobs:
         continue-on-error: true
 
       - name: Release build
-        run: cargo build --release
+        run: cargo build --release --bin screenlayout
 
       - name: Upload release executable
         uses: actions/upload-artifact@v7

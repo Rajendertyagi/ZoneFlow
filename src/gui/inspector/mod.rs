@@ -1,0 +1,446 @@
+//! Right-pane zone inspector: Process / Browser / Macro / Console tabs.
+//!
+//! Text fields are buffered `InputState`s that commit on Enter or focus loss;
+//! selects and switches commit immediately (Svelte parity). App identity
+//! (`exe`/`path`) is read-only here: only the guarded picker changes it.
+//! Console shows the worker's log lines.
+
+use gpui_kit::base::Selectable;
+use gpui_kit::base::{Disableable, StyledExt};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::InteractiveElement;
+use gpui_kit::*;
+
+use crate::api::commands::CommandPayload;
+use crate::api::dto::ZoneDto;
+use crate::config::{LaunchMode, TabBehavior};
+use crate::gui::commands::{push_error, run_command, run_command_capture};
+use crate::gui::state::{AppStore, EditorStore};
+use crate::ui_core::workflow::merged_inspector_patch;
+
+mod browser;
+mod console;
+mod macro_tab;
+mod process;
+
+use console::console_tab;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectorTab {
+    Process,
+    Browser,
+    Macro,
+    Console,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Field {
+    Label,
+    TitleMatch,
+    Notes,
+    Url,
+    TriggerTitle,
+    MacroText,
+    KeyDelay,
+    LauncherPath,
+}
+
+pub struct InspectorState {
+    pub tab: InspectorTab,
+    pub zone_id: Option<i32>,
+    inputs: Vec<(Field, Entity<InputState>)>,
+    /// Signature of the zone values the fields were last seeded from
+    /// (Task 4.7): a snapshot change affecting the selected zone (undo,
+    /// nudge, drag, external edit) reseeds instead of leaving stale text
+    /// that the next commit would overwrite with. Only advances when no
+    /// focused field was skipped (see `sync_from_selection`).
+    signature: Option<String>,
+    /// Field whose text must revert to the snapshot value on the next
+    /// sync: set when a commit is rejected (validation or worker error),
+    /// since a failed commit emits no broadcast to reseed from.
+    pending_restore: Option<Field>,
+    /// Retained scroll handle for the Console tab's log list (Task 4.7;
+    /// Task 5.8 attaches the visible scrollbar to it).
+    console_scroll: ScrollHandle,
+    /// Invalid launcher text stays local, keyed by zone id, so switching
+    /// zones and back does not lose it (never written to the zone).
+    launcher_draft: Option<(i32, String)>,
+    app_store: Entity<AppStore>,
+    editor_store: Entity<EditorStore>,
+}
+
+/// Signature of the snapshot values the text fields seed from (Task
+/// 4.7). Rect/geometry is deliberately excluded: no inspector text field
+/// shows it (the header line renders from the snapshot directly), so a
+/// nudge/drag alone must not reseed — and must not clobber typing.
+fn zone_signature(zone: &ZoneDto) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        zone.id,
+        zone.label,
+        zone.title_match,
+        zone.notes,
+        zone.url,
+        zone.trigger_title,
+        zone.macro_text,
+        zone.key_delay,
+        zone.launcher_path
+    )
+}
+
+/// The snapshot text for one field (launcher honors the local draft).
+fn field_value(zone: &ZoneDto, field: Field, launcher_draft: &Option<(i32, String)>) -> String {
+    match field {
+        Field::Label => zone.label.clone(),
+        Field::TitleMatch => zone.title_match.clone(),
+        Field::Notes => zone.notes.clone(),
+        Field::Url => zone.url.clone(),
+        Field::TriggerTitle => zone.trigger_title.clone(),
+        Field::MacroText => zone.macro_text.clone(),
+        Field::KeyDelay => zone.key_delay.to_string(),
+        Field::LauncherPath => match launcher_draft {
+            Some((id, text)) if *id == zone.id => text.clone(),
+            _ => zone.launcher_path.clone(),
+        },
+    }
+}
+
+impl InspectorState {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        app_store: Entity<AppStore>,
+        editor_store: Entity<EditorStore>,
+    ) -> Self {
+        let mut inputs: Vec<(Field, Entity<InputState>)> = Vec::new();
+        for (field, placeholder) in [
+            (Field::Label, "Zone label"),
+            (Field::TitleMatch, "Optional title substring"),
+            (Field::Notes, "Non-executable notes"),
+            (Field::Url, "https://…"),
+            (Field::TriggerTitle, "Title that activates the macro"),
+            (Field::MacroText, "^t"),
+            (Field::KeyDelay, "Key delay (ms)"),
+            (Field::LauncherPath, "C:\\Scripts\\launch.bat"),
+        ] {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.to_string()));
+            cx.subscribe(&input, move |this, input, event, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.commit(field, input.read(cx).value().to_string(), cx);
+                }
+            })
+            .detach();
+            inputs.push((field, input));
+        }
+        Self {
+            tab: InspectorTab::Process,
+            zone_id: None,
+            inputs,
+            signature: None,
+            pending_restore: None,
+            console_scroll: ScrollHandle::new(),
+            launcher_draft: None,
+            app_store,
+            editor_store,
+        }
+    }
+
+    pub(crate) fn input(&self, field: Field) -> Option<&Entity<InputState>> {
+        self.inputs
+            .iter()
+            .find(|(f, _)| *f == field)
+            .map(|(_, input)| input)
+    }
+
+    /// Reseed the buffered fields when the selected zone's snapshot
+    /// values change (Task 4.7). Called from the root render (needs a
+    /// window for `set_value`).
+    ///
+    /// Semantics: a zone change reseeds everything. For the same zone,
+    /// a signature change (undo/redo, keyboard nudge, drag commit,
+    /// external/tray edit) reseeds every field except the focused one —
+    /// in-progress typing is never clobbered. The stored signature only
+    /// advances when nothing was skipped, so after blur the focused
+    /// field reseeds on the next sync if it still diverges (a blur
+    /// commit that succeeds makes the typed text authoritative anyway;
+    /// a rejected one restores via `pending_restore`).
+    pub fn sync_from_selection(
+        &mut self,
+        zone: Option<&ZoneDto>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(zone) = zone else {
+            self.zone_id = None;
+            self.signature = None;
+            self.pending_restore = None;
+            return;
+        };
+        // Rejected-commit restore: re-apply the last-good snapshot text
+        // even when the signature is unchanged (a failed commit emits
+        // no broadcast, so nothing else would reseed the field).
+        if let Some(field) = self.pending_restore.take() {
+            if self.zone_id == Some(zone.id) {
+                if let Some(input) = self.input(field).cloned() {
+                    let value = field_value(zone, field, &self.launcher_draft);
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                }
+            }
+        }
+        let signature = zone_signature(zone);
+        let zone_changed = self.zone_id != Some(zone.id);
+        if !zone_changed && self.signature.as_deref() == Some(signature.as_str()) {
+            return;
+        }
+        self.zone_id = Some(zone.id);
+        let focused = window.focused(cx);
+        let mut skipped_focused = false;
+        let fields: Vec<Field> = self.inputs.iter().map(|(f, _)| *f).collect();
+        for field in fields {
+            let Some(input) = self.input(field).cloned() else {
+                continue;
+            };
+            if !zone_changed && focused == Some(input.read(cx).focus_handle(cx)) {
+                skipped_focused = true;
+                continue;
+            }
+            let value = field_value(zone, field, &self.launcher_draft);
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        if !skipped_focused {
+            self.signature = Some(signature);
+        }
+    }
+
+    pub(crate) fn commit(&mut self, field: Field, value: String, cx: &mut Context<Self>) {
+        let Some(zone_id) = self.zone_id else {
+            return;
+        };
+        let Some(zone) = self
+            .app_store
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.zones.iter().find(|z| z.id == zone_id))
+            .cloned()
+        else {
+            return;
+        };
+        let mut patch = zone.clone();
+        match field {
+            Field::Label => patch.label = value,
+            Field::TitleMatch => patch.title_match = value,
+            Field::Notes => patch.notes = value,
+            Field::Url => patch.url = value,
+            Field::TriggerTitle => patch.trigger_title = value,
+            Field::MacroText => patch.macro_text = value,
+            Field::KeyDelay => match value.trim().parse::<u32>() {
+                Ok(v) => patch.key_delay = v,
+                Err(_) => {
+                    push_error(cx, "Key delay must be a whole number");
+                    // Rejected text must not linger: restore last-good
+                    // snapshot text on the next sync (Task 4.7).
+                    self.pending_restore = Some(Field::KeyDelay);
+                    return;
+                }
+            },
+            Field::LauncherPath => {
+                // Invalid launcher paths stay local: the last valid value
+                // remains authoritative until the text validates.
+                if !value.trim().is_empty()
+                    && crate::engine_core::validate_script_path(&value).is_err()
+                {
+                    self.launcher_draft = Some((zone_id, value));
+                    push_error(cx, "Invalid launcher path (.bat/.cmd required)");
+                    return;
+                }
+                self.launcher_draft = None;
+                patch.launcher_path = value;
+            }
+        }
+        let merged = merged_inspector_patch(&zone, patch);
+        if merged == zone {
+            return;
+        }
+        // Capture the reply so a worker rejection restores the field to
+        // its last-good snapshot text (Task 4.7) instead of leaving the
+        // rejected text on screen; the error itself surfaces as before.
+        let this = cx.entity();
+        run_command_capture(
+            cx,
+            CommandPayload::ZoneUpdate {
+                id: zone_id,
+                zone: merged,
+            },
+            move |app, result| {
+                if let Err(e) = result {
+                    push_error(app, &format!("update zone failed: {e}"));
+                    this.update(app, |i, _cx| i.pending_restore = Some(field));
+                }
+            },
+        );
+    }
+
+    pub fn render(
+        &self,
+        zone: Option<&ZoneDto>,
+        logs: &[crate::api::dto::LogLineDto],
+        this: Entity<InspectorState>,
+        cx: &App,
+    ) -> AnyElement {
+        // Process/Browser/Macro need a selected zone: disabled (and not
+        // selected-styled) while none is selected or pre-snapshot. The
+        // chosen tab is preserved across deselect/reselect — only its
+        // button state changes. Console shows logs independent of
+        // selection, so it stays enabled and live.
+        let has_zone = zone.is_some();
+        let mut tabs: Vec<AnyElement> = Vec::new();
+        for (id, label, tab) in [
+            ("insp-tab-process", "Process", InspectorTab::Process),
+            ("insp-tab-browser", "Browser", InspectorTab::Browser),
+            ("insp-tab-macro", "Macro", InspectorTab::Macro),
+            ("insp-tab-console", "Console", InspectorTab::Console),
+        ] {
+            let disabled = tab != InspectorTab::Console && !has_zone;
+            let active = self.tab == tab && !disabled;
+            let button = Button::new(id)
+                .label(label)
+                .disabled(disabled)
+                .selected(active)
+                .toggled(active);
+            let this = this.clone();
+            tabs.push(
+                button
+                    .on_click(move |_, _, cx| {
+                        if disabled {
+                            return;
+                        }
+                        this.update(cx, |i, cx| {
+                            i.tab = tab;
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let content = match self.tab {
+            InspectorTab::Process => self.process_tab(zone, cx),
+            InspectorTab::Browser => self.browser_tab(zone),
+            InspectorTab::Macro => self.macro_tab(zone),
+            InspectorTab::Console => console_tab(&self.console_scroll, logs),
+        };
+
+        div()
+            .v_flex()
+            .gap_2()
+            .p_2()
+            .size_full()
+            .child(div().h_flex().gap_1().children(tabs))
+            .child(content)
+            .into_any_element()
+    }
+}
+
+pub(crate) fn label_row(text: &str) -> AnyElement {
+    div()
+        .id(ElementId::Name(format!("insp-field-{text}").into()))
+        .child(Label::new(text.to_string()))
+        .into_any_element()
+}
+
+pub(crate) fn readonly_row(label: &str, value: &str) -> AnyElement {
+    div()
+        .id(ElementId::Name(format!("insp-readonly-{label}").into()))
+        .v_flex()
+        .gap_1()
+        .child(Label::new(label.to_string()))
+        .child(Label::new(if value.is_empty() {
+            "—".to_string()
+        } else {
+            value.to_string()
+        }))
+        .into_any_element()
+}
+
+pub(crate) fn switch_row(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    on_change: impl Fn(bool, &mut App) + 'static,
+) -> AnyElement {
+    let mut row = div()
+        .h_flex()
+        .gap_2()
+        .items_center()
+        .child(Label::new(label));
+    row = row.child(
+        Switch::new(id)
+            .accessibility_label(label)
+            .checked(checked)
+            .on_click(move |requested, _, cx| {
+                on_change(*requested, cx);
+            }),
+    );
+    row.into_any_element()
+}
+
+pub(crate) fn mode_row(
+    id_prefix: &'static str,
+    options: &[(&'static str, &'static str)],
+    current: &'static str,
+    on_pick: impl Fn(&'static str, &mut App) + 'static,
+) -> AnyElement {
+    let mut row: Vec<AnyElement> = Vec::new();
+    let on_pick = std::rc::Rc::new(on_pick);
+    for &(label, value) in options {
+        let mut button = Button::new(format!("{id_prefix}-{value}")).label(label);
+        if value == current {
+            button = button.primary();
+        }
+        let on_pick = on_pick.clone();
+        row.push(
+            button
+                .on_click(move |_, _, cx| on_pick(value, cx))
+                .into_any_element(),
+        );
+    }
+    div().h_flex().gap_1().children(row).into_any_element()
+}
+
+/// Commit a full-zone patch from inside a non-entity callback by looking the
+/// current zone up in the shared store.
+fn commit_via_store(
+    store: &Entity<AppStore>,
+    zone_id: i32,
+    cx: &mut App,
+    mutate: impl FnOnce(&mut ZoneDto),
+) {
+    let Some(zone) = store
+        .read(cx)
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.zones.iter().find(|z| z.id == zone_id))
+        .cloned()
+    else {
+        push_error(cx, "Still loading — not connected yet.");
+        return;
+    };
+    let mut patch = zone.clone();
+    mutate(&mut patch);
+    let merged = merged_inspector_patch(&zone, patch);
+    if merged != zone {
+        run_command(
+            cx,
+            CommandPayload::ZoneUpdate {
+                id: zone_id,
+                zone: merged,
+            },
+            "update zone",
+        );
+    }
+}

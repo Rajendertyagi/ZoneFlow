@@ -160,7 +160,7 @@ pub struct AppEntryDto {
 
 /// Wire form of `config::Settings`. All fields are mirrored so a PUT can
 /// replace the whole settings object atomically.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SettingsDto {
     pub snap_points: Vec<f32>,
@@ -243,15 +243,18 @@ impl From<SettingsDto> for Settings {
 }
 
 /// App-level options stored on `AppConfig` (not `Settings`): Windows autostart
-/// registration and the editor close behavior. The web UI needs to edit both,
-/// but `SettingsDto` only mirrors `Settings` — hence this small DTO (§5.6 gap).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// registration and the editor close behavior. The native UI edits both, but
+/// `SettingsDto` only mirrors `Settings` — hence this small DTO (§5.6 gap).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppOptionsDto {
     pub auto_start: bool,
     pub close_action: crate::config::CloseAction,
     /// Gap between zones (percent of the work area), also on `AppConfig`.
     pub gap: i32,
+    /// In-app shortcuts (action name -> GPUI keystroke strings), also
+    /// on `AppConfig` (Task 5.10). Not `Copy` anymore (map field).
+    pub app_shortcuts: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for AppOptionsDto {
@@ -260,6 +263,7 @@ impl Default for AppOptionsDto {
             auto_start: false,
             close_action: crate::config::CloseAction::Ask,
             gap: 8,
+            app_shortcuts: crate::config::default_app_shortcuts(),
         }
     }
 }
@@ -313,6 +317,23 @@ pub struct StateSnapshot {
     /// Hotkey bindings that failed syntax validation or native registration
     /// (Finding U-03). Mirrored from the native thread through a shared slot.
     pub hotkey_failures: Vec<String>,
+    /// Monotonic count of completed native hotkey registrations (bumped on
+    /// each `HotkeyRegistrationFinished` ack). Clients compare it with the
+    /// value captured before submitting a hotkey save to know when the
+    /// ack's snapshot (and `hotkey_failures`) is the post-registration one.
+    #[serde(default)]
+    pub hotkey_registration_seq: u64,
+    /// Most recent apply/launch-arrange outcome (Task 4.1): stored by the
+    /// worker for every apply path (toolbar, profile row, tray) so the GUI
+    /// results panel can surface per-zone failures regardless of origin.
+    /// `last_apply_seq` bumps on every recorded apply; clients sync on
+    /// change. `last_apply_inactive` marks a layout-disabled apply.
+    #[serde(default)]
+    pub last_apply: Option<ApplyResultDto>,
+    #[serde(default)]
+    pub last_apply_inactive: bool,
+    #[serde(default)]
+    pub last_apply_seq: u64,
     /// Actual Windows autostart registration state, read from the registry.
     /// The Settings toggle is seeded from this; `draft.auto_start` remains the
     /// authoritative target that `set_auto_start` applies on save.
@@ -507,31 +528,6 @@ impl ApplyResultDto {
     }
 }
 
-/* --------------------------------- errors -------------------------------- */
-
-/// Error envelope: `{ "error": { "code": ..., "message": ... } }`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApiErrorBody {
-    pub error: ApiErrorDetail,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApiErrorDetail {
-    pub code: String,
-    pub message: String,
-}
-
-impl ApiErrorBody {
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            error: ApiErrorDetail {
-                code: code.into(),
-                message: message.into(),
-            },
-        }
-    }
-}
-
 /* --------------------------------- tests --------------------------------- */
 
 #[cfg(test)]
@@ -665,14 +661,6 @@ mod tests {
         assert_eq!(s.zone_count, 2);
         assert!(!s.applied);
         assert!(s.selected);
-    }
-
-    #[test]
-    fn api_error_body_shape() {
-        let body = ApiErrorBody::new("dirty_state", "save or discard changes first");
-        let json = serde_json::to_value(&body).unwrap();
-        assert_eq!(json["error"]["code"], "dirty_state");
-        assert_eq!(json["error"]["message"], "save or discard changes first");
     }
 
     #[test]

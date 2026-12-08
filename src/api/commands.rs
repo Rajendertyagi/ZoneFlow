@@ -70,6 +70,17 @@ pub enum CommandPayload {
     ZonesBatchUpdate {
         updates: Vec<ZoneGeometryUpdateDto>,
     },
+    /// Apply a wizard template atomically (Task 4.5): `zones` are the
+    /// template's blank zones (ids ignored). With `replace`, the first
+    /// existing zone is reused in place (geometry + label only, other
+    /// fields preserved) and the rest are deleted; without it, every
+    /// template zone is created — and rejected up front when it would
+    /// overlap an existing zone. Validation completes before any
+    /// mutation, and the whole apply is ONE history entry.
+    WizardApply {
+        zones: Vec<ZoneDto>,
+        replace: bool,
+    },
     ZoneDelete {
         id: i32,
     },
@@ -94,14 +105,19 @@ pub enum CommandPayload {
     AppsList {
         source: String,
     },
-    AppsBrowse,
-    /// Native file picker restricted to `.bat`/`.cmd` launcher scripts.
-    AppsBrowseScript,
 
     // --- actions (D1–D5) ---
     Save,
-    Apply,
-    LaunchArrange,
+    /// Apply the selected profile. `discard_dirty` mirrors
+    /// `ProfileApply`: on a dirty draft the GUI confirms first, then
+    /// retries with `true` (Task 4.2).
+    Apply {
+        discard_dirty: bool,
+    },
+    /// Apply + launch missing apps; same dirty contract as `Apply`.
+    LaunchArrange {
+        discard_dirty: bool,
+    },
     Preview,
     Revert,
     Disable,
@@ -112,8 +128,8 @@ pub enum CommandPayload {
     SettingsSet {
         settings: super::dto::SettingsDto,
     },
-    /// AppConfig-level options (autostart + close behavior) — no other endpoint
-    /// exposes these, so the web Settings view needs its own command.
+    /// AppConfig-level options (autostart + close behavior) — no other command
+    /// exposes these, so the Settings view needs its own.
     AppOptionsSet {
         options: super::dto::AppOptionsDto,
     },
@@ -141,9 +157,9 @@ pub enum CommandPayload {
     },
     /// Fire-and-forget acknowledgement sent by the native thread once it has
     /// finished processing a `ReregisterHotkeys` message (U-03). It carries no
-    /// data and mutates no state; its only purpose is to make the worker emit a
-    /// post-registration `state-changed` so clients refresh the shared failure
-    /// slot after `System::publish_failures()` has run.
+    /// data; its only effects are bumping `hotkey_registration_seq` and making
+    /// the worker emit a post-registration `state-changed` so clients refresh
+    /// the shared failure slot after `System::publish_failures()` has run.
     HotkeyRegistrationFinished,
 }
 
@@ -165,8 +181,6 @@ impl CommandPayload {
             | CommandPayload::ProfilesList
             | CommandPayload::ZonesList
             | CommandPayload::AppsList { .. }
-            | CommandPayload::AppsBrowse
-            | CommandPayload::AppsBrowseScript
             | CommandPayload::Preview
             | CommandPayload::SettingsGet
             | CommandPayload::HotkeysGet
@@ -184,6 +198,7 @@ impl CommandPayload {
             | CommandPayload::ZoneCreate { .. }
             | CommandPayload::ZoneUpdate { .. }
             | CommandPayload::ZonesBatchUpdate { .. }
+            | CommandPayload::WizardApply { .. }
             | CommandPayload::ZoneDelete { .. }
             | CommandPayload::ZoneSplit { .. }
             | CommandPayload::ZoneMerge { .. }
@@ -192,8 +207,8 @@ impl CommandPayload {
             | CommandPayload::Undo
             | CommandPayload::Redo
             | CommandPayload::Save
-            | CommandPayload::Apply
-            | CommandPayload::LaunchArrange
+            | CommandPayload::Apply { .. }
+            | CommandPayload::LaunchArrange { .. }
             | CommandPayload::Revert
             | CommandPayload::Disable
             | CommandPayload::Enable
@@ -213,11 +228,30 @@ impl CommandPayload {
 pub struct CommandContext<'a> {
     pub notifier: Arc<NativeNotifier>,
     pub shutdown: ShutdownHandle,
-    pub editor_url: Arc<String>,
     /// 2-second TTL cache for running-app enumeration (§5.4).
     pub running_cache: &'a mut Option<(Instant, Vec<AppEntry>)>,
     /// Shared hotkey-registration failures written on the native thread (U-03).
     pub hotkey_failures: HotkeyFailures,
+}
+
+/// TTL for the installed-apps enumeration cache. Deliberately longer than
+/// the running-apps TTL (the `running_apps_ttl_secs` setting, 2s by
+/// default): the installed set changes only on install/uninstall, while
+/// running processes change constantly. 60s keeps window reopen instant
+/// (the enumeration itself takes seconds) while bounding staleness —
+/// a newly installed app appears in the list within a minute.
+const INSTALLED_APPS_TTL_SECS: u64 = 60;
+
+/// Whether the installed-apps cache may be served for `cap`: present, not
+/// expired, and enumerated with the same app-list cap. The cap is part of
+/// the validity key because enumeration applies it and SettingsApply
+/// refreshes `loaded_settings` live — a cap change must re-enumerate
+/// instead of serving the stale-capped list until expiry. Pure so the
+/// hit/miss/expiry decision is testable without enumerating anything.
+fn installed_cache_fresh(cached: &Option<(Instant, usize, Vec<AppEntry>)>, cap: usize) -> bool {
+    cached.as_ref().is_some_and(|(at, cached_cap, _)| {
+        *cached_cap == cap && at.elapsed() < std::time::Duration::from_secs(INSTALLED_APPS_TTL_SECS)
+    })
 }
 
 /// D2 unified dirty contract. Clean → proceed. Dirty + discard → revert the
@@ -232,6 +266,15 @@ fn guard_dirty(inner: &mut Inner, discard_dirty: bool) -> Result<(), ApiError> {
     } else {
         Err(ApiError::DirtyState)
     }
+}
+
+/// Percent-rect overlap test for the wizard's non-replace guard (Task
+/// 4.5). Edge-touching rects (shared border) do not overlap. Pure so the
+/// boundary semantics are testable without a worker.
+fn rects_overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    let (ax, ay, aw, ah) = a;
+    let (bx, by, bw, bh) = b;
+    ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
 }
 
 fn ok() -> Result<Value, ApiError> {
@@ -263,21 +306,67 @@ fn apply_settings_dto(inner: &mut Inner, settings: super::dto::SettingsDto) {
 
 /// Apply AppConfig-level options. The registry is the only fallible step and is
 /// performed first, so a failure leaves the draft completely unchanged.
+/// Validate in-app shortcut keystrokes (Task 5.10): every entry must
+/// parse under the shared GPUI-grammar check. Pure string validation
+/// in the config layer; the GUI validates per-row first, this is the
+/// worker backstop for crafted payloads.
+fn validate_app_shortcuts(
+    shortcuts: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<(), ApiError> {
+    for (action, keys) in shortcuts {
+        for key in keys {
+            if !crate::config::validate_app_shortstroke(key) {
+                return Err(bad_request(format!(
+                    "invalid app shortcut '{key}' for '{action}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_options_dto(
     inner: &mut Inner,
     options: super::dto::AppOptionsDto,
 ) -> Result<(), ApiError> {
+    validate_app_shortcuts(&options.app_shortcuts)?;
     // Only touch the registry when the value actually changes — avoids a
     // redundant HKCU write on every Settings save (R-01). A registry failure is
     // surfaced to the UI as an Internal error instead of a false success.
     if inner.draft.auto_start != options.auto_start {
         crate::autostart::set_auto_start(options.auto_start).map_err(autostart_api_error)?;
     }
+    apply_options_fields(inner, options);
+    Ok(())
+}
+
+/// Write the draft-level option fields only (no registry access, infallible).
+/// `SettingsApply` uses this plus [`commit_autostart`] so the registry write
+/// can be deferred until after the disk persist succeeds.
+fn apply_options_fields(inner: &mut Inner, options: super::dto::AppOptionsDto) {
     inner.draft.auto_start = options.auto_start;
     inner.draft.close_action = options.close_action;
     // The Settings UI advertises 0..20; clamp here too so a crafted PUT cannot
     // store an out-of-range gap (the loopback API has no HTML validation).
     inner.draft.gap = options.gap.clamp(0, 20);
+    inner.draft.app_shortcuts = options.app_shortcuts;
+}
+
+/// Whether the registry must be written to reach the target autostart state.
+/// Pure so the commit decision is testable without touching the registry.
+fn autostart_needs_write(registered: bool, target: bool) -> bool {
+    registered != target
+}
+
+/// Commit the autostart preference to the registry, comparing against the
+/// *registered* truth rather than the draft. That makes a retry converge
+/// after a partial failure (save succeeded but the registry write failed, or
+/// an external change flipped the registry): the next call re-derives the
+/// write from reality instead of assuming draft == registry.
+fn commit_autostart(target: bool) -> Result<(), ApiError> {
+    if autostart_needs_write(crate::autostart::is_auto_start(), target) {
+        crate::autostart::set_auto_start(target).map_err(autostart_api_error)?;
+    }
     Ok(())
 }
 
@@ -372,7 +461,9 @@ fn apply_profile(inner: &mut Inner, name: &str, launch: bool) -> Result<ApplyRes
     inner.applied_profile = name.to_string();
     inner.selected_profile = name.to_string();
     inner.log("info", format!("Applied profile {name}"));
-    Ok(ApplyResultDto::new(name.to_string(), intent, outcomes))
+    let result = ApplyResultDto::new(name.to_string(), intent, outcomes);
+    inner.record_apply(result.clone());
+    Ok(result)
 }
 
 fn inactive_result(inner: &Inner) -> Value {
@@ -405,11 +496,15 @@ fn enable_and_reapply(inner: &mut Inner, ctx: &mut CommandContext<'_>) {
                     // refresh the tray after it, not just before.
                     ctx.notifier.rebuild_menu(inner);
                 }
-                Err(e) => tracing::warn!(error = ?e, "re-apply on enable failed"),
+                Err(e) => {
+                    tracing::warn!(error = ?e, "re-apply on enable failed");
+                    inner.log("error", format!("re-apply on enable failed: {e}"));
+                }
             }
         }
     } else {
         tracing::warn!("enable skipped re-apply: draft has unsaved changes");
+        inner.log("warn", "enable skipped re-apply: draft has unsaved changes");
     }
 }
 
@@ -612,6 +707,10 @@ pub fn handle(
         } => {
             guard_dirty(inner, discard_dirty)?;
             if !inner.draft.profiles.contains_key(&name) {
+                inner.log(
+                    "error",
+                    format!("apply profile {name} failed: profile not found"),
+                );
                 return Err(not_found("profile"));
             }
             inner.selected_profile = name.clone();
@@ -619,9 +718,20 @@ pub fn handle(
                 // D6: tray select-only while disabled (D4 suspends automation).
                 ctx.notifier.rebuild_menu(inner);
                 inner.log("info", format!("Selected profile {name} (layout disabled)"));
+                inner.record_apply_inactive();
                 return Ok(inactive_result(inner));
             }
-            let result = apply_profile(inner, &name, false)?;
+            // Worker-level apply failures (tray replies are dropped
+            // native-side) land in the snapshot log Console channel
+            // (Task 4.3-C); per-zone failures already surface via
+            // last_apply + bridge toast (Task 4.1).
+            let result = match apply_profile(inner, &name, false) {
+                Ok(result) => result,
+                Err(e) => {
+                    inner.log("error", format!("apply profile {name} failed: {e}"));
+                    return Err(e);
+                }
+            };
             ctx.notifier.rebuild_menu(inner);
             Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
@@ -707,6 +817,72 @@ pub fn handle(
                 })
                 .collect();
             Ok(serde_json::to_value(updated).map_err(|e| ApiError::Internal(e.to_string()))?)
+        }
+        CommandPayload::WizardApply {
+            zones: template_zones,
+            replace,
+        } => {
+            // Validate everything before touching the draft (Task 4.5):
+            // a rejected template leaves zones and history untouched.
+            if template_zones.is_empty() {
+                let e = bad_request("wizard template has no zones");
+                inner.log("error", format!("wizard apply failed: {e}"));
+                return Err(e);
+            }
+            if !replace {
+                let existing = &inner.draft.active().zones;
+                for t in &template_zones {
+                    if let Some(z) = existing
+                        .iter()
+                        .find(|z| rects_overlap((t.x, t.y, t.w, t.h), (z.x, z.y, z.w, z.h)))
+                    {
+                        let e = bad_request(format!(
+                            "template zone \"{}\" overlaps existing zone \"{}\" — enable Replace or move the existing zone",
+                            t.label, z.label
+                        ));
+                        inner.log("error", format!("wizard apply failed: {e}"));
+                        return Err(e);
+                    }
+                }
+            }
+            let zones = &mut inner.draft.active_mut().zones;
+            let mut next_id = zones.iter().map(|z| z.id).max().unwrap_or(0) + 1;
+            let mut selected = -1;
+            if replace && !zones.is_empty() {
+                // Reuse the first zone in place (geometry + label only,
+                // mirroring the old GUI sequence's ZoneUpdate), delete
+                // the rest, then create the remaining template zones.
+                let first = &template_zones[0];
+                zones[0].x = first.x;
+                zones[0].y = first.y;
+                zones[0].w = first.w;
+                zones[0].h = first.h;
+                zones[0].label = first.label.clone();
+                selected = zones[0].id;
+                zones.drain(1..);
+                for t in template_zones.iter().skip(1) {
+                    let mut z: Zone = t.clone().into();
+                    z.id = next_id;
+                    next_id += 1;
+                    selected = z.id;
+                    zones.push(z);
+                }
+            } else {
+                for t in &template_zones {
+                    let mut z: Zone = t.clone().into();
+                    z.id = next_id;
+                    next_id += 1;
+                    selected = z.id;
+                    zones.push(z);
+                }
+            }
+            let count = zones.len();
+            inner.selected_zone = selected;
+            // One history entry for the whole template (no-op when the
+            // resulting draft is unchanged, like every other command).
+            inner.push_history();
+            inner.log("info", format!("Applied wizard template ({count} zones)"));
+            ok()
         }
         CommandPayload::ZoneDelete { id } => {
             let zones = &mut inner.draft.active_mut().zones;
@@ -858,6 +1034,9 @@ pub fn handle(
             if !inner.undo() {
                 return Err(bad_request("nothing to undo"));
             }
+            // Undo restores a whole draft (settings included) without a
+            // save; keep the free-function snapshot mirroring the draft.
+            crate::config::refresh_loaded_settings(&inner.draft.settings);
             inner.log("info", "Undo");
             ok()
         }
@@ -865,6 +1044,7 @@ pub fn handle(
             if !inner.redo() {
                 return Err(bad_request("nothing to redo"));
             }
+            crate::config::refresh_loaded_settings(&inner.draft.settings);
             inner.log("info", "Redo");
             ok()
         }
@@ -886,31 +1066,32 @@ pub fn handle(
                     .map(|(_, v)| v.clone())
                     .unwrap_or_default()
             } else {
-                apps::enumerate_installed_apps()
+                // Installed enumeration is expensive (Start Menu + registry)
+                // and runs synchronously on this worker, so it is cached in
+                // Inner state; see INSTALLED_APPS_TTL_SECS / installed_cache_fresh.
+                let cap = crate::config::loaded_settings().app_list_cap;
+                if !installed_cache_fresh(&inner.installed_cache, cap) {
+                    let found = apps::enumerate_installed_apps();
+                    inner.installed_cache = Some((Instant::now(), cap, found));
+                }
+                inner
+                    .installed_cache
+                    .as_ref()
+                    .map(|(_, _, v)| v.clone())
+                    .unwrap_or_default()
             };
             let dtos = Inner::app_dtos(&list);
             Ok(serde_json::to_value(dtos).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
-        CommandPayload::AppsBrowse => {
-            let picked = apps::browse();
-            let dtos = Inner::app_dtos(&picked);
-            Ok(serde_json::to_value(dtos).map_err(|e| ApiError::Internal(e.to_string()))?)
-        }
-        CommandPayload::AppsBrowseScript => {
-            let picked = apps::browse_script();
-            let dtos = Inner::app_dtos(&picked);
-            Ok(serde_json::to_value(dtos).map_err(|e| ApiError::Internal(e.to_string()))?)
-        }
-
-        // ----------------------------- actions -----------------------------
         CommandPayload::Save => {
             inner.save().map_err(ApiError::Internal)?;
             inner.log("info", "Saved configuration");
             ok()
         }
-        CommandPayload::Apply => {
-            guard_dirty(inner, false)?;
+        CommandPayload::Apply { discard_dirty } => {
+            guard_dirty(inner, discard_dirty)?;
             if !inner.layout_enabled {
+                inner.record_apply_inactive();
                 return Ok(inactive_result(inner));
             }
             let name = inner.selected_profile.clone();
@@ -920,9 +1101,10 @@ pub fn handle(
             ctx.notifier.rebuild_menu(inner);
             Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
-        CommandPayload::LaunchArrange => {
-            guard_dirty(inner, false)?;
+        CommandPayload::LaunchArrange { discard_dirty } => {
+            guard_dirty(inner, discard_dirty)?;
             if !inner.layout_enabled {
+                inner.record_apply_inactive();
                 return Ok(inactive_result(inner));
             }
             let name = inner.selected_profile.clone();
@@ -964,6 +1146,7 @@ pub fn handle(
         }
         CommandPayload::Revert => {
             inner.revert_draft();
+            crate::config::refresh_loaded_settings(&inner.draft.settings);
             inner.log("info", "Reverted draft to saved state");
             ok()
         }
@@ -986,6 +1169,11 @@ pub fn handle(
         }
         CommandPayload::SettingsSet { settings } => {
             apply_settings_dto(inner, settings);
+            // No save on this path, so refresh the free-function settings
+            // snapshot explicitly: app enumeration reads app-list cap /
+            // min-window from it and must see the new values immediately.
+            // (`SettingsApply` gets this via `save()` instead.)
+            crate::config::refresh_loaded_settings(&inner.draft.settings);
             // Autostart is owned by AppOptionsSet, which the Settings view calls
             // immediately afterwards. Re-writing the OLD value here was both
             // redundant and misleading (R-01); do not touch the registry here.
@@ -1003,12 +1191,31 @@ pub fn handle(
             ok()
         }
         CommandPayload::SettingsApply { settings, options } => {
-            // One atomic mutation: the fallible registry step runs first so a
-            // failure cannot leave a half-applied draft, then both DTOs are
-            // written and a SINGLE undo point is recorded.
-            apply_options_dto(inner, options)?;
+            // One atomic mutation with a SINGLE undo point. The registry
+            // commit is deferred until after the disk persist (Task 1.2-C):
+            // both DTOs are written to the draft first, then persisted, and
+            // only then is the autostart registry value committed — so a
+            // failed save can never leave the registry ahead of the disk
+            // config. (The loaded-settings snapshot refresh rides along via
+            // `save()` → `save_config`/`save_to`.)
+            validate_app_shortcuts(&options.app_shortcuts)?;
+            let auto_start_target = options.auto_start;
+            apply_options_fields(inner, options);
             apply_settings_dto(inner, settings);
+            // Refresh the loaded snapshot eagerly (mirrors `SettingsSet`):
+            // `save()` below refreshes again on success, but a failed save
+            // must not leave it stale against the mutated draft.
+            crate::config::refresh_loaded_settings(&inner.draft.settings);
             inner.push_history();
+            // Persist before any native side-effect: if the disk write
+            // fails the command errors (no false success), the draft stays
+            // dirty for a retry, and neither the overlay nor the registry
+            // moves to the unpersisted values.
+            inner.save().map_err(ApiError::Internal)?;
+            // Registry second. If this fails the settings are already
+            // persisted and the error still surfaces; a retry converges
+            // because `commit_autostart` compares against registry truth.
+            commit_autostart(auto_start_target)?;
             ctx.notifier.sync_overlay_style(&inner.draft.settings);
             inner.log("info", "Settings and application options updated");
             ok()
@@ -1043,6 +1250,10 @@ pub fn handle(
             }
             inner.draft.hotkeys = hotkeys.clone();
             inner.push_history();
+            // Persist before re-registering live: if the disk write fails
+            // the command errors and the previously registered bindings stay
+            // live, so live state never diverges from what is on disk.
+            inner.save().map_err(ApiError::Internal)?;
             ctx.notifier.reregister_hotkeys(&hotkeys);
             inner.log("info", "Hotkeys updated");
             ok()
@@ -1054,13 +1265,19 @@ pub fn handle(
 
         // --------------------------- native inputs -------------------------
         CommandPayload::Action(action) => handle_action(action, inner, ctx),
-        // No state mutation: the native thread has already published the
-        // registration result into the shared failure slot. Returning `ok()`
-        // lets the worker's generic post-command logic emit the single
-        // post-registration `state-changed` that refreshes clients (U-03).
+        // The native thread has already published the registration result
+        // into the shared failure slot. Returning `ok()` lets the worker's
+        // generic post-command logic emit the single post-registration
+        // `state-changed` that refreshes clients (U-03). The sequence bump
+        // is the marker that distinguishes this snapshot from the
+        // pre-registration one emitted by `HotkeysSet` itself, so the GUI
+        // can defer its "saved" feedback until the ack has landed.
         // This arm must never queue another native message, or the ack would
         // feed back into itself.
-        CommandPayload::HotkeyRegistrationFinished => ok(),
+        CommandPayload::HotkeyRegistrationFinished => {
+            inner.hotkey_registration_seq = inner.hotkey_registration_seq.wrapping_add(1);
+            ok()
+        }
         CommandPayload::MoveWindow { hwnd, zone_id } => {
             if !inner.layout_enabled {
                 return Ok(inactive_result(inner));
@@ -1093,24 +1310,9 @@ fn handle_action(
             ctx.shutdown.trigger();
             ok()
         }
-        Action::ShowSettings => {
-            // Open the editor directly on the Settings view. The SPA reads the
-            // `#view=settings` fragment on startup; there is no token.
-            let url = crate::browser::settings_url(&ctx.editor_url);
-            crate::browser::open_editor_url(&url);
-            ok()
-        }
-        Action::OpenEditor => {
-            let url = ctx.editor_url.to_string();
-            crate::browser::open_editor_url(&url);
-            ok()
-        }
-        Action::CopyEditorUrl => {
-            // Handled on the native/main thread (clipboard access belongs
-            // there). If it ever reaches the worker, do nothing — never open
-            // a browser or change authoritative state.
-            ok()
-        }
+        // Tray editor actions never reach the worker (the native loop
+        // forwards them to the GPUI side); keep the match exhaustive.
+        Action::ShowSettings | Action::OpenEditor => ok(),
         Action::ToggleEnabled => {
             if inner.layout_enabled {
                 // enabled → disabled: just flip + notify, no apply (D4).
@@ -1131,14 +1333,25 @@ fn handle_action(
             // action must not silently overwrite a dirty draft either (D2).
             guard_dirty(inner, false)?;
             if !inner.draft.profiles.contains_key(&name) {
+                inner.log(
+                    "error",
+                    format!("apply profile {name} failed: profile not found"),
+                );
                 return Err(not_found("profile"));
             }
             inner.selected_profile = name.clone();
             if !inner.layout_enabled {
                 ctx.notifier.rebuild_menu(inner);
+                inner.record_apply_inactive();
                 return Ok(inactive_result(inner));
             }
-            let result = apply_profile(inner, &name, false)?;
+            let result = match apply_profile(inner, &name, false) {
+                Ok(result) => result,
+                Err(e) => {
+                    inner.log("error", format!("apply profile {name} failed: {e}"));
+                    return Err(e);
+                }
+            };
             ctx.notifier.rebuild_menu(inner);
             Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
@@ -1167,6 +1380,12 @@ fn handle_action(
                     inner.log("info", execution.message().to_string());
                 } else {
                     tracing::warn!(message = execution.message(), "hotkey launch failed");
+                    // Hotkey-initiated: the reply is dropped native-side, so
+                    // the snapshot log (Console tab) is the user channel.
+                    inner.log(
+                        "error",
+                        format!("hotkey launch failed: {}", execution.message()),
+                    );
                 }
             }
             ok()
@@ -1244,10 +1463,26 @@ mod tests {
         CommandContext {
             notifier: Arc::new(notifier),
             shutdown: shutdown.clone(),
-            editor_url: Arc::new(crate::browser::EDITOR_URL.to_string()),
             running_cache: cache,
             hotkey_failures: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    /// Unique temp config path for a test `Inner`, so commands that persist
+    /// (`SettingsApply`/`HotkeysSet`) never touch the real config file and
+    /// parallel tests never share a path. The parent (`temp_dir`) exists; the
+    /// file itself is created by the save under test.
+    fn temp_save_path() -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("zoneflow_cmd_{}_{}.json", std::process::id(), n))
+    }
+
+    /// A save path whose parent directory does not exist: every write fails.
+    fn failing_save_path() -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("zoneflow_cmd_missing_{}", std::process::id()))
+            .join("ScreenLayout.json")
     }
 
     #[allow(clippy::type_complexity)]
@@ -1257,7 +1492,8 @@ mod tests {
         ShutdownHandle,
         Option<(Instant, Vec<AppEntry>)>,
     ) {
-        let inner = Inner::new(default_config());
+        let mut inner = Inner::new(default_config());
+        inner.save_path = Some(temp_save_path());
         let queue = Arc::new(NativeQueue::new());
         let event = SharedEvent::new_test();
         let hwnd = Arc::new(std::sync::OnceLock::<HwndSend>::new());
@@ -1266,7 +1502,6 @@ mod tests {
             event,
             hwnd,
             tokio::sync::watch::Sender::new(false),
-            None,
         );
         (inner, queue, shutdown, None)
     }
@@ -1284,7 +1519,6 @@ mod tests {
             CommandPayload::AppsList {
                 source: "installed".into(),
             },
-            CommandPayload::AppsBrowse,
             CommandPayload::Preview,
             CommandPayload::SettingsGet,
             CommandPayload::HotkeysGet,
@@ -1353,8 +1587,12 @@ mod tests {
             CommandPayload::Undo,
             CommandPayload::Redo,
             CommandPayload::Save,
-            CommandPayload::Apply,
-            CommandPayload::LaunchArrange,
+            CommandPayload::Apply {
+                discard_dirty: false,
+            },
+            CommandPayload::LaunchArrange {
+                discard_dirty: false,
+            },
             CommandPayload::Revert,
             CommandPayload::Disable,
             CommandPayload::Enable,
@@ -1391,9 +1629,9 @@ mod tests {
                 "mutation must emit state-changed: {payload:?}"
             );
         }
-        // 10 read-only + 31 mutations = all 41 variants. Guards against a new
+        // 9 read-only + 31 mutations = all 40 variants. Guards against a new
         // variant being added to the match but forgotten in this test.
-        assert_eq!(read_only.len() + mutating.len(), 41);
+        assert_eq!(read_only.len() + mutating.len(), 40);
     }
 
     /// The native completion ack must be classified as emitting so the worker
@@ -1408,10 +1646,48 @@ mod tests {
         let (mut inner, queue, shutdown, mut cache) = setup();
         inner.draft.gap = 99; // make dirty
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
-        let err = handle(CommandPayload::Apply, &mut inner, &mut ctx).unwrap_err();
+        let err = handle(
+            CommandPayload::Apply {
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap_err();
         assert!(matches!(err, ApiError::DirtyState));
         assert!(inner.is_dirty());
         assert_eq!(inner.draft.gap, 99);
+    }
+
+    /// Task 4.2 (#41): Apply with `discard_dirty=true` (the toolbar
+    /// Discard-&-apply retry) reverts the draft worker-side, then applies
+    /// the last saved state and records the outcome like any apply.
+    #[test]
+    fn apply_with_discard_dirty_reverts_then_applies() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.draft.gap = 99; // make dirty
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let value = handle(
+            CommandPayload::Apply {
+                discard_dirty: true,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.gap, 8, "discard must revert the dirty edit");
+        assert!(!inner.is_dirty());
+        let result = apply_result(value);
+        assert_eq!(result.profile, inner.selected_profile);
+        assert!(
+            inner.last_apply.is_some(),
+            "discard-retry apply must record last_apply (Task 4.1)"
+        );
+        // The DirtyState Display text is what the GUI toast shows.
+        assert_eq!(
+            ApiError::DirtyState.to_string(),
+            "unsaved changes — save or discard first"
+        );
     }
 
     #[test]
@@ -1449,8 +1725,12 @@ mod tests {
                 name: "Coding".into(),
                 discard_dirty: false,
             },
-            CommandPayload::Apply,
-            CommandPayload::LaunchArrange,
+            CommandPayload::Apply {
+                discard_dirty: false,
+            },
+            CommandPayload::LaunchArrange {
+                discard_dirty: false,
+            },
         ] {
             let (mut inner, queue, shutdown, mut cache) = setup();
             inner.draft.gap = 42;
@@ -1558,10 +1838,24 @@ mod tests {
         let (mut inner, queue, shutdown, mut cache) = setup();
         inner.layout_enabled = false;
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
-        let v = handle(CommandPayload::Apply, &mut inner, &mut ctx).unwrap();
+        let v = handle(
+            CommandPayload::Apply {
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
         assert_eq!(v["inactive"], true);
         assert_eq!(v["reason"], "layout_disabled");
-        let v = handle(CommandPayload::LaunchArrange, &mut inner, &mut ctx).unwrap();
+        let v = handle(
+            CommandPayload::LaunchArrange {
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
         assert_eq!(v["inactive"], true);
     }
 
@@ -1777,6 +2071,9 @@ mod tests {
 
     #[test]
     fn zone_crud_split_merge_and_last_zone_deletion() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
         handle(
@@ -1803,7 +2100,14 @@ mod tests {
             back.active().zones.is_empty(),
             "empty profile must round-trip"
         );
-        let applied = handle(CommandPayload::Apply, &mut inner, &mut ctx).unwrap();
+        let applied = handle(
+            CommandPayload::Apply {
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
         let result: ApplyResultDto = serde_json::from_value(applied).unwrap();
         assert_eq!(result.message, "no zones in profile");
         assert_eq!(result.succeeded, 0);
@@ -1969,8 +2273,138 @@ mod tests {
         assert_eq!(inner.history.len(), before, "no undo point on error");
     }
 
+    /// Task 4.5 (#34): WizardApply replace is atomic with exactly one
+    /// history entry — first zone reused in place (exe preserved), the
+    /// rest replaced — and one Undo restores the original layout.
+    #[test]
+    fn wizard_apply_replace_is_atomic_with_one_history_entry() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_two_zones(&mut inner);
+        let before = inner.history.len();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let template = vec![
+            ZoneDto {
+                label: "Trio 1".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 34.0,
+                h: 100.0,
+                ..Default::default()
+            },
+            ZoneDto {
+                label: "Trio 2".into(),
+                x: 34.0,
+                y: 0.0,
+                w: 33.0,
+                h: 100.0,
+                ..Default::default()
+            },
+            ZoneDto {
+                label: "Trio 3".into(),
+                x: 67.0,
+                y: 0.0,
+                w: 33.0,
+                h: 100.0,
+                ..Default::default()
+            },
+        ];
+        handle(
+            CommandPayload::WizardApply {
+                zones: template,
+                replace: true,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            inner.history.len(),
+            before + 1,
+            "whole template must be exactly one undo point"
+        );
+        let zones = &inner.draft.active().zones;
+        assert_eq!(zones.len(), 3);
+        assert_eq!(zones[0].id, 1, "first zone reused in place");
+        assert_eq!(zones[0].exe, "a.exe", "reused zone keeps its assignment");
+        assert_eq!(zones[0].label, "Trio 1");
+        assert_eq!(zones[0].w, 34.0);
+        assert_eq!(zones[1].label, "Trio 2");
+        assert_eq!(zones[2].label, "Trio 3");
+
+        // One Undo restores the exact pre-template layout.
+        handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
+        let zones = &inner.draft.active().zones;
+        assert_eq!(zones.len(), 2);
+        assert_eq!(zones[0].label, "A");
+        assert_eq!(zones[1].label, "B");
+    }
+
+    /// Task 4.5 (#34): non-replace WizardApply rejects overlapping
+    /// template zones before mutating — zones, history and selection
+    /// unchanged, error logged for the Console channel.
+    #[test]
+    fn wizard_apply_non_replace_overlap_rejected_without_mutation() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_two_zones(&mut inner);
+        let before = inner.history.len();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let err = handle(
+            CommandPayload::WizardApply {
+                zones: vec![ZoneDto {
+                    label: "Duo 1".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 50.0,
+                    h: 100.0,
+                    ..Default::default()
+                }],
+                replace: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ApiError::BadRequest(_)),
+            "overlap must be a client error, got {err:?}"
+        );
+        assert!(err.to_string().contains("overlaps"), "got: {err}");
+        let zones = &inner.draft.active().zones;
+        assert_eq!(zones.len(), 2, "rejected template must not mutate");
+        assert_eq!(zones[0].label, "A");
+        assert_eq!(inner.history.len(), before, "no undo point on rejection");
+        assert!(
+            inner
+                .logs_since(0)
+                .iter()
+                .any(|l| l.message.contains("wizard apply failed")),
+            "rejection must be logged"
+        );
+
+        // Edge-touching (shared border) is not overlap: a template zone
+        // exactly covering the gap between A and B... A is 0..50, B is
+        // 50..100, so a 50-wide zone at x=50 overlaps B; use a zone in
+        // the y-gap instead — none exists (full height), so verify the
+        // pure predicate directly.
+        assert!(!rects_overlap(
+            (0.0, 0.0, 50.0, 100.0),
+            (50.0, 0.0, 50.0, 100.0)
+        ));
+        assert!(rects_overlap(
+            (0.0, 0.0, 50.0, 100.0),
+            (49.0, 0.0, 50.0, 100.0)
+        ));
+        assert!(!rects_overlap(
+            (0.0, 0.0, 50.0, 50.0),
+            (0.0, 50.0, 50.0, 50.0)
+        ));
+    }
+
     #[test]
     fn undo_after_batch_restores_all_zones_atomically() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         seed_two_zones(&mut inner);
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
@@ -2073,6 +2507,9 @@ mod tests {
 
     #[test]
     fn undo_rename_restores_profile_dimensions_and_apply_succeeds() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
         // Rename the active/applied/selected profile in one atomic command.
@@ -2101,7 +2538,14 @@ mod tests {
 
         // The original failure mode: Apply on the selected profile returned
         // not_found because selected_profile named a profile absent from draft.
-        let applied = handle(CommandPayload::Apply, &mut inner, &mut ctx).unwrap();
+        let applied = handle(
+            CommandPayload::Apply {
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
         let result: ApplyResultDto = serde_json::from_value(applied).unwrap();
         assert_eq!(result.profile, "Website");
         assert_profile_dimensions_coherent(&inner);
@@ -2115,6 +2559,9 @@ mod tests {
 
     #[test]
     fn undo_delete_restores_deleted_profile_dimensions() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
         // Delete the active/applied/selected profile. Applied is cleared (D-rule),
@@ -2153,6 +2600,9 @@ mod tests {
 
     #[test]
     fn undo_create_reverts_selected_and_applied_and_removes_new_profile() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
         handle(
@@ -2189,6 +2639,9 @@ mod tests {
 
     #[test]
     fn undo_after_profile_load_and_select_keeps_selected_coherent() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
 
@@ -2250,6 +2703,9 @@ mod tests {
 
     #[test]
     fn undo_after_apply_keeps_applied_and_selected_profiles() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
 
@@ -2289,6 +2745,9 @@ mod tests {
 
     #[test]
     fn undo_after_profile_select_keeps_valid_selection() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
 
@@ -2332,7 +2791,14 @@ mod tests {
         )
         .unwrap();
         queue.drain(); // discard the rebuild emitted by Select
-        handle(CommandPayload::Apply, &mut inner, &mut ctx).unwrap();
+        handle(
+            CommandPayload::Apply {
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
         assert_eq!(inner.applied_profile, "Coding");
         assert!(
             queue
@@ -2438,6 +2904,7 @@ mod tests {
                     auto_start: false,
                     close_action: crate::config::CloseAction::Exit,
                     gap: 12,
+                    ..Default::default()
                 },
             },
             &mut inner,
@@ -2460,6 +2927,7 @@ mod tests {
                     auto_start: false,
                     close_action: crate::config::CloseAction::Ask,
                     gap: 999,
+                    ..Default::default()
                 },
             },
             &mut inner,
@@ -2474,6 +2942,7 @@ mod tests {
                     auto_start: false,
                     close_action: crate::config::CloseAction::Ask,
                     gap: -5,
+                    ..Default::default()
                 },
             },
             &mut inner,
@@ -2485,6 +2954,9 @@ mod tests {
 
     #[test]
     fn settings_set_clamps_out_of_range_values() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
         let settings = SettingsDto {
@@ -2506,6 +2978,9 @@ mod tests {
 
     #[test]
     fn settings_apply_creates_exactly_one_history_entry() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         let before = inner.history.len();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
@@ -2514,9 +2989,12 @@ mod tests {
             ..SettingsDto::default()
         };
         let options = AppOptionsDto {
-            auto_start: false, // unchanged -> no registry write in tests
+            // Match the registered truth so the deferred registry commit is
+            // a no-op on any machine (never write the real registry in tests).
+            auto_start: crate::autostart::is_auto_start(),
             close_action: crate::config::CloseAction::Exit,
             gap: 12,
+            ..Default::default()
         };
         handle(
             CommandPayload::SettingsApply { settings, options },
@@ -2538,6 +3016,344 @@ mod tests {
         assert_eq!(inner.draft.settings.grid_cols, 12);
         assert_eq!(inner.draft.close_action, crate::config::CloseAction::Ask);
         assert_eq!(inner.draft.gap, 8);
+    }
+
+    #[test]
+    fn settings_apply_persists_to_disk_and_clears_dirty() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let path = inner.save_path.clone().unwrap();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let settings = SettingsDto {
+            grid_cols: 9,
+            ..SettingsDto::default()
+        };
+        let options = AppOptionsDto {
+            // Match the registered truth so the deferred registry commit is
+            // a no-op on any machine (never write the real registry in tests).
+            auto_start: crate::autostart::is_auto_start(),
+            close_action: crate::config::CloseAction::Exit,
+            gap: 12,
+            ..Default::default()
+        };
+        handle(
+            CommandPayload::SettingsApply { settings, options },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(!inner.is_dirty(), "persisted settings become the baseline");
+        let written: crate::config::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.settings.grid_cols, 9);
+        assert_eq!(written.gap, 12);
+        assert_eq!(written.close_action, crate::config::CloseAction::Exit);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_apply_save_failure_returns_error_without_overlay_sync() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // `loaded_settings()` is process-global: restore the prior snapshot
+        // on drop (including assertion panic) so this test cannot leak its
+        // mutated settings into parallel tests.
+        struct RestoreLoadedSettings(crate::config::Settings);
+        impl Drop for RestoreLoadedSettings {
+            fn drop(&mut self) {
+                crate::config::refresh_loaded_settings(&self.0);
+            }
+        }
+        let _restore = RestoreLoadedSettings(crate::config::loaded_settings());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.save_path = Some(failing_save_path());
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let err = handle(
+            CommandPayload::SettingsApply {
+                settings: SettingsDto {
+                    grid_cols: 9,
+                    ..SettingsDto::default()
+                },
+                options: AppOptionsDto {
+                    auto_start: false,
+                    close_action: crate::config::CloseAction::Ask,
+                    gap: 12,
+                    ..Default::default()
+                },
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .expect_err("a failed disk write must not report success");
+        assert!(
+            matches!(err, ApiError::Internal(_)),
+            "expected Internal, got {err:?}"
+        );
+        assert!(
+            inner.is_dirty(),
+            "the unpersisted edit stays dirty for retry"
+        );
+        assert!(
+            !queue
+                .drain()
+                .iter()
+                .any(|m| matches!(m, NativeMessage::SetOverlayStyle { .. })),
+            "the native overlay must not sync settings that failed to persist"
+        );
+        assert_eq!(
+            crate::config::loaded_settings().grid_cols,
+            9,
+            "the loaded snapshot must mirror the mutated draft even though \
+             the save failed (eager refresh, like SettingsSet)"
+        );
+        assert_eq!(inner.draft.settings.grid_cols, 9);
+    }
+
+    /// Task 2.2-A: installed-cache validity is (not expired) AND (same cap).
+    /// Pure decision test — no real enumeration runs.
+    #[test]
+    fn installed_cache_fresh_requires_same_cap_and_within_ttl() {
+        let entry = AppEntry {
+            id: "x".into(),
+            label: "X".into(),
+            exe: "x.exe".into(),
+            path: String::new(),
+        };
+        let fresh = Some((Instant::now(), 200, vec![entry.clone()]));
+        assert!(installed_cache_fresh(&fresh, 200), "fresh + same cap hits");
+        assert!(
+            !installed_cache_fresh(&fresh, 50),
+            "a changed cap must miss even within the TTL"
+        );
+        let expired = Some((
+            Instant::now() - std::time::Duration::from_secs(INSTALLED_APPS_TTL_SECS + 1),
+            200,
+            vec![entry],
+        ));
+        assert!(
+            !installed_cache_fresh(&expired, 200),
+            "past the TTL must miss even with the same cap"
+        );
+        assert!(!installed_cache_fresh(&None, 200), "empty cache misses");
+    }
+
+    #[test]
+    fn autostart_needs_write_only_when_registry_differs_from_target() {
+        assert!(!autostart_needs_write(false, false));
+        assert!(!autostart_needs_write(true, true));
+        assert!(autostart_needs_write(false, true));
+        assert!(autostart_needs_write(true, false));
+    }
+
+    /// Task 1.2-C: with the registry commit deferred until after the disk
+    /// persist, a save failure must leave the real registry value untouched
+    /// even when the apply flipped the autostart target. (Read-only under
+    /// the new code: the commit is never reached.)
+    #[test]
+    fn settings_apply_save_failure_leaves_registry_untouched() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let registered_before = crate::autostart::is_auto_start();
+        inner.draft.auto_start = registered_before;
+        inner.save_path = Some(failing_save_path());
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let err = handle(
+            CommandPayload::SettingsApply {
+                settings: SettingsDto::default(),
+                options: AppOptionsDto {
+                    auto_start: !registered_before,
+                    close_action: crate::config::CloseAction::Ask,
+                    gap: 8,
+                    ..Default::default()
+                },
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .expect_err("a failed disk write must not report success");
+        assert!(
+            matches!(err, ApiError::Internal(_)),
+            "expected Internal, got {err:?}"
+        );
+        assert_eq!(
+            crate::autostart::is_auto_start(),
+            registered_before,
+            "the registry must not move when the save failed"
+        );
+        assert!(
+            inner.is_dirty(),
+            "the unpersisted edit stays dirty for retry"
+        );
+    }
+
+    /// Task 1.2-B: every handler that replaces the draft's settings must
+    /// refresh the free-function snapshot (`loaded_settings()`, read by app
+    /// enumeration) — SettingsApply via its save, SettingsSet explicitly,
+    /// and Undo/Redo/Revert after restoring a draft. One sequential test so
+    /// the shared global snapshot is never raced by a second assert here.
+    #[test]
+    fn settings_mutations_refresh_loaded_settings_snapshot() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let options = AppOptionsDto {
+            auto_start: crate::autostart::is_auto_start(),
+            close_action: crate::config::CloseAction::Ask,
+            gap: 8,
+            ..Default::default()
+        };
+        let grid = |cols: u32| SettingsDto {
+            grid_cols: cols,
+            ..SettingsDto::default()
+        };
+
+        handle(
+            CommandPayload::SettingsApply {
+                settings: grid(9),
+                options,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::config::loaded_settings().grid_cols,
+            9,
+            "SettingsApply's save must refresh the loaded snapshot"
+        );
+
+        handle(
+            CommandPayload::SettingsSet { settings: grid(7) },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::config::loaded_settings().grid_cols,
+            7,
+            "SettingsSet must refresh the loaded snapshot without a save"
+        );
+        assert!(inner.is_dirty(), "SettingsSet does not persist by itself");
+
+        handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
+        assert_eq!(
+            crate::config::loaded_settings().grid_cols,
+            9,
+            "Undo restores the applied settings into the loaded snapshot"
+        );
+
+        handle(CommandPayload::Redo, &mut inner, &mut ctx).unwrap();
+        assert_eq!(
+            crate::config::loaded_settings().grid_cols,
+            7,
+            "Redo restores the edited settings into the loaded snapshot"
+        );
+
+        handle(CommandPayload::Revert, &mut inner, &mut ctx).unwrap();
+        assert_eq!(
+            crate::config::loaded_settings().grid_cols,
+            9,
+            "Revert restores the last saved settings into the loaded snapshot"
+        );
+
+        // Restore defaults so this test does not leak state into others.
+        crate::config::refresh_loaded_settings(&crate::config::Settings::default());
+    }
+
+    #[test]
+    fn hotkeys_set_persists_to_disk_and_reregisters() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let path = inner.save_path.clone().unwrap();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let mut hotkeys = inner.draft.hotkeys.clone();
+        hotkeys.insert("clear_layout".into(), "Ctrl+Alt+F9".into());
+        handle(CommandPayload::HotkeysSet { hotkeys }, &mut inner, &mut ctx).unwrap();
+        assert!(!inner.is_dirty(), "persisted hotkeys become the baseline");
+        let written: crate::config::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written.hotkeys.get("clear_layout").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        assert!(
+            queue
+                .drain()
+                .iter()
+                .any(|m| matches!(m, NativeMessage::ReregisterHotkeys { .. })),
+            "a successful save must still re-register the live bindings"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hotkeys_set_save_failure_returns_error_without_reregistering() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.save_path = Some(failing_save_path());
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let mut hotkeys = inner.draft.hotkeys.clone();
+        hotkeys.insert("clear_layout".into(), "Ctrl+Alt+F9".into());
+        let err = handle(CommandPayload::HotkeysSet { hotkeys }, &mut inner, &mut ctx)
+            .expect_err("a failed disk write must not report success");
+        assert!(
+            matches!(err, ApiError::Internal(_)),
+            "expected Internal, got {err:?}"
+        );
+        assert!(
+            inner.is_dirty(),
+            "the unpersisted edit stays dirty for retry"
+        );
+        assert!(
+            !queue
+                .drain()
+                .iter()
+                .any(|m| matches!(m, NativeMessage::ReregisterHotkeys { .. })),
+            "live bindings must not change when the save failed"
+        );
+    }
+
+    #[test]
+    fn hotkey_registration_finished_bumps_snapshot_sequence() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let snap = |inner: &Inner| {
+            inner
+                .state_snapshot(
+                    RectDto {
+                        x: 0,
+                        y: 0,
+                        w: 1,
+                        h: 1,
+                    },
+                    &HotkeyFailures::default(),
+                    false,
+                )
+                .hotkey_registration_seq
+        };
+        assert_eq!(snap(&inner), 0);
+        handle(
+            CommandPayload::HotkeyRegistrationFinished,
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(snap(&inner), 1, "the ack must advance the sequence");
+        handle(
+            CommandPayload::HotkeyRegistrationFinished,
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(snap(&inner), 2, "each ack advances the sequence once");
     }
 
     #[test]
@@ -2590,7 +3406,6 @@ mod tests {
                 Arc::new(std::sync::OnceLock::new()),
             )),
             shutdown: shutdown.clone(),
-            editor_url: Arc::new(crate::browser::EDITOR_URL.to_string()),
             running_cache: &mut cache,
             hotkey_failures: slot,
         };
@@ -2616,12 +3431,141 @@ mod tests {
         serde_json::from_value(value).expect("apply result must deserialize")
     }
 
+    /// Task 4.1: every apply path records its outcome into the snapshot
+    /// (seq-stamped) so tray-originated applies surface in the GUI
+    /// results panel; a layout-disabled apply records the inactive mark.
+    #[test]
+    fn profile_apply_records_last_apply_in_snapshot() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_zone(&mut inner, "zoneflow-no-such-app-xyz.exe", "", true);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ProfileApply {
+                name: "Website".into(),
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        let snap = inner.state_snapshot(
+            RectDto {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            &HotkeyFailures::default(),
+            false,
+        );
+        let dto = snap.last_apply.expect("apply must be recorded");
+        assert_eq!(dto.failed, 1, "unresolved zone must count as failed");
+        assert!(!snap.last_apply_inactive);
+        assert_eq!(snap.last_apply_seq, 1);
+
+        // Layout-disabled apply records the inactive marker instead.
+        inner.layout_enabled = false;
+        handle(
+            CommandPayload::ProfileApply {
+                name: "Website".into(),
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        let snap = inner.state_snapshot(
+            RectDto {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            &HotkeyFailures::default(),
+            false,
+        );
+        assert!(snap.last_apply.is_none());
+        assert!(snap.last_apply_inactive);
+        assert_eq!(snap.last_apply_seq, 2);
+    }
+
+    /// Task 4.3-C (#44b/c/d): user-initiated failures whose replies are
+    /// dropped native-side (tray apply, hotkey LaunchApp) must land in
+    /// the snapshot log channel the Console tab renders, not only in
+    /// `tracing` output nobody sees.
+    #[test]
+    fn dropped_reply_failures_are_recorded_in_snapshot_logs() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+
+        // Tray-style ProfileApply of a missing profile: Err + error log.
+        let err = handle(
+            CommandPayload::ProfileApply {
+                name: "NoSuchProfile".into(),
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ApiError::NotFound(_)));
+        let messages: Vec<String> = inner
+            .logs_since(0)
+            .iter()
+            .map(|l| l.message.clone())
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("apply profile NoSuchProfile failed")),
+            "missing-profile apply must be logged: {messages:?}"
+        );
+
+        // Hotkey LaunchApp of a zone whose exe does not exist: the action
+        // still answers ok() (reply dropped native-side), but the failure
+        // is recorded as an error log line.
+        seed_zone(&mut inner, "zoneflow-no-such-app-xyz.exe", "", false);
+        handle(
+            CommandPayload::Action(Action::LaunchApp(0)),
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        let messages: Vec<String> = inner
+            .logs_since(0)
+            .iter()
+            .map(|l| l.message.clone())
+            .collect();
+        assert!(
+            messages.iter().any(|m| m.contains("hotkey launch failed")),
+            "launch failure must be logged: {messages:?}"
+        );
+
+        // Task 5.9 (#54): out-of-range LaunchApp (profile_N beyond the
+        // zone count) is a safe no-op, not a panic.
+        handle(
+            CommandPayload::Action(Action::LaunchApp(999)),
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn apply_intent_is_separate_from_outcomes() {
         let (mut inner, queue, shutdown, mut cache) = setup();
         seed_zone(&mut inner, "", "", true); // unassigned
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
-        let result = apply_result(handle(CommandPayload::Apply, &mut inner, &mut ctx).unwrap());
+        let result = apply_result(
+            handle(
+                CommandPayload::Apply {
+                    discard_dirty: false,
+                },
+                &mut inner,
+                &mut ctx,
+            )
+            .unwrap(),
+        );
         assert_eq!(result.intent, ApplyIntent::Apply);
         assert_eq!(result.outcomes.len(), 1);
         assert_eq!(result.outcomes[0].status, ZoneOutcomeStatus::Unassigned);
@@ -2637,7 +3581,16 @@ mod tests {
         let (mut inner, queue, shutdown, mut cache) = setup();
         seed_zone(&mut inner, missing, "", true);
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
-        let applied = apply_result(handle(CommandPayload::Apply, &mut inner, &mut ctx).unwrap());
+        let applied = apply_result(
+            handle(
+                CommandPayload::Apply {
+                    discard_dirty: false,
+                },
+                &mut inner,
+                &mut ctx,
+            )
+            .unwrap(),
+        );
         assert_eq!(applied.intent, ApplyIntent::Apply);
         assert_eq!(applied.outcomes[0].status, ZoneOutcomeStatus::Unresolved);
         assert_eq!(
@@ -2649,8 +3602,16 @@ mod tests {
         let (mut inner, queue, shutdown, mut cache) = setup();
         seed_zone(&mut inner, missing, "", false);
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
-        let launched =
-            apply_result(handle(CommandPayload::LaunchArrange, &mut inner, &mut ctx).unwrap());
+        let launched = apply_result(
+            handle(
+                CommandPayload::LaunchArrange {
+                    discard_dirty: false,
+                },
+                &mut inner,
+                &mut ctx,
+            )
+            .unwrap(),
+        );
         assert_eq!(launched.intent, ApplyIntent::LaunchArrange);
         assert_eq!(launched.outcomes[0].status, ZoneOutcomeStatus::LaunchFailed);
         assert_eq!(
@@ -2664,8 +3625,16 @@ mod tests {
         let (mut inner, queue, shutdown, mut cache) = setup();
         seed_zone(&mut inner, "", "", false);
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
-        let result =
-            apply_result(handle(CommandPayload::LaunchArrange, &mut inner, &mut ctx).unwrap());
+        let result = apply_result(
+            handle(
+                CommandPayload::LaunchArrange {
+                    discard_dirty: false,
+                },
+                &mut inner,
+                &mut ctx,
+            )
+            .unwrap(),
+        );
         assert_eq!(result.intent, ApplyIntent::LaunchArrange);
         assert_eq!(result.outcomes[0].status, ZoneOutcomeStatus::Unassigned);
         assert_eq!(result.skipped, 1);
@@ -2746,7 +3715,14 @@ mod tests {
         let (mut inner, queue, shutdown, mut cache) = setup();
         seed_zone(&mut inner, "", "", true);
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
-        let value = handle(CommandPayload::Apply, &mut inner, &mut ctx).unwrap();
+        let value = handle(
+            CommandPayload::Apply {
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
         assert_eq!(value["intent"], "apply");
         assert_eq!(value["outcomes"][0]["status"], "unassigned");
         assert_eq!(value["outcomes"][0]["launched"], false);

@@ -34,11 +34,8 @@ pub enum Action {
     Reload,
     ShowSettings,
     Exit,
-    /// Tray "Open editor…" — launch the browser on the editor URL.
+    /// Tray "Open editor…" — focus or open the native editor.
     OpenEditor,
-    /// Tray "Copy editor URL" — copy the fixed editor URL to the clipboard.
-    /// Handled on the main/native thread; never sent to the worker.
-    CopyEditorUrl,
     /// Tray "Disable layout" / "Enable layout" (D4 runtime toggle).
     ToggleEnabled,
     /// Tray profile click (D6): apply when enabled, select-only when disabled.
@@ -109,14 +106,7 @@ impl System {
         menu.append(&PredefinedMenuItem::separator())?;
 
         let i_open = MenuItem::with_id(MenuId::new("open_editor"), "Open editor…", true, None);
-        let i_copy = MenuItem::with_id(
-            MenuId::new("copy_editor_url"),
-            "Copy editor URL",
-            true,
-            None,
-        );
         menu.append(&i_open)?;
-        menu.append(&i_copy)?;
         menu.append(&PredefinedMenuItem::separator())?;
 
         let i_toggle =
@@ -203,21 +193,10 @@ impl System {
         self.failures.clear();
 
         for (name, binding) in bindings {
-            let Some(action) = action_for_name(name) else {
-                tracing::warn!("Unknown hotkey action '{}' in config; skipping", name);
-                continue;
-            };
-
-            let hk = match validate_binding(binding) {
-                Ok(hk) => hk,
-                Err(e) => {
-                    tracing::warn!(
-                        "Invalid hotkey binding '{}' for '{}': {}; skipping",
-                        binding,
-                        name,
-                        e
-                    );
-                    self.failures.push(format!("{} ({})", name, binding));
+            let (action, hk) = match classify_binding(name, binding) {
+                BindingClass::Register(action, hk) => (action, hk),
+                BindingClass::Failure(entry) => {
+                    self.failures.push(entry);
                     continue;
                 }
             };
@@ -274,7 +253,6 @@ impl System {
             match id {
                 "toggle_enabled" => actions.push(Action::ToggleEnabled),
                 "open_editor" => actions.push(Action::OpenEditor),
-                "copy_editor_url" => actions.push(Action::CopyEditorUrl),
                 "settings" => actions.push(Action::ShowSettings),
                 "retile" => actions.push(Action::Retile),
                 "reload" => actions.push(Action::Reload),
@@ -370,29 +348,155 @@ fn profile_label(name: &str, applied: &str, selected: &str) -> String {
     }
 }
 
-/// Map a config hotkey name (the keys of `AppConfig.hotkeys`) to an [`Action`].
-/// `profile_N` maps to `LaunchApp(N-1)` for N in 1..=9.
-fn action_for_name(name: &str) -> Option<Action> {
+/// Outcome of classifying one `(name, binding)` pair before registration:
+/// either ready to register, or a published-failures entry (the exact
+/// `"{name} ({binding})"` string the status bar / Hotkeys tab display).
+/// Pure so every failure branch — unknown action name included — is
+/// testable without a native hotkey manager (Task 4.3-B).
+enum BindingClass {
+    Register(Action, HotKey),
+    Failure(String),
+}
+
+fn classify_binding(name: &str, binding: &str) -> BindingClass {
+    let Some(action) = action_for_name(name) else {
+        tracing::warn!("Unknown hotkey action '{}' in config; skipping", name);
+        return BindingClass::Failure(format!("{name} ({binding})"));
+    };
+    match validate_binding(binding) {
+        Ok(hk) => BindingClass::Register(action, hk),
+        Err(e) => {
+            tracing::warn!(
+                "Invalid hotkey binding '{}' for '{}': {}; skipping",
+                binding,
+                name,
+                e
+            );
+            BindingClass::Failure(format!("{name} ({binding})"))
+        }
+    }
+}
+
+/// One bindable hotkey action (Task 5.9): the single registry the
+/// registration classifier, the config defaults and the Hotkeys view
+/// all derive from. `default_binding: None` = unbound until the user
+/// captures/types one.
+pub struct HotkeyDef {
+    pub name: String,
+    pub label: String,
+    pub default_binding: Option<String>,
+    pub action: Action,
+}
+
+/// Fixed (non-profile) bindable actions. `CycleNext`/`CyclePrev` are
+/// deliberately excluded: dead compatibility variants, superseded by
+/// `CycleAxis` (§2c). `ProfileApply` is per-profile dynamic (tray
+/// clicks), not a single bindable action — `profile_N` slots cover
+/// profiles.
+const FIXED_HOTKEY_ACTIONS: &[(&str, &str, Option<&str>, Action)] = &[
+    (
+        "clear_layout",
+        "Clear layout",
+        Some("Ctrl+Shift+0"),
+        Action::Retile,
+    ),
+    // §2c: the arrow keys move a zone in their own direction, not linearly
+    // through the zone list.
+    (
+        "move_left",
+        "Move window left",
+        Some("Ctrl+Alt+Left"),
+        Action::CycleAxis(-1, 0),
+    ),
+    (
+        "move_right",
+        "Move window right",
+        Some("Ctrl+Alt+Right"),
+        Action::CycleAxis(1, 0),
+    ),
+    (
+        "move_up",
+        "Move window up",
+        Some("Ctrl+Alt+Up"),
+        Action::CycleAxis(0, -1),
+    ),
+    (
+        "move_down",
+        "Move window down",
+        Some("Ctrl+Alt+Down"),
+        Action::CycleAxis(0, 1),
+    ),
+    (
+        "maximize",
+        "Maximize window",
+        Some("Win+Up"),
+        Action::Maximize,
+    ),
+    (
+        "restore",
+        "Restore window",
+        Some("Win+Down"),
+        Action::Restore,
+    ),
+    (
+        "reload",
+        "Reload config",
+        Some("Ctrl+Alt+R"),
+        Action::Reload,
+    ),
+    ("exit", "Exit ZoneFlow", None, Action::Exit),
+    ("show_settings", "Open Settings", None, Action::ShowSettings),
+    ("open_editor", "Open editor", None, Action::OpenEditor),
+    (
+        "toggle_layout",
+        "Toggle layout on/off",
+        None,
+        Action::ToggleEnabled,
+    ),
+];
+
+/// All bindable actions for a profile count (Task 5.9): dynamic
+/// `profile_N` slots for N=1..=max(9, profile_count) first (defaults
+/// `Ctrl+Shift+N` for N≤9, unbound above), then the fixed actions.
+/// `profile_N` launches zone N-1 of the active profile
+/// (`Action::LaunchApp`); the worker bounds-checks the index at press
+/// time (`zones.get`), so any N is safe to register.
+pub fn hotkey_defs(profile_count: usize) -> Vec<HotkeyDef> {
+    let mut defs: Vec<HotkeyDef> = Vec::new();
+    for n in 1..=profile_count.max(9) {
+        defs.push(HotkeyDef {
+            name: format!("profile_{n}"),
+            label: format!("Launch zone {n}"),
+            default_binding: (n <= 9).then(|| format!("Ctrl+Shift+{n}")),
+            action: Action::LaunchApp(n - 1),
+        });
+    }
+    for &(name, label, default_binding, ref action) in FIXED_HOTKEY_ACTIONS {
+        defs.push(HotkeyDef {
+            name: name.to_string(),
+            label: label.to_string(),
+            default_binding: default_binding.map(str::to_string),
+            action: action.clone(),
+        });
+    }
+    defs
+}
+
+/// Map a config hotkey name (the keys of `AppConfig.hotkeys`) to an
+/// [`Action`] via the registry. `profile_N` maps to `LaunchApp(N-1)`
+/// for any N≥1 (worker bounds-checks at press time).
+pub(crate) fn action_for_name(name: &str) -> Option<Action> {
+    if let Some(def) = FIXED_HOTKEY_ACTIONS.iter().find(|(n, _, _, _)| *n == name) {
+        return Some(def.3.clone());
+    }
     if let Some(n) = name.strip_prefix("profile_") {
         if let Ok(n) = n.parse::<usize>() {
-            if (1..=9).contains(&n) {
+            if n >= 1 {
                 return Some(Action::LaunchApp(n - 1));
             }
         }
     }
-    match name {
-        "clear_layout" => Some(Action::Retile),
-        // §2c: the arrow keys move a zone in their own direction, not linearly
-        // through the zone list. CycleNext/CyclePrev remain for compatibility.
-        "move_left" => Some(Action::CycleAxis(-1, 0)),
-        "move_right" => Some(Action::CycleAxis(1, 0)),
-        "move_up" => Some(Action::CycleAxis(0, -1)),
-        "move_down" => Some(Action::CycleAxis(0, 1)),
-        "maximize" => Some(Action::Maximize),
-        "restore" => Some(Action::Restore),
-        "reload" => Some(Action::Reload),
-        _ => None,
-    }
+    None
 }
 
 /// Normalise an AHK-style binding for `global-hotkey`'s parser.
@@ -400,7 +504,7 @@ fn action_for_name(name: &str) -> Option<Action> {
 /// `global-hotkey` accepts `Ctrl`, `Alt`, `Shift`, `Meta`/`Cmd`/`Super` and
 /// key names such as `1`, `Left`, `Up`, `R`, but not `Win`. Map `Win`/`Windows`
 /// to `Meta` so the config defaults (`"Win+Up"`, `"Win+Down"`) parse correctly.
-fn normalize_binding(binding: &str) -> String {
+pub(crate) fn normalize_binding(binding: &str) -> String {
     let mut out = String::with_capacity(binding.len());
     for token in binding.split('+') {
         let t = token.trim();
@@ -509,6 +613,106 @@ mod tests {
         let text = header_text("Website");
         assert!(!text.contains("Selected"));
         assert!(!text.contains("Applied"));
+    }
+
+    /// Task 4.3-B (#44a): an unknown action name must land in the same
+    /// published-failures list as parse/conflict failures, in the same
+    /// `"{name} ({binding})"` format — not be silently skipped.
+    #[test]
+    fn unknown_hotkey_action_name_classifies_as_failure_entry() {
+        match classify_binding("bogus_action", "Ctrl+Q") {
+            BindingClass::Failure(entry) => assert_eq!(entry, "bogus_action (Ctrl+Q)"),
+            BindingClass::Register(..) => panic!("unknown name must not register"),
+        }
+        // Known name + unparseable binding: same entry shape.
+        match classify_binding("maximize", "Ctr+Q") {
+            BindingClass::Failure(entry) => assert_eq!(entry, "maximize (Ctr+Q)"),
+            BindingClass::Register(..) => panic!("bad binding must not register"),
+        }
+        // Known name + valid binding registers.
+        assert!(matches!(
+            classify_binding("maximize", "Ctrl+Q"),
+            BindingClass::Register(Action::Maximize, _)
+        ));
+    }
+
+    /// Task 5.9 (#54): registry defaults are byte-for-byte the previous
+    /// 17-entry default map (config compatibility), and every entry
+    /// with a default binding classifies Register with its action.
+    #[test]
+    fn registry_defaults_match_previous_map_and_classify() {
+        let mut expected: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for i in 1..=9 {
+            expected.insert(format!("profile_{i}"), format!("Ctrl+Shift+{i}"));
+        }
+        expected.insert("clear_layout".into(), "Ctrl+Shift+0".into());
+        expected.insert("move_left".into(), "Ctrl+Alt+Left".into());
+        expected.insert("move_right".into(), "Ctrl+Alt+Right".into());
+        expected.insert("move_up".into(), "Ctrl+Alt+Up".into());
+        expected.insert("move_down".into(), "Ctrl+Alt+Down".into());
+        expected.insert("maximize".into(), "Win+Up".into());
+        expected.insert("restore".into(), "Win+Down".into());
+        expected.insert("reload".into(), "Ctrl+Alt+R".into());
+        assert_eq!(default_hotkeys(), expected);
+
+        for def in hotkey_defs(9) {
+            assert_eq!(
+                action_for_name(&def.name).map(|a| format!("{a:?}")),
+                Some(format!("{:?}", def.action)),
+                "registry action mismatch for {}",
+                def.name
+            );
+            if let Some(binding) = &def.default_binding {
+                assert!(
+                    matches!(
+                        classify_binding(&def.name, binding),
+                        BindingClass::Register(..)
+                    ),
+                    "default binding for {} must classify Register",
+                    def.name
+                );
+            }
+        }
+    }
+
+    /// Task 5.9 (#54): newly bindable actions classify Register, and
+    /// profile slots extend past 9 (worker bounds-checks at press).
+    #[test]
+    fn new_actions_and_extended_profile_slots_classify() {
+        for (name, expected) in [
+            ("exit", "Exit"),
+            ("show_settings", "ShowSettings"),
+            ("open_editor", "OpenEditor"),
+            ("toggle_layout", "ToggleEnabled"),
+        ] {
+            match classify_binding(name, "Ctrl+Q") {
+                BindingClass::Register(action, _) => {
+                    assert_eq!(format!("{action:?}"), expected, "{name}")
+                }
+                BindingClass::Failure(entry) => panic!("{name} must register, got {entry}"),
+            }
+        }
+        assert!(matches!(
+            classify_binding("profile_10", "Ctrl+Shift+0"),
+            BindingClass::Register(Action::LaunchApp(9), _)
+        ));
+        assert!(matches!(
+            classify_binding("profile_999", "Ctrl+Shift+0"),
+            BindingClass::Register(Action::LaunchApp(998), _)
+        ));
+        assert!(matches!(
+            classify_binding("profile_0", "Ctrl+Shift+0"),
+            BindingClass::Failure(_)
+        ));
+        // Dynamic defs: profile_10+ exist with no default binding.
+        let defs = hotkey_defs(12);
+        let p10 = defs
+            .iter()
+            .find(|d| d.name == "profile_10")
+            .expect("profile_10 def");
+        assert!(p10.default_binding.is_none());
+        assert!(defs.iter().any(|d| d.name == "exit"));
     }
 
     #[test]

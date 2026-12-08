@@ -1,0 +1,664 @@
+use super::app_shortcuts::to_gpui_keystroke;
+use super::*;
+
+impl SettingsForm {
+    pub(crate) fn hotkey_map(&self, cx: &App) -> BTreeMap<String, String> {
+        self.hotkey_rows
+            .iter()
+            .filter_map(|(name, input)| {
+                let binding = input.read(cx).value().trim().to_string();
+                (!binding.is_empty()).then(|| (name.clone(), binding))
+            })
+            .collect()
+    }
+
+    pub(crate) fn hotkey_input(&self, name: &str) -> Option<&Entity<InputState>> {
+        self.hotkey_rows
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, input)| input)
+    }
+
+    /// Per-row validation before dispatch (Task 5.6): syntax via the
+    /// worker's own parser (`system::validate_binding`, no grammar
+    /// duplication), at least one of Ctrl/Alt/Win (stricter than the
+    /// worker, which accepts modifier-less — a plain key would steal
+    /// typing everywhere), and no duplicate normalized combos. Empty
+    /// rows are valid-unbound. Returns errors keyed by row name.
+    pub(crate) fn validate_hotkey_rows(&self, cx: &App) -> BTreeMap<String, String> {
+        let mut errors: BTreeMap<String, String> = BTreeMap::new();
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        for (name, input) in &self.hotkey_rows {
+            let text = input.read(cx).value().trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            if crate::system::action_for_name(name).is_none() {
+                errors.insert(name.clone(), "Unknown action".to_string());
+                continue;
+            }
+            if crate::system::validate_binding(&text).is_err() {
+                errors.insert(name.clone(), "Invalid binding syntax".to_string());
+                continue;
+            }
+            let normalized = crate::system::normalize_binding(&text);
+            let has_modifier = normalized.split('+').any(|part| {
+                matches!(
+                    part.trim().to_ascii_lowercase().as_str(),
+                    "ctrl" | "alt" | "meta" | "win"
+                )
+            });
+            if !has_modifier {
+                errors.insert(
+                    name.clone(),
+                    "Needs at least one of Ctrl, Alt or Win".to_string(),
+                );
+                continue;
+            }
+            let key = normalized.to_ascii_lowercase();
+            if let Some(other) = seen.get(&key) {
+                errors.insert(name.clone(), format!("Duplicate of {other}"));
+                errors.insert(other.clone(), format!("Duplicate of {name}"));
+            } else {
+                seen.insert(key, name.clone());
+            }
+        }
+        errors
+    }
+
+    pub(crate) fn capture_input(&self, target: &CaptureTarget) -> Option<&Entity<InputState>> {
+        match target {
+            CaptureTarget::Global(name) => self.hotkey_input(name),
+            CaptureTarget::App(name) => self.app_input(name),
+        }
+    }
+
+    /// Begin capturing a combo for `target` (Task 5.6/5.10): any
+    /// in-flight capture on another row is cancelled first
+    /// (restoring its text).
+    pub(crate) fn start_capture(
+        &mut self,
+        target: CaptureTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.capturing.as_ref() == Some(&target) {
+            self.cancel_capture(window, cx);
+            return;
+        }
+        if self.capturing.is_some() {
+            self.cancel_capture(window, cx);
+        }
+        let Some(input) = self.capture_input(&target).cloned() else {
+            return;
+        };
+        self.capture_prev = Some(input.read(cx).value().to_string());
+        self.capturing = Some(target);
+        input.update(cx, |i, cx| {
+            i.set_value("Press keys…".to_string(), window, cx)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn is_capturing(&self) -> bool {
+        self.capturing.is_some()
+    }
+
+    /// Cancel capture, restoring the row's pre-capture text.
+    pub(crate) fn cancel_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.capturing.take() else {
+            return;
+        };
+        if let (Some(prev), Some(input)) = (
+            self.capture_prev.take(),
+            self.capture_input(&target).cloned(),
+        ) {
+            input.update(cx, |i, cx| i.set_value(prev, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Route a keydown into the active capture (Task 5.6/5.10).
+    /// Returns true when capturing consumed the event. Esc cancels; a
+    /// modifier-only press keeps waiting; any other combo becomes the
+    /// binding text (GPUI grammar for in-app rows, appended to the
+    /// row's keystroke list when not already present).
+    pub(crate) fn handle_capture_key(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.capturing.clone() else {
+            return false;
+        };
+        if event.keystroke.key == "escape" {
+            self.cancel_capture(window, cx);
+            return true;
+        }
+        let m = &event.keystroke.modifiers;
+        if let Some(combo) =
+            format_key_combo(&event.keystroke.key, m.control, m.alt, m.shift, m.platform)
+        {
+            if let Some(input) = self.capture_input(&target).cloned() {
+                let text = match &target {
+                    CaptureTarget::Global(_) => combo,
+                    CaptureTarget::App(_) => {
+                        let gpui_combo = to_gpui_keystroke(&combo);
+                        let current = self.capture_prev.clone().unwrap_or_default();
+                        let existing: Vec<&str> = current
+                            .split(',')
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if existing.contains(&gpui_combo.as_str()) {
+                            current
+                        } else if current.trim().is_empty() {
+                            gpui_combo
+                        } else {
+                            format!("{current}, {gpui_combo}")
+                        }
+                    }
+                };
+                input.update(cx, |i, cx| i.set_value(text, window, cx));
+            }
+            self.capturing = None;
+            self.capture_prev = None;
+            cx.notify();
+        }
+        true
+    }
+
+    /// Restore every row to its registry default binding (Task 5.6),
+    /// rebuilding the row set from the registry at the current profile
+    /// count (Task 5.9 fix): unknown rows are dropped (excluded from
+    /// the saved map), capture/errors cleared. Dirty until Save.
+    pub(crate) fn reset_hotkey_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let profile_count = self
+            .app_store
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .map(|s| s.profiles.len())
+            .unwrap_or(9);
+        self.capturing = None;
+        self.capture_prev = None;
+        self.hotkey_errors.clear();
+        self.hotkey_rows = crate::system::hotkey_defs(profile_count)
+            .iter()
+            .map(|def| {
+                let input = make_input(window, cx, "Not bound");
+                let value = def.default_binding.clone().unwrap_or_default();
+                input.update(cx, |i, cx| i.set_value(value, window, cx));
+                (def.name.clone(), input)
+            })
+            .collect();
+        // In-app rows reset to config defaults too (Task 5.10).
+        let app_defaults = crate::config::default_app_shortcuts();
+        for def in crate::gui::APP_SHORTCUT_DEFS {
+            self.field_errors.remove(def.name);
+        }
+        self.app_rows = crate::gui::APP_SHORTCUT_DEFS
+            .iter()
+            .map(|def| {
+                let input = make_input(window, cx, "Not bound");
+                let value = app_defaults
+                    .get(def.name)
+                    .map(|keys| keys.join(", "))
+                    .unwrap_or_default();
+                input.update(cx, |i, cx| i.set_value(value, window, cx));
+                (def.name.to_string(), input)
+            })
+            .collect();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx
+            .try_global::<AppServices>()
+            .map(|s| s.cmd_requests_tx.clone())
+            .is_none()
+        {
+            push_error(cx, "Still loading — not connected yet.");
+            return;
+        }
+        // Per-row validation first (Task 5.6): block dispatch while any
+        // row is invalid, highlight rows inline, focus the first one.
+        // An all-cleared map is valid (unbind everything).
+        let errors = self.validate_hotkey_rows(cx);
+        if !errors.is_empty() {
+            let count = errors.len();
+            let first = self
+                .hotkey_rows
+                .iter()
+                .find(|(name, _)| errors.contains_key(name))
+                .map(|(name, input)| (name.clone(), input.clone()));
+            self.hotkey_errors = errors;
+            push_error(cx, &format!("{count} hotkey row(s) need attention"));
+            if let Some((_, input)) = first {
+                let handle = input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.hotkey_errors.clear();
+        // In-app shortcuts persist through the same Save (Task 5.10):
+        // validate, then dispatch SettingsApply with the snapshot's
+        // settings unchanged and the form's options + parsed map.
+        match self.collect_app_shortcuts(cx) {
+            Ok(app_shortcuts) => {
+                if let Some(snapshot) = self.app_store.read(cx).snapshot.clone() {
+                    let options = AppOptionsDto {
+                        auto_start: self.auto_start,
+                        close_action: self.close_action,
+                        gap: snapshot.draft.gap,
+                        app_shortcuts,
+                    };
+                    crate::gui::commands::run_command_capture(
+                        cx,
+                        CommandPayload::SettingsApply {
+                            settings: snapshot.settings.clone(),
+                            options,
+                        },
+                        move |app, result| {
+                            if let Err(e) = result {
+                                push_error(app, &format!("save shortcuts failed: {e}"));
+                            }
+                        },
+                    );
+                }
+            }
+            Err(errors) => {
+                let count = errors.len();
+                let first = self
+                    .app_rows
+                    .iter()
+                    .find(|(name, _)| errors.contains_key(name))
+                    .map(|(_, input)| input.clone());
+                self.field_errors = errors;
+                push_error(cx, &format!("{count} shortcut row(s) need attention"));
+                if let Some(input) = first {
+                    let handle = input.read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        let map = self.hotkey_map(cx);
+        // The command reply only proves the bindings were validated,
+        // persisted and queued for re-registration. Defer the "saved"
+        // feedback until the post-registration snapshot lands (see
+        // `sync`); an error reply clears the pending save immediately.
+        let baseline_seq = self
+            .app_store
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .map(|s| s.hotkey_registration_seq)
+            .unwrap_or(0);
+        self.pending_hotkey_save = Some(PendingHotkeySave {
+            submitted: map.clone(),
+            baseline_seq,
+        });
+        let this = cx.entity();
+        crate::gui::commands::run_command_capture(
+            cx,
+            CommandPayload::HotkeysSet { hotkeys: map },
+            move |app, result| match result {
+                Ok(_) => {}
+                Err(e) => {
+                    this.update(app, |f, _cx| f.pending_hotkey_save = None);
+                    push_error(app, &format!("save hotkeys failed: {e}"));
+                }
+            },
+        );
+    }
+}
+
+/// Format a captured keystroke as a binding string in the stored
+/// grammar (`Ctrl+Shift+1`, `Win+Up`, `Ctrl+Alt+Left`): modifiers in
+/// Ctrl/Alt/Shift/Win order (platform renders as `Win`, matching
+/// stored defaults), key names capitalized (`Up`, `F9`, letters
+/// uppercase). Returns `None` for modifier-only presses (keep
+/// capturing) and empty keys. Pure so the grammar is unit-testable.
+pub(crate) fn format_key_combo(
+    key: &str,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+) -> Option<String> {
+    let key_name = normalize_key_name(key)?;
+    let mut parts: Vec<String> = Vec::new();
+    if control {
+        parts.push("Ctrl".to_string());
+    }
+    if alt {
+        parts.push("Alt".to_string());
+    }
+    if shift {
+        parts.push("Shift".to_string());
+    }
+    if platform {
+        parts.push("Win".to_string());
+    }
+    parts.push(key_name);
+    Some(parts.join("+"))
+}
+
+fn normalize_key_name(key: &str) -> Option<String> {
+    let k = key.trim();
+    if k.is_empty() {
+        return None;
+    }
+    let lower = k.to_ascii_lowercase();
+    match lower.as_str() {
+        // Modifier-only presses: keep waiting for the actual key.
+        "control" | "ctrl" | "alt" | "shift" | "meta" | "super" | "win" | "cmd" | "command"
+        | "option" => None,
+        "up" => Some("Up".to_string()),
+        "down" => Some("Down".to_string()),
+        "left" => Some("Left".to_string()),
+        "right" => Some("Right".to_string()),
+        "home" => Some("Home".to_string()),
+        "end" => Some("End".to_string()),
+        "pageup" => Some("PageUp".to_string()),
+        "pagedown" => Some("PageDown".to_string()),
+        "insert" => Some("Insert".to_string()),
+        "delete" => Some("Delete".to_string()),
+        "space" => Some("Space".to_string()),
+        "enter" => Some("Enter".to_string()),
+        "tab" => Some("Tab".to_string()),
+        "backspace" => Some("Backspace".to_string()),
+        "escape" => Some("Escape".to_string()),
+        _ => {
+            if lower.len() > 1
+                && lower.starts_with('f')
+                && lower[1..].chars().all(|c| c.is_ascii_digit())
+            {
+                // F1..F24 (gpui names them lowercase).
+                Some(format!("F{}", &lower[1..]))
+            } else if k.chars().count() == 1 {
+                // Letters uppercase; digits/punctuation unchanged.
+                Some(k.to_uppercase())
+            } else {
+                Some(k.to_string())
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "gui-test"))]
+mod tests {
+    use super::super::{CaptureTarget, SettingsForm};
+    use crate::api::dto::{RectDto, StateSnapshot};
+    use crate::api::state::Inner;
+    use crate::config::default_config;
+    use crate::gui::state::AppStore;
+    use crate::system::HotkeyFailures;
+    use gpui_kit::AppContext;
+
+    use super::super::tests::snapshot;
+
+    /// Task 5.6 (#39): captured keystrokes format into the stored
+    /// binding grammar; modifier-only presses keep waiting.
+    #[test]
+    fn format_key_combo_matches_stored_grammar() {
+        use super::format_key_combo;
+
+        assert_eq!(
+            format_key_combo("1", true, false, true, false).as_deref(),
+            Some("Ctrl+Shift+1")
+        );
+        assert_eq!(
+            format_key_combo("up", false, false, false, true).as_deref(),
+            Some("Win+Up")
+        );
+        assert_eq!(
+            format_key_combo("left", true, true, false, false).as_deref(),
+            Some("Ctrl+Alt+Left")
+        );
+        assert_eq!(
+            format_key_combo("a", false, false, false, false).as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            format_key_combo("f9", true, false, false, false).as_deref(),
+            Some("Ctrl+F9")
+        );
+        // Modifier-only presses and empty keys: keep capturing.
+        assert_eq!(format_key_combo("control", true, false, false, false), None);
+        assert_eq!(format_key_combo("shift", false, false, true, false), None);
+        assert_eq!(format_key_combo("", false, false, false, false), None);
+    }
+
+    /// Task 5.6 (#39): per-row validation — syntax, modifier
+    /// requirement, duplicates on both rows; empty = valid unbound
+    /// and excluded from the saved map.
+    #[gpui_kit::test]
+    fn hotkey_row_validation_and_clear_semantics(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let snap = snapshot(false, false);
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+            let rows: Vec<(
+                String,
+                gpui_kit::Entity<gpui_kit::component::input::InputState>,
+            )> = form.read(app).hotkey_rows.clone();
+            assert!(rows.len() >= 2, "defaults must seed rows");
+            let mut set_row = |idx: usize, text: &str, app: &mut gpui_kit::App| {
+                rows[idx]
+                    .1
+                    .update(app, |i, cx| i.set_value(text.to_string(), window, cx));
+            };
+
+            // Duplicate normalized combo on two rows: both flagged.
+            set_row(0, "Ctrl+Shift+9", app);
+            set_row(1, "ctrl+shift+9", app);
+            let errors = form.read(app).validate_hotkey_rows(app);
+            assert!(
+                errors.contains_key(&rows[0].0),
+                "row0 duplicate: {errors:?}"
+            );
+            assert!(
+                errors.contains_key(&rows[1].0),
+                "row1 duplicate: {errors:?}"
+            );
+
+            // Syntax error + modifier-less: flagged per row.
+            set_row(0, "Ctr+Shift+0", app);
+            set_row(1, "A", app);
+            let errors = form.read(app).validate_hotkey_rows(app);
+            assert!(errors.contains_key(&rows[0].0), "syntax: {errors:?}");
+            assert!(
+                errors
+                    .get(&rows[1].0)
+                    .is_some_and(|m| m.contains("Ctrl, Alt or Win")),
+                "modifier-less must be flagged: {errors:?}"
+            );
+
+            // Empty row: valid unbound, excluded from the saved map.
+            set_row(0, "", app);
+            set_row(1, "Ctrl+Alt+R", app);
+            let errors = form.read(app).validate_hotkey_rows(app);
+            assert!(
+                !errors.contains_key(&rows[0].0),
+                "empty must be valid: {errors:?}"
+            );
+            let map = form.read(app).hotkey_map(app);
+            assert!(
+                !map.contains_key(&rows[0].0),
+                "cleared row excluded from map"
+            );
+            assert_eq!(map.get(&rows[1].0).map(String::as_str), Some("Ctrl+Alt+R"));
+        });
+    }
+
+    /// Snapshot with `count` profiles (plus optional extra hotkey
+    /// bindings) for row-set tests.
+    fn snapshot_with_profiles(count: usize, extra_hotkeys: &[(&str, &str)]) -> StateSnapshot {
+        let mut inner = Inner::new(default_config());
+        while inner.draft.profiles.len() < count {
+            let n = inner.draft.profiles.len() + 1;
+            let name = format!("Extra{n}");
+            inner.draft.profiles.insert(
+                name.clone(),
+                crate::config::Profile {
+                    name,
+                    hotkey: String::new(),
+                    zones: vec![],
+                },
+            );
+        }
+        while inner.draft.profiles.len() > count {
+            let last = inner.draft.profiles.keys().last().cloned().unwrap();
+            inner.draft.profiles.remove(&last);
+        }
+        for (k, v) in extra_hotkeys {
+            inner.draft.hotkeys.insert(k.to_string(), v.to_string());
+        }
+        inner.state_snapshot(
+            RectDto {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            &HotkeyFailures::default(),
+            false,
+        )
+    }
+
+    /// Task 5.9 fix: profile-count changes alone (bindings unchanged)
+    /// add/remove profile_N rows via diff — surviving rows keep edited
+    /// texts, bound slots beyond the count survive as extra rows, and
+    /// an active capture is cleared safely. Reset rebuilds the
+    /// registry shape (unknown rows dropped).
+    #[gpui_kit::test]
+    fn hotkey_rows_follow_profile_count_without_clobbering_edits(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let window = cx.add_empty_window();
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let store = app.new(|_| AppStore::new());
+            let form = app.new(|cx| SettingsForm::new(window, cx, store.clone()));
+            let row_value = |form: &gpui_kit::Entity<SettingsForm>,
+                             app: &gpui_kit::App,
+                             name: &str|
+             -> Option<String> {
+                form.read(app)
+                    .hotkey_input(name)
+                    .map(|i| i.read(app).value().to_string())
+            };
+
+            // 3 profiles: slots 1..=9 only.
+            let snap3 = snapshot_with_profiles(3, &[]);
+            store.update(app, |s, _cx| s.snapshot = Some(snap3.clone()));
+            form.update(app, |f, cx| f.sync(Some(&snap3), window, cx));
+            assert!(row_value(&form, app, "profile_9").is_some());
+            assert!(row_value(&form, app, "profile_10").is_none());
+
+            // Edit profile_1, then a ≤9 count-only change (3→4 profiles,
+            // same max(9,count) row set, bindings unchanged): the edit
+            // must survive (no reseed on count-only changes).
+            let p1 = form.read(app).hotkey_input("profile_1").unwrap().clone();
+            p1.update(app, |i, cx| {
+                i.set_value("Ctrl+Alt+Z".to_string(), window, cx)
+            });
+            let snap4 = snapshot_with_profiles(4, &[]);
+            store.update(app, |s, _cx| s.snapshot = Some(snap4.clone()));
+            form.update(app, |f, cx| f.sync(Some(&snap4), window, cx));
+            assert_eq!(
+                row_value(&form, app, "profile_1").as_deref(),
+                Some("Ctrl+Alt+Z"),
+                "≤9 count-only change must not clobber edits"
+            );
+
+            // Capture survives a ≤9 count-only change (row set unchanged).
+            form.update(app, |f, cx| {
+                f.start_capture(CaptureTarget::Global("profile_1".to_string()), window, cx)
+            });
+            assert!(form.read(app).is_capturing());
+            let snap5 = snapshot_with_profiles(5, &[]);
+            store.update(app, |s, _cx| s.snapshot = Some(snap5.clone()));
+            form.update(app, |f, cx| f.sync(Some(&snap5), window, cx));
+            assert!(
+                form.read(app).is_capturing(),
+                "capture must survive a ≤9 count-only change"
+            );
+            assert_eq!(
+                row_value(&form, app, "profile_1").as_deref(),
+                Some("Press keys…"),
+                "capture placeholder must be untouched"
+            );
+
+            // Grow to 11 profiles (bindings unchanged): rows added,
+            // capture cleared by the row-set change, edit restored.
+            let snap11 = snapshot_with_profiles(11, &[]);
+            store.update(app, |s, _cx| s.snapshot = Some(snap11.clone()));
+            form.update(app, |f, cx| f.sync(Some(&snap11), window, cx));
+            assert_eq!(row_value(&form, app, "profile_10").as_deref(), Some(""));
+            assert_eq!(row_value(&form, app, "profile_11").as_deref(), Some(""));
+            assert_eq!(
+                row_value(&form, app, "profile_1").as_deref(),
+                Some("Ctrl+Alt+Z"),
+                "surviving row edit must survive a count-only change"
+            );
+            assert!(
+                !form.read(app).is_capturing(),
+                "row-set change (5→11) clears capture and restores text"
+            );
+
+            // Capture again, then a further row-set change (11→12)
+            // clears it and restores the text.
+            form.update(app, |f, cx| {
+                f.start_capture(CaptureTarget::Global("profile_1".to_string()), window, cx)
+            });
+            assert!(form.read(app).is_capturing());
+            let snap12 = snapshot_with_profiles(12, &[]);
+            store.update(app, |s, _cx| s.snapshot = Some(snap12.clone()));
+            form.update(app, |f, cx| f.sync(Some(&snap12), window, cx));
+            assert!(
+                !form.read(app).is_capturing(),
+                "capture cleared on row-set change"
+            );
+            assert_eq!(
+                row_value(&form, app, "profile_1").as_deref(),
+                Some("Ctrl+Alt+Z"),
+                "capture restore must keep the pre-capture edited text"
+            );
+
+            // Bound profile_11 in snapshot, count drops to 10: row stays
+            // as an extra row with its binding intact.
+            let snap11_bound = snapshot_with_profiles(11, &[("profile_11", "Ctrl+Shift+9")]);
+            store.update(app, |s, _cx| s.snapshot = Some(snap11_bound.clone()));
+            form.update(app, |f, cx| f.sync(Some(&snap11_bound), window, cx));
+            let snap10_bound = snapshot_with_profiles(10, &[("profile_11", "Ctrl+Shift+9")]);
+            store.update(app, |s, _cx| s.snapshot = Some(snap10_bound.clone()));
+            form.update(app, |f, cx| f.sync(Some(&snap10_bound), window, cx));
+            assert_eq!(
+                row_value(&form, app, "profile_11").as_deref(),
+                Some("Ctrl+Shift+9"),
+                "bound slot beyond count must survive as extra row"
+            );
+
+            // Reset rebuilds registry shape at current count (10):
+            // profile_11 (bound in snapshot, beyond registry slots) is
+            // dropped from the UI rows.
+            form.update(app, |f, cx| f.reset_hotkey_defaults(window, cx));
+            assert_eq!(
+                row_value(&form, app, "profile_1").as_deref(),
+                Some("Ctrl+Shift+1")
+            );
+            assert!(row_value(&form, app, "profile_11").is_none());
+            assert!(row_value(&form, app, "profile_10").is_some());
+        });
+    }
+}

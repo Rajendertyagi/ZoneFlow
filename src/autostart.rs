@@ -1,8 +1,8 @@
 use windows::core::{HRESULT, PCWSTR};
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyW, RegQueryValueW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, REG_SZ,
+    RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, REG_SZ,
 };
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -110,10 +110,18 @@ pub fn is_auto_start() -> bool {
             return false;
         }
         let name = wide(APP_NAME);
-        // Passing `None` for the data buffer makes RegQueryValueW only report the
-        // value's size in `len`, which is enough to test for existence.
-        let mut len: i32 = 0;
-        let status = RegQueryValueW(hkey, PCWSTR(name.as_ptr()), None, Some(&mut len));
+        // Query only the value's size. `RegQueryValueExW` with a null data
+        // buffer is the documented presence probe: it returns success (and the
+        // required size) when the value exists, ERROR_FILE_NOT_FOUND otherwise.
+        let mut len: u32 = 0;
+        let status = RegQueryValueExW(
+            hkey,
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut len),
+        );
         if let Err(e) = RegCloseKey(hkey).ok() {
             tracing::warn!(error = %e, "RegCloseKey failed in is_auto_start");
         }
@@ -133,6 +141,23 @@ mod tests {
     #[test]
     fn set_auto_start_returns_a_descriptive_result() {
         let _signature: fn(bool) -> Result<(), String> = set_auto_start;
+    }
+
+    /// Real registry round-trip, opt-in only (`cargo test -- --ignored`).
+    /// Refuses to run when a value already exists, so a real autostart
+    /// configuration is never clobbered.
+    #[test]
+    #[ignore = "writes HKCU Run; run explicitly"]
+    fn auto_start_registry_round_trip() {
+        use super::is_auto_start;
+        if is_auto_start() {
+            eprintln!("existing autostart value; skipping to avoid clobbering it");
+            return;
+        }
+        set_auto_start(true).expect("enable autostart");
+        assert!(is_auto_start(), "Run value must exist after enabling");
+        set_auto_start(false).expect("disable autostart");
+        assert!(!is_auto_start(), "Run value must be gone after disabling");
     }
 
     /// ERROR_FILE_NOT_FOUND means the value is already gone, so disabling is a

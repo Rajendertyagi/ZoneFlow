@@ -1,0 +1,67 @@
+//! Application-level services stored in a GPUI global.
+//!
+//! Survives window minimize/recreate: stores, bridge/watcher tasks,
+//! subscriptions and window bookkeeping live here, not in the root view.
+//! Stored **only** via `cx.set_global` — never inside a task that
+//! AppServices itself holds (that cycle would leak the bridge's `cmd_tx`
+//! clone and hang the worker join).
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use gpui_kit::*;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::gui::bridge::CommandRequest;
+use crate::gui::settings::SettingsForm;
+use crate::gui::state::{AppStore, ApplyResultsStore, CanvasStore, DialogService, EditorStore};
+use crate::host::UiEvent;
+use crate::native_loop::ShutdownHandle;
+
+pub struct AppServices {
+    pub app_store: Entity<AppStore>,
+    pub editor_store: Entity<EditorStore>,
+    pub dialog_service: Entity<DialogService>,
+    pub canvas_store: Entity<CanvasStore>,
+    pub apply_results: Entity<ApplyResultsStore>,
+    /// Panel layout state for the resizable shell; app-level so pane sizes
+    /// survive window minimize/recreate.
+    pub resizable_state: Entity<gpui_kit::component::ResizableState>,
+
+    /// View → bridge command requests.
+    pub cmd_requests_tx: UnboundedSender<CommandRequest>,
+    /// Keeps the native→UI channel open after the native thread exists;
+    /// the sender half lives here so the channel only closes with the app.
+    pub to_ui_tx: UnboundedSender<UiEvent>,
+
+    /// Direct shutdown trigger for the close flow (after persist + save).
+    pub shutdown: ShutdownHandle,
+    /// Set (before triggering anything) on native-init, window-open,
+    /// thread-spawn and GPU-panic failures. Read by main after `run`
+    /// returns for the exit code and fatal dialog.
+    pub startup_failed: Arc<AtomicBool>,
+
+    pub bridge_task: Option<Task<()>>,
+    pub shutdown_task: Option<Task<()>>,
+    pub exit_task: Option<Task<()>>,
+    pub quit_subscription: Option<Subscription>,
+    /// Registered once at app level; clears window bookkeeping and resolves
+    /// dialogs when a window goes away.
+    pub window_closed_sub: Option<Subscription>,
+    /// Per-window appearance observer; re-registered on each window open
+    /// (filled in Phase 2 with theme handling).
+    pub appearance_sub: Option<Subscription>,
+
+    pub window_open: bool,
+    pub window_handle: Option<AnyWindowHandle>,
+    pub close_in_progress: bool,
+    pub exiting: bool,
+    pub last_window_bounds: Option<WindowBounds>,
+    /// The live SettingsForm of the open window, registered by `RootView`
+    /// so the close flow can apply unsaved form edits before persisting
+    /// (Task 1.5-B). `None` whenever no window is open (cleared by the
+    /// window-closed observer; a recreated window re-registers its form).
+    pub settings_form: Option<Entity<SettingsForm>>,
+}
+
+impl Global for AppServices {}

@@ -16,12 +16,13 @@
 pub mod api;
 pub mod apps;
 pub mod autostart;
-pub mod browser;
-pub mod clipboard;
 pub mod config;
 pub mod engine;
 pub mod engine_core;
+#[cfg(feature = "gui")]
+pub mod gui;
+pub mod host;
 pub mod launcher;
 pub mod native_loop;
 pub mod system;
-pub mod web;
+pub mod ui_core;

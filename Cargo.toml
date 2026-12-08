@@ -1,33 +1,44 @@
 [package]
 name = "screenlayout"
 version = "0.1.0"
-description = "Lightweight Windows window-tiling studio (headless Rust + Axum + Svelte), AHK replacement"
+description = "Lightweight Windows window-tiling studio (native GPUI editor + Rust backend), AHK replacement"
 license = "MIT"
 authors = ["RTPC"]
-rust-version = "1.85"
+rust-version = "1.100"
 # Edition 2021 kept deliberately: edition 2024 makes unsafe_op_in_unsafe_fn deny-by-default, which breaks the Win32 extern "system" callbacks in engine.rs.
 edition = "2021"
+
+[features]
+# Native desktop UI (GPUI). On by default so a plain `cargo build --release`
+# produces the desktop executable; use --no-default-features for the
+# headless library/tests without the GPU stack.
+default = ["gui"]
+gui = ["dep:gpui-kit", "dep:tracing-log", "dep:tracing-subscriber"]
+# GPUI view tests (headless interaction tests via TestAppContext).
+gui-test = ["gui", "gpui-kit/test-support"]
+
+[[bin]]
+name = "screenlayout"
+path = "src/bin/screenlayout.rs"
+required-features = ["gui"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rfd = "0.18"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-global-hotkey = "0.10"
-tray-icon = "0.26"
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+global-hotkey = "0.11"
+tray-icon = "0.28"
 
-# Phase 1 — headless Axum backend (architecture §10 / implementation plan §5).
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
-tokio = { version = "1.54.1", features = ["rt", "macros", "net", "sync", "time"] }
-tokio-stream = { version = "0.1.19", features = ["sync"] }
-futures-util = "0.3.34"
-rust-embed = "8.14.0"
-open = "5.4.5"
+tokio = { version = "1.54.1", features = ["macros", "sync"] }
+
+# Optional native desktop UI (feature `gui`). Requires Rust >= 1.100 for the
+# GPUI snapshot; the rest of the project keeps building on its pinned toolchain.
+gpui-kit = { version = "=0.12.0", optional = true }
+# Bridges GPUI's `log` output into the tracing file logger.
+tracing-log = { version = "=0.2.0", optional = true }
 
 [dev-dependencies]
-tower = { version = "0.5.3", features = ["util"] }
-http-body-util = "0.1.5"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -54,7 +65,24 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
 ] }
 
+[profile.dev]
+# Line tables only: full file/line backtraces without variable debug info.
+# Much faster linking than the default full debuginfo.
+debug = "line-tables-only"
+
+# Optimize dependencies at level 1 for dev builds: close to release speed,
+# far less compile time than opt-level 3 across ~1000 crates. The local crate
+# itself still builds at opt-level 0 for fast incremental rebuilds.
+[profile.dev.package."*"]
+opt-level = 1
+
 [profile.release]
 opt-level = 2
-lto = true
+# Thin LTO: nearly the same runtime benefit as fat LTO at a fraction of the
+# link time. Fat LTO across the GPUI dependency graph is prohibitively slow.
+lto = "thin"
+# codegen-units=1 (Task 8.6 measured): -12% binary size (31.3MB -> 27.5MB),
+# startup unchanged (97ms vs 98ms median), incremental build 64s (< baseline
+# 93s). opt-level=3 and lto="fat" measured worse on size/build time.
+codegen-units = 1
 strip = true

@@ -23,15 +23,16 @@ pub struct Command {
 
 /// Spawn the worker. It exits when every `Command` sender is dropped (main
 /// drops its clone at shutdown step 7, after all HTTP handlers have finished).
+/// Returns `Err` only if the OS thread itself cannot be spawned.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_worker(
     rx: mpsc::Receiver<Command>,
     cfg: AppConfig,
     sse_tx: broadcast::Sender<String>,
     notifier: NativeNotifier,
     shutdown: ShutdownHandle,
-    editor_url: Arc<String>,
     hotkey_failures: HotkeyFailures,
-) -> std::thread::JoinHandle<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("zoneflow-worker".into())
         .spawn(move || {
@@ -48,13 +49,12 @@ pub fn spawn_worker(
                 let mut ctx = CommandContext {
                     notifier: notifier.clone(),
                     shutdown: shutdown.clone(),
-                    editor_url: editor_url.clone(),
                     running_cache: &mut running_cache,
                     hotkey_failures: hotkey_failures.clone(),
                 };
                 let result = handle(cmd.payload, &mut inner, &mut ctx);
                 let succeeded = result.is_ok();
-                // A dropped receiver means no browser is connected — normal.
+                // A dropped receiver means no UI is listening - normal.
                 if cmd.reply.send(result).is_err() {
                     tracing::debug!("command reply receiver was dropped");
                 }
@@ -83,7 +83,6 @@ pub fn spawn_worker(
             drop(notifier);
             drop(sse_tx);
         })
-        .expect("failed to spawn command worker thread")
 }
 
 /* --------------------------------- tests --------------------------------- */
@@ -105,7 +104,6 @@ mod tests {
             SharedEvent::new_test(),
             Arc::new(std::sync::OnceLock::<HwndSend>::new()),
             tokio::sync::watch::Sender::new(false),
-            None,
         );
         let worker = spawn_worker(
             rx,
@@ -113,9 +111,9 @@ mod tests {
             sse_tx,
             notifier,
             shutdown,
-            Arc::new(crate::browser::EDITOR_URL.to_string()),
             Arc::new(std::sync::Mutex::new(Vec::new())),
-        );
+        )
+        .expect("spawn worker");
 
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(Command {
@@ -147,7 +145,6 @@ mod tests {
             SharedEvent::new_test(),
             Arc::new(std::sync::OnceLock::<HwndSend>::new()),
             tokio::sync::watch::Sender::new(false),
-            None,
         );
         let worker = spawn_worker(
             rx,
@@ -155,9 +152,9 @@ mod tests {
             sse_tx,
             notifier,
             shutdown,
-            Arc::new(crate::browser::EDITOR_URL.to_string()),
             Arc::new(std::sync::Mutex::new(Vec::new())),
-        );
+        )
+        .expect("spawn worker");
 
         fn send(tx: &mpsc::Sender<Command>, payload: CommandPayload) -> Result<Value, ApiError> {
             let (reply_tx, reply_rx) = oneshot::channel();

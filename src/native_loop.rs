@@ -12,6 +12,7 @@ use crate::api::worker::Command;
 use crate::api::ApiError;
 use crate::config::AppConfig;
 use crate::engine_core::Rect;
+use crate::host::{DirtyIntent, UiEvent, View};
 use crate::system::{Action, HotkeyFailures, System};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -20,7 +21,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_OBJECT_0, WPARAM,
@@ -35,12 +36,12 @@ use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, KillTimer,
-    MessageBoxW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetTimer, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_MESSAGE,
-    IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MESSAGEBOX_STYLE, MSG, MWMO_INPUTAVAILABLE,
-    PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, ULW_ALPHA, UPDATE_LAYERED_WINDOW_FLAGS,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetTimer, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_MESSAGE, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, ULW_ALPHA,
+    UPDATE_LAYERED_WINDOW_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_QUIT,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const CLASS: PCWSTR = w!("ZoneFlow.MsgHost.7f3a9b7c");
@@ -234,6 +235,13 @@ unsafe impl Send for SharedEvent {}
 unsafe impl Sync for SharedEvent {}
 
 impl SharedEvent {
+    /// The raw event handle. Reading it as a whole value (rather than
+    /// capturing `.0` disjointly) keeps closures that move a `SharedEvent`
+    /// capturing the Send wrapper instead of the `!Send` field.
+    pub fn handle(&self) -> HANDLE {
+        self.0
+    }
+
     /// Test-only handle. Tests never call SetEvent on it; `trigger()` skips a
     /// null/invalid handle so no Win32 call is made with it.
     #[cfg(test)]
@@ -351,17 +359,14 @@ pub struct ShutdownHandle {
     event: SharedEvent,
     hwnd: Arc<OnceLock<HwndSend>>,
     sse_stop: watch::Sender<bool>,
-    axum_shutdown: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 impl ShutdownHandle {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         queue: Arc<NativeQueue>,
         event: SharedEvent,
         hwnd: Arc<OnceLock<HwndSend>>,
         sse_stop: watch::Sender<bool>,
-        axum_shutdown: Option<oneshot::Sender<()>>,
     ) -> Self {
         Self {
             guard: Arc::new(AtomicBool::new(false)),
@@ -369,7 +374,6 @@ impl ShutdownHandle {
             event,
             hwnd,
             sse_stop,
-            axum_shutdown: Arc::new(Mutex::new(axum_shutdown)),
         }
     }
 
@@ -388,19 +392,10 @@ impl ShutdownHandle {
         // 1) Stop accepting new native payloads (under the queue lock).
         self.queue.set_accepting(false);
 
-        // 2) Close every SSE stream before Axum's graceful-shutdown await.
+        // 2) Close the UI event stream before anything waits on it.
         self.sse_stop.send_replace(true);
 
-        // 3) Signal Axum (oneshot can only be fired once).
-        if let Ok(mut slot) = self.axum_shutdown.lock() {
-            if let Some(tx) = slot.take() {
-                if tx.send(()).is_err() {
-                    tracing::debug!("axum shutdown receiver already dropped");
-                }
-            }
-        }
-
-        // 4a) Guaranteed wake-up: manual-reset event, not subject to the
+        // 3) Guaranteed wake-up: manual-reset event, not subject to the
         // 10,000-message queue limit. Skipped for the null test handle.
         if !self.event.0.is_invalid() {
             // SAFETY: the event handle is valid until main closes it after all
@@ -425,69 +420,199 @@ impl ShutdownHandle {
 
 /* ============================ D2 confirmation ============================ */
 
-/// Abstraction over the native dirty-draft confirmation so the tray-switch
-/// flow is unit-testable without a real modal dialog (architecture §4 / D2).
-pub trait DirtyConfirm {
-    /// `true` = Discard (retry with `discard_dirty=true`), `false` = Cancel.
-    fn confirm_discard(&self, profile: &str) -> bool;
-}
-
-/// Production implementation: a native `MessageBoxW` with Yes/No buttons whose
-/// text spells out the Discard/Cancel semantics explicitly. `None` is the owner
-/// on purpose — `HWND_MESSAGE` is not a valid owner (architecture §3.4).
-pub struct NativeDirtyConfirm;
-
-impl DirtyConfirm for NativeDirtyConfirm {
-    fn confirm_discard(&self, profile: &str) -> bool {
-        let text = format!(
-            "“{profile}” has unsaved changes.\n\nDiscard them and switch profiles?\n\nYes = Discard · No = Cancel"
-        );
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        wide.push(0);
-        // SAFETY: `wide` is a local, null-terminated UTF-16 buffer that lives
-        // for the whole call; MessageBoxW copies its text. The modal loop still
-        // dispatches posted window messages, so WM_WAKE/WM_TIMER keep arriving.
-        unsafe {
-            MessageBoxW(
-                None,
-                windows::core::PCWSTR::from_raw(wide.as_ptr()),
-                w!("ZoneFlow — unsaved changes"),
-                MESSAGEBOX_STYLE(MB_YESNO.0 | MB_ICONWARNING.0 | MB_DEFBUTTON2.0),
-            ) == IDYES
+/// Handle the oneshot reply of a tray profile switch. Only `DirtyState`
+/// asks for confirmation, through the presenter (which may block on a modal
+/// in the legacy build or forward asynchronously in the GUI build); the
+/// returned receiver is polled by the loop without blocking it. Discard
+/// re-sends with `discard_dirty=true`, Cancel leaves authoritative state
+/// untouched — never a silent discard (D2).
+fn handle_tray_apply_reply(
+    result: Result<Value, ApiError>,
+    name: &str,
+    to_ui: &tokio_mpsc::UnboundedSender<UiEvent>,
+) -> Option<(String, oneshot::Receiver<crate::host::DirtyOutcome>)> {
+    match result {
+        Ok(_) => None,
+        Err(ApiError::DirtyState) => {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if to_ui
+                .send(UiEvent::DirtyConfirm {
+                    profile: name.to_string(),
+                    intent: DirtyIntent::SwitchProfile,
+                    worker_dirty: true,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                tracing::warn!("UI bridge gone; dirty-confirm treated as cancel");
+                return None;
+            }
+            Some((name.to_string(), reply_rx))
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e, profile = %name, "tray profile apply failed");
+            None
         }
     }
 }
 
-/// Handle the oneshot reply of a tray profile switch. Only `DirtyState` opens
-/// the native dialog: Discard re-sends with `discard_dirty=true`, Cancel leaves
-/// authoritative state untouched — never a silent discard (D2).
-fn handle_tray_apply_reply(
-    result: Result<Value, ApiError>,
-    name: &str,
+/// Poll a pending dirty-draft confirmation. Discard (or Save, which the
+/// switch dialog never offers) re-sends the guarded apply with
+/// `discard_dirty=true`; Cancel or a dropped sender leaves authoritative
+/// state untouched. No-op when nothing is pending; `Empty` keeps waiting
+/// without blocking the loop.
+fn poll_pending_confirm(
+    pending: &mut Option<(String, oneshot::Receiver<crate::host::DirtyOutcome>)>,
     cmd_tx: &mpsc::Sender<Command>,
-    confirm: &dyn DirtyConfirm,
 ) {
-    match result {
-        Ok(_) => {}
-        Err(ApiError::DirtyState) => {
-            if confirm.confirm_discard(name) {
+    let state = match pending.as_mut() {
+        None => return,
+        Some((_, rx)) => rx.try_recv(),
+    };
+    match state {
+        Ok(crate::host::DirtyOutcome::Save | crate::host::DirtyOutcome::Discard) => {
+            if let Some((name, _)) = pending.take() {
                 let (reply, _) = oneshot::channel();
                 if let Err(e) = cmd_tx.send(Command {
                     payload: CommandPayload::ProfileApply {
-                        name: name.to_string(),
+                        name,
                         discard_dirty: true,
                     },
                     reply,
                 }) {
                     tracing::warn!(error = %e, "failed to send discard-and-apply command");
                 }
-            } else {
+            }
+        }
+        Ok(crate::host::DirtyOutcome::Cancel) => {
+            if let Some((name, _)) = pending.take() {
                 tracing::info!(profile = %name, "tray profile switch cancelled (dirty draft)");
             }
         }
-        Err(e) => {
-            tracing::warn!(error = ?e, profile = %name, "tray profile apply failed");
+        Err(oneshot::error::TryRecvError::Empty) => {}
+        Err(oneshot::error::TryRecvError::Closed) => {
+            pending.take();
+            tracing::info!("tray profile switch cancelled (confirm channel closed)");
         }
+    }
+}
+
+/* ============================ exit confirmation ========================== */
+
+/// Send the exit command that triggers worker shutdown. Falls back to
+/// triggering shutdown directly when the worker channel is gone — tray Exit
+/// must still stop the process instead of being silently dropped (the same
+/// fallback the pre-confirmation Exit arm used).
+fn send_exit_command(cmd_tx: &mpsc::Sender<Command>, shutdown: &ShutdownHandle) {
+    let (reply, _) = oneshot::channel();
+    if let Err(e) = cmd_tx.send(Command {
+        payload: CommandPayload::Action(Action::Exit),
+        reply,
+    }) {
+        tracing::warn!(
+            error = %e,
+            "failed to forward exit; triggering shutdown directly"
+        );
+        shutdown.trigger();
+    }
+}
+
+/// What a finished exit probe decided. `Confirm` carries the receiver of
+/// the GUI dirty-confirm answer (Save/Discard = proceed; Cancel/dropped
+/// = abort).
+enum ExitProbe {
+    Confirm(oneshot::Receiver<crate::host::DirtyOutcome>),
+    Abort,
+}
+
+/// Decide from a `StateGet` reply. The probe ALWAYS forwards to the GUI
+/// decider (when the bridge is alive), carrying the worker's dirty flag:
+/// the worker draft being clean does not prove the live GUI form is clean
+/// (unapplied form edits are invisible to the worker — Task 1.6), so only
+/// the GUI can answer "nothing to confirm" without showing a dialog. An
+/// errored probe aborts (stays alive, logged) rather than killing the app
+/// on an unknown state; a *closed* probe channel (worker gone) is handled
+/// by the caller via direct shutdown trigger.
+fn exit_probe_outcome(
+    result: Result<Value, ApiError>,
+    to_ui: &tokio_mpsc::UnboundedSender<UiEvent>,
+) -> ExitProbe {
+    match result {
+        Ok(value) => {
+            let worker_dirty = value["dirty"].as_bool() == Some(true);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if to_ui
+                .send(UiEvent::DirtyConfirm {
+                    profile: String::new(),
+                    intent: DirtyIntent::Exit,
+                    worker_dirty,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                tracing::warn!("UI bridge gone; exit dirty-confirm treated as cancel");
+                return ExitProbe::Abort;
+            }
+            ExitProbe::Confirm(reply_rx)
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e, "exit probe StateGet failed; exit aborted");
+            ExitProbe::Abort
+        }
+    }
+}
+
+/// Poll the exit probe and (once shown) the exit dirty-confirm, without
+/// blocking the loop. At most one of the two is in flight at a time: the
+/// probe resolves into the confirm receiver (the GUI answers immediately
+/// when both worker and form are clean). Cancel (false/dropped) leaves
+/// the app running untouched; proceed (`true` — the GUI saved the draft
+/// or the user discarded it) exits.
+fn poll_pending_exit(
+    probe: &mut Option<oneshot::Receiver<Result<Value, ApiError>>>,
+    pending: &mut Option<oneshot::Receiver<crate::host::DirtyOutcome>>,
+    cmd_tx: &mpsc::Sender<Command>,
+    shutdown: &ShutdownHandle,
+    to_ui: &tokio_mpsc::UnboundedSender<UiEvent>,
+) {
+    if let Some(rx) = probe.as_mut() {
+        match rx.try_recv() {
+            Ok(result) => {
+                probe.take();
+                match exit_probe_outcome(result, to_ui) {
+                    ExitProbe::Confirm(reply_rx) => *pending = Some(reply_rx),
+                    ExitProbe::Abort => {}
+                }
+            }
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                // Worker gone: mirror the old send-failure fallback.
+                probe.take();
+                shutdown.trigger();
+                return;
+            }
+        }
+    }
+    if probe.is_some() {
+        return;
+    }
+    match pending.as_mut() {
+        None => {}
+        Some(rx) => match rx.try_recv() {
+            Ok(crate::host::DirtyOutcome::Save | crate::host::DirtyOutcome::Discard) => {
+                pending.take();
+                send_exit_command(cmd_tx, shutdown);
+            }
+            Ok(crate::host::DirtyOutcome::Cancel) => {
+                pending.take();
+                tracing::info!("exit cancelled (dirty draft)");
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {}
+            Err(oneshot::error::TryRecvError::Closed) => {
+                pending.take();
+                tracing::info!("exit cancelled (confirm channel closed)");
+            }
+        },
     }
 }
 
@@ -561,6 +686,10 @@ pub struct NativeLoop {
     hidden: HWND,
     overlay: HWND,
     event: HANDLE,
+    /// Second-instance "show window" signal (Task 4.4): waited on
+    /// alongside `event` (index 1); invalid when creation failed at
+    /// startup, in which case second instances fall back to the dialog.
+    show_event: HANDLE,
     system: System,
     work: Rect,
     /// Native cached overlay zones (visualization + hit-testing only). Labels
@@ -583,6 +712,7 @@ impl NativeLoop {
         cfg: &AppConfig,
         queue: Arc<NativeQueue>,
         event: HANDLE,
+        show_event: HANDLE,
         hotkey_failures: HotkeyFailures,
     ) -> Result<Self, String> {
         // SAFETY: GetModuleHandleW(None) returns the current module's HINSTANCE
@@ -656,7 +786,7 @@ impl NativeLoop {
         // topmost/no-activate/toolwindow styles are valid flags; all coordinates
         // are by value. WS_EX_TRANSPARENT makes it click-through, WS_EX_TOPMOST
         // keeps it above every app, WS_EX_TOOLWINDOW keeps it off the taskbar.
-        let overlay = unsafe {
+        let overlay = match unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
@@ -675,8 +805,16 @@ impl NativeLoop {
                 Some(hinstance.into()),
                 None,
             )
-        }
-        .map_err(|e| format!("overlay window creation failed: {e}"))?;
+        } {
+            Ok(h) => h,
+            Err(e) => {
+                // SAFETY: `hidden` is a valid window created above on this thread.
+                unsafe {
+                    let _ = DestroyWindow(hidden);
+                }
+                return Err(format!("overlay window creation failed: {e}"));
+            }
+        };
 
         // Always-on 100 ms safety drain (§3.4). WM_TIMER is low-priority and
         // survives modal loops, so no payload can be stranded.
@@ -687,8 +825,22 @@ impl NativeLoop {
             tracing::warn!("SetTimer failed; native queue safety drain unavailable");
         }
 
-        let system = System::with_config(cfg, hotkey_failures)
-            .map_err(|e| format!("tray/hotkey init failed: {e}"))?;
+        let system = match System::with_config(cfg, hotkey_failures) {
+            Ok(s) => s,
+            Err(e) => {
+                // Partial init: destroy the windows already created so a failed
+                // startup never leaks a hidden window or overlay (the headless
+                // path must not rely on process exit for cleanup).
+                // SAFETY: both handles are valid windows created above on this
+                // thread; kill the safety timer first.
+                unsafe {
+                    let _ = KillTimer(Some(hidden), TIMER_SAFETY_DRAIN);
+                    let _ = DestroyWindow(overlay);
+                    let _ = DestroyWindow(hidden);
+                }
+                return Err(format!("tray/hotkey init failed: {e}"));
+            }
+        };
 
         // Send an initial full-state refresh so the tray reflects applied and
         // selected profiles from the very first frame.
@@ -719,6 +871,7 @@ impl NativeLoop {
             hidden,
             overlay,
             event,
+            show_event,
             system,
             work,
             zones: initial_zones,
@@ -764,23 +917,41 @@ impl NativeLoop {
         &mut self,
         cmd_tx: mpsc::Sender<Command>,
         shutdown: &ShutdownHandle,
-        confirm: &dyn DirtyConfirm,
+        to_ui: &tokio_mpsc::UnboundedSender<UiEvent>,
     ) {
         let mut gesture = GestureState::default();
         // Tray profile switches are sent as guarded commands; their oneshot
-        // replies are polled here so a 409 dirty_state can open the native D2
-        // dialog without blocking the message loop on a busy worker.
+        // replies are polled here so a 409 dirty_state can open the D2
+        // confirmation (legacy modal or GUI dialog, via the presenter)
+        // without blocking the message loop on a busy worker.
         let mut pending_applies: Vec<(String, oneshot::Receiver<Result<Value, ApiError>>)> =
             Vec::new();
+        // At most one dirty-confirm at a time; later tray applies wait in
+        // `pending_applies` until it resolves.
+        let mut pending_confirm: Option<(String, oneshot::Receiver<crate::host::DirtyOutcome>)> =
+            None;
+        // Exit confirmation (Task 1.4): a `StateGet` probe in flight, then
+        // the GUI dirty-confirm answer. A second Exit while either is
+        // pending is ignored (single-shot), so intents cannot stack.
+        let mut pending_exit_probe: Option<oneshot::Receiver<Result<Value, ApiError>>> = None;
+        let mut pending_exit: Option<oneshot::Receiver<crate::host::DirtyOutcome>> = None;
         loop {
             let timeout = if gesture.active { ACTIVE_MS } else { IDLE_MS };
             // SAFETY: `self.event` is a valid manual-reset event created before
-            // the loop and closed only after it exits. The handle slice lives
-            // for the duration of the call; QS_ALLINPUT + MWMO_INPUTAVAILABLE
-            // ensure queued messages are never missed.
+            // the loop and closed only after it exits; `self.show_event` is
+            // likewise valid when present (invalid = excluded from the
+            // slice). The handle slice lives for the duration of the call;
+            // QS_ALLINPUT + MWMO_INPUTAVAILABLE ensure queued messages are
+            // never missed.
+            let handles = [self.event, self.show_event];
+            let wait_handles: &[HANDLE] = if self.show_event.is_invalid() {
+                &handles[..1]
+            } else {
+                &handles[..]
+            };
             let wait = unsafe {
                 MsgWaitForMultipleObjectsEx(
-                    Some(&[self.event]),
+                    Some(wait_handles),
                     timeout,
                     QS_ALLINPUT,
                     MWMO_INPUTAVAILABLE,
@@ -788,6 +959,12 @@ impl NativeLoop {
             };
             if wait == WAIT_OBJECT_0 {
                 break; // shutdown event (index 0)
+            }
+            if wait.0 == WAIT_OBJECT_0.0 + 1 {
+                // Second instance asked us to show the editor (Task 4.4):
+                // forward through the same FocusEditor path tray clicks
+                // use; the GUI focuses or opens (restoring minimized).
+                let _ = to_ui.send(UiEvent::FocusEditor { view: View::Editor });
             }
 
             // Drain all queued messages. Never filter by HWND: WM_QUIT has a
@@ -819,26 +996,11 @@ impl NativeLoop {
             // Apply payloads drained by WndProc (and the safety timer).
             self.apply_pending(&cmd_tx, shutdown);
 
-            // Native → worker: hotkeys and tray clicks. The clipboard action
-            // is handled here on the UI thread; everything else goes to the
-            // worker as before.
+            // Native → worker: hotkeys and tray clicks. Tray editor actions
+            // are forwarded to the GPUI side directly; everything else goes to
+            // the worker as before.
             for action in self.system.poll() {
                 match action {
-                    Action::CopyEditorUrl => {
-                        // Win32 clipboard access belongs on the thread that
-                        // owns the message loop. The URL is the fixed constant
-                        // used by the "Open editor…" action too. The overlay is
-                        // a real WS_POPUP owned by this thread and is therefore
-                        // a valid clipboard owner (the HWND_MESSAGE window is
-                        // not — see MSDN on OpenClipboard/EmptyClipboard).
-                        match crate::clipboard::copy_text(self.overlay, crate::browser::EDITOR_URL)
-                        {
-                            Ok(()) => tracing::info!("editor URL copied to clipboard"),
-                            Err(e) => {
-                                tracing::warn!(error = %e, "failed to copy editor URL to clipboard")
-                            }
-                        }
-                    }
                     Action::ProfileApply(name) => {
                         // D6/D2: route tray profile clicks through the guarded
                         // ProfileApply command so a dirty draft yields 409
@@ -856,6 +1018,41 @@ impl NativeLoop {
                             pending_applies.push((name, rx));
                         }
                     }
+                    Action::OpenEditor => {
+                        let _ = to_ui.send(UiEvent::FocusEditor { view: View::Editor });
+                    }
+                    Action::ShowSettings => {
+                        let _ = to_ui.send(UiEvent::FocusEditor {
+                            view: View::Settings,
+                        });
+                    }
+                    Action::Exit => {
+                        // Tray Exit and the Exit hotkey both funnel through
+                        // this one arm. Probe worker dirty state first
+                        // (read-only StateGet), then always route through
+                        // the GUI decider with Exit intent: only the GUI
+                        // can see unapplied form edits, and it answers
+                        // immediately (no dialog) when both are clean.
+                        if pending_exit_probe.is_some() || pending_exit.is_some() {
+                            tracing::debug!("exit already pending confirmation; ignoring");
+                        } else {
+                            let (reply, rx) = oneshot::channel();
+                            if let Err(e) = cmd_tx.send(Command {
+                                payload: CommandPayload::StateGet,
+                                reply,
+                            }) {
+                                // Worker unreachable (dead): Exit must still
+                                // stop the process instead of being dropped.
+                                tracing::warn!(
+                                    error = %e,
+                                    "failed to forward exit probe; triggering shutdown directly"
+                                );
+                                shutdown.trigger();
+                            } else {
+                                pending_exit_probe = Some(rx);
+                            }
+                        }
+                    }
                     other => {
                         let (reply, _) = oneshot::channel();
                         if let Err(e) = cmd_tx.send(Command {
@@ -868,15 +1065,34 @@ impl NativeLoop {
                 }
             }
 
+            // Resolve a pending dirty-confirm without blocking the loop. The
+            // legacy presenter already replied synchronously (its modal ran
+            // inside `confirm_dirty`); the GUI presenter replies when its
+            // dialog closes.
+            poll_pending_confirm(&mut pending_confirm, &cmd_tx);
+            poll_pending_exit(
+                &mut pending_exit_probe,
+                &mut pending_exit,
+                &cmd_tx,
+                shutdown,
+                to_ui,
+            );
+
             // Poll tray-apply replies without blocking. A DirtyState reply
-            // opens the (mockable) native dialog; Discard re-sends with the
-            // discard flag, Cancel leaves state untouched.
+            // opens the D2 confirmation via the presenter; Discard re-sends
+            // with the discard flag, Cancel leaves state untouched. While a
+            // confirmation is pending, later applies wait their turn.
             let mut i = 0;
             while i < pending_applies.len() {
+                if pending_confirm.is_some() {
+                    break;
+                }
                 match pending_applies[i].1.try_recv() {
                     Ok(result) => {
                         let (name, _) = pending_applies.remove(i);
-                        handle_tray_apply_reply(result, &name, &cmd_tx, confirm);
+                        if let Some(pair) = handle_tray_apply_reply(result, &name, to_ui) {
+                            pending_confirm = Some(pair);
+                        }
                     }
                     Err(oneshot::error::TryRecvError::Empty) => i += 1,
                     Err(oneshot::error::TryRecvError::Closed) => {
@@ -1206,11 +1422,16 @@ impl NativeLoop {
         // 11) `self.system` drops here on main (tray/hotkey Drop destroys their
         // own HWNDs on the creating thread).
 
-        // 12) Close the event last, after the wait loop exited and all producers
+        // 12) Close the events last, after the wait loop exited and all producers
         // joined. SAFETY: `self.event` is valid and no other handle user remains.
         unsafe {
             if let Err(e) = CloseHandle(self.event) {
                 tracing::warn!(error = %e, "CloseHandle(shutdown event) failed");
+            }
+            if !self.show_event.is_invalid() {
+                if let Err(e) = CloseHandle(self.show_event) {
+                    tracing::warn!(error = %e, "CloseHandle(show event) failed");
+                }
             }
         }
 
@@ -1450,7 +1671,7 @@ unsafe fn draw_zone_labels(
 
     // GDI may leave the alpha byte at 0 for glyph pixels; make any drawn
     // (non-black) pixel opaque so UpdateLayeredWindow's AC_SRC_ALPHA shows it.
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         if px[3] == 0 && (px[0] != 0 || px[1] != 0 || px[2] != 0) {
             px[3] = 255;
         }
@@ -2097,27 +2318,35 @@ mod tests {
 
     /* ----------------------------- D2 dialog --------------------------- */
 
-    struct MockConfirm {
+    /// Answer the pending dirty-confirm the way the GPUI dialog would.
+    fn answer_confirm(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiEvent>,
         discard: bool,
-        calls: std::cell::Cell<usize>,
-    }
-
-    impl DirtyConfirm for MockConfirm {
-        fn confirm_discard(&self, _profile: &str) -> bool {
-            self.calls.set(self.calls.get() + 1);
-            self.discard
+    ) -> bool {
+        match rx.try_recv() {
+            Ok(UiEvent::DirtyConfirm { reply, .. }) => {
+                let _ = reply.send(if discard {
+                    crate::host::DirtyOutcome::Discard
+                } else {
+                    crate::host::DirtyOutcome::Cancel
+                });
+                true
+            }
+            _ => false,
         }
     }
 
     #[test]
     fn d2_discard_resends_profile_apply_with_discard_flag() {
         let (tx, rx) = mpsc::channel::<Command>();
-        let confirm = MockConfirm {
-            discard: true,
-            calls: std::cell::Cell::new(0),
-        };
-        handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &tx, &confirm);
-        assert_eq!(confirm.calls.get(), 1, "the dialog must be shown once");
+        let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
+        assert!(pending.is_some(), "DirtyState must start a confirmation");
+        assert!(
+            answer_confirm(&mut ui_rx, true),
+            "the dialog must be shown once"
+        );
+        poll_pending_confirm(&mut pending, &tx);
         let cmd = rx.try_recv().expect("Discard must re-send the command");
         match cmd.payload {
             CommandPayload::ProfileApply {
@@ -2134,47 +2363,223 @@ mod tests {
     #[test]
     fn d2_cancel_sends_no_command() {
         let (tx, rx) = mpsc::channel::<Command>();
-        let confirm = MockConfirm {
-            discard: false,
-            calls: std::cell::Cell::new(0),
-        };
-        handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &tx, &confirm);
-        assert_eq!(confirm.calls.get(), 1);
+        let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
+        assert!(answer_confirm(&mut ui_rx, false));
+        poll_pending_confirm(&mut pending, &tx);
         assert!(rx.try_recv().is_err(), "Cancel must not send a command");
     }
 
     #[test]
     fn d2_non_dirty_error_does_not_open_dialog() {
-        let (tx, rx) = mpsc::channel::<Command>();
-        let confirm = MockConfirm {
-            discard: true,
-            calls: std::cell::Cell::new(0),
-        };
-        handle_tray_apply_reply(
-            Err(ApiError::NotFound("profile".into())),
-            "Coding",
-            &tx,
-            &confirm,
+        let (_tx, rx) = mpsc::channel::<Command>();
+        let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let pending =
+            handle_tray_apply_reply(Err(ApiError::NotFound("profile".into())), "Coding", &to_ui);
+        assert!(pending.is_none());
+        assert!(
+            ui_rx.try_recv().is_err(),
+            "only DirtyState opens the dialog"
         );
-        assert_eq!(confirm.calls.get(), 0, "only DirtyState opens the dialog");
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn d2_success_does_not_open_dialog() {
-        let (tx, rx) = mpsc::channel::<Command>();
-        let confirm = MockConfirm {
-            discard: true,
-            calls: std::cell::Cell::new(0),
-        };
-        handle_tray_apply_reply(
-            Ok(serde_json::json!({ "ok": true })),
-            "Coding",
-            &tx,
-            &confirm,
-        );
-        assert_eq!(confirm.calls.get(), 0);
+        let (_tx, rx) = mpsc::channel::<Command>();
+        let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let pending =
+            handle_tray_apply_reply(Ok(serde_json::json!({ "ok": true })), "Coding", &to_ui);
+        assert!(pending.is_none());
+        assert!(ui_rx.try_recv().is_err());
         assert!(rx.try_recv().is_err());
+    }
+
+    /* ------------------------- exit confirmation ------------------------ */
+
+    fn test_shutdown() -> ShutdownHandle {
+        ShutdownHandle::new(
+            Arc::new(NativeQueue::new()),
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::new()),
+            tokio::sync::watch::Sender::new(false),
+        )
+    }
+
+    type ProbeTx = oneshot::Sender<Result<Value, ApiError>>;
+    type ProbeRx = Option<oneshot::Receiver<Result<Value, ApiError>>>;
+
+    /// Start an exit probe the way the Action::Exit arm does.
+    fn start_exit_probe() -> (ProbeTx, ProbeRx) {
+        let (tx, rx) = oneshot::channel();
+        (tx, Some(rx))
+    }
+
+    /// Answer the pending exit dirty-confirm the way the GPUI dialog would.
+    fn answer_exit_confirm(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiEvent>,
+        proceed: bool,
+    ) -> bool {
+        match rx.try_recv() {
+            Ok(UiEvent::DirtyConfirm {
+                intent: DirtyIntent::Exit,
+                reply,
+                ..
+            }) => {
+                let _ = reply.send(if proceed {
+                    crate::host::DirtyOutcome::Discard
+                } else {
+                    crate::host::DirtyOutcome::Cancel
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn assert_exit_command_sent(rx: &mpsc::Receiver<Command>) {
+        let cmd = rx.try_recv().expect("exit must be forwarded to the worker");
+        assert!(
+            matches!(cmd.payload, CommandPayload::Action(Action::Exit)),
+            "expected Action::Exit, got {:?}",
+            cmd.payload
+        );
+    }
+
+    /// Task 1.6: even a clean worker probe must route through the GUI
+    /// decider (it alone can see unapplied form edits) — no exit command
+    /// may be sent before the GUI answers.
+    #[test]
+    fn clean_exit_probe_waits_for_gui_answer_before_exit() {
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let shutdown = test_shutdown();
+        let (probe_tx, mut probe) = start_exit_probe();
+        let mut pending = None;
+        probe_tx
+            .send(Ok(serde_json::json!({ "dirty": false })))
+            .unwrap();
+        poll_pending_exit(&mut probe, &mut pending, &tx, &shutdown, &to_ui);
+        assert!(probe.is_none() && pending.is_some());
+        assert!(
+            rx.try_recv().is_err(),
+            "no exit command before the GUI answers"
+        );
+        match ui_rx.try_recv() {
+            Ok(UiEvent::DirtyConfirm {
+                intent: DirtyIntent::Exit,
+                worker_dirty: false,
+                reply,
+                ..
+            }) => {
+                reply.send(crate::host::DirtyOutcome::Discard).unwrap();
+            }
+            _ => panic!("expected clean exit confirm request"),
+        }
+        poll_pending_exit(&mut probe, &mut pending, &tx, &shutdown, &to_ui);
+        assert!(pending.is_none());
+        assert_exit_command_sent(&rx);
+    }
+
+    #[test]
+    fn dirty_exit_proceed_sends_exit_after_confirm() {
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let shutdown = test_shutdown();
+        let (probe_tx, mut probe) = start_exit_probe();
+        let mut pending = None;
+        probe_tx
+            .send(Ok(serde_json::json!({ "dirty": true })))
+            .unwrap();
+        poll_pending_exit(&mut probe, &mut pending, &tx, &shutdown, &to_ui);
+        assert!(pending.is_some(), "dirty exit must wait for confirmation");
+        assert!(rx.try_recv().is_err(), "no exit before the answer");
+        // `true` = proceed (GUI saved the draft, or user discarded it).
+        match ui_rx.try_recv() {
+            Ok(UiEvent::DirtyConfirm {
+                intent: DirtyIntent::Exit,
+                worker_dirty: true,
+                reply,
+                ..
+            }) => {
+                reply.send(crate::host::DirtyOutcome::Discard).unwrap();
+            }
+            _ => panic!("expected dirty exit confirm request"),
+        }
+        poll_pending_exit(&mut probe, &mut pending, &tx, &shutdown, &to_ui);
+        assert!(pending.is_none());
+        assert_exit_command_sent(&rx);
+    }
+
+    #[test]
+    fn dirty_exit_cancel_aborts_without_command() {
+        // Covers both explicit Cancel and the GUI Save&Exit failure path:
+        // both answer `false`, and the app must stay alive untouched.
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let shutdown = test_shutdown();
+        let (probe_tx, mut probe) = start_exit_probe();
+        let mut pending = None;
+        probe_tx
+            .send(Ok(serde_json::json!({ "dirty": true })))
+            .unwrap();
+        poll_pending_exit(&mut probe, &mut pending, &tx, &shutdown, &to_ui);
+        assert!(answer_exit_confirm(&mut ui_rx, false));
+        poll_pending_exit(&mut probe, &mut pending, &tx, &shutdown, &to_ui);
+        assert!(pending.is_none());
+        assert!(rx.try_recv().is_err(), "cancel must not send exit");
+        assert!(!shutdown.is_shutting_down());
+    }
+
+    #[test]
+    fn exit_probe_error_aborts_without_command() {
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let shutdown = test_shutdown();
+        let (probe_tx, mut probe) = start_exit_probe();
+        let mut pending = None;
+        probe_tx
+            .send(Err(ApiError::Internal("boom".into())))
+            .unwrap();
+        poll_pending_exit(&mut probe, &mut pending, &tx, &shutdown, &to_ui);
+        assert!(probe.is_none() && pending.is_none());
+        assert!(rx.try_recv().is_err(), "an errored probe must not exit");
+        assert!(ui_rx.try_recv().is_err());
+        assert!(!shutdown.is_shutting_down());
+    }
+
+    #[test]
+    fn exit_probe_closed_channel_triggers_shutdown() {
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (to_ui, _ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let shutdown = test_shutdown();
+        let (probe_tx, mut probe) = start_exit_probe();
+        let mut pending = None;
+        drop(probe_tx); // worker gone without replying
+        poll_pending_exit(&mut probe, &mut pending, &tx, &shutdown, &to_ui);
+        assert!(probe.is_none());
+        assert!(
+            shutdown.is_shutting_down(),
+            "a dead worker must not strand tray Exit"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn exit_probe_bridge_gone_treated_as_cancel() {
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (to_ui, ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        drop(ui_rx); // bridge receiver gone: the confirm send will fail
+        let shutdown = test_shutdown();
+        let (probe_tx, mut probe) = start_exit_probe();
+        let mut pending = None;
+        probe_tx
+            .send(Ok(serde_json::json!({ "dirty": true })))
+            .unwrap();
+        poll_pending_exit(&mut probe, &mut pending, &tx, &shutdown, &to_ui);
+        assert!(probe.is_none() && pending.is_none());
+        assert!(rx.try_recv().is_err(), "bridge gone must not exit");
+        assert!(!shutdown.is_shutting_down());
     }
 
     /* ---------------------------- shutdown ----------------------------- */
@@ -2183,23 +2588,20 @@ mod tests {
     fn shutdown_trigger_is_idempotent_and_stops_producers() {
         let queue = Arc::new(NativeQueue::new());
         let (stop_tx, mut stop_rx) = watch::channel(false);
-        let (axum_tx, axum_rx) = oneshot::channel::<()>();
         let shutdown = ShutdownHandle::new(
             queue.clone(),
             SharedEvent::new_test(),
             Arc::new(OnceLock::new()),
             stop_tx,
-            Some(axum_tx),
         );
         assert!(!shutdown.is_shutting_down());
         shutdown.trigger();
         shutdown.trigger(); // second call must be a no-op
         assert!(shutdown.is_shutting_down());
         assert!(!queue.accepting(), "no producer may post after shutdown");
-        assert!(*stop_rx.borrow_and_update(), "SSE streams must be closed");
         assert!(
-            axum_rx.blocking_recv().is_ok(),
-            "Axum must be signaled once"
+            *stop_rx.borrow_and_update(),
+            "the UI event stream must be closed"
         );
     }
 
@@ -2216,8 +2618,7 @@ mod tests {
         // fails; the guaranteed SetEvent path must still latch (§3.6 step 4a).
         let hwnd_slot = Arc::new(OnceLock::new());
         let _ = hwnd_slot.set(HwndSend(std::ptr::dangling_mut::<c_void>()));
-        let shutdown =
-            ShutdownHandle::new(queue.clone(), SharedEvent(event), hwnd_slot, stop_tx, None);
+        let shutdown = ShutdownHandle::new(queue.clone(), SharedEvent(event), hwnd_slot, stop_tx);
         shutdown.trigger();
         // SAFETY: `event` is a valid open handle; a zero timeout only queries
         // its current state without blocking.

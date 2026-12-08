@@ -1,0 +1,9 @@
+# Faster linking on Windows MSVC: rust-lld ships with Rust and is much
+# quicker than link.exe, especially with ThinLTO enabled.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+# Cache compilation artifacts across builds/branches. Install with
+# `cargo install sccache`; harmless cache misses on first use.
+[build]
+rustc-wrapper = "sccache"

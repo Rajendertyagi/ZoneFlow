@@ -3,14 +3,14 @@ setlocal EnableExtensions
 
 rem ============================================================
 rem  ZoneFlow portable package builder
-rem  Creates a single self-contained folder (exe + dist) that can
-rem  be copied to any machine and run with screenlayout.exe.
+rem  Creates a single self-contained folder that can be copied
+rem  to any machine and run with screenlayout.exe. (The native UI
+rem  and its assets are embedded in the exe; there is no dist/.)
 rem ============================================================
 
 set "ROOT=%~dp0"
 set "OUT=%ROOT%ZoneFlow-portable"
 set "EXE=%ROOT%target\release\screenlayout.exe"
-set "DIST=%ROOT%dist"
 
 echo.
 echo === ZoneFlow portable package ===
@@ -20,14 +20,6 @@ if not exist "%EXE%" (
   echo ERROR: release executable not found:
   echo   %EXE%
   echo Build it first with:  cargo build --release
-  echo.
-  exit /b 1
-)
-
-if not exist "%DIST%\index.html" (
-  echo ERROR: embedded assets not found in:
-  echo   %DIST%
-  echo Build the frontend and sync dist/ first.
   echo.
   exit /b 1
 )
@@ -44,13 +36,9 @@ if exist "%OUT%" (
 
 echo Creating folder: %OUT%
 mkdir "%OUT%" 2>nul || goto :fail
-mkdir "%OUT%\dist" 2>nul || goto :fail
 
 echo Copying executable...
 copy /y "%EXE%" "%OUT%\screenlayout.exe" >nul 2>&1 || goto :fail
-
-echo Copying dist assets...
-xcopy /e /i /y /q /h "%DIST%\*" "%OUT%\dist\" >nul 2>&1 || goto :fail
 
 echo.
 echo === Done ===

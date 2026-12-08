@@ -1,0 +1,6136 @@
+//! Root view: application shell with header navigation, the four views
+//! (Home / Editor / Hotkeys / Settings), status bar, and dialog layer.
+//!
+//! Phase 2 scope: navigation, theme/appearance controls (functional),
+//! read-only snapshot displays. Editing surfaces land in Phases 3–5.
+//! The Phase 1 spike widgets (browse/canvas/drag proofs) were removed
+//! here; the real canvas replaces them in Phase 3.
+
+use gpui_kit::base::{Disableable, StyledExt};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::{h_resizable, resizable_panel, WindowExt};
+use gpui_kit::InteractiveElement;
+use gpui_kit::*;
+
+use crate::api::commands::CommandPayload;
+use crate::api::dto::StateSnapshot;
+use crate::gui::inspector::InspectorState;
+use crate::gui::library::LibraryState;
+use crate::gui::picker::{PickerState, PickerStores};
+use crate::gui::settings::{section, FormTab, SettingsForm};
+use crate::gui::state::{
+    AppStore, ApplyDtoOrInactive, CanvasMode, CanvasStore, ConnectionState, DialogService,
+    DialogState, EditorStore,
+};
+use crate::gui::theme::{AppearanceMode, AppearancePreference, CanvasTokens};
+use crate::gui::{
+    DeleteZone, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, Redo, ResizeDown, ResizeLeft,
+    ResizeRight, ResizeUp, Save, Undo,
+};
+use crate::host::{DirtyIntent, View};
+use crate::ui_core::geometry::{
+    nudged_rect, resized_rect, ResizeEdge, SplitAxis, ZoneRect, KEYBOARD_STEP_PCT,
+};
+use crate::ui_core::templates::{template_rects, TemplateId};
+use crate::ui_core::workflow::duplicate_assignments;
+use gpui_kit::base::Selectable;
+use gpui_kit::component::theme::ActiveTheme;
+
+pub struct RootView {
+    /// Root focus handle: tracked on the root element so keyboard actions
+    /// dispatch from anywhere in the window (buttons included), not only
+    /// when the canvas itself is focused (Task 3.3).
+    focus_handle: FocusHandle,
+    app_store: Entity<AppStore>,
+    editor_store: Entity<EditorStore>,
+    dialog_service: Entity<DialogService>,
+    resizable_state: Entity<gpui_kit::component::ResizableState>,
+    canvas_store: Entity<CanvasStore>,
+    library: Entity<LibraryState>,
+    inspector: Entity<InspectorState>,
+    picker: Entity<PickerState>,
+    settings_form: Entity<SettingsForm>,
+    ratio_input: Entity<InputState>,
+    /// Set when a ratio commit is rejected (Task 4.8): the next render
+    /// restores the last-good ratio text (set_value needs a window,
+    /// which the input subscription callback does not have).
+    ratio_restore_pending: bool,
+    /// Retained scroll handle for the apply-results panel (Task 4.8).
+    apply_scroll: ScrollHandle,
+    /// In-app shortcuts currently bound in the keymap (Task 5.10):
+    /// compared against each snapshot; differences rebind live.
+    bound_app_shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+    /// Retained scroll handles for the shell-owned scroll regions
+    /// (Task 5.8): modal card, home, settings, hotkeys, profiles.
+    modal_scroll: ScrollHandle,
+    home_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
+    hotkeys_scroll: ScrollHandle,
+    profiles_scroll: ScrollHandle,
+    last_connection: ConnectionState,
+}
+
+mod editor;
+mod home;
+mod modal;
+mod profiles_rail;
+mod status_bar;
+mod titlebar;
+
+use modal::DialogView;
+
+impl RootView {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        app_store: Entity<AppStore>,
+        editor_store: Entity<EditorStore>,
+        dialog_service: Entity<DialogService>,
+        resizable_state: Entity<gpui_kit::component::ResizableState>,
+        canvas_store: Entity<CanvasStore>,
+    ) -> Self {
+        cx.observe(&app_store, |_this, _, cx| cx.notify()).detach();
+        cx.observe(&editor_store, |_this, _, cx| cx.notify())
+            .detach();
+        cx.observe(&dialog_service, |_this, _, cx| cx.notify())
+            .detach();
+        cx.observe(&canvas_store, |_this, _, cx| cx.notify())
+            .detach();
+
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let library = cx.new(|cx| LibraryState::new(window, cx));
+        let inspector =
+            cx.new(|cx| InspectorState::new(window, cx, app_store.clone(), editor_store.clone()));
+        let picker = cx.new(|cx| {
+            PickerState::new(
+                window,
+                cx,
+                PickerStores {
+                    app_store: app_store.clone(),
+                    editor_store: editor_store.clone(),
+                },
+            )
+        });
+        let settings_form = cx.new(|cx| SettingsForm::new(window, cx, app_store.clone()));
+        // Register the live form so the close flow can apply unsaved edits
+        // before persisting (Task 1.5-B). Guarded: gui-tests build a
+        // RootView without the AppServices global. The window-closed
+        // observer clears this again when the window goes away.
+        if cx.try_global::<AppServices>().is_some() {
+            cx.global_mut::<AppServices>().settings_form = Some(settings_form.clone());
+        }
+
+        let ratio_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("0.50")
+                .placeholder("Ratio")
+        });
+        let ratio_store = canvas_store.clone();
+        cx.subscribe(&ratio_input, move |this, input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(v) = parse_split_ratio(&input.read(cx).value()) {
+                    ratio_store.update(cx, |c, cx| {
+                        c.split_ratio = v;
+                        cx.notify();
+                    });
+                }
+            } else if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                // Commit point (Task 4.8): unparsable text restores the
+                // last-good ratio text on the next render + surfaces the
+                // error, instead of silently leaving stale text behind.
+                match parse_split_ratio(&input.read(cx).value()) {
+                    Some(v) => {
+                        ratio_store.update(cx, |c, cx| {
+                            c.split_ratio = v;
+                            cx.notify();
+                        });
+                    }
+                    None => {
+                        crate::gui::commands::push_error(
+                            cx,
+                            "Split ratio must be a number (0.05–0.95)",
+                        );
+                        this.ratio_restore_pending = true;
+                    }
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            focus_handle,
+            app_store,
+            editor_store,
+            dialog_service,
+            resizable_state,
+            canvas_store,
+            library,
+            inspector,
+            picker,
+            settings_form,
+            ratio_input,
+            ratio_restore_pending: false,
+            bound_app_shortcuts: std::collections::BTreeMap::new(),
+            apply_scroll: ScrollHandle::new(),
+            modal_scroll: ScrollHandle::new(),
+            home_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            hotkeys_scroll: ScrollHandle::new(),
+            profiles_scroll: ScrollHandle::new(),
+            last_connection: ConnectionState::Connecting,
+        }
+    }
+
+    /// Shared guard for Editor-view keyboard actions: no dialog open and
+    /// the Editor view active. (Text inputs additionally shadow these
+    /// bindings via their own innermost "Input" key context.)
+    fn editor_action_guard(&self, cx: &App) -> bool {
+        !self.dialog_service.read(cx).has_open() && self.editor_store.read(cx).view == View::Editor
+    }
+
+    fn handle_undo(&mut self, _window: &mut Window, cx: &mut App) {
+        if !self.editor_action_guard(cx) {
+            return;
+        }
+        let can_undo = self
+            .app_store
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.can_undo);
+        if can_undo {
+            crate::gui::commands::run_history(cx, CommandPayload::Undo);
+        }
+    }
+
+    fn handle_redo(&mut self, _window: &mut Window, cx: &mut App) {
+        if !self.editor_action_guard(cx) {
+            return;
+        }
+        let can_redo = self
+            .app_store
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.can_redo);
+        if can_redo {
+            crate::gui::commands::run_history(cx, CommandPayload::Redo);
+        }
+    }
+
+    fn handle_save(&mut self, _window: &mut Window, cx: &mut App) {
+        if self.dialog_service.read(cx).has_open() {
+            return;
+        }
+        // Apply pending Settings/Hotkeys form edits first (the same
+        // values the close flow applies), then Save — Ctrl+S must not
+        // silently skip live form edits (Task 7.3). Invalid form values
+        // abort with a toast and no Save dispatch.
+        let form = cx
+            .try_global::<AppServices>()
+            .and_then(|s| s.settings_form.clone());
+        match form {
+            Some(form) => match form.read(cx).pending_close_values(cx) {
+                Err(message) => {
+                    crate::gui::commands::push_error(cx, &format!("save failed: {message}"));
+                }
+                Ok(Some(pending)) => {
+                    Self::run_save_steps(cx, modal::exit_save_steps(Some(pending)))
+                }
+                Ok(None) => crate::gui::commands::run_command(cx, CommandPayload::Save, "save"),
+            },
+            None => crate::gui::commands::run_command(cx, CommandPayload::Save, "save"),
+        }
+    }
+
+    /// Run a save sequence one command at a time (pending form applies,
+    /// then Save); any failure toasts the actual error and stops.
+    fn run_save_steps(app: &mut App, mut steps: std::collections::VecDeque<CommandPayload>) {
+        if let Some(payload) = steps.pop_front() {
+            crate::gui::commands::run_command_capture(
+                app,
+                payload,
+                move |app, result| match result {
+                    Ok(_) => Self::run_save_steps(app, steps),
+                    Err(e) => crate::gui::commands::push_error(app, &format!("save failed: {e}")),
+                },
+            );
+        }
+    }
+
+    fn handle_delete_zone(&mut self, _window: &mut Window, cx: &mut App) {
+        if !self.editor_action_guard(cx) {
+            return;
+        }
+        if let Some(id) = self.canvas_store.read(cx).selected_zone {
+            crate::gui::canvas::commit_delete(cx, &self.canvas_store, id);
+        }
+    }
+
+    /// Apply a keyboard rect transform to the selected zone through the
+    /// same optimistic commit path as a drag-end (`commit_zone_rect`).
+    fn apply_keyboard_rect(
+        &mut self,
+        cx: &mut App,
+        transform: impl Fn(crate::ui_core::geometry::RectPct, f32) -> crate::ui_core::geometry::RectPct,
+    ) {
+        if !self.editor_action_guard(cx) {
+            return;
+        }
+        let Some(snapshot) = self.app_store.read(cx).snapshot.clone() else {
+            crate::gui::commands::push_error(cx, "Still loading — not connected yet.");
+            return;
+        };
+        let Some(id) = self.canvas_store.read(cx).selected_zone else {
+            return;
+        };
+        let Some(zone) = snapshot.zones.iter().find(|z| z.id == id) else {
+            return;
+        };
+        let rect = ZoneRect::from(zone).rect();
+        let new_rect = transform(rect, snapshot.settings.min_zone_pct);
+        if new_rect != rect {
+            crate::gui::canvas::commit_zone_rect(cx, &self.canvas_store, &snapshot, id, new_rect);
+        }
+    }
+
+    fn toast_on_connection_change(
+        &mut self,
+        connection: ConnectionState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if connection != self.last_connection {
+            self.last_connection = connection;
+            if connection == ConnectionState::Lost {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::error(
+                        "Connection lost — showing the last known state.",
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+}
+
+/// Lightweight, owned projection of `DialogState` for rendering (the real
+/// state holds oneshot senders and is borrowed only briefly).
+use crate::gui::services::AppServices;
+
+/// Confirm-dialog OK button variant (Task 4.6): destructive confirms
+/// (delete profile, discard edits, wizard replace) render danger;
+/// everything else keeps primary. Pure so the mapping is testable
+/// without inspecting rendered styles.
+fn confirm_ok_variant(destructive: bool) -> ButtonVariant {
+    if destructive {
+        ButtonVariant::Danger
+    } else {
+        ButtonVariant::Primary
+    }
+}
+
+/// Parse + clamp the toolbar split-ratio text (Task 4.8). `None` =
+/// unparsable (the commit path restores last-good text and errors).
+fn parse_split_ratio(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().map(|v| v.clamp(0.05, 0.95))
+}
+
+/// Centred capped column for form views (Task 5.2): a full-width row
+/// wrapper with `justify_center` around a `FORM_MAX_W` column, so the
+/// form centres in wide windows instead of hugging the left edge.
+fn centered_column(selector: &'static str, children: Vec<AnyElement>) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .debug_selector(move || selector.to_string())
+                .w_full()
+                .max_w(px(crate::gui::metrics::FORM_MAX_W))
+                .v_flex()
+                .gap_2()
+                .children(children),
+        )
+        .into_any_element()
+}
+
+/// Vertical scrollbar overlay for a scroll region (Task 5.8):
+/// absolute-positioned by the pinned element (no layout space),
+/// painted at the region's right edge; `Scrolling` mode shows it
+/// only while scrolling (Task F3: no thumb at rest). No
+/// `viewport_from_layout` (Task F6): the tracked handle's viewport
+/// bounds are authoritative — the element's own layout bounds
+/// skewed thumb geometry (thumb over footer/status area).
+fn vertical_scrollbar(handle: &ScrollHandle, id: &'static str) -> AnyElement {
+    Scrollbar::vertical(handle)
+        .id(id)
+        .mode(ScrollbarMode::Scrolling)
+        .into_any_element()
+}
+
+impl Render for RootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (connection, snapshot) = {
+            let store = self.app_store.read(cx);
+            (store.connection, store.snapshot.clone())
+        };
+        self.toast_on_connection_change(connection, window, cx);
+
+        let editor = self.editor_store.read(cx);
+        let view = editor.view;
+        let close_remember = editor.close_remember;
+        let appearance = editor.appearance.clone();
+
+        // Sync the inspector (reseed only when the selected zone changes) and
+        // the picker (open/reseed/flush pending values) before rendering.
+        let selected_zone = self.canvas_store.read(cx).selected_zone;
+        let zone = selected_zone.and_then(|id| {
+            snapshot
+                .as_ref()
+                .and_then(|s| s.zones.iter().find(|z| z.id == id))
+        });
+        self.inspector
+            .update(cx, |i, cx| i.sync_from_selection(zone, window, cx));
+        self.picker.update(cx, |p, cx| {
+            p.sync(window, cx);
+            p.flush_pending(window, cx);
+        });
+        self.settings_form
+            .update(cx, |f, cx| f.sync(snapshot.as_ref(), window, cx));
+        // Live-rebind in-app shortcuts when the snapshot map changes
+        // (Task 5.10): bootstrap bound the startup config; edits saved
+        // from the Hotkeys view land here via the next snapshot.
+        if let Some(snap) = snapshot.as_ref() {
+            if snap.draft.app_shortcuts != self.bound_app_shortcuts {
+                let new_shortcuts = snap.draft.app_shortcuts.clone();
+                crate::gui::rebind_app_shortcuts(cx, &self.bound_app_shortcuts, &new_shortcuts);
+                self.bound_app_shortcuts = new_shortcuts;
+            }
+        }
+        // Rejected ratio commit (Task 4.8): restore last-good text.
+        if self.ratio_restore_pending {
+            self.ratio_restore_pending = false;
+            let text = format!("{:.2}", self.canvas_store.read(cx).split_ratio);
+            self.ratio_input
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+
+        let dialog_view = self
+            .dialog_service
+            .read(cx)
+            .current
+            .as_ref()
+            .map(|d| match d {
+                DialogState::Close => DialogView::Close,
+                DialogState::DirtyConfirm {
+                    profile, intent, ..
+                } => DialogView::DirtyConfirm {
+                    profile: profile.clone(),
+                    intent: *intent,
+                },
+                DialogState::ReplaceApp { zone_label, .. } => DialogView::ReplaceApp {
+                    zone_label: zone_label.clone(),
+                },
+                DialogState::Prompt { title, state, .. } => DialogView::Prompt {
+                    title: title.clone(),
+                    state: state.clone(),
+                },
+                DialogState::Confirm {
+                    title,
+                    description,
+                    confirm_label,
+                    destructive,
+                    ..
+                } => DialogView::Confirm {
+                    title: title.clone(),
+                    description: description.clone(),
+                    confirm_label: confirm_label.clone(),
+                    destructive: *destructive,
+                },
+            });
+
+        let mut root = div()
+            .v_flex()
+            .relative()
+            .size_full()
+            .child(self.caption_bar(view, window, cx))
+            .child(div().flex_1().min_h_0().child(self.body(
+                view,
+                snapshot.as_ref(),
+                &appearance,
+                cx,
+            )))
+            .child(self.status_bar(connection, snapshot.as_ref(), cx));
+
+        // Keyboard actions (Task 3.3): tracked root focus + Editor key
+        // context (Editor view only) + action listeners. Bindings are
+        // declared in `gui::bind_editor_keys`; text inputs shadow them
+        // via their innermost "Input" context. Esc / Shift+F10 stay on
+        // the canvas's own on_key_down (they need canvas-local state).
+        root = root.track_focus(&self.focus_handle);
+        if view == View::Editor {
+            root = root.key_context("Editor");
+        }
+        root = root
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.handle_undo(window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.handle_redo(window, cx)))
+            .on_action(cx.listener(|this, _: &Save, window, cx| this.handle_save(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &DeleteZone, window, cx| this.handle_delete_zone(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &NudgeLeft, _window, cx| {
+                this.apply_keyboard_rect(cx, |rect, _min| {
+                    nudged_rect(rect, -KEYBOARD_STEP_PCT, 0.0)
+                })
+            }))
+            .on_action(cx.listener(|this, _: &NudgeRight, _window, cx| {
+                this.apply_keyboard_rect(cx, |rect, _min| nudged_rect(rect, KEYBOARD_STEP_PCT, 0.0))
+            }))
+            .on_action(cx.listener(|this, _: &NudgeUp, _window, cx| {
+                this.apply_keyboard_rect(cx, |rect, _min| {
+                    nudged_rect(rect, 0.0, -KEYBOARD_STEP_PCT)
+                })
+            }))
+            .on_action(cx.listener(|this, _: &NudgeDown, _window, cx| {
+                this.apply_keyboard_rect(cx, |rect, _min| nudged_rect(rect, 0.0, KEYBOARD_STEP_PCT))
+            }))
+            .on_action(cx.listener(|this, _: &ResizeLeft, _window, cx| {
+                this.apply_keyboard_rect(cx, |rect, min| {
+                    resized_rect(rect, ResizeEdge::Left, KEYBOARD_STEP_PCT, min, min)
+                })
+            }))
+            .on_action(cx.listener(|this, _: &ResizeRight, _window, cx| {
+                this.apply_keyboard_rect(cx, |rect, min| {
+                    resized_rect(rect, ResizeEdge::Right, KEYBOARD_STEP_PCT, min, min)
+                })
+            }))
+            .on_action(cx.listener(|this, _: &ResizeUp, _window, cx| {
+                this.apply_keyboard_rect(cx, |rect, min| {
+                    resized_rect(rect, ResizeEdge::Top, KEYBOARD_STEP_PCT, min, min)
+                })
+            }))
+            .on_action(cx.listener(|this, _: &ResizeDown, _window, cx| {
+                this.apply_keyboard_rect(cx, |rect, min| {
+                    resized_rect(rect, ResizeEdge::Bottom, KEYBOARD_STEP_PCT, min, min)
+                })
+            }));
+
+        // Context-menu dismissal from anywhere (Task 3.9): a left
+        // mouse-down that reaches the root without the canvas handler
+        // having consumed it (canvas clicks dismiss in the canvas
+        // handler first, deeper in the bubble path) clears the menu.
+        // Right-clicks are ignored so opening the menu is not undone.
+        let menu_canvas = self.canvas_store.clone();
+        let menu_form_mouse = self.settings_form.clone();
+        root = root.on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+            // Clicking away cancels an active hotkey capture (Task 5.6).
+            if menu_form_mouse.read(cx).is_capturing() {
+                menu_form_mouse.update(cx, |f, cx| f.cancel_capture(window, cx));
+                return;
+            }
+            menu_canvas.update(cx, |c, cx| {
+                if c.context_menu.take().is_some() {
+                    cx.notify();
+                }
+            });
+        });
+        // Esc dismisses the menu from any focus, unless a dialog is open
+        // (dialogs own Esc). Canvas-focused Esc still runs its own
+        // handler first (deeper in the bubble path).
+        let menu_canvas_esc = self.canvas_store.clone();
+        let menu_dialogs = self.dialog_service.clone();
+        let menu_editor_esc = self.editor_store.clone();
+        let menu_picker_esc = self.picker.clone();
+        let menu_form_key = self.settings_form.clone();
+        root = root.on_key_down(move |event: &KeyDownEvent, window, cx| {
+            // Hotkey capture (Task 5.6) intercepts every keydown while
+            // active (dialogs still own Esc first).
+            if !menu_dialogs.read(cx).has_open() && menu_form_key.read(cx).is_capturing() {
+                menu_form_key.update(cx, |f, cx| {
+                    f.handle_capture_key(event, window, cx);
+                });
+                cx.stop_propagation();
+                return;
+            }
+            if event.keystroke.key != "escape" || menu_dialogs.read(cx).has_open() {
+                return;
+            }
+            // Editor-scoped overlays (not DialogService dialogs) close on
+            // Esc in modal-render precedence order — wizard (Task 4.5),
+            // then picker (Task 4.6) — before the context menu. The two
+            // are mutually exclusive in practice (each modal's scrim
+            // blocks the other's opener), so the order is deterministic.
+            // Wizard dismissal is ignored while an apply is in flight.
+            if menu_editor_esc.read(cx).wizard_open {
+                menu_editor_esc.update(cx, |e, cx| {
+                    if !e.wizard_busy {
+                        e.wizard_open = false;
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            if menu_picker_esc.read(cx).zone_id.is_some() {
+                menu_picker_esc.update(cx, |p, cx| p.close(cx));
+                return;
+            }
+            menu_canvas_esc.update(cx, |c, cx| {
+                if c.context_menu.take().is_some() {
+                    cx.notify();
+                }
+            });
+        });
+
+        // --- modal layer: scrim + opaque card, above every view ---
+        let wizard_open = self.editor_store.read(cx).wizard_open;
+        let picker_open = self.picker.read(cx).zone_id.is_some();
+        let modal: Option<(AnyElement, &'static str)> = if let Some(view) = dialog_view {
+            Some((self.dialog_card(view, close_remember, cx), "dialog-modal"))
+        } else if picker_open {
+            Some((
+                self.picker.read(cx).render(self.picker.clone(), cx),
+                "picker-modal",
+            ))
+        } else if wizard_open && view == View::Editor {
+            Some((self.wizard_card(snapshot.as_ref(), cx), "wizard-modal"))
+        } else {
+            None
+        };
+        if let Some((content, id)) = modal {
+            let mut scrim: Hsla = cx
+                .try_global::<CanvasTokens>()
+                .map(|t| t.scrim.into())
+                .unwrap_or_else(|| cx.theme().background);
+            if scrim.a == 0.0 {
+                scrim.a = 0.7;
+            }
+            let mut scrim_el = div()
+                .id(id)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(scrim);
+            // Wizard (Task 4.5) and picker (Task 4.6) scrim clicks
+            // dismiss; dialogs keep their existing semantics. The card
+            // stops propagation so clicks inside it never reach the
+            // scrim handler.
+            if id == "wizard-modal" {
+                let wizard_store = self.editor_store.clone();
+                scrim_el = scrim_el.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    wizard_store.update(cx, |e, cx| {
+                        if !e.wizard_busy {
+                            e.wizard_open = false;
+                            cx.notify();
+                        }
+                    });
+                });
+            } else if id == "picker-modal" {
+                let picker = self.picker.clone();
+                scrim_el = scrim_el.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    picker.update(cx, |p, cx| p.close(cx));
+                });
+            }
+            root = root.child(
+                scrim_el.child(
+                    div()
+                        .relative()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .id("modal-card")
+                                .v_flex()
+                                .gap_2()
+                                .min_w(px(480.0))
+                                .max_w(px(720.0))
+                                .max_h(px(680.0))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.modal_scroll)
+                                .p_2()
+                                // Right gutter for the scrollbar track
+                                // (Task 5.8 fix): dialog buttons are
+                                // right-aligned inside the card.
+                                .pr_4()
+                                .rounded_lg()
+                                .bg(cx.theme().background)
+                                .child(content),
+                        )
+                        .child(vertical_scrollbar(&self.modal_scroll, "modal-scrollbar")),
+                ),
+            );
+        }
+
+        root
+    }
+}
+
+impl RootView {
+    fn body(
+        &self,
+        view: View,
+        snapshot: Option<&StateSnapshot>,
+        appearance: &AppearancePreference,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match view {
+            View::Home => self.home_view(snapshot, cx),
+            View::Editor => self.editor_view(snapshot, cx),
+            View::Hotkeys => self.hotkeys_view(snapshot, cx),
+            View::Settings => self.settings_view(snapshot, appearance, cx),
+        }
+    }
+
+    fn hotkeys_view(&self, snapshot: Option<&StateSnapshot>, cx: &mut Context<Self>) -> AnyElement {
+        // Scrollable content + fixed footer (Task 5.1): Save/Reload stay
+        // visible at minimum window height instead of below the fold.
+        div()
+            .v_flex()
+            .size_full()
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("hotkeys-scroll")
+                            .debug_selector(|| "hotkeys-scroll".to_string())
+                            .v_flex()
+                            .gap_1()
+                            .p_4()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.hotkeys_scroll)
+                            .child(centered_column(
+                                "hotkeys-column",
+                                vec![self.settings_form.read(cx).render(
+                                    FormTab::Hotkeys,
+                                    snapshot,
+                                    self.settings_form.clone(),
+                                    cx,
+                                )],
+                            )),
+                    )
+                    .child(vertical_scrollbar(
+                        &self.hotkeys_scroll,
+                        "hotkeys-scrollbar",
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "hotkeys-footer".to_string())
+                    .p_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(self.settings_form.read(cx).render_actions(
+                        FormTab::Hotkeys,
+                        snapshot,
+                        self.settings_form.clone(),
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn settings_view(
+        &self,
+        snapshot: Option<&StateSnapshot>,
+        appearance: &AppearancePreference,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let editor_store = self.editor_store.clone();
+        let mut children: Vec<AnyElement> = vec![div()
+            .debug_selector(|| "settings-heading".to_string())
+            .child(Label::new("Settings").text_2xl().font_semibold())
+            .into_any_element()];
+
+        // Mode + preset controls are functional now (they only write
+        // appearance.json; the draft is never dirtied).
+        let mode_row = |editor_store: Entity<EditorStore>| {
+            let mut row: Vec<AnyElement> = Vec::new();
+            for (id, label, mode) in [
+                ("appearance-system", "System", AppearanceMode::System),
+                ("appearance-light", "Light", AppearanceMode::Light),
+                ("appearance-dark", "Dark", AppearanceMode::Dark),
+            ] {
+                let store = editor_store.clone();
+                let button = Button::new(id)
+                    .label(label)
+                    .selected(appearance.mode == mode)
+                    .toggled(appearance.mode == mode);
+                row.push(
+                    button
+                        .on_click(move |_, window, cx| {
+                            set_appearance(&store, window, cx, |p| p.mode = mode);
+                        })
+                        .into_any_element(),
+                );
+            }
+            div().h_flex().gap_2().children(row)
+        };
+        let mode_row_el = mode_row(editor_store.clone()).into_any_element();
+
+        let preset_row = |editor_store: Entity<EditorStore>| {
+            let mut row: Vec<AnyElement> = Vec::new();
+            for (id, label, preset) in [
+                ("preset-amber", "Amber", "zoneflow-amber"),
+                ("preset-caffeine", "Caffeine", "caffeine"),
+            ] {
+                let store = editor_store.clone();
+                let button = Button::new(id)
+                    .label(label)
+                    .selected(appearance.preset == preset)
+                    .toggled(appearance.preset == preset);
+                row.push(
+                    button
+                        .on_click(move |_, window, cx| {
+                            set_appearance(&store, window, cx, |p| p.preset = preset.to_string());
+                        })
+                        .into_any_element(),
+                );
+            }
+            div().h_flex().gap_2().children(row)
+        };
+        let preset_row_el = preset_row(editor_store).into_any_element();
+        // Appearance gets the same card treatment as the form sections
+        // (Task 5.2) and joins the same centred column.
+        children.push(section("Appearance", vec![mode_row_el, preset_row_el]));
+
+        // Form after the appearance controls, sharing the single scroll
+        // container (the form itself no longer scrolls). Apply/Reload
+        // live in the fixed footer below it (Task 5.1).
+        children.push(self.settings_form.read(cx).render(
+            FormTab::Settings,
+            snapshot,
+            self.settings_form.clone(),
+            cx,
+        ));
+
+        div()
+            .v_flex()
+            .size_full()
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .debug_selector(|| "settings-scroll".to_string())
+                            .v_flex()
+                            .gap_2()
+                            .p_4()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings_scroll)
+                            .child(centered_column("settings-column", children)),
+                    )
+                    .child(vertical_scrollbar(
+                        &self.settings_scroll,
+                        "settings-scrollbar",
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "settings-footer".to_string())
+                    .p_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(self.settings_form.read(cx).render_actions(
+                        FormTab::Settings,
+                        snapshot,
+                        self.settings_form.clone(),
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn duplicate_banner(&self, snapshot: Option<&StateSnapshot>, cx: &App) -> AnyElement {
+        let Some(snap) = snapshot else {
+            return div().into_any_element();
+        };
+        let duplicates = duplicate_assignments(&snap.zones);
+        if duplicates.is_empty() {
+            return div().into_any_element();
+        }
+        let text = duplicates
+            .iter()
+            .map(|(exe, ids)| {
+                format!(
+                    "{exe}: zones {}",
+                    ids.iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        div()
+            .p_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(Label::new(format!(
+                "Duplicate app assignments may target the wrong window: {text}"
+            )))
+            .into_any_element()
+    }
+}
+
+/// Apply an appearance change from a settings control: update the store,
+/// persist, then apply to the live theme.
+fn set_appearance(
+    editor_store: &Entity<EditorStore>,
+    window: &mut Window,
+    cx: &mut App,
+    mutate: impl FnOnce(&mut AppearancePreference),
+) {
+    let pref = editor_store.update(cx, |e, cx| {
+        mutate(&mut e.appearance);
+        cx.notify();
+        e.appearance.clone()
+    });
+    crate::gui::theme::save_preference(&pref);
+    crate::gui::theme::apply_appearance(cx, Some(window), &pref);
+}
+
+#[cfg(all(test, feature = "gui-test"))]
+
+mod tests {
+    // Explicit imports only: `use super::*` would glob gpui-kit's `test`
+    // macro over the builtin and recurse (see gui/mod.rs gui_tests).
+    use super::modal::{exit_save_steps, run_exit_save_steps};
+    use super::RootView;
+    use crate::api::commands::CommandPayload;
+    use crate::api::dto::{AppOptionsDto, SettingsDto};
+    use crate::config::CloseAction;
+    use crate::gui::services::AppServices;
+    use crate::gui::settings::PendingCloseValues;
+    use crate::gui::state::{
+        AppStore, ApplyResultsStore, CanvasStore, DialogService, DialogState, EditorStore,
+    };
+    use crate::host::{DirtyIntent, View};
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use gpui_kit::AppContext;
+    use std::collections::BTreeMap;
+
+    fn pending_values() -> PendingCloseValues {
+        PendingCloseValues {
+            settings: Some((
+                SettingsDto::default(),
+                AppOptionsDto {
+                    auto_start: false,
+                    close_action: CloseAction::Ask,
+                    gap: 8,
+                    ..Default::default()
+                },
+            )),
+            hotkeys: Some(BTreeMap::from([(
+                "clear_layout".to_string(),
+                "Ctrl+Alt+F9".to_string(),
+            )])),
+        }
+    }
+
+    /// Install services whose command channel is answered by a recording
+    /// pump (Ok, or Err when `fail` is set), plus an Exit dirty-confirm
+    /// dialog awaiting its answer. Returns the recording and the answer
+    /// receiver.
+    fn setup_exit_save_harness(
+        window: &mut gpui_kit::Window,
+        app: &mut gpui_kit::App,
+        fail: bool,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::sync::oneshot::Receiver<crate::host::DirtyOutcome>,
+    ) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (to_ui_tx, _to_ui_rx) = tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+        let shutdown = crate::native_loop::ShutdownHandle::new(
+            std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+            crate::native_loop::SharedEvent::new_test(),
+            std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_pump = recorded.clone();
+        app.spawn(async move |_cx| {
+            while let Some(req) = cmd_requests_rx.recv().await {
+                recorded_pump
+                    .lock()
+                    .unwrap()
+                    .push(format!("{:?}", req.payload));
+                let result = if fail {
+                    Err(crate::api::ApiError::Internal("boom".into()))
+                } else {
+                    Ok(serde_json::json!({ "ok": true }))
+                };
+                let _ = req.reply.send(result);
+            }
+        })
+        .detach();
+
+        let dialog_service = app.new(|_| DialogService::new());
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        dialog_service.update(app, |d, cx| {
+            d.show_dirty(String::new(), DirtyIntent::Exit, reply_tx, cx)
+        });
+        let app_store = app.new(|_| AppStore::new());
+        let editor_store = app.new(|_| EditorStore::new());
+        let canvas_store = app.new(|cx| CanvasStore::new(cx));
+        let apply_results = app.new(|_| ApplyResultsStore::default());
+        let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+        app.set_global(AppServices {
+            app_store,
+            editor_store,
+            dialog_service: dialog_service.clone(),
+            canvas_store,
+            apply_results,
+            resizable_state,
+            cmd_requests_tx,
+            to_ui_tx,
+            shutdown,
+            startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bridge_task: None,
+            shutdown_task: None,
+            exit_task: None,
+            quit_subscription: None,
+            window_closed_sub: None,
+            appearance_sub: None,
+            window_open: true,
+            window_handle: None,
+            close_in_progress: false,
+            exiting: false,
+            last_window_bounds: None,
+            settings_form: None,
+        });
+        let _ = window;
+        (recorded, reply_rx)
+    }
+
+    fn dialog_service(app: &mut gpui_kit::App) -> gpui_kit::Entity<DialogService> {
+        app.global::<AppServices>().dialog_service.clone()
+    }
+
+    /// Task 1.6: Save & exit applies pending form values (SettingsApply,
+    /// then HotkeysSet) before Save, and only then answers proceed.
+    #[gpui_kit::test]
+    fn exit_save_applies_pending_form_values_before_save(cx: &mut gpui_kit::TestAppContext) {
+        // Pure sequence shape: no pending values is exactly the old [Save].
+        let bare: Vec<_> = exit_save_steps(None).into_iter().collect();
+        assert!(matches!(bare.as_slice(), [CommandPayload::Save]));
+
+        let window = cx.add_empty_window();
+        let (recorded, mut reply_rx) = window.update(|window, app| {
+            gpui_kit::init(app);
+            let (recorded, reply_rx) = setup_exit_save_harness(window, app, false);
+            let svc = dialog_service(app);
+            run_exit_save_steps(app, exit_save_steps(Some(pending_values())), svc);
+            (recorded, reply_rx)
+        });
+        window.run_until_parked();
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 3, "got: {recorded:?}");
+        assert!(recorded[0].contains("SettingsApply"), "{}", recorded[0]);
+        assert!(recorded[1].contains("HotkeysSet"), "{}", recorded[1]);
+        assert!(recorded[2].contains("Save"), "{}", recorded[2]);
+        assert_eq!(reply_rx.try_recv(), Ok(crate::host::DirtyOutcome::Discard));
+        window.update(|_, app| {
+            assert!(dialog_service(app).read(app).current.is_none());
+        });
+    }
+
+    /// Task 1.6: a failing apply step answers Cancel (app stays alive) and
+    /// no later step is dispatched.
+    #[gpui_kit::test]
+    fn exit_save_failure_answers_cancel_without_later_steps(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let (recorded, mut reply_rx) = window.update(|window, app| {
+            gpui_kit::init(app);
+            let (recorded, reply_rx) = setup_exit_save_harness(window, app, true);
+            let svc = dialog_service(app);
+            run_exit_save_steps(app, exit_save_steps(Some(pending_values())), svc);
+            (recorded, reply_rx)
+        });
+        window.run_until_parked();
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "got: {recorded:?}");
+        assert!(recorded[0].contains("SettingsApply"), "{}", recorded[0]);
+        assert_eq!(reply_rx.try_recv(), Ok(crate::host::DirtyOutcome::Cancel));
+        window.update(|_, app| {
+            assert!(dialog_service(app).read(app).current.is_none());
+        });
+    }
+
+    /// The guarded resolver must not answer a replacement dialog: after
+    /// the Exit dialog is replaced, a late Save & exit completion is a
+    /// no-op for the new dialog.
+    #[gpui_kit::test]
+    fn exit_confirm_resolution_does_not_steal_replacement_dialog(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let window = cx.add_empty_window();
+        window.update(|_, app| {
+            gpui_kit::init(app);
+            let svc = app.new(|_| DialogService::new());
+            let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel();
+            svc.update(app, |d, cx| {
+                d.show_dirty(String::new(), DirtyIntent::Exit, exit_tx, cx)
+            });
+            // Replacement dialog (profile switch) resolves the exit one
+            // with its default Cancel answer.
+            let (switch_tx, mut switch_rx) = tokio::sync::oneshot::channel();
+            svc.update(app, |d, cx| {
+                d.show_dirty(
+                    "Coding".to_string(),
+                    DirtyIntent::SwitchProfile,
+                    switch_tx,
+                    cx,
+                )
+            });
+            assert_eq!(exit_rx.try_recv(), Ok(crate::host::DirtyOutcome::Cancel));
+            // Late completion of the exit save sequence must not answer
+            // (or dismiss) the replacement dialog.
+            svc.update(app, |d, cx| d.resolve_exit_confirm(true, cx));
+            assert_eq!(
+                switch_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+            assert!(matches!(
+                svc.read(app).current,
+                Some(DialogState::DirtyConfirm {
+                    intent: DirtyIntent::SwitchProfile,
+                    ..
+                })
+            ));
+        });
+    }
+
+    /// Task 3.3: keyboard actions are focus-independent (ctrl-z works
+    /// with focus on a toolbar button, not only the canvas), Editor-gated
+    /// (arrows do nothing in Settings), selection-gated (Delete with no
+    /// selection is a no-op), and never hijack text-field undo (ctrl-z
+    /// while the library search input is focused goes to the Input).
+    #[gpui_kit::test]
+    fn keyboard_actions_focus_independence_and_guards(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let drain =
+            |rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::gui::bridge::CommandRequest>| {
+                let mut payloads = Vec::new();
+                while let Ok(req) = rx.try_recv() {
+                    payloads.push(format!("{:?}", req.payload));
+                }
+                payloads
+            };
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            crate::gui::bind_editor_keys(cx, &crate::config::default_app_shortcuts());
+            let app_store = cx.new(|_| AppStore::new());
+            // Snapshot with undo available.
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            inner.draft.gap = 12;
+            inner.push_history();
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+        let _ = drain(&mut cmd_requests_rx);
+
+        // Phase 1: focus a toolbar button (not the canvas), then ctrl-z
+        // must still dispatch Undo.
+        window.update(|window, app| {
+            window.click("mode-layout", app);
+            let canvas_focus = app
+                .global::<AppServices>()
+                .canvas_store
+                .read(app)
+                .focus
+                .clone();
+            let focused = window.focused(app);
+            assert!(
+                focused.is_some() && focused.as_ref() != Some(&canvas_focus),
+                "precondition: focus must be off the canvas (on the button)"
+            );
+        });
+        window.simulate_keystrokes("ctrl-z");
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads.iter().any(|p| p.contains("Undo")),
+            "ctrl-z with button focus must dispatch Undo, got: {payloads:?}"
+        );
+
+        // Phase 2: Settings view — arrows and ctrl-z do nothing.
+        window.update(|_, app| {
+            let editor = app.global::<AppServices>().editor_store.clone();
+            editor.update(app, |e, cx| {
+                e.view = View::Settings;
+                cx.notify();
+            });
+        });
+        window.simulate_keystrokes("right");
+        window.simulate_keystrokes("ctrl-z");
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads.is_empty(),
+            "Settings view must not dispatch editor actions, got: {payloads:?}"
+        );
+
+        // Phase 3: Editor view, no zone selected — Delete is a no-op.
+        window.update(|_, app| {
+            let editor = app.global::<AppServices>().editor_store.clone();
+            editor.update(app, |e, cx| {
+                e.view = View::Editor;
+                cx.notify();
+            });
+        });
+        window.simulate_keystrokes("delete");
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads.is_empty(),
+            "Delete with no selection must not dispatch, got: {payloads:?}"
+        );
+
+        // Phase 4: ctrl-z while the library search input is focused goes
+        // to the Input's own undo, never to the worker Undo command.
+        window.update(|window, app| {
+            let root = _root.clone();
+            let query = root.read(app).library.read(app).query.clone();
+            query.update(app, |i, cx| i.focus(window, cx));
+        });
+        window.simulate_input("z");
+        let typed = window.update(|_, app| {
+            _root
+                .read(app)
+                .library
+                .read(app)
+                .query
+                .read(app)
+                .value()
+                .to_string()
+        });
+        assert!(
+            typed.contains('z'),
+            "precondition: search input must be focused and accept text, got {typed:?}"
+        );
+        let _ = drain(&mut cmd_requests_rx);
+        window.simulate_keystrokes("ctrl-z");
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            !payloads.iter().any(|p| p.contains("Undo")),
+            "ctrl-z in a text input must not dispatch worker Undo, got: {payloads:?}"
+        );
+    }
+
+    /// Task 3.4 (#7): clicking a profile row loads that profile (same
+    /// dispatch as ⋯→Edit: ProfileLoad via run_discardable); clicking
+    /// the ⋯ button only toggles the menu and must not trigger the row.
+    #[gpui_kit::test]
+    fn profile_row_click_loads_and_menu_button_does_not(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let drain =
+            |rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::gui::bridge::CommandRequest>| {
+                let mut payloads = Vec::new();
+                while let Ok(req) = rx.try_recv() {
+                    payloads.push(format!("{:?}", req.payload));
+                }
+                payloads
+            };
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let app_store = cx.new(|_| AppStore::new());
+            let inner = crate::api::state::Inner::new(crate::config::default_config());
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+        let _ = drain(&mut cmd_requests_rx);
+
+        // Row click → ProfileLoad for that profile. The row div itself is
+        // not test-observed (only its button/label children are), so click
+        // a point on the row derived from the ⋯ button's bounds: 40px left
+        // of the button, vertically centred — on the label/spacer area.
+        let row_point = window.update(|window, _app| {
+            let b = window.find("profile-menu-Coding").bounds();
+            gpui_kit::point(
+                b.origin.x - gpui_kit::px(40.0),
+                b.origin.y + b.size.height / 2.0,
+            )
+        });
+        window.simulate_click(row_point, gpui_kit::Modifiers::default());
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads
+                .iter()
+                .any(|p| p.contains("ProfileLoad") && p.contains("Coding")),
+            "row click must dispatch ProfileLoad(Coding), got: {payloads:?}"
+        );
+
+        // ⋯ click → floating menu opens, no load dispatch (the menu
+        // renders in the popover layer; the trigger click must not reach
+        // the row handler).
+        window.update(|window, app| {
+            window.click("profile-menu-Coding", app);
+        });
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            !payloads.iter().any(|p| p.contains("ProfileLoad")),
+            "⋯ click must not trigger the row load, got: {payloads:?}"
+        );
+        // "Apply" is ambiguous (toolbar button + menu item): pick the
+        // snapshot whose path goes through the popup menu layer.
+        let menu_apply_bounds = |window: &mut gpui_kit::Window| {
+            window
+                .find_all_by_label("Apply")
+                .into_iter()
+                .find(|s| format!("{:?}", s.path()).contains("popup-menu"))
+                .map(|s| s.bounds())
+        };
+        let apply_bounds = window
+            .update(|window, _app| menu_apply_bounds(window))
+            .expect("⋯ click must open the floating menu with an Apply item");
+
+        // Menu item click → same dispatch as the old inline Apply button.
+        window.simulate_click(
+            gpui_kit::point(
+                apply_bounds.origin.x + apply_bounds.size.width / 2.0,
+                apply_bounds.origin.y + apply_bounds.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads
+                .iter()
+                .any(|p| p.contains("ProfileApply") && p.contains("Coding")),
+            "Apply item must dispatch ProfileApply(Coding), got: {payloads:?}"
+        );
+
+        // Reopen, then an outside click dismisses the menu.
+        window.update(|window, app| {
+            window.click("profile-menu-Coding", app);
+        });
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _app| menu_apply_bounds(window).is_some()),
+            "menu must reopen on a second ⋯ click"
+        );
+        window.simulate_click(
+            gpui_kit::point(gpui_kit::px(5.0), gpui_kit::px(5.0)),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _app| menu_apply_bounds(window).is_none()),
+            "outside click must dismiss the menu"
+        );
+    }
+
+    /// Task 4.1 (#27): profile-menu Apply surfaces per-zone failures in
+    /// the results store (same path as toolbar Apply), instead of
+    /// discarding the ApplyResultDto reply.
+    #[gpui_kit::test]
+    fn profile_menu_apply_stores_failures_in_results_panel(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            // Recording pump: answers ProfileApply with a failing result.
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let reply = if matches!(req.payload, CommandPayload::ProfileApply { .. }) {
+                        let dto = crate::api::dto::ApplyResultDto::new(
+                            "Coding".to_string(),
+                            crate::api::dto::ApplyIntent::Apply,
+                            vec![crate::api::dto::ZoneOutcomeDto {
+                                zone_id: 1,
+                                label: "Z1".to_string(),
+                                exe: "missing.exe".to_string(),
+                                status: crate::api::dto::ZoneOutcomeStatus::Unresolved,
+                                message: "missing.exe is not running".to_string(),
+                                launched: false,
+                            }],
+                        );
+                        Ok(serde_json::to_value(dto).unwrap())
+                    } else {
+                        Ok(serde_json::json!({ "ok": true }))
+                    };
+                    let _ = req.reply.send(reply);
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let inner = crate::api::state::Inner::new(crate::config::default_config());
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+
+        // Open the Coding ⋯ menu and click Apply.
+        window.update(|window, app| {
+            window.click("profile-menu-Coding", app);
+        });
+        window.run_until_parked();
+        let apply_bounds = window.update(|window, _app| {
+            window
+                .find_all_by_label("Apply")
+                .into_iter()
+                .find(|s| format!("{:?}", s.path()).contains("popup-menu"))
+                .expect("menu Apply item must exist")
+                .bounds()
+        });
+        window.simulate_click(
+            gpui_kit::point(
+                apply_bounds.origin.x + apply_bounds.size.width / 2.0,
+                apply_bounds.origin.y + apply_bounds.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+
+        let stored = window.update(|_, app| {
+            app.global::<AppServices>()
+                .apply_results
+                .read(app)
+                .apply
+                .clone()
+        });
+        match stored {
+            Some(crate::gui::state::ApplyDtoOrInactive::Applied(dto)) => {
+                assert_eq!(dto.profile, "Coding");
+                assert_eq!(dto.failed, 1, "per-zone failure must be stored: {dto:?}");
+            }
+            other => panic!("expected Applied result in store, got {other:?}"),
+        }
+    }
+
+    /// Task 4.2 (#41): toolbar Apply on a dirty draft offers Save /
+    /// Discard / Cancel through the shared dirty-confirm dialog instead
+    /// of a bare `DirtyState` toast. Cancel aborts with no retry;
+    /// Discard retries with `discard_dirty=true`; Save dispatches Save
+    /// then retries clean.
+    #[gpui_kit::test]
+    fn toolbar_apply_dirty_confirm_save_discard_cancel(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded_outer = recorded.clone();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            // Recording pump: the first clean Apply of each round answers
+            // DirtyState (as the worker guard would); retries succeed.
+            let recorded_pump = recorded_outer.clone();
+            cx.spawn(async move |_this, _cx| {
+                // A clean Apply answers DirtyState unless a Save just
+                // preceded it (the Save-&-apply retry).
+                let mut saved = false;
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_pump
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let dto = crate::api::dto::ApplyResultDto::new(
+                        "Coding".to_string(),
+                        crate::api::dto::ApplyIntent::Apply,
+                        vec![],
+                    );
+                    let reply = match &req.payload {
+                        CommandPayload::Apply {
+                            discard_dirty: false,
+                        } => {
+                            if saved {
+                                saved = false;
+                                Ok(serde_json::to_value(dto).unwrap())
+                            } else {
+                                Err(crate::api::ApiError::DirtyState)
+                            }
+                        }
+                        CommandPayload::Apply {
+                            discard_dirty: true,
+                        } => Ok(serde_json::to_value(dto).unwrap()),
+                        CommandPayload::Save => {
+                            saved = true;
+                            Ok(serde_json::json!({ "ok": true }))
+                        }
+                        _ => Ok(serde_json::json!({ "ok": true })),
+                    };
+                    let _ = req.reply.send(reply);
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            inner.draft.gap = 3; // dirty draft
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            assert!(snap.dirty, "harness snapshot must be dirty");
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+
+        // Each phase inlines: Apply button → dialog assertion.
+        macro_rules! click_overflow_apply {
+            () => {{
+                window.update(|window, app| {
+                    window.click("apply", app);
+                });
+                window.run_until_parked();
+            }};
+        }
+        macro_rules! assert_apply_dialog {
+            () => {{
+                let is_apply_dialog = window.update(|_, app| {
+                    matches!(
+                        app.global::<AppServices>().dialog_service.read(app).current,
+                        Some(DialogState::DirtyConfirm {
+                            intent: DirtyIntent::Apply,
+                            ..
+                        })
+                    )
+                });
+                assert!(
+                    is_apply_dialog,
+                    "dirty Apply must show the Apply dirty-confirm"
+                );
+            }};
+        }
+
+        // Phase 1 — Cancel: dialog appears, no retry is dispatched.
+        click_overflow_apply!();
+        assert_apply_dialog!();
+        window.update(|window, app| {
+            window.click("dirty-cancel", app);
+        });
+        window.run_until_parked();
+        {
+            // Filter out unrelated dispatches (e.g. the picker's AppsList).
+            let recorded = recorded.lock().unwrap();
+            let applies: Vec<_> = recorded
+                .iter()
+                .filter(|p| p.contains("Apply") || p.as_str() == "Save")
+                .collect();
+            assert_eq!(applies.len(), 1, "Cancel must not retry: {applies:?}");
+            assert!(
+                applies[0].contains("discard_dirty: false"),
+                "{}",
+                applies[0]
+            );
+        }
+
+        // Phase 2 — Discard: retry carries discard_dirty=true.
+        click_overflow_apply!();
+        assert_apply_dialog!();
+        window.update(|window, app| {
+            window.click("apply-discard", app);
+        });
+        window.run_until_parked();
+        {
+            let recorded = recorded.lock().unwrap();
+            let applies: Vec<_> = recorded
+                .iter()
+                .filter(|p| p.contains("Apply") || p.as_str() == "Save")
+                .collect();
+            assert_eq!(applies.len(), 3, "got: {applies:?}");
+            assert!(
+                applies[2].contains("discard_dirty: true"),
+                "Discard retry must set discard_dirty=true: {}",
+                applies[2]
+            );
+        }
+
+        // Phase 3 — Save: Save is dispatched, then a clean retry.
+        click_overflow_apply!();
+        assert_apply_dialog!();
+        window.update(|window, app| {
+            window.click("apply-save", app);
+        });
+        window.run_until_parked();
+        {
+            let recorded = recorded.lock().unwrap();
+            let applies: Vec<_> = recorded
+                .iter()
+                .filter(|p| p.contains("Apply") || p.as_str() == "Save")
+                .collect();
+            assert_eq!(applies.len(), 6, "got: {applies:?}");
+            assert!(applies[4].contains("Save"), "{}", applies[4]);
+            assert!(
+                applies[5].contains("discard_dirty: false"),
+                "Save retry must be clean: {}",
+                applies[5]
+            );
+        }
+    }
+
+    /// Tasks 4.3-A (#42) + 4.3-D (#45): failures must surface as toasts,
+    /// not silent no-ops — `refresh_state` on a dead command channel,
+    /// and a pre-snapshot toolbar Add click (no snapshot in the store).
+    #[gpui_kit::test]
+    fn refresh_and_add_failures_toast_instead_of_silent_noop(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::WindowExt;
+        let (cmd_requests_tx, cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        drop(cmd_requests_rx); // dead channel: every send fails
+        let (_root, mut window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let app_store = cx.new(|_| AppStore::new()); // snapshot stays None
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            // Mirror production (`gpui_kit::open_window`): the component
+            // Root owns the notification state `push_error` writes to.
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+        // Register the real test-window handle for push_error (handles
+        // captured from inside the build closure are not the test
+        // window's registered handle).
+        let test_handle = gpui_kit::VisualContext::window_handle(&*window);
+        window.update(|_, app| {
+            app.global_mut::<AppServices>().window_handle = Some(test_handle);
+        });
+        let notification_count = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|window, app| window.notifications(app).len())
+        };
+        let baseline = notification_count(&mut window);
+
+        // Actions run at App level (cx.update), not inside a window
+        // update: gpui takes the window out of its map while updating
+        // it, so the handle-based push_error would fail nested.
+        window.cx.update(|app| {
+            crate::gui::commands::push_error(app, "probe");
+        });
+        assert_eq!(
+            notification_count(&mut window),
+            baseline + 1,
+            "probe notification must land"
+        );
+
+        // D: pre-snapshot Add click toasts instead of silently no-oping
+        // (real button dispatch, exercising the deferred push path).
+        window.update(|window, app| {
+            window.click("add-zone", app);
+        });
+        window.run_until_parked();
+        assert_eq!(
+            notification_count(&mut window),
+            baseline + 2,
+            "pre-snapshot Add must toast"
+        );
+
+        // A: refresh_state against the dead channel toasts its failure.
+        window.cx.update(|app| {
+            crate::gui::commands::refresh_state(app);
+        });
+        window.run_until_parked();
+        assert_eq!(
+            notification_count(&mut window),
+            baseline + 3,
+            "failed refresh must toast"
+        );
+    }
+
+    /// Task 4.5 (#34): wizard cols/rows steppers update the live preview
+    /// grid, Esc closes the wizard, and a scrim click closes it too.
+    #[gpui_kit::test]
+    fn wizard_steppers_preview_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, mut window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let inner = crate::api::state::Inner::new(crate::config::default_config());
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.wizard_open = true;
+                e.wizard_template = crate::ui_core::templates::TemplateId::Grid;
+                e.wizard_cols = 2;
+                e.wizard_rows = 2;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+
+        let wizard_state = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|_, app| {
+                let e = app.global::<AppServices>().editor_store.read(app);
+                (e.wizard_open, e.wizard_cols, e.wizard_rows)
+            })
+        };
+        assert_eq!(wizard_state(&mut window), (true, 2, 2));
+
+        // Stepper: cols 2 → 3 (preview grid becomes 3×2 = 6 cells).
+        window.update(|window, app| {
+            window.click("wiz-cols-plus", app);
+        });
+        window.run_until_parked();
+        assert_eq!(wizard_state(&mut window), (true, 3, 2));
+        // Preview cells derive directly from cols/rows in wizard_card
+        // (template_rects(Grid, 3, 2) = 6 cells); the store values above
+        // are the observable stepper contract.
+
+        // Esc closes the wizard.
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        assert_eq!(wizard_state(&mut window).0, false, "Esc must close wizard");
+
+        // Reopen, then a scrim click (window corner, outside the card)
+        // closes it too.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().editor_store.clone();
+            store.update(app, |e, cx| {
+                e.wizard_open = true;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert!(wizard_state(&mut window).0);
+        window.simulate_click(
+            gpui_kit::point(gpui_kit::px(5.0), gpui_kit::px(5.0)),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert_eq!(
+            wizard_state(&mut window).0,
+            false,
+            "scrim click must close wizard"
+        );
+    }
+
+    /// Task 4.6 (#35): destructive confirms render the danger variant;
+    /// non-destructive confirms keep primary.
+    #[test]
+    fn confirm_ok_variant_maps_destructive_to_danger() {
+        use gpui_kit::component::button::ButtonVariant;
+
+        use super::confirm_ok_variant;
+        assert!(matches!(confirm_ok_variant(true), ButtonVariant::Danger));
+        assert!(matches!(confirm_ok_variant(false), ButtonVariant::Primary));
+    }
+
+    /// Task 4.6 (#35): picker dismisses on Esc and on scrim click, but
+    /// not on clicks inside the card.
+    #[gpui_kit::test]
+    fn picker_esc_and_scrim_dismiss(cx: &mut gpui_kit::TestAppContext) {
+        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        inner
+            .draft
+            .active_mut()
+            .zones
+            .push(crate::config::Zone::new(
+                1, "Zone 1", "", 0.0, 0.0, 100.0, 100.0,
+            ));
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let zone_id = snap.zones.first().expect("seeded zone must snapshot").id;
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, mut window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!([])));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.picker_zone = Some(zone_id);
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+
+        let picker_open = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|_, app| {
+                app.global::<AppServices>()
+                    .editor_store
+                    .read(app)
+                    .picker_zone
+                    .is_some()
+            })
+        };
+        assert!(picker_open(&mut window), "picker must start open");
+
+        // Click inside the card (window centre, over the picker panel):
+        // must NOT dismiss — the card stops propagation to the scrim.
+        let viewport = window.update(|window, _app| window.viewport_size());
+        window.simulate_click(
+            gpui_kit::point(viewport.width / 2.0, viewport.height / 2.0),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert!(picker_open(&mut window), "card click must not dismiss");
+
+        // Esc closes the picker.
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        assert!(!picker_open(&mut window), "Esc must close picker");
+
+        // Reopen, then a scrim click (window corner) closes it.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().editor_store.clone();
+            store.update(app, |e, cx| {
+                e.picker_zone = Some(zone_id);
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert!(picker_open(&mut window), "picker must reopen");
+        window.simulate_click(
+            gpui_kit::point(gpui_kit::px(5.0), gpui_kit::px(5.0)),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert!(!picker_open(&mut window), "scrim click must close picker");
+    }
+
+    // ---- Task 4.7 (#36) inspector freshness helpers/tests ----
+
+    fn insp_seeded_zone(label: &str) -> crate::api::dto::ZoneDto {
+        crate::api::dto::ZoneDto {
+            id: 1,
+            label: label.to_string(),
+            key_delay: 100,
+            ..Default::default()
+        }
+    }
+
+    fn insp_snapshot_with(zone: &crate::api::dto::ZoneDto) -> crate::api::dto::StateSnapshot {
+        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        inner.draft.active_mut().zones = vec![zone.clone().into()];
+        inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        )
+    }
+
+    fn insp_reseed_scenario(window: &mut gpui_kit::Window, app: &mut gpui_kit::App) {
+        use gpui_kit::Focusable;
+
+        use crate::gui::inspector::Field;
+
+        let app_store = app.new(|_| AppStore::new());
+        let editor_store = app.new(|_| EditorStore::new());
+        let inspector = app.new(|cx| {
+            crate::gui::inspector::InspectorState::new(
+                window,
+                cx,
+                app_store.clone(),
+                editor_store.clone(),
+            )
+        });
+        let label_input = inspector
+            .read(app)
+            .input(Field::Label)
+            .expect("label input")
+            .clone();
+        let title_input = inspector
+            .read(app)
+            .input(Field::TitleMatch)
+            .expect("title input")
+            .clone();
+
+        let mut zone = insp_seeded_zone("Alpha");
+        inspector.update(app, |i, cx| i.sync_from_selection(Some(&zone), window, cx));
+        assert_eq!(label_input.read(app).value().to_string(), "Alpha");
+
+        // External change (undo/nudge/tray): same zone, new values.
+        zone.label = "Beta".into();
+        zone.title_match = "T2".into();
+        inspector.update(app, |i, cx| i.sync_from_selection(Some(&zone), window, cx));
+        assert_eq!(label_input.read(app).value().to_string(), "Beta");
+        assert_eq!(title_input.read(app).value().to_string(), "T2");
+
+        // Focus the label and type; another external change must
+        // reseed the non-focused title field but preserve typing.
+        let handle = label_input.read(app).focus_handle(app);
+        window.focus(&handle, app);
+        label_input.update(app, |input, cx| {
+            input.set_value("Typed".to_string(), window, cx);
+        });
+        zone.label = "Gamma".into();
+        zone.title_match = "T3".into();
+        inspector.update(app, |i, cx| i.sync_from_selection(Some(&zone), window, cx));
+        assert_eq!(
+            label_input.read(app).value().to_string(),
+            "Typed",
+            "focused field must not be clobbered"
+        );
+        assert_eq!(title_input.read(app).value().to_string(), "T3");
+
+        // After blur, the next sync reseeds the diverged field.
+        window.blur(app);
+        inspector.update(app, |i, cx| i.sync_from_selection(Some(&zone), window, cx));
+        assert_eq!(label_input.read(app).value().to_string(), "Gamma");
+    }
+
+    /// Task 4.7 (#36): snapshot changes reseed the fields (undo/nudge/
+    /// external edits), but the focused field's in-progress typing is
+    /// never clobbered; after blur the next sync reseeds it.
+    #[gpui_kit::test]
+    fn inspector_reseeds_on_snapshot_change_and_protects_focused(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let window = cx.add_empty_window();
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            insp_reseed_scenario(window, app);
+        });
+    }
+
+    fn insp_setup_rejecting(
+        window: &mut gpui_kit::Window,
+        app: &mut gpui_kit::App,
+        zone: &crate::api::dto::ZoneDto,
+    ) -> (
+        gpui_kit::Entity<crate::gui::inspector::InspectorState>,
+        gpui_kit::Entity<gpui_kit::component::input::InputState>,
+        gpui_kit::Entity<gpui_kit::component::input::InputState>,
+    ) {
+        use crate::gui::inspector::Field;
+
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        app.spawn(async move |_cx| {
+            while let Some(req) = cmd_requests_rx.recv().await {
+                let _ = req
+                    .reply
+                    .send(Err(crate::api::ApiError::Internal("boom".to_string())));
+            }
+        })
+        .detach();
+        let app_store = app.new(|_| AppStore::new());
+        app_store.update(app, |s, _cx| {
+            s.snapshot = Some(insp_snapshot_with(zone));
+        });
+        let editor_store = app.new(|_| EditorStore::new());
+        let dialog_service = app.new(|_| DialogService::new());
+        let canvas_store = app.new(|cx| CanvasStore::new(cx));
+        let apply_results = app.new(|_| ApplyResultsStore::default());
+        let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+        let (to_ui_tx, _to_ui_rx) = tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+        let shutdown = crate::native_loop::ShutdownHandle::new(
+            std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+            crate::native_loop::SharedEvent::new_test(),
+            std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+        app.set_global(AppServices {
+            app_store: app_store.clone(),
+            editor_store: editor_store.clone(),
+            dialog_service: dialog_service.clone(),
+            canvas_store,
+            apply_results,
+            resizable_state,
+            cmd_requests_tx,
+            to_ui_tx,
+            shutdown,
+            startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bridge_task: None,
+            shutdown_task: None,
+            exit_task: None,
+            quit_subscription: None,
+            window_closed_sub: None,
+            appearance_sub: None,
+            window_open: true,
+            window_handle: None,
+            close_in_progress: false,
+            exiting: false,
+            last_window_bounds: None,
+            settings_form: None,
+        });
+        let inspector = app.new(|cx| {
+            crate::gui::inspector::InspectorState::new(
+                window,
+                cx,
+                app_store.clone(),
+                editor_store.clone(),
+            )
+        });
+        inspector.update(app, |i, cx| i.sync_from_selection(Some(zone), window, cx));
+        let label_input = inspector
+            .read(app)
+            .input(Field::Label)
+            .expect("label input")
+            .clone();
+        let key_input = inspector
+            .read(app)
+            .input(Field::KeyDelay)
+            .expect("key delay input")
+            .clone();
+        (inspector, label_input, key_input)
+    }
+
+    fn insp_rejected_scenario(
+        window: &mut gpui_kit::Window,
+        app: &mut gpui_kit::App,
+        zone: &crate::api::dto::ZoneDto,
+    ) -> (
+        gpui_kit::Entity<crate::gui::inspector::InspectorState>,
+        gpui_kit::Entity<gpui_kit::component::input::InputState>,
+    ) {
+        use crate::gui::inspector::Field;
+
+        let (inspector, label_input, key_input) = insp_setup_rejecting(window, app, zone);
+
+        // Validation rejection: non-numeric key delay.
+        key_input.update(app, |input, cx| {
+            input.set_value("abc".to_string(), window, cx);
+        });
+        inspector.update(app, |i, cx| {
+            i.commit(Field::KeyDelay, "abc".to_string(), cx)
+        });
+        inspector.update(app, |i, cx| i.sync_from_selection(Some(zone), window, cx));
+        assert_eq!(
+            key_input.read(app).value().to_string(),
+            "100",
+            "validation rejection must restore last-good text"
+        );
+
+        // Worker rejection: label update answered with Err.
+        label_input.update(app, |input, cx| {
+            input.set_value("NewLabel".to_string(), window, cx);
+        });
+        inspector.update(app, |i, cx| {
+            i.commit(Field::Label, "NewLabel".to_string(), cx);
+        });
+        (inspector, label_input)
+    }
+
+    /// Task 4.7 (#36): rejected commits (validation and worker error)
+    /// restore the field text to the last-good snapshot value.
+    #[gpui_kit::test]
+    fn rejected_commit_restores_field_text(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let zone = insp_seeded_zone("Alpha");
+        let (inspector, label_input) = window.update(|window, app| {
+            gpui_kit::init(app);
+            insp_rejected_scenario(window, app, &zone)
+        });
+        // The capture callback runs during parking (pending_restore set);
+        // the next sync restores the snapshot text.
+        window.run_until_parked();
+        window.update(|window, app| {
+            inspector.update(app, |i, cx| i.sync_from_selection(Some(&zone), window, cx));
+            assert_eq!(
+                label_input.read(app).value().to_string(),
+                "Alpha",
+                "worker rejection must restore last-good text"
+            );
+        });
+    }
+
+    /// Task 4.7 (#36): Console tab renders many log lines inside its
+    /// bounded scroll region (Refresh header stays reachable).
+    #[gpui_kit::test]
+    fn console_tab_renders_many_logs_in_bounded_region(cx: &mut gpui_kit::TestAppContext) {
+        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        for i in 0..50 {
+            inner.log("info", format!("line {i}"));
+        }
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        assert_eq!(snap.logs.len(), 50);
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+
+        // Switch to the Console tab and confirm the log region renders
+        // (header + Refresh reachable) with 50 lines present.
+        window.update(|window, app| {
+            window.click("insp-tab-console", app);
+        });
+        window.run_until_parked();
+        let refresh = window.update(|window, _app| {
+            window
+                .find_all_by_label("Refresh")
+                .first()
+                .map(|s| s.bounds())
+        });
+        let refresh_bounds = refresh.expect("Console Refresh button must render");
+        let viewport = window.update(|window, _app| window.viewport_size());
+        assert!(
+            refresh_bounds.origin.y < viewport.height,
+            "Refresh header must stay inside the viewport: {refresh_bounds:?} vs {viewport:?}"
+        );
+    }
+
+    /// Task 5.1 (#12/#39): at minimum window size (960×600) the Settings
+    /// Apply and Hotkeys Save actions sit in a fixed footer below the
+    /// scroll region — visible without scrolling.
+    #[gpui_kit::test]
+    fn settings_hotkeys_actions_in_fixed_footer_at_min_window(cx: &mut gpui_kit::TestAppContext) {
+        use std::ops::Deref;
+
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let handle = cx.open_window(
+            gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)),
+            move |window, cx| {
+                gpui_kit::init(cx);
+                cx.spawn(async move |_this, _cx| {
+                    while let Some(req) = cmd_requests_rx.recv().await {
+                        let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                    }
+                })
+                .detach();
+                let app_store = cx.new(|_| AppStore::new());
+                app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+                let editor_store = cx.new(|_| EditorStore::new());
+                editor_store.update(cx, |e, cx| {
+                    e.view = View::Settings;
+                    cx.notify();
+                });
+                let dialog_service = cx.new(|_| DialogService::new());
+                let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+                let apply_results = cx.new(|_| ApplyResultsStore::default());
+                let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+                let (to_ui_tx, _to_ui_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+                let shutdown = crate::native_loop::ShutdownHandle::new(
+                    std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                    crate::native_loop::SharedEvent::new_test(),
+                    std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                    tokio::sync::watch::Sender::new(false),
+                );
+                cx.set_global(AppServices {
+                    app_store: app_store.clone(),
+                    editor_store: editor_store.clone(),
+                    dialog_service: dialog_service.clone(),
+                    canvas_store: canvas_store.clone(),
+                    apply_results,
+                    resizable_state: resizable_state.clone(),
+                    cmd_requests_tx,
+                    to_ui_tx,
+                    shutdown,
+                    startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    bridge_task: None,
+                    shutdown_task: None,
+                    exit_task: None,
+                    quit_subscription: None,
+                    window_closed_sub: None,
+                    appearance_sub: None,
+                    window_open: true,
+                    window_handle: None,
+                    close_in_progress: false,
+                    exiting: false,
+                    last_window_bounds: None,
+                    settings_form: None,
+                });
+                let root_view = cx.new(|cx| {
+                    RootView::new(
+                        window,
+                        cx,
+                        app_store,
+                        editor_store,
+                        dialog_service,
+                        resizable_state,
+                        canvas_store,
+                    )
+                });
+                gpui_kit::component::Root::new(root_view, window, cx)
+            },
+        );
+        let mut window = gpui_kit::VisualTestContext::from_window(*handle.deref(), &*cx);
+        window.run_until_parked();
+
+        // Settings: footer below the scroll region, Apply inside it and
+        // fully within the 600px-tall viewport.
+        let scroll = window
+            .debug_bounds("settings-scroll")
+            .expect("settings scroll region must render");
+        let footer = window
+            .debug_bounds("settings-footer")
+            .expect("settings footer must render");
+        let apply = window
+            .update(|window, _app| {
+                window
+                    .find_all_by_label("Apply settings")
+                    .first()
+                    .map(|s| s.bounds())
+            })
+            .expect("Apply settings button must render");
+        assert!(
+            footer.origin.y >= scroll.origin.y + scroll.size.height - gpui_kit::px(1.0),
+            "footer must sit below the scroll region: footer {footer:?} scroll {scroll:?}"
+        );
+        assert!(
+            apply.origin.y + apply.size.height <= gpui_kit::px(600.0),
+            "Apply must be fully visible at 960×600: {apply:?}"
+        );
+
+        // Hotkeys: same structure, Save in the fixed footer.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().editor_store.clone();
+            store.update(app, |e, cx| {
+                e.view = View::Hotkeys;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let hk_scroll = window
+            .debug_bounds("hotkeys-scroll")
+            .expect("hotkeys scroll region must render");
+        let hk_footer = window
+            .debug_bounds("hotkeys-footer")
+            .expect("hotkeys footer must render");
+        let save = window
+            .update(|window, _app| {
+                window
+                    .find_all_by_label("Save hotkeys")
+                    .first()
+                    .map(|s| s.bounds())
+            })
+            .expect("Save hotkeys button must render");
+        assert!(
+            hk_footer.origin.y >= hk_scroll.origin.y + hk_scroll.size.height - gpui_kit::px(1.0),
+            "hotkeys footer must sit below the scroll region"
+        );
+        assert!(
+            save.origin.y + save.size.height <= gpui_kit::px(600.0),
+            "Save hotkeys must be fully visible at 960×600: {save:?}"
+        );
+    }
+
+    /// Task 5.2 (#16): at wide window (1280px) the settings form column
+    /// is centred (balanced margins, capped width) and sections render
+    /// as cards inside it.
+    #[gpui_kit::test]
+    fn settings_form_column_centred_with_cards_at_wide_window(cx: &mut gpui_kit::TestAppContext) {
+        use std::ops::Deref;
+
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let handle = cx.open_window(
+            gpui_kit::size(gpui_kit::px(1280.0), gpui_kit::px(800.0)),
+            move |window, cx| {
+                gpui_kit::init(cx);
+                cx.spawn(async move |_this, _cx| {
+                    while let Some(req) = cmd_requests_rx.recv().await {
+                        let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                    }
+                })
+                .detach();
+                let app_store = cx.new(|_| AppStore::new());
+                app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+                let editor_store = cx.new(|_| EditorStore::new());
+                editor_store.update(cx, |e, cx| {
+                    e.view = View::Settings;
+                    cx.notify();
+                });
+                let dialog_service = cx.new(|_| DialogService::new());
+                let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+                let apply_results = cx.new(|_| ApplyResultsStore::default());
+                let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+                let (to_ui_tx, _to_ui_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+                let shutdown = crate::native_loop::ShutdownHandle::new(
+                    std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                    crate::native_loop::SharedEvent::new_test(),
+                    std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                    tokio::sync::watch::Sender::new(false),
+                );
+                cx.set_global(AppServices {
+                    app_store: app_store.clone(),
+                    editor_store: editor_store.clone(),
+                    dialog_service: dialog_service.clone(),
+                    canvas_store: canvas_store.clone(),
+                    apply_results,
+                    resizable_state: resizable_state.clone(),
+                    cmd_requests_tx,
+                    to_ui_tx,
+                    shutdown,
+                    startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    bridge_task: None,
+                    shutdown_task: None,
+                    exit_task: None,
+                    quit_subscription: None,
+                    window_closed_sub: None,
+                    appearance_sub: None,
+                    window_open: true,
+                    window_handle: None,
+                    close_in_progress: false,
+                    exiting: false,
+                    last_window_bounds: None,
+                    settings_form: None,
+                });
+                let root_view = cx.new(|cx| {
+                    RootView::new(
+                        window,
+                        cx,
+                        app_store,
+                        editor_store,
+                        dialog_service,
+                        resizable_state,
+                        canvas_store,
+                    )
+                });
+                gpui_kit::component::Root::new(root_view, window, cx)
+            },
+        );
+        let mut window = gpui_kit::VisualTestContext::from_window(*handle.deref(), &*cx);
+        window.run_until_parked();
+
+        let scroll = window
+            .debug_bounds("settings-scroll")
+            .expect("settings scroll region must render");
+        let column = window
+            .debug_bounds("settings-column")
+            .expect("centred settings column must render");
+        assert!(
+            column.size.width <= gpui_kit::px(crate::gui::metrics::FORM_MAX_W + 1.0),
+            "column must respect the width cap: {column:?}"
+        );
+        let left_gap = column.origin.x - scroll.origin.x;
+        let right_gap =
+            (scroll.origin.x + scroll.size.width) - (column.origin.x + column.size.width);
+        assert!(
+            left_gap > gpui_kit::px(100.0),
+            "column must be inset from the left edge at 1280px: left gap {left_gap:?}"
+        );
+        assert!(
+            (left_gap - right_gap).abs() <= gpui_kit::px(8.0),
+            "column must be centred: left {left_gap:?} right {right_gap:?}"
+        );
+
+        // Section cards render inside the column (Appearance + Editor).
+        for selector in ["section-Appearance", "section-Editor"] {
+            let card = window
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} card must render"));
+            assert!(
+                card.origin.x >= column.origin.x - gpui_kit::px(1.0)
+                    && card.origin.x + card.size.width
+                        <= column.origin.x + column.size.width + gpui_kit::px(1.0),
+                "{selector} card must sit inside the column: {card:?} vs {column:?}"
+            );
+        }
+
+        // Task 5.4 (#15): the zone-tints text field flexes to the card
+        // edge (720 − 180 label − gaps − card padding ≈ 500px), so the
+        // full default tint list fits at rest instead of clipping.
+        let tints = window
+            .debug_bounds("field-input-Zone tints (hex, comma separated)")
+            .expect("zone tints field must render");
+        assert!(
+            tints.size.width >= gpui_kit::px(480.0),
+            "zone tints field must stretch to the form edge: {tints:?}"
+        );
+    }
+
+    /// Task 5.3 (#14): the "Start with Windows" switch carries an
+    /// accessible name (findable by label) even though its visible text
+    /// is a sibling row label.
+    #[gpui_kit::test]
+    fn autostart_switch_has_accessible_name(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Settings;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+        let found = window
+            .update(|window, _app| !window.find_all_by_label("Start with Windows").is_empty());
+        assert!(
+            found,
+            "autostart switch must be findable by accessible name"
+        );
+    }
+
+    /// Task 5.5 (#40): Apply with an invalid field shows the inline
+    /// per-field error and moves focus to the first invalid field.
+    #[gpui_kit::test]
+    fn apply_shows_inline_error_and_focuses_first_invalid(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Focusable;
+
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Settings;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+
+        // Type a non-integer into Grid columns, then Apply.
+        window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("RootView registers the settings form");
+            let input = form
+                .read(app)
+                .input_for_key("grid_cols")
+                .expect("grid_cols input")
+                .clone();
+            input.update(app, |i, cx| i.set_value("1.5".to_string(), window, cx));
+            window.click("form-apply", app);
+        });
+        window.run_until_parked();
+
+        assert!(
+            window.debug_bounds("field-error-grid_cols").is_some(),
+            "inline error for grid_cols must render"
+        );
+        let focused_is_grid_cols = window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let input = form
+                .read(app)
+                .input_for_key("grid_cols")
+                .expect("grid_cols input")
+                .clone();
+            window.focused(app) == Some(input.read(app).focus_handle(app))
+        });
+        assert!(focused_is_grid_cols, "focus must move to the invalid field");
+    }
+
+    /// Task 5.5 (#40): Reload with a dirty form asks for confirmation
+    /// (destructive); Cancel keeps edits, Confirm reloads to baseline.
+    #[gpui_kit::test]
+    fn reload_dirty_form_confirms_before_discarding(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let snap_value = serde_json::to_value(&snap).expect("snapshot serializes");
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let snap_reply = snap_value.clone();
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let reply = if matches!(req.payload, CommandPayload::StateGet) {
+                        Ok(snap_reply.clone())
+                    } else {
+                        Ok(serde_json::json!({ "ok": true }))
+                    };
+                    let _ = req.reply.send(reply);
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Settings;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+
+        let gap_value = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|_, app| {
+                let form = app
+                    .global::<AppServices>()
+                    .settings_form
+                    .clone()
+                    .expect("settings form registered");
+                let input = form
+                    .read(app)
+                    .input_for_key("gap")
+                    .expect("gap input")
+                    .clone();
+                input.read(app).value().to_string()
+            })
+        };
+        let confirm_open = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|_, app| {
+                matches!(
+                    app.global::<AppServices>().dialog_service.read(app).current,
+                    Some(DialogState::Confirm {
+                        destructive: true,
+                        ..
+                    })
+                )
+            })
+        };
+
+        // Dirty the gap field (baseline 8), then Reload → confirm.
+        window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let input = form
+                .read(app)
+                .input_for_key("gap")
+                .expect("gap input")
+                .clone();
+            input.update(app, |i, cx| i.set_value("15".to_string(), window, cx));
+            window.click("form-reload", app);
+        });
+        window.run_until_parked();
+        assert!(confirm_open(window), "dirty Reload must ask first");
+
+        // Cancel: edits kept, dialog gone.
+        window.update(|window, app| {
+            window.click("confirm-cancel", app);
+        });
+        window.run_until_parked();
+        assert!(!confirm_open(window));
+        assert_eq!(gap_value(&mut *window), "15", "Cancel must keep edits");
+
+        // Reload again + Confirm: form reseeds to the baseline.
+        window.update(|window, app| {
+            window.click("form-reload", app);
+        });
+        window.run_until_parked();
+        assert!(confirm_open(window));
+        window.update(|window, app| {
+            window.click("confirm-ok", app);
+        });
+        window.run_until_parked();
+        assert_eq!(
+            gap_value(&mut *window),
+            "8",
+            "Confirm must reload to baseline"
+        );
+    }
+
+    /// Task 5.5 (#40): pre-snapshot the settings form shows the loading
+    /// note (fields render disabled); it disappears after first sync.
+    #[gpui_kit::test]
+    fn settings_form_shows_loading_until_first_sync(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new()); // snapshot stays None
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Settings;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("settings-loading").is_some(),
+            "loading note must show pre-snapshot"
+        );
+        // Heading renders (title-scale via text_2xl + font_semibold in
+        // settings_view). Bounds height can't prove the font size here:
+        // the harness line-height is a fixed 20px for every label size.
+        let _heading = window
+            .debug_bounds("settings-heading")
+            .expect("settings heading renders");
+
+        // First snapshot lands: note gone, form synced.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                s.snapshot = Some(snap);
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("settings-loading").is_none(),
+            "loading note must disappear after first sync"
+        );
+    }
+
+    /// Task 7.3: Ctrl+S applies pending Settings form edits (the same
+    /// values the close flow applies) before Save, instead of saving
+    /// the worker draft only.
+    #[gpui_kit::test]
+    fn ctrl_s_applies_pending_form_edits_before_save(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let recorded_in_responder = recorded.clone();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_in_responder
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Settings;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        // Snapshot lands: form syncs (and registers in AppServices).
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                s.snapshot = Some(snap);
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        // Dirty the gap field (baseline 8 -> 9): pending settings exist.
+        window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered after sync");
+            let input = form.read(app).input_for_key("gap").unwrap().clone();
+            input.update(app, |state, cx| state.set_value("9", window, cx));
+        });
+        window.run_until_parked();
+        // Clear anything the sync itself dispatched, then Ctrl+S.
+        recorded.lock().unwrap().clear();
+        window.simulate_keystrokes("ctrl-s");
+        window.run_until_parked();
+        window.run_until_parked();
+        let payloads = recorded.lock().unwrap().clone();
+        let settings_at = payloads
+            .iter()
+            .position(|p| p.contains("SettingsApply"))
+            .expect("Ctrl+S must dispatch SettingsApply for pending edits");
+        let save_at = payloads
+            .iter()
+            .position(|p| p.contains("Save"))
+            .expect("Ctrl+S must dispatch Save after the apply");
+        assert!(
+            settings_at < save_at,
+            "SettingsApply must precede Save, got: {payloads:?}"
+        );
+    }
+
+    /// Task 7.2 (#49/#50): no "Connected" anywhere; the status bar shows
+    /// Applied/Selected/Layout/Draft/Work area/Zones segments, the
+    /// hotkey-failures segment only when failures exist (click →
+    /// Hotkeys), the last notification mirrored as the message segment,
+    /// and a Lost segment when the connection drops.
+    #[gpui_kit::test]
+    fn status_bar_segments_message_and_lost(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let mut snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        snap.applied = "Coding".to_string();
+        snap.selected = "Other".to_string();
+        snap.enabled = true;
+        snap.dirty = false;
+        snap.status.work_area = crate::api::dto::RectDto {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new()); // snapshot stays None
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+        // Pre-snapshot: Connecting… only, no Connected anywhere.
+        assert!(
+            window.debug_bounds("status-connecting").is_some(),
+            "pre-snapshot shows Connecting segment"
+        );
+        assert!(
+            window.update(|window, _app| window.try_find_by_label("Connected").is_none()),
+            "header/status must not show Connected"
+        );
+
+        // Snapshot lands: full segment row, no failures/message yet.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                s.snapshot = Some(snap.clone());
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        for selector in [
+            "status-applied",
+            "status-selected",
+            "status-layout",
+            "status-draft",
+            "status-work-area",
+            "status-zones",
+        ] {
+            assert!(
+                window.debug_bounds(selector).is_some(),
+                "{selector} segment must render"
+            );
+        }
+        assert!(
+            window.debug_bounds("status-hotkey-failures").is_none(),
+            "failures segment hidden at zero failures"
+        );
+        assert!(
+            window.debug_bounds("status-message").is_none(),
+            "no message segment before any notification"
+        );
+
+        // push_error mirrors into the message segment.
+        window.update(|_, app| crate::gui::commands::push_error(app, "boom"));
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("status-message").is_some(),
+            "push_error must surface in the status message segment"
+        );
+
+        // Failures appear and navigate to Hotkeys on click.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                if let Some(snap) = s.snapshot.as_mut() {
+                    snap.hotkey_failures = vec!["Ctrl+Q (bad binding)".to_string()];
+                }
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let failures = window
+            .debug_bounds("status-hotkey-failures")
+            .expect("failures segment renders when failures exist");
+        // Mirror nav semantics: leaving for Hotkeys dismisses the wizard.
+        window.update(|_, app| {
+            let editor = app.global::<AppServices>().editor_store.clone();
+            editor.update(app, |e, cx| {
+                e.wizard_open = true;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        window.simulate_click(
+            gpui_kit::point(
+                failures.origin.x + failures.size.width / 2.0,
+                failures.origin.y + failures.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let view = window.update(|_, app| app.global::<AppServices>().editor_store.read(app).view);
+        assert_eq!(view, View::Hotkeys, "failures segment navigates to Hotkeys");
+        let wizard_open = window.update(|_, app| {
+            app.global::<AppServices>()
+                .editor_store
+                .read(app)
+                .wizard_open
+        });
+        assert!(
+            !wizard_open,
+            "failures segment must clear wizard_open like nav does"
+        );
+
+        // Lost connection surfaces its segment.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| s.set_lost(cx));
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("status-connection-lost").is_some(),
+            "Lost must show the connection-lost segment"
+        );
+
+        // Long profile names truncate instead of crowding out the
+        // message segment (Task 7.3): Applied segment stays capped.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                if let Some(snap) = s.snapshot.as_mut() {
+                    snap.applied = "A".repeat(80);
+                    snap.selected = "B".repeat(80);
+                }
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let applied = window
+            .debug_bounds("status-applied")
+            .expect("applied segment renders");
+        assert!(
+            applied.size.width <= gpui_kit::px(180.0),
+            "long applied name must truncate to the segment cap, got {:?}",
+            applied.size.width
+        );
+        let message = window
+            .debug_bounds("status-message")
+            .expect("message segment keeps its flex space");
+        assert!(
+            message.size.width > gpui_kit::px(0.0),
+            "message segment must retain width beside capped segments"
+        );
+    }
+
+    /// Task 7.4 (#52): custom caption bar — Minimize/Maximize/Close
+    /// buttons present, Min/Max clicks are safe no-ops in the harness,
+    /// and Close routes through the should-close veto flow (dirty
+    /// draft + Ask → Close dialog, window survives).
+    #[gpui_kit::test]
+    fn caption_bar_buttons_and_close_flow(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let mut snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        snap.dirty = true;
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                s.snapshot = Some(snap.clone());
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+
+        assert!(
+            window.debug_bounds("caption-drag").is_some(),
+            "drag region must render"
+        );
+        for selector in ["caption-minimize", "caption-maximize", "caption-close"] {
+            assert!(
+                window.debug_bounds(selector).is_some(),
+                "caption button {selector} must render"
+            );
+        }
+
+        // Minimize/Maximize clicks cannot run in the harness: the
+        // pinned test platform's minimize()/zoom() are
+        // `unimplemented!()` (platform/test/window.rs:536-542), so
+        // presence is asserted above and real clicks are Phase 8.
+        // The drag region itself accepts clicks harmlessly.
+        let drag = window
+            .debug_bounds("caption-drag")
+            .expect("drag region must render");
+        window.simulate_click(
+            gpui_kit::point(
+                drag.origin.x + drag.size.width / 2.0,
+                drag.origin.y + drag.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("caption-drag").is_some(),
+            "drag-region click must not tear down the window"
+        );
+
+        // Close routes through handle_should_close: dirty + Ask shows
+        // the Close dialog and the window survives (veto).
+        let close_bounds = window
+            .debug_bounds("caption-close")
+            .expect("Close button must render");
+        window.simulate_click(
+            gpui_kit::point(
+                close_bounds.origin.x + close_bounds.size.width / 2.0,
+                close_bounds.origin.y + close_bounds.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let has_open = window.update(|_, app| {
+            app.global::<AppServices>()
+                .dialog_service
+                .read(app)
+                .has_open()
+        });
+        assert!(
+            has_open,
+            "caption Close must open the Close dialog (veto flow)"
+        );
+        assert!(
+            window.debug_bounds("caption-drag").is_some(),
+            "window must survive the vetoed close"
+        );
+    }
+
+    /// Task 7.5 (#55): caption TabBar navigation mirrors the former
+    /// nav buttons — click sets the view and clears wizard_open;
+    /// programmatic view changes re-derive the selected tab.
+    #[gpui_kit::test]
+    fn caption_tabs_navigate_views(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                s.snapshot = Some(snap.clone());
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+
+        let editor_bounds = window
+            .debug_bounds("nav-tab-editor")
+            .expect("Editor tab must render");
+        window.simulate_click(
+            gpui_kit::point(
+                editor_bounds.origin.x + editor_bounds.size.width / 2.0,
+                editor_bounds.origin.y + editor_bounds.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert_eq!(
+            window.update(|_, app| app.global::<AppServices>().editor_store.read(app).view),
+            View::Editor,
+            "Editor tab navigates"
+        );
+
+        // Seed the wizard open, then navigate: wizard must clear.
+        window.update(|_, app| {
+            let editor = app.global::<AppServices>().editor_store.clone();
+            editor.update(app, |e, cx| {
+                e.wizard_open = true;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let hotkeys_bounds = window
+            .debug_bounds("nav-tab-hotkeys")
+            .expect("Hotkeys tab must render");
+        window.simulate_click(
+            gpui_kit::point(
+                hotkeys_bounds.origin.x + hotkeys_bounds.size.width / 2.0,
+                hotkeys_bounds.origin.y + hotkeys_bounds.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert_eq!(
+            window.update(|_, app| app.global::<AppServices>().editor_store.read(app).view),
+            View::Hotkeys,
+            "Hotkeys tab navigates"
+        );
+        let wizard_open = window.update(|_, app| {
+            app.global::<AppServices>()
+                .editor_store
+                .read(app)
+                .wizard_open
+        });
+        assert!(!wizard_open, "tab navigation must clear wizard_open");
+
+        // Programmatic view change: tabs re-render with the new
+        // selection derived from the store (selected_index is computed
+        // from `view` every render; the harness cannot read the pill
+        // paint back, so this asserts the render smoke).
+        window.update(|_, app| {
+            let editor = app.global::<AppServices>().editor_store.clone();
+            editor.update(app, |e, cx| {
+                e.view = View::Settings;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(
+            window.update(|_, app| app.global::<AppServices>().editor_store.read(app).view),
+            View::Settings
+        );
+        assert!(
+            window.debug_bounds("nav-tab-settings").is_some(),
+            "Settings tab still renders after programmatic switch"
+        );
+    }
+
+    /// F1 regression: with apps loaded, the library body and first row
+    /// must have real height inside the sidebar at realistic window
+    /// sizes (pre-fix: body 0px, row missing — block wrapper ignored
+    /// the entity root's flex_1).
+    #[gpui_kit::test]
+    fn library_rows_visible_at_realistic_sizes(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let payload = format!("{:?}", req.payload);
+                    let reply = if payload.contains("AppsList") {
+                        serde_json::json!([
+                            {"id": "app1", "label": "Alpha", "exe": "alpha.exe", "path": "C:\\Alpha\\alpha.exe"},
+                            {"id": "app2", "label": "Beta", "exe": "beta.exe", "path": "C:\\Beta\\beta.exe"},
+                            {"id": "app3", "label": "Gamma", "exe": "gamma.exe", "path": "C:\\Gamma\\gamma.exe"},
+                            {"id": "app4", "label": "Delta", "exe": "delta.exe", "path": "C:\\Delta\\delta.exe"},
+                            {"id": "app5", "label": "Epsilon", "exe": "epsilon.exe", "path": "C:\\Epsilon\\epsilon.exe"}
+                        ])
+                    } else {
+                        serde_json::json!({ "ok": true })
+                    };
+                    let _ = req.reply.send(Ok(reply));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                s.snapshot = Some(snap.clone());
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        for (w, h) in [(1920.0, 1080.0), (960.0, 600.0)] {
+            window.simulate_resize(gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)));
+            window.run_until_parked();
+            let sidebar = window
+                .debug_bounds("editor-sidebar")
+                .expect("sidebar renders");
+            let body = window
+                .debug_bounds("library-body")
+                .expect("library body renders");
+            assert!(
+                body.size.height > gpui_kit::px(0.0),
+                "library body must have height at {w}x{h}, got {:?}",
+                body.size.height
+            );
+            let row = window
+                .debug_bounds("library-row-app1")
+                .expect("first app row renders");
+            assert!(
+                row.size.height >= gpui_kit::px(34.0),
+                "first row full height at {w}x{h}, got {:?}",
+                row.size.height
+            );
+            assert!(
+                row.origin.y >= sidebar.origin.y
+                    && row.origin.y + row.size.height <= sidebar.origin.y + sidebar.size.height,
+                "first row within sidebar bounds at {w}x{h}"
+            );
+        }
+    }
+
+    /// F1 regression (empty case): "No applications found." must have
+    /// visible bounds inside the library root.
+    #[gpui_kit::test]
+    fn library_empty_state_visible(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let payload = format!("{:?}", req.payload);
+                    let reply = if payload.contains("AppsList") {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::json!({ "ok": true })
+                    };
+                    let _ = req.reply.send(Ok(reply));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                s.snapshot = Some(snap.clone());
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(1920.0), gpui_kit::px(1080.0)));
+        window.run_until_parked();
+        let root = window
+            .debug_bounds("library-root")
+            .expect("library root renders");
+        let empty = window
+            .debug_bounds("library-empty")
+            .expect("empty label renders");
+        assert!(
+            empty.size.height > gpui_kit::px(0.0),
+            "empty label must have height, got {:?}",
+            empty.size.height
+        );
+        assert!(
+            empty.origin.y >= root.origin.y
+                && empty.origin.y + empty.size.height <= root.origin.y + root.size.height,
+            "empty label within library root bounds"
+        );
+    }
+
+    /// F2 regression: canvas mouse paths must reach the canvas div
+    /// handlers (BlockMouse hitbox truncated the hit path before the
+    /// parent div — right-click menu and edge drag were both dead).
+    /// Right-down opens the menu at the click point; left-dragging the
+    /// shared edge previews and commits a ZoneUpdate on release.
+    #[gpui_kit::test]
+    fn canvas_mouse_menu_and_edge_drag(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let mut snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        snap.zones = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "label": "One", "x": 0.0, "y": 0.0, "w": 50.0, "h": 100.0
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 2, "label": "Two", "x": 50.0, "y": 0.0, "w": 50.0, "h": 100.0
+            }))
+            .unwrap(),
+        ];
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let recorded_in_responder = recorded.clone();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_in_responder
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                s.snapshot = Some(snap.clone());
+                cx.notify();
+            });
+        });
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(1920.0), gpui_kit::px(1080.0)));
+        window.run_until_parked();
+
+        let canvas = window.debug_bounds("zone-canvas").expect("canvas renders");
+        // Stage geometry (mirrors stage_of): 8px inset, fit 1920x1040.
+        let inner_w = f32::from(canvas.size.width) - 16.0;
+        let inner_h = f32::from(canvas.size.height) - 16.0;
+        let scale = (inner_w / 1920.0).min(inner_h / 1040.0);
+        let stage_x = f32::from(canvas.origin.x) + 8.0 + (inner_w - 1920.0 * scale) / 2.0;
+        let stage_y = f32::from(canvas.origin.y) + 8.0 + (inner_h - 1040.0 * scale) / 2.0;
+        let stage_w = 1920.0 * scale;
+        let stage_h = 1040.0 * scale;
+        let pt = |fx: f32, fy: f32| {
+            gpui_kit::point(
+                gpui_kit::px(stage_x + stage_w * fx),
+                gpui_kit::px(stage_y + stage_h * fy),
+            )
+        };
+
+        // Right-click zone 1 centre: menu opens anchored inside canvas.
+        window.simulate_mouse_down(
+            pt(0.25, 0.5),
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let menu = window.update(|_, app| {
+            app.global::<AppServices>()
+                .canvas_store
+                .read(app)
+                .context_menu
+        });
+        let menu = menu.expect("right-click must open the context menu");
+        assert_eq!(menu.zone_id, Some(1), "menu targets zone 1");
+        assert!(
+            menu.x >= 0.0 && menu.x < f32::from(canvas.size.width),
+            "menu x inside canvas: {}",
+            menu.x
+        );
+        assert!(
+            menu.y >= 0.0 && menu.y < f32::from(canvas.size.height),
+            "menu y inside canvas: {}",
+            menu.y
+        );
+        window.simulate_mouse_up(
+            pt(0.25, 0.5),
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        // Click "Split right": mouse-down must not dismiss the menu
+        // before mouse-up (F5 overlay guard), and the item must
+        // dispatch ZoneSplit and close the menu.
+        recorded.lock().unwrap().clear();
+        let item = window.update(|window, _app| window.find("ctx-split-x").bounds());
+        let item_pt = gpui_kit::point(
+            item.origin.x + item.size.width / 2.0,
+            item.origin.y + item.size.height / 2.0,
+        );
+        window.simulate_mouse_down(
+            item_pt,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        window.simulate_mouse_up(
+            item_pt,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let menu_after = window.update(|_, app| {
+            app.global::<AppServices>()
+                .canvas_store
+                .read(app)
+                .context_menu
+        });
+        assert!(menu_after.is_none(), "item click must close the menu");
+        let payloads = recorded.lock().unwrap().clone();
+        assert!(
+            payloads.iter().any(|p| p.contains("ZoneSplit")),
+            "menu Split item must dispatch ZoneSplit, got: {payloads:?}"
+        );
+
+        // Left-drag the shared edge (50%) rightward: preview, then commit.
+        recorded.lock().unwrap().clear();
+        window.simulate_mouse_down(
+            pt(0.5, 0.5),
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let interaction = window.update(|_, app| {
+            app.global::<AppServices>()
+                .canvas_store
+                .read(app)
+                .interaction
+                .clone()
+        });
+        assert!(
+            matches!(
+                interaction,
+                Some(crate::gui::state::Interaction::EdgeResize { .. })
+                    | Some(crate::gui::state::Interaction::SharedResize { .. })
+            ),
+            "edge down must start a resize interaction, got {interaction:?}"
+        );
+        window.simulate_mouse_move(
+            pt(0.55, 0.5),
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        window.simulate_mouse_up(
+            pt(0.55, 0.5),
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        window.run_until_parked();
+        let payloads = recorded.lock().unwrap().clone();
+        assert!(
+            payloads
+                .iter()
+                .any(|p| p.contains("ZoneUpdate") || p.contains("ZonesBatchUpdate")),
+            "edge drag release must dispatch a geometry update, got: {payloads:?}"
+        );
+    }
+
+    /// Task 5.10 (#54): changing the snapshot's app_shortcuts rebinds
+    /// live — the old keystroke stops firing, the new one fires.
+    #[gpui_kit::test]
+    fn app_shortcuts_rebind_on_snapshot_change(cx: &mut gpui_kit::TestAppContext) {
+        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        inner.draft.gap = 12;
+        inner.push_history();
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let mut snap_rebound = snap.clone();
+        snap_rebound
+            .draft
+            .app_shortcuts
+            .insert("undo".to_string(), vec!["ctrl-x".to_string()]);
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let drain =
+            |rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::gui::bridge::CommandRequest>| {
+                let mut payloads = Vec::new();
+                while let Ok(req) = rx.try_recv() {
+                    payloads.push(format!("{:?}", req.payload));
+                }
+                payloads
+            };
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            crate::gui::bind_editor_keys(cx, &crate::config::default_app_shortcuts());
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+        let _ = drain(&mut cmd_requests_rx);
+
+        // Default binding fires Undo.
+        window.simulate_keystrokes("ctrl-z");
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads.iter().any(|p| p.contains("Undo")),
+            "ctrl-z must dispatch Undo before rebind: {payloads:?}"
+        );
+
+        // Snapshot changes undo → ctrl-x: render rebinds live.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                s.snapshot = Some(snap_rebound);
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let _ = drain(&mut cmd_requests_rx);
+
+        window.simulate_keystrokes("ctrl-z");
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            !payloads.iter().any(|p| p.contains("Undo")),
+            "ctrl-z must NOT dispatch Undo after rebind: {payloads:?}"
+        );
+
+        window.simulate_keystrokes("ctrl-x");
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads.iter().any(|p| p.contains("Undo")),
+            "ctrl-x must dispatch Undo after rebind: {payloads:?}"
+        );
+    }
+
+    /// Task 5.6 (#39): key capture turns the next combo into binding
+    /// text, Esc cancels restoring prior text, and Reset restores
+    /// defaults (clean again).
+    #[gpui_kit::test]
+    fn hotkey_capture_esc_and_reset_defaults(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Hotkeys;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+
+        let (form, input) = window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            // Rows are built by the render-time sync; run it explicitly
+            // in case no frame has rendered yet in the harness.
+            let snap = app
+                .global::<AppServices>()
+                .app_store
+                .read(app)
+                .snapshot
+                .clone();
+            form.update(app, |f, cx| f.sync(snap.as_ref(), window, cx));
+            let input = form
+                .read(app)
+                .hotkey_input("profile_1")
+                .expect("profile_1 row")
+                .clone();
+            (form, input)
+        });
+        let capturing = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|_, app| form.read(app).is_capturing())
+        };
+        let value = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|_, app| input.read(app).value().to_string())
+        };
+        assert_eq!(value(window), "Ctrl+Shift+1");
+
+        // Capture: click Capture, press ctrl+shift+9 → binding text set.
+        window.update(|window, app| {
+            window.click("hk-capture-profile_1", app);
+        });
+        window.run_until_parked();
+        assert!(capturing(window), "capture must be active after click");
+        window.simulate_keystrokes("ctrl-shift-9");
+        window.run_until_parked();
+        assert_eq!(value(window), "Ctrl+Shift+9");
+        assert!(!capturing(window), "capture must end after combo");
+
+        // Esc cancels: prior text restored.
+        window.update(|window, app| {
+            window.click("hk-capture-profile_1", app);
+        });
+        window.run_until_parked();
+        assert!(capturing(window));
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        assert_eq!(value(window), "Ctrl+Shift+9", "Esc must restore prior text");
+        assert!(!capturing(window));
+
+        // Registry rows (Task 5.9): the unbound exit action has a row;
+        // capturing on the empty row binds it.
+        let exit_input = window.update(|_, app| {
+            form.read(app)
+                .hotkey_input("exit")
+                .expect("exit registry row must exist")
+                .clone()
+        });
+        assert_eq!(
+            window.update(|_, app| exit_input.read(app).value().to_string()),
+            "",
+            "exit must start unbound"
+        );
+        window.update(|window, app| {
+            window.click("hk-capture-exit", app);
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("ctrl-shift-e");
+        window.run_until_parked();
+        assert_eq!(
+            window.update(|_, app| exit_input.read(app).value().to_string()),
+            "Ctrl+Shift+E"
+        );
+
+        // Reset to defaults: row back to Ctrl+Shift+1, form clean.
+        // (Reset rebuilds row entities, so re-fetch the input.)
+        window.update(|window, app| {
+            window.click("hotkeys-reset", app);
+        });
+        window.run_until_parked();
+        let reset_input = window.update(|_, app| {
+            form.read(app)
+                .hotkey_input("profile_1")
+                .expect("profile_1 row after reset")
+                .clone()
+        });
+        assert_eq!(
+            window.update(|_, app| reset_input.read(app).value().to_string()),
+            "Ctrl+Shift+1"
+        );
+        let dirty = window.update(|_, app| {
+            let snap = app
+                .global::<AppServices>()
+                .app_store
+                .read(app)
+                .snapshot
+                .clone()
+                .expect("snapshot");
+            form.read(app).are_hotkeys_dirty(app, &snap)
+        });
+        assert!(
+            !dirty,
+            "reset to defaults must be clean vs default snapshot"
+        );
+
+        // In-app rows (Task 5.10): undo row exists with its default
+        // keystroke; capturing appends the new combo in GPUI grammar.
+        let undo_input = window.update(|_, app| {
+            form.read(app)
+                .app_input("undo")
+                .expect("undo app row must exist")
+                .clone()
+        });
+        assert_eq!(
+            window.update(|_, app| undo_input.read(app).value().to_string()),
+            "ctrl-z"
+        );
+        // The caption bar (Task 7.4) shrank the scroll viewport by
+        // 36px; grow the test window so the in-app rows are in view.
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(1600.0)));
+        window.run_until_parked();
+        window.update(|window, app| {
+            window.click("app-capture-undo", app);
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("ctrl-shift-u");
+        window.run_until_parked();
+        assert_eq!(
+            window.update(|_, app| undo_input.read(app).value().to_string()),
+            "ctrl-z, ctrl-shift-u",
+            "capture must append the GPUI-grammar combo"
+        );
+    }
+
+    /// Task 5.6 (#39): a registration failure from the snapshot
+    /// highlights its row with inline error text.
+    #[gpui_kit::test]
+    fn hotkey_registration_failure_highlights_row(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let failures: crate::system::HotkeyFailures =
+            std::sync::Arc::new(std::sync::Mutex::new(vec![
+                "profile_1 (Ctrl+Shift+1)".to_string()
+            ]));
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &failures,
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Hotkeys;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("hk-error-profile_1").is_some(),
+            "registration failure must highlight its row"
+        );
+    }
+
+    /// Task 5.8 (#51): the settings scroll region has a visible
+    /// scrollbar element and its retained handle reports overflow
+    /// (content taller than the viewport at test size).
+    #[gpui_kit::test]
+    fn settings_scrollbar_present_and_handle_overflows(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let captured: std::sync::Arc<std::sync::Mutex<Option<gpui_kit::Entity<RootView>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_in = captured.clone();
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Settings;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            *captured_in.lock().unwrap() = Some(root_view.clone());
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+
+        // The pinned Scrollbar element is not registered in the test
+        // observation tree (find_all by id finds nothing even after a
+        // completed frame), so presence is proven via the retained
+        // handle's overflow state below — the same handle the bar
+        // binds to.
+        let root_view = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("root view captured");
+        let max_offset = window.update(|_, app| root_view.read(app).settings_scroll.max_offset());
+        assert!(
+            max_offset.y > gpui_kit::px(0.0),
+            "settings content must overflow its viewport (handle max_offset {max_offset:?})"
+        );
+    }
+
+    /// Task 5.8 fix (#51): the profiles ⋯ button's right edge stays
+    /// clear of the scrollbar track zone (right gutter reserved).
+    #[gpui_kit::test]
+    fn profiles_menu_button_clear_of_scrollbar_track(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+
+        let scroll = window
+            .debug_bounds("profiles-scroll")
+            .expect("profiles scroll region must render");
+        let menu_btn = window
+            .update(|window, _app| {
+                window
+                    .find_all("profile-menu-Coding")
+                    .first()
+                    .map(|s| s.bounds())
+            })
+            .expect("Coding ⋯ button must render");
+        assert!(
+            menu_btn.origin.x + menu_btn.size.width
+                <= scroll.origin.x + scroll.size.width - gpui_kit::px(8.0),
+            "⋯ button must clear the scrollbar track zone: btn {menu_btn:?} scroll {scroll:?}"
+        );
+    }
+
+    /// Task 5.9 (#54): an unknown snapshot hotkey key still gets an
+    /// editable row (raw name) so hand-edited configs stay fixable.
+    #[gpui_kit::test]
+    fn unknown_hotkey_key_gets_editable_row(cx: &mut gpui_kit::TestAppContext) {
+        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        inner
+            .draft
+            .hotkeys
+            .insert("bogus_action".to_string(), "Ctrl+Q".to_string());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Hotkeys;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+        let bogus = window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let snap = app
+                .global::<AppServices>()
+                .app_store
+                .read(app)
+                .snapshot
+                .clone();
+            form.update(app, |f, cx| f.sync(snap.as_ref(), window, cx));
+            form.read(app)
+                .hotkey_input("bogus_action")
+                .map(|i| i.read(app).value().to_string())
+        });
+        assert_eq!(
+            bogus.as_deref(),
+            Some("Ctrl+Q"),
+            "unknown key must get an editable row"
+        );
+    }
+
+    /// Task 6.1 (#17/#18/#19/#28): Home renders profile cards (click
+    /// loads, Apply applies without loading, Edit loads + navigates),
+    /// the results panel, and a Save button while dirty.
+    #[gpui_kit::test]
+    fn home_profile_cards_actions_results_and_dirty_save(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let drain =
+            |rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::gui::bridge::CommandRequest>| {
+                let mut payloads = Vec::new();
+                while let Ok(req) = rx.try_recv() {
+                    payloads.push(format!("{:?}", req.payload));
+                }
+                payloads
+            };
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let app_store = cx.new(|_| AppStore::new());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            inner.draft.gap = 12; // dirty draft (unsaved)
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            assert!(snap.dirty, "harness snapshot must be dirty");
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Home;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let dto = crate::api::dto::ApplyResultDto::new(
+                "Coding".to_string(),
+                crate::api::dto::ApplyIntent::Apply,
+                vec![],
+            );
+            apply_results.update(cx, |s, _cx| {
+                s.apply = Some(crate::gui::state::ApplyDtoOrInactive::Applied(dto));
+            });
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+        let _ = drain(&mut cmd_requests_rx);
+
+        // Profile card renders; results panel mounted on Home.
+        let card = window
+            .debug_bounds("home-profile-Coding")
+            .expect("Coding profile card must render on Home");
+        assert!(
+            window.debug_bounds("apply-results-scroll").is_some(),
+            "results panel must render on Home"
+        );
+        // Heading renders (title-scale via text_2xl + font_semibold in
+        // home_view; harness line-height is fixed, so presence only).
+        let _heading = window
+            .debug_bounds("home-heading")
+            .expect("home heading renders");
+
+        // Card click (centre) loads the profile.
+        window.simulate_click(
+            gpui_kit::point(
+                card.origin.x + card.size.width / 2.0,
+                card.origin.y + card.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads
+                .iter()
+                .any(|p| p.contains("ProfileLoad") && p.contains("Coding")),
+            "card click must dispatch ProfileLoad(Coding), got: {payloads:?}"
+        );
+
+        // Apply button applies without loading.
+        window.update(|window, app| {
+            window.click("home-apply-Coding", app);
+        });
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads
+                .iter()
+                .any(|p| p.contains("ProfileApply") && p.contains("Coding")),
+            "Apply button must dispatch ProfileApply(Coding), got: {payloads:?}"
+        );
+        assert!(
+            !payloads.iter().any(|p| p.contains("ProfileLoad")),
+            "Apply must not also load, got: {payloads:?}"
+        );
+
+        // Edit loads and navigates to the Editor view.
+        window.update(|window, app| {
+            window.click("home-edit-Coding", app);
+        });
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads
+                .iter()
+                .any(|p| p.contains("ProfileLoad") && p.contains("Coding")),
+            "Edit must dispatch ProfileLoad(Coding), got: {payloads:?}"
+        );
+        let view_is_editor = window.update(|_, app| {
+            app.global::<AppServices>().editor_store.read(app).view == View::Editor
+        });
+        assert!(view_is_editor, "Edit must navigate to the Editor view");
+
+        // Dirty draft: Save button dispatches Save. (Back on Home first.)
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().editor_store.clone();
+            store.update(app, |e, cx| {
+                e.view = View::Home;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let _ = drain(&mut cmd_requests_rx);
+        window.update(|window, app| {
+            window.click("home-save-draft", app);
+        });
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads.iter().any(|p| p.contains("Save")),
+            "dirty Save button must dispatch Save, got: {payloads:?}"
+        );
+    }
+
+    /// Task 4.8 (#37): the apply-results panel is height-capped — many
+    #[gpui_kit::test]
+    fn apply_results_panel_height_is_capped(cx: &mut gpui_kit::TestAppContext) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let outcomes: Vec<crate::api::dto::ZoneOutcomeDto> = (0..30)
+            .map(|i| crate::api::dto::ZoneOutcomeDto {
+                zone_id: i + 1,
+                label: format!("Zone {}", i + 1),
+                exe: "missing.exe".to_string(),
+                status: crate::api::dto::ZoneOutcomeStatus::Unresolved,
+                message: "missing.exe is not running".to_string(),
+                launched: false,
+            })
+            .collect();
+        let dto = crate::api::dto::ApplyResultDto::new(
+            "Coding".to_string(),
+            crate::api::dto::ApplyIntent::Apply,
+            outcomes,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            apply_results.update(cx, |s, _cx| {
+                s.apply = Some(crate::gui::state::ApplyDtoOrInactive::Applied(dto));
+            });
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+        let bounds = window
+            .debug_bounds("apply-results-scroll")
+            .expect("apply-results scroll region must render");
+        assert!(
+            bounds.size.height <= gpui_kit::px(crate::gui::metrics::APPLY_PANEL_MAX_H),
+            "panel scroll region must stay within cap: {bounds:?}"
+        );
+    }
+
+    /// Task 4.8 (#33): unparsable split-ratio text restores the
+    /// last-good ratio text on blur instead of silently lingering.
+    #[gpui_kit::test]
+    fn ratio_input_unparsable_restores_last_good(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Focusable;
+
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let captured: std::sync::Arc<std::sync::Mutex<Option<gpui_kit::Entity<RootView>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_in = captured.clone();
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            *captured_in.lock().unwrap() = Some(root_view.clone());
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+        let root_view = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("root view captured");
+        let ratio_input = window.update(|_, app| root_view.read(app).ratio_input.clone());
+        let initial = window.update(|_, app| ratio_input.read(app).value().to_string());
+        assert_eq!(initial, "0.50");
+
+        // Focus, type garbage, blur: text must restore to last-good.
+        window.update(|window, app| {
+            let handle = ratio_input.read(app).focus_handle(app);
+            window.focus(&handle, app);
+            ratio_input.update(app, |input, cx| {
+                input.set_value("abc".to_string(), window, cx);
+            });
+        });
+        // Enter commits (same branch as blur): unparsable text restores.
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        let restored = window.update(|_, app| ratio_input.read(app).value().to_string());
+        assert_eq!(
+            restored, "0.50",
+            "unparsable ratio text must restore last-good"
+        );
+        let split_ratio = window.update(|_, app| {
+            app.global::<AppServices>()
+                .canvas_store
+                .read(app)
+                .split_ratio
+        });
+        assert_eq!(split_ratio, 0.5, "rejected text must not change the ratio");
+    }
+
+    /// Task 3.7 (#5): with a long profile name and both state badges, the
+    /// name truncates and the ⋯ button stays inside the sidebar bounds;
+    /// Applied/Selected are findable as badge labels.
+    #[gpui_kit::test]
+    fn long_profile_name_truncates_and_menu_button_stays_visible(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let long_name = "A Very Long Profile Name For Truncation Testing";
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let app_store = cx.new(|_| AppStore::new());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            let mut profile = inner.draft.profiles.remove("Coding").unwrap();
+            profile.name = long_name.to_string();
+            inner.draft.profiles.insert(long_name.to_string(), profile);
+            inner.applied_profile = long_name.to_string();
+            inner.selected_profile = long_name.to_string();
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (cmd_requests_tx, _cmd_requests_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+        window.update(|window, _app| {
+            let menu_id = gpui_kit::ElementId::Name(format!("profile-menu-{long_name}").into());
+            let b = window.find(menu_id).bounds();
+            assert!(
+                b.size.width > gpui_kit::px(0.0) && b.size.height > gpui_kit::px(0.0),
+                "⋯ button must have non-zero bounds, got {b:?}"
+            );
+            let right = b.origin.x + b.size.width;
+            let sidebar_right = gpui_kit::px(crate::gui::metrics::SIDEBAR_W + 16.0);
+            assert!(
+                right <= sidebar_right,
+                "⋯ button right edge {right:?} must stay inside the sidebar (<= {sidebar_right:?})"
+            );
+        });
+        assert!(
+            window.debug_bounds("profile-applied-badge").is_some(),
+            "Applied badge must be present"
+        );
+        assert!(
+            window.debug_bounds("profile-selected-badge").is_some(),
+            "Selected badge must be present"
+        );
+    }
+
+    /// Task F3: every toolbar control is visible (no overflow menu):
+    /// at minimum window size all controls are present inside the
+    /// window (wrapping allowed), and at wide width they share one row.
+    #[gpui_kit::test]
+    fn toolbar_controls_visible_and_wrap(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let app_store = cx.new(|_| AppStore::new());
+            let inner = crate::api::state::Inner::new(crate::config::default_config());
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)));
+        window.run_until_parked();
+        while cmd_requests_rx.try_recv().is_ok() {}
+
+        // Every toolbar control is visible (no overflow menu, Task F3)
+        // and inside the WINDOW at minimum size (wrapping allowed).
+        let labels = [
+            "Layout",
+            "Draw",
+            "＋ Add",
+            "Wizard",
+            "Save",
+            "Apply",
+            "Launch & Arrange",
+            "Undo",
+            "Redo",
+            "Split ↔",
+            "Split ↕",
+            "Merge",
+            "Remove",
+            "Gap",
+            "Preview",
+            "Revert",
+            "Disable layout",
+        ];
+        for label in labels {
+            let b = window.update(|window, _app| window.find_by_label(label).bounds());
+            assert!(
+                b.origin.x >= gpui_kit::px(0.0)
+                    && b.origin.y >= gpui_kit::px(0.0)
+                    && b.origin.x + b.size.width <= gpui_kit::px(960.0)
+                    && b.origin.y + b.size.height <= gpui_kit::px(600.0),
+                "{label} bounds {b:?} must be inside the 960x600 window"
+            );
+        }
+        let ratio = window
+            .debug_bounds("toolbar-ratio")
+            .expect("ratio input bounds must be recorded");
+        assert!(
+            ratio.origin.x >= gpui_kit::px(0.0)
+                && ratio.origin.y >= gpui_kit::px(0.0)
+                && ratio.origin.x + ratio.size.width <= gpui_kit::px(960.0)
+                && ratio.origin.y + ratio.size.height <= gpui_kit::px(600.0),
+            "ratio input bounds {ratio:?} must be inside the 960x600 window"
+        );
+
+        // Wide width: single row — all controls share one y band.
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(1920.0), gpui_kit::px(1080.0)));
+        window.run_until_parked();
+        let mut min_cy = f32::MAX;
+        let mut max_cy = f32::MIN;
+        for label in labels {
+            let b = window.update(|window, _app| window.find_by_label(label).bounds());
+            let cy = f32::from(b.origin.y + b.size.height / 2.0);
+            min_cy = min_cy.min(cy);
+            max_cy = max_cy.max(cy);
+        }
+        assert!(
+            max_cy - min_cy < 40.0,
+            "all controls on one row at 1920px (center-y spread {:.1}px)",
+            max_cy - min_cy
+        );
+
+        // Revert button dispatches Revert (former overflow item handler).
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)));
+        window.run_until_parked();
+        while cmd_requests_rx.try_recv().is_ok() {}
+        let revert_bounds = window.update(|window, _app| window.find_by_label("Revert").bounds());
+        window.simulate_click(
+            gpui_kit::point(
+                revert_bounds.origin.x + revert_bounds.size.width / 2.0,
+                revert_bounds.origin.y + revert_bounds.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let mut payloads = Vec::new();
+        while let Ok(req) = cmd_requests_rx.try_recv() {
+            payloads.push(format!("{:?}", req.payload));
+        }
+        assert!(
+            payloads.iter().any(|p| p.contains("Revert")),
+            "Revert button must dispatch Revert, got: {payloads:?}"
+        );
+    }
+
+    /// Task 3.9 (#32): the canvas context menu opens via Shift+F10 with
+    /// its items inside the window, an outside click (header area)
+    /// dismisses it via the root mouse-down handler, and Esc dismisses
+    /// it even after focus moves off the canvas.
+    #[gpui_kit::test]
+    fn context_menu_outside_click_and_escape_dismiss(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, _cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let app_store = cx.new(|_| AppStore::new());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            inner
+                .draft
+                .active_mut()
+                .zones
+                .push(crate::config::Zone::new(
+                    1, "Edge", "edge.exe", 90.0, 0.0, 10.0, 100.0,
+                ));
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+
+        let focus_canvas_and_select = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|window, app| {
+                let canvas_store = app.global::<AppServices>().canvas_store.clone();
+                let focus = canvas_store.read(app).focus.clone();
+                window.focus(&focus, app);
+                canvas_store.update(app, |c, cx| {
+                    c.selected_zone = Some(1);
+                    cx.notify();
+                });
+            });
+        };
+        let menu_open = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|window, _app| window.try_find_by_label("Split right").is_some())
+        };
+
+        // Open via Shift+F10 (canvas focused, zone at the right edge).
+        focus_canvas_and_select(window);
+        window.simulate_keystrokes("shift-f10");
+        window.run_until_parked();
+        assert!(menu_open(window), "Shift+F10 must open the context menu");
+        let item_bounds =
+            window.update(|window, _app| window.find_by_label("Split right").bounds());
+        let win_w = window.update(|window, _app| match window.window_bounds() {
+            gpui_kit::WindowBounds::Windowed(b)
+            | gpui_kit::WindowBounds::Maximized(b)
+            | gpui_kit::WindowBounds::Fullscreen(b) => b.size.width,
+        });
+        assert!(
+            item_bounds.origin.x + item_bounds.size.width <= win_w,
+            "menu item must stay inside the window: bounds {item_bounds:?}, window width {win_w:?}"
+        );
+
+        // Outside click (top-left header area) dismisses via root handler.
+        window.simulate_click(
+            gpui_kit::point(gpui_kit::px(5.0), gpui_kit::px(5.0)),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert!(!menu_open(window), "outside click must dismiss the menu");
+
+        // Reopen (back to Editor first if the outside click hit nav),
+        // move focus off the canvas, then Esc dismisses from the root.
+        let editor_tab = window
+            .debug_bounds("nav-tab-editor")
+            .expect("Editor tab must render");
+        window.simulate_click(
+            gpui_kit::point(
+                editor_tab.origin.x + editor_tab.size.width / 2.0,
+                editor_tab.origin.y + editor_tab.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        focus_canvas_and_select(window);
+        window.simulate_keystrokes("shift-f10");
+        window.run_until_parked();
+        assert!(menu_open(window), "menu must reopen via Shift+F10");
+        window.update(|window, app| {
+            window.focus_next(app);
+        });
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        assert!(
+            !menu_open(window),
+            "Esc with focus off the canvas must dismiss the menu"
+        );
+    }
+
+    /// Task 3.12 (#11): with no zone selected, Process/Browser/Macro tabs
+    /// are disabled (clicks are no-ops, no active styling) while Console
+    /// stays live; selecting a zone enables them, and the chosen tab is
+    /// preserved across deselect/reselect.
+    #[gpui_kit::test]
+    fn inspector_tabs_disabled_without_selection(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, _cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let app_store = cx.new(|_| AppStore::new());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            inner
+                .draft
+                .active_mut()
+                .zones
+                .push(crate::config::Zone::new(
+                    1, "Z1", "z.exe", 0.0, 0.0, 50.0, 100.0,
+                ));
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+
+        let tab = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|_, app| root.read(app).inspector.read(app).tab)
+        };
+        let set_selected = |window: &mut gpui_kit::VisualTestContext, id: Option<i32>| {
+            window.update(|_, app| {
+                let canvas_store = app.global::<AppServices>().canvas_store.clone();
+                canvas_store.update(app, |c, cx| {
+                    c.selected_zone = id;
+                    cx.notify();
+                });
+            });
+            window.run_until_parked();
+        };
+
+        // No selection: Browser click is a no-op (tab stays Process);
+        // Console click works and shows live log content (Refresh).
+        window.update(|window, app| {
+            window.click("insp-tab-browser", app);
+        });
+        window.run_until_parked();
+        assert_eq!(
+            tab(window),
+            crate::gui::inspector::InspectorTab::Process,
+            "disabled Browser tab must not become active without a selection"
+        );
+        window.update(|window, app| {
+            window.click("insp-tab-console", app);
+        });
+        window.run_until_parked();
+        assert_eq!(
+            tab(window),
+            crate::gui::inspector::InspectorTab::Console,
+            "Console tab stays enabled without a selection"
+        );
+        assert!(
+            window.update(|window, _app| window.try_find_by_label("Refresh").is_some()),
+            "Console content (Refresh button) must be live without a selection"
+        );
+
+        // Select the zone: tabs enable; Browser becomes clickable.
+        set_selected(window, Some(1));
+        window.update(|window, app| {
+            window.click("insp-tab-browser", app);
+        });
+        window.run_until_parked();
+        assert_eq!(
+            tab(window),
+            crate::gui::inspector::InspectorTab::Browser,
+            "Browser tab must activate once a zone is selected"
+        );
+
+        // Deselect: tabs disable again (Process click no-op, choice kept);
+        // reselect: Browser is still the active tab (choice preserved).
+        set_selected(window, None);
+        window.update(|window, app| {
+            window.click("insp-tab-process", app);
+        });
+        window.run_until_parked();
+        assert_eq!(
+            tab(window),
+            crate::gui::inspector::InspectorTab::Browser,
+            "disabled Process click must not change the preserved tab choice"
+        );
+        set_selected(window, Some(1));
+        assert_eq!(
+            tab(window),
+            crate::gui::inspector::InspectorTab::Browser,
+            "tab choice must be preserved across deselect/reselect"
+        );
+    }
+}

@@ -182,7 +182,7 @@ pub struct Profile {
 
 /// A resolution preset retained for config compatibility. There is currently
 /// no resolution selector in the UI, so these values are not consumed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResolutionPreset {
     /// Label for the preset (retained for config compatibility).
     pub label: String,
@@ -336,6 +336,14 @@ pub fn refresh_loaded_settings(settings: &Settings) {
     }
 }
 
+/// Serializes tests that read or write the process-global loaded-settings
+/// snapshot. Worker handlers refresh it on SettingsSet/Apply/Undo/Redo/
+/// Revert/save, so any test exercising those paths (or asserting on
+/// `loaded_settings()`) must hold this lock for its whole body — otherwise
+/// parallel tests clobber each other's snapshot mid-assert.
+#[cfg(test)]
+pub(crate) static LOADED_SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Current settings snapshot (owned clone).
 pub fn loaded_settings() -> Settings {
     settings_cell()
@@ -359,6 +367,12 @@ pub struct AppConfig {
     pub auto_start: bool,
     /// Global hotkey bindings (action name -> binding string). Defaults mirror the AHK script (§2c).
     pub hotkeys: BTreeMap<String, String>,
+    /// In-app keyboard shortcuts (action name -> GPUI keystroke strings,
+    /// e.g. "ctrl-z"). Additive field (Task 5.10): old configs without
+    /// it deserialize to `default_app_shortcuts()` via serde default —
+    /// no schema bump needed (same precedent as other additive fields).
+    #[serde(default = "default_app_shortcuts")]
+    pub app_shortcuts: BTreeMap<String, Vec<String>>,
     pub settings: Settings,
     /// Panic-free fallback for `active()` when the invariant is temporarily broken.
     /// Never serialized; `validate()` repairs the real map on load.
@@ -386,6 +400,7 @@ impl Default for AppConfig {
             close_action: CloseAction::Ask,
             auto_start: false,
             hotkeys: default_hotkeys(),
+            app_shortcuts: default_app_shortcuts(),
             settings: Settings::default(),
             fallback: Profile::default(),
         }
@@ -397,22 +412,65 @@ pub fn default_config() -> AppConfig {
     AppConfig::default()
 }
 
-/// Default global hotkey bindings, mirroring the original AHK script (§2c).
-/// These are DEFAULTS stored in config — editable in the Hotkeys view, never hardcoded in system.rs.
+/// Default global hotkey bindings, mirroring the original AHK script
+/// (§2c). Derived from the system.rs action registry (Task 5.9) so
+/// the defaults list exists exactly once; entries without a default
+/// binding (exit, show_settings, …) are omitted (unbound).
 pub fn default_hotkeys() -> BTreeMap<String, String> {
-    let mut m = BTreeMap::new();
-    for i in 1..=9 {
-        m.insert(format!("profile_{}", i), format!("Ctrl+Shift+{}", i));
-    }
-    m.insert("clear_layout".into(), "Ctrl+Shift+0".into());
-    m.insert("move_left".into(), "Ctrl+Alt+Left".into());
-    m.insert("move_right".into(), "Ctrl+Alt+Right".into());
-    m.insert("move_up".into(), "Ctrl+Alt+Up".into());
-    m.insert("move_down".into(), "Ctrl+Alt+Down".into());
-    m.insert("maximize".into(), "Win+Up".into());
-    m.insert("restore".into(), "Win+Down".into());
-    m.insert("reload".into(), "Ctrl+Alt+R".into());
+    crate::system::hotkey_defs(9)
+        .into_iter()
+        .filter_map(|def| def.default_binding.map(|b| (def.name, b)))
+        .collect()
+}
+
+/// Default in-app shortcuts (Task 5.10): the bindings previously
+/// hardcoded in `gui::bind_editor_keys`. One action may have several
+/// keystrokes (redo, delete_zone). Contexts are NOT stored here —
+/// they are fixed per action in the GUI binding layer.
+pub fn default_app_shortcuts() -> BTreeMap<String, Vec<String>> {
+    let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut insert = |name: &str, keys: &[&str]| {
+        m.insert(
+            name.to_string(),
+            keys.iter().map(|s| s.to_string()).collect(),
+        );
+    };
+    insert("undo", &["ctrl-z"]);
+    insert("redo", &["ctrl-shift-z", "ctrl-y"]);
+    insert("save", &["ctrl-s"]);
+    insert("delete_zone", &["backspace", "delete"]);
+    insert("nudge_left", &["left"]);
+    insert("nudge_right", &["right"]);
+    insert("nudge_up", &["up"]);
+    insert("nudge_down", &["down"]);
+    insert("resize_left", &["shift-left"]);
+    insert("resize_right", &["shift-right"]);
+    insert("resize_up", &["shift-up"]);
+    insert("resize_down", &["shift-down"]);
     m
+}
+
+/// Minimal GPUI-keystroke grammar check for in-app shortcuts
+/// (Task 5.10): `-`-separated tokens, all but the last must be known
+/// modifiers (ctrl/alt/shift/cmd/super/meta/control), last (the key)
+/// non-empty. Mirrors the token rules of GPUI's `Keystroke::parse`
+/// without depending on gpui in the config layer.
+pub fn validate_app_shortstroke(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('-').collect();
+    let (mods, key) = parts.split_at(parts.len() - 1);
+    if key[0].trim().is_empty() {
+        return false;
+    }
+    mods.iter().all(|m| {
+        matches!(
+            m.trim().to_ascii_lowercase().as_str(),
+            "ctrl" | "control" | "alt" | "shift" | "cmd" | "super" | "meta"
+        )
+    })
 }
 
 /* ============================ Paths / IO ============================ */
@@ -507,7 +565,9 @@ fn load_config_from(path: &Path) -> AppConfig {
 /// with `config_path()`, and `load_config_from` uses it with its own path so the
 /// loader stays fully path-isolated. It intentionally has no global side effects
 /// (the settings snapshot is refreshed by the callers that own that state).
-fn save_config_to(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+/// `pub(crate)` so `Inner::save_to` (`api/state.rs`) can reuse the same atomic
+/// write with an explicit path in tests.
+pub(crate) fn save_config_to(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let tmp = path.with_extension("json.tmp");
@@ -645,6 +705,46 @@ mod tests {
         assert!(back.settings.auto_launch_on_startup);
     }
 
+    /// Task 5.10 (#54): in-app shortcut defaults are exactly the
+    /// previously hardcoded bindings, and old configs without the
+    /// field deserialize to those defaults (additive, no bump).
+    #[test]
+    fn app_shortcuts_defaults_and_old_config_round_trip() {
+        let mut expected: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut insert = |name: &str, keys: &[&str]| {
+            expected.insert(
+                name.to_string(),
+                keys.iter().map(|s| s.to_string()).collect(),
+            );
+        };
+        insert("undo", &["ctrl-z"]);
+        insert("redo", &["ctrl-shift-z", "ctrl-y"]);
+        insert("save", &["ctrl-s"]);
+        insert("delete_zone", &["backspace", "delete"]);
+        insert("nudge_left", &["left"]);
+        insert("nudge_right", &["right"]);
+        insert("nudge_up", &["up"]);
+        insert("nudge_down", &["down"]);
+        insert("resize_left", &["shift-left"]);
+        insert("resize_right", &["shift-right"]);
+        insert("resize_up", &["shift-up"]);
+        insert("resize_down", &["shift-down"]);
+        assert_eq!(default_app_shortcuts(), expected);
+        assert_eq!(default_config().app_shortcuts, expected);
+
+        // Old config without the field → defaults via serde default.
+        let old: AppConfig =
+            serde_json::from_str(r#"{"profiles":{},"active_profile":""}"#).unwrap();
+        assert_eq!(old.app_shortcuts, expected);
+        // Round trip preserves a customized map.
+        let mut cfg = default_config();
+        cfg.app_shortcuts
+            .insert("undo".to_string(), vec!["ctrl-x".to_string()]);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.app_shortcuts["undo"], vec!["ctrl-x".to_string()]);
+    }
+
     #[test]
     fn zone_notes_default_to_empty_and_round_trip() {
         // Old configs have no `notes` field — it must default to empty.
@@ -732,6 +832,9 @@ mod tests {
 
     #[test]
     fn refresh_loaded_settings_propagates_runtime_edits() {
+        let _loaded_guard = LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // Bug B7: the snapshot must reflect a changed setting after refresh.
         let s = Settings {
             app_list_cap: 999,

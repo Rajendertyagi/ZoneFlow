@@ -12,6 +12,7 @@ use crate::config::AppConfig;
 use crate::native_loop::OverlayZone;
 use crate::system::HotkeyFailures;
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 /// Maximum number of retained log lines (oldest are dropped first).
 const LOG_CAP: usize = 500;
@@ -75,6 +76,27 @@ pub struct Inner {
     pub logs: VecDeque<LogLine>,
     /// Next log sequence number.
     next_seq: u64,
+    /// Test seam: when set, [`Inner::save`] writes to this path instead of the
+    /// production `config_path()`. Production workers leave it `None`.
+    pub save_path: Option<PathBuf>,
+    /// Monotonic count of completed native hotkey registrations, bumped by
+    /// the `HotkeyRegistrationFinished` ack. The GUI compares it against the
+    /// value captured when a hotkey save was submitted so its "saved"
+    /// feedback waits for the registration outcome instead of reporting
+    /// success as soon as the (async) re-registration is merely queued.
+    pub hotkey_registration_seq: u64,
+    /// Installed-apps enumeration cache: `(cached_at, app_list_cap_used,
+    /// entries)`. Runtime-only (never persisted, not part of snapshots);
+    /// the cap is part of the validity key so a live cap change cannot
+    /// serve a stale-capped list. See `INSTALLED_APPS_TTL_SECS` in
+    /// `commands.rs`.
+    pub installed_cache: Option<(std::time::Instant, usize, Vec<crate::apps::AppEntry>)>,
+    /// Most recent apply outcome + monotonic sequence (Task 4.1), mirrored
+    /// into every snapshot so tray-originated applies surface in the GUI
+    /// results panel exactly like toolbar applies.
+    pub last_apply: Option<crate::api::dto::ApplyResultDto>,
+    pub last_apply_inactive: bool,
+    pub last_apply_seq: u64,
 }
 
 impl Inner {
@@ -101,6 +123,12 @@ impl Inner {
             hindex: 0,
             logs: VecDeque::new(),
             next_seq: 1,
+            save_path: None,
+            hotkey_registration_seq: 0,
+            installed_cache: None,
+            last_apply: None,
+            last_apply_inactive: false,
+            last_apply_seq: 0,
         }
     }
 
@@ -314,9 +342,43 @@ impl Inner {
         self.drag_zones()
     }
 
+    /// Record an apply outcome for snapshot mirroring (Task 4.1). Bumps
+    /// the sequence so GUI clients can sync exactly once per apply.
+    pub fn record_apply(&mut self, dto: crate::api::dto::ApplyResultDto) {
+        self.last_apply = Some(dto);
+        self.last_apply_inactive = false;
+        self.last_apply_seq = self.last_apply_seq.wrapping_add(1);
+    }
+
+    /// Record a layout-disabled (inactive) apply outcome.
+    pub fn record_apply_inactive(&mut self) {
+        self.last_apply = None;
+        self.last_apply_inactive = true;
+        self.last_apply_seq = self.last_apply_seq.wrapping_add(1);
+    }
+
     /// Persist the current draft: write to disk, then update the dirty baseline.
+    /// Writes to `save_path` when the test seam is set, otherwise to the
+    /// production config path. A failed write leaves the baseline untouched,
+    /// so the draft stays dirty and the caller can surface the error.
     pub fn save(&mut self) -> Result<(), String> {
-        crate::config::save_config(&self.draft).map_err(|e| e.to_string())?;
+        match self.save_path.clone() {
+            Some(path) => self.save_to(&path),
+            None => {
+                crate::config::save_config(&self.draft).map_err(|e| e.to_string())?;
+                self.last_saved_json = serde_json::to_string(&self.draft).unwrap_or_default();
+                Ok(())
+            }
+        }
+    }
+
+    /// Persist the current draft to an explicit path (the seam `save` uses in
+    /// tests). Mirrors `save_config`'s side effects — atomic write plus the
+    /// loaded-settings refresh — via the single `save_config_to`
+    /// implementation; on success the path becomes the dirty baseline.
+    pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
+        crate::config::save_config_to(path, &self.draft).map_err(|e| e.to_string())?;
+        crate::config::refresh_loaded_settings(&self.draft.settings);
         self.last_saved_json = serde_json::to_string(&self.draft).unwrap_or_default();
         Ok(())
     }
@@ -380,6 +442,10 @@ impl Inner {
                 enabled: self.layout_enabled,
             },
             hotkey_failures,
+            hotkey_registration_seq: self.hotkey_registration_seq,
+            last_apply: self.last_apply.clone(),
+            last_apply_inactive: self.last_apply_inactive,
+            last_apply_seq: self.last_apply_seq,
             auto_start_registered,
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
@@ -443,6 +509,77 @@ mod tests {
         // same way `save` does after a successful disk write.
         s.last_saved_json = serde_json::to_string(&s.draft).unwrap();
         assert!(!s.is_dirty());
+    }
+
+    /// Unique temp config path per test (atomic counter, mirroring
+    /// `api::commands` tests) so parallel runs cannot collide on one file.
+    fn temp_save_path(stem: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "zoneflow_state_{}_{}_{}.json",
+            stem,
+            std::process::id(),
+            n
+        ))
+    }
+
+    /// A save path inside a nonexistent directory: every write fails.
+    fn failing_save_path() -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!(
+                "zoneflow_state_missing_{}_{}",
+                std::process::id(),
+                n
+            ))
+            .join("ScreenLayout.json")
+    }
+
+    #[test]
+    fn save_to_writes_config_file_and_clears_dirty() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let path = temp_save_path("save");
+        let mut s = Inner::new(cfg());
+        s.draft.gap = 12;
+        s.draft.settings.grid_cols = 9;
+        assert!(s.is_dirty());
+
+        s.save_to(&path).unwrap();
+
+        assert!(
+            !s.is_dirty(),
+            "a successful save updates the dirty baseline"
+        );
+        let written: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.gap, 12);
+        assert_eq!(written.settings.grid_cols, 9);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_failure_keeps_dirty_baseline() {
+        // A path inside a nonexistent directory makes the atomic write fail
+        // before anything touches disk beyond the temp attempt.
+        let path = failing_save_path();
+        let mut s = Inner::new(cfg());
+        s.draft.gap = 12;
+        s.save_path = Some(path);
+        assert!(s.is_dirty());
+
+        assert!(s.save().is_err(), "the write must fail");
+        assert!(
+            s.is_dirty(),
+            "a failed save must not move the dirty baseline"
+        );
+        assert_eq!(
+            s.draft.gap, 12,
+            "the draft edit itself is retained for retry"
+        );
     }
 
     #[test]

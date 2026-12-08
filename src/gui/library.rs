@@ -1,0 +1,522 @@
+//! Left-pane application library: installed/running app lists, search, and
+//! drag sources for assigning onto canvas zones.
+//!
+//! Renders as a `Render` view; the row list is a native GPUI
+//! `uniform_list` (fixed-height rows, retained scroll handle) so long
+//! lists only lay out the visible subset per frame.
+
+use gpui_kit::base::Selectable;
+use gpui_kit::base::StyledExt;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::*;
+use std::sync::Arc;
+use tokio::sync::oneshot;
+
+use crate::api::commands::CommandPayload;
+use crate::api::dto::{AppEntryDto, AssignDto};
+use crate::gui::bridge::CommandRequest;
+use crate::gui::commands::push_error;
+use crate::gui::services::AppServices;
+
+/// Row height for app rows (logical px). Single source of truth: rows are
+/// built at exactly this height, which is what `uniform_list` measures.
+const APP_ROW_H: f32 = 34.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppSource {
+    Installed,
+    Running,
+}
+
+impl AppSource {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::Running => "running",
+        }
+    }
+}
+
+/// Ghost rendered under the pointer while dragging an app.
+pub struct DragGhostView {
+    label: String,
+}
+
+impl Render for DragGhostView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(Label::new(self.label.clone()))
+    }
+}
+
+pub struct LibraryState {
+    pub source: AppSource,
+    pub apps: Vec<AppEntryDto>,
+    /// Bumped whenever `apps` is replaced/cleared; part of the filter
+    /// cache key so a stale filtered list is never served.
+    apps_rev: u64,
+    /// Cached filtered view of `apps` for `(query, apps_rev)`; recomputed
+    /// only when the key changes, never cloned per render.
+    visible: Arc<Vec<AppEntryDto>>,
+    visible_key: Option<(String, u64)>,
+    pub loading: bool,
+    /// Last load failure (send/reply/parse/missing services). Shown in-view
+    /// with a Retry button; previously loaded apps stay visible alongside.
+    pub load_error: Option<String>,
+    /// Retained scroll state for the uniform list (never per-render).
+    scroll_handle: UniformListScrollHandle,
+    pub query: Entity<InputState>,
+}
+
+impl LibraryState {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search applications…"));
+        cx.subscribe(&query, |_this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut this = Self {
+            source: AppSource::Installed,
+            apps: Vec::new(),
+            apps_rev: 0,
+            visible: Arc::new(Vec::new()),
+            visible_key: None,
+            loading: false,
+            load_error: None,
+            scroll_handle: UniformListScrollHandle::new(),
+            query,
+        };
+        this.load(cx);
+        this
+    }
+
+    pub fn set_source(&mut self, source: AppSource, cx: &mut Context<Self>) {
+        if self.source == source {
+            return;
+        }
+        self.source = source;
+        self.apps.clear();
+        self.apps_rev += 1;
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        self.load(cx);
+        cx.notify();
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let Some(tx) = cx
+            .try_global::<AppServices>()
+            .map(|s| s.cmd_requests_tx.clone())
+        else {
+            self.load_error = Some("application list service unavailable".to_string());
+            cx.notify();
+            return;
+        };
+        let source = self.source.wire().to_string();
+        self.loading = true;
+        self.load_error = None;
+        cx.spawn(async move |this, cx| {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(CommandRequest {
+                    payload: CommandPayload::AppsList { source },
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.loading = false;
+                    this.load_error = Some("application list service unavailable".to_string());
+                    cx.notify();
+                });
+                return;
+            }
+            let result = reply_rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok(Ok(value)) => match serde_json::from_value::<Vec<AppEntryDto>>(value) {
+                        Ok(apps) => {
+                            this.apps = apps;
+                            this.apps_rev += 1;
+                            this.load_error = None;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "app list parse failed");
+                            this.load_error =
+                                Some(format!("could not read the application list ({e})"));
+                        }
+                    },
+                    Ok(Err(e)) => {
+                        this.load_error = Some(format!("could not load applications ({e})"));
+                    }
+                    Err(_) => {
+                        this.load_error = Some("application list service unavailable".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Filtered apps for the current query, cached by `(query, apps_rev)`:
+    /// recomputed only when either changes; renders clone the `Arc`, never
+    /// the whole list.
+    fn filtered(&mut self, cx: &App) -> Arc<Vec<AppEntryDto>> {
+        let q = self.query.read(cx).value().trim().to_lowercase();
+        let key = (q.clone(), self.apps_rev);
+        if self.visible_key.as_ref() == Some(&key) {
+            return self.visible.clone();
+        }
+        let filtered: Vec<AppEntryDto> = self
+            .apps
+            .iter()
+            .filter(|app| {
+                q.is_empty()
+                    || app.label.to_lowercase().contains(&q)
+                    || app.exe.to_lowercase().contains(&q)
+                    || app.path.to_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect();
+        self.visible = Arc::new(filtered);
+        self.visible_key = Some(key);
+        self.visible.clone()
+    }
+
+    fn app_row(&self, app: &AppEntryDto, cx: &App) -> AnyElement {
+        let drag_app = app.clone();
+        let label = app.label.clone();
+        let exe = app.exe.clone();
+        let path = app.path.clone();
+        let label_click = label.clone();
+        let exe_click = exe.clone();
+        let path_click = path.clone();
+
+        div()
+            .id(ElementId::Name(format!("lib-app-{}", app.id).into()))
+            .debug_selector(move || format!("library-row-{}", app.id))
+            .h(px(APP_ROW_H))
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_1().min_w_0().child(Label::new(label).truncate()))
+            .child(div().min_w_0().child(Label::new(exe).truncate()))
+            .on_drag(drag_app, |value, _offset, _window, cx| {
+                cx.new(|_| DragGhostView {
+                    label: value.label.clone(),
+                })
+            })
+            .on_click(move |_, _, cx| {
+                let spec = AssignDto {
+                    label: label_click.clone(),
+                    exe: exe_click.clone(),
+                    path: path_click.clone(),
+                    launcher_path: String::new(),
+                    launcher_show_console: true,
+                };
+                match cx
+                    .try_global::<AppServices>()
+                    .and_then(|s| s.canvas_store.read(cx).selected_zone)
+                {
+                    Some(zone_id) => crate::gui::assign::assign_app_guarded(cx, zone_id, spec),
+                    None => push_error(cx, "Select a zone on the canvas first"),
+                }
+            })
+            .into_any_element()
+    }
+
+    fn rows_for(&self, range: std::ops::Range<usize>, cx: &App) -> Vec<AnyElement> {
+        self.visible
+            .get(range)
+            .unwrap_or(&[])
+            .iter()
+            .map(|app| self.app_row(app, cx))
+            .collect()
+    }
+}
+
+impl Render for LibraryState {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let visible = self.filtered(cx);
+        let count = visible.len();
+        let this = cx.entity();
+
+        // Native uniform_list: bounded-height container with hidden
+        // overflow (upstream contract), retained scroll handle, stable id.
+        let list_this = this.clone();
+        let scroll_handle = self.scroll_handle.clone();
+        let body = div()
+            .debug_selector(|| "library-body".to_string())
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_hidden()
+            .pr_4()
+            .child(
+                uniform_list("library-apps", count, move |range, _window, cx| {
+                    list_this.read(cx).rows_for(range, cx)
+                })
+                .track_scroll(&scroll_handle)
+                .h_full(),
+            )
+            .child(
+                gpui_kit::component::scroll::Scrollbar::vertical(&scroll_handle)
+                    .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+            )
+            .into_any_element();
+
+        let source = self.source;
+        let tabs = div().h_flex().gap_1().children(
+            vec![AppSource::Installed, AppSource::Running]
+                .into_iter()
+                .map(|s| {
+                    let mut button = Button::new(match s {
+                        AppSource::Installed => "library-installed",
+                        AppSource::Running => "library-running",
+                    })
+                    .label(match s {
+                        AppSource::Installed => "Installed",
+                        AppSource::Running => "Running",
+                    });
+                    button = button.selected(source == s).toggled(source == s);
+                    let this = this.clone();
+                    button
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |l, cx| l.set_source(s, cx));
+                        })
+                        .into_any_element()
+                }),
+        );
+
+        let mut children: Vec<AnyElement> = vec![
+            tabs.into_any_element(),
+            Input::new(&self.query).into_any_element(),
+        ];
+        if self.loading {
+            children.push(Label::new("Loading…").into_any_element());
+        } else {
+            if let Some(error) = &self.load_error {
+                let this_retry = this.clone();
+                children.push(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Label::new(format!("Couldn't load applications: {error}")))
+                        .child(Button::new("library-retry").label("Retry").on_click(
+                            move |_, _, cx| {
+                                this_retry.update(cx, |l, cx| l.load(cx));
+                            },
+                        ))
+                        .into_any_element(),
+                );
+            }
+            if count == 0 {
+                if self.load_error.is_none() {
+                    children.push(
+                        div()
+                            .debug_selector(|| "library-empty".to_string())
+                            .child(Label::new("No applications found."))
+                            .into_any_element(),
+                    );
+                }
+            } else {
+                children.push(body);
+            }
+        }
+
+        div()
+            .debug_selector(|| "library-root".to_string())
+            .v_flex()
+            .gap_2()
+            .p_2()
+            .flex_1()
+            .min_h_0()
+            .children(children)
+    }
+}
+
+#[cfg(all(test, feature = "gui-test"))]
+mod tests {
+    // Explicit imports only: `use super::*` would glob gpui-kit's `test`
+    // macro over the builtin and recurse (see gui/mod.rs gui_tests).
+    use super::LibraryState;
+    use crate::api::dto::AppEntryDto;
+    use crate::gui::services::AppServices;
+    use crate::gui::state::{AppStore, ApplyResultsStore, CanvasStore, DialogService, EditorStore};
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::AppContext;
+
+    fn entry(id: &str, label: &str) -> AppEntryDto {
+        AppEntryDto {
+            id: id.to_string(),
+            label: label.to_string(),
+            exe: format!("{label}.exe"),
+            path: format!(r"C:\Apps\{label}.exe"),
+        }
+    }
+
+    fn install_services(app: &mut gpui_kit::App, dead_channel: bool) {
+        let (cmd_requests_tx, cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let _ = dead_channel;
+        let (to_ui_tx, _to_ui_rx) = tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+        let shutdown = crate::native_loop::ShutdownHandle::new(
+            std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+            crate::native_loop::SharedEvent::new_test(),
+            std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+        let app_store = app.new(|_| AppStore::new());
+        let editor_store = app.new(|_| EditorStore::new());
+        let dialog_service = app.new(|_| DialogService::new());
+        let canvas_store = app.new(|cx| CanvasStore::new(cx));
+        let apply_results = app.new(|_| ApplyResultsStore::default());
+        let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+        app.set_global(AppServices {
+            app_store,
+            editor_store,
+            dialog_service,
+            canvas_store,
+            apply_results,
+            resizable_state,
+            cmd_requests_tx,
+            to_ui_tx,
+            shutdown,
+            startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bridge_task: None,
+            shutdown_task: None,
+            exit_task: None,
+            quit_subscription: None,
+            window_closed_sub: None,
+            appearance_sub: None,
+            window_open: true,
+            window_handle: None,
+            close_in_progress: false,
+            exiting: false,
+            last_window_bounds: None,
+            settings_form: None,
+        });
+        // These tests only exercise the dead-channel failure path.
+        drop(cmd_requests_rx);
+    }
+
+    /// Task 2.3-C: the filtered list is cached by (query, apps_rev) —
+    /// unchanged inputs reuse the same Arc; a query or apps change
+    /// recomputes.
+    #[gpui_kit::test]
+    fn filter_cache_reuses_until_query_or_apps_change(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let state = app.new(|cx| LibraryState::new(window, cx));
+            state.update(app, |s, cx| {
+                s.apps = vec![
+                    entry("1", "Chrome"),
+                    entry("2", "Code"),
+                    entry("3", "Calculator"),
+                ];
+                s.apps_rev = 1;
+                s.load_error = None;
+                let first = s.filtered(cx);
+                let second = s.filtered(cx);
+                assert!(
+                    std::sync::Arc::ptr_eq(&first, &second),
+                    "unchanged query+apps must reuse the cached Arc"
+                );
+                assert_eq!(first.len(), 3);
+
+                s.query.update(cx, |i, cx| i.set_value("c", window, cx));
+                let third = s.filtered(cx);
+                assert!(
+                    !std::sync::Arc::ptr_eq(&first, &third),
+                    "a query change must recompute"
+                );
+                assert_eq!(third.len(), 3, "all three labels contain 'c'");
+
+                s.query.update(cx, |i, cx| i.set_value("chr", window, cx));
+                let fourth = s.filtered(cx);
+                assert_eq!(fourth.len(), 1);
+                assert_eq!(fourth[0].label, "Chrome");
+
+                s.apps_rev = 2;
+                let fifth = s.filtered(cx);
+                assert!(
+                    !std::sync::Arc::ptr_eq(&fourth, &fifth),
+                    "an apps revision change must recompute"
+                );
+            });
+        });
+    }
+
+    /// Task 2.3-E: with no AppServices global, construction's load lands
+    /// in the error state instead of silently showing an empty list.
+    #[gpui_kit::test]
+    fn load_without_services_sets_error_state(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let state = app.new(|cx| LibraryState::new(window, cx));
+            assert!(
+                state.read(app).load_error.is_some(),
+                "missing services must surface an error state"
+            );
+            assert!(!state.read(app).loading);
+        });
+    }
+
+    /// Task 2.3-E: a failed refresh keeps previously loaded apps visible
+    /// (stale-while-error) and records the error.
+    #[gpui_kit::test]
+    fn load_failure_keeps_previous_apps(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let state = window.update(|window, app| {
+            gpui_kit::init(app);
+            install_services(app, true);
+            let state = app.new(|cx| LibraryState::new(window, cx));
+            state.update(app, |s, cx| {
+                s.apps = vec![entry("1", "Chrome")];
+                s.apps_rev = 1;
+                s.load(cx);
+            });
+            state
+        });
+        window.run_until_parked();
+        window.update(|_, app| {
+            let s = state.read(app);
+            assert!(s.load_error.is_some(), "dead channel must set load_error");
+            assert_eq!(s.apps.len(), 1, "previous apps must be retained");
+            assert!(!s.loading);
+        });
+    }
+
+    /// Task 2.3-A/G: a long list renders through the native uniform_list
+    /// without panicking (layout of the visible subset only).
+    #[gpui_kit::test]
+    fn render_smoke_many_apps(cx: &mut gpui_kit::TestAppContext) {
+        let (_state, window) = cx.add_window_view(|window, cx| {
+            gpui_kit::init(cx);
+            let mut s = LibraryState::new(window, cx);
+            s.apps = (0..60)
+                .map(|i| entry(&i.to_string(), &format!("App{i}")))
+                .collect();
+            s.apps_rev = 1;
+            s.load_error = None;
+            s
+        });
+        window.update(|window, cx| window.render_frame(cx));
+    }
+}
