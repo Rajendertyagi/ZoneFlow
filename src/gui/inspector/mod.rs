@@ -388,7 +388,7 @@ pub(crate) fn switch_row(
         .child(Label::new(label));
     row = row.child(
         Switch::new(id)
-            .with_size(UiSize::Large)
+            .with_size(UiSize::XSmall)
             .accessibility_label(label)
             .checked(checked)
             .on_click(move |requested, _, cx| {

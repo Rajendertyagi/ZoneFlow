@@ -393,7 +393,7 @@ impl PickerState {
                 .child(Label::new("Show console when running script"))
                 .child(
                     Switch::new("picker-console")
-                        .with_size(UiSize::Large)
+                        .with_size(UiSize::XSmall)
                         .accessibility_label("Show console when running script")
                         .checked(show_console)
                         .on_click(move |requested, _, cx| {
