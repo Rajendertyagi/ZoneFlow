@@ -213,7 +213,17 @@ impl LibraryState {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(div().flex_1().min_w_0().child(Label::new(label).truncate()))
-            .child(div().min_w_0().child(Label::new(exe).truncate()))
+            .child(
+                div()
+                    .debug_selector(move || format!("library-exe-{}", app.id))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        Label::new(exe)
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            )
             .on_drag(drag_app, |value, _offset, _window, cx| {
                 cx.new(|_| DragGhostView {
                     label: value.label.clone(),
@@ -518,5 +528,33 @@ mod tests {
             s
         });
         window.update(|window, cx| window.render_frame(cx));
+
+        // F7: a long exe name truncates inside the row bounds.
+        window.update(|_, app| {
+            _state.update(app, |s, cx| {
+                s.apps.insert(
+                    0,
+                    AppEntryDto {
+                        id: "long".to_string(),
+                        label: "LongApp".to_string(),
+                        exe: "very-long-executable-name-that-overflows.exe".to_string(),
+                        path: "C:\\Long\\very-long-executable-name-that-overflows.exe".to_string(),
+                    },
+                );
+                s.apps_rev += 1;
+                cx.notify();
+            });
+        });
+        window.update(|window, cx| window.render_frame(cx));
+        let row = window
+            .debug_bounds("library-row-long")
+            .expect("long-exe row renders");
+        let exe = window
+            .debug_bounds("library-exe-long")
+            .expect("long-exe label renders");
+        assert!(
+            exe.origin.x + exe.size.width <= row.origin.x + row.size.width + gpui_kit::px(1.0),
+            "exe label must truncate inside row bounds: exe {exe:?} row {row:?}"
+        );
     }
 }

@@ -16,10 +16,16 @@ pub const SIDEBAR_MAX_W: f32 = 420.0;
 pub const INSPECTOR_W: f32 = 320.0;
 pub const INSPECTOR_MIN_W: f32 = 260.0;
 pub const INSPECTOR_MAX_W: f32 = 520.0;
+/// Below this window width the inspector auto-collapses (Task F8):
+/// sidebar + centre must stay usable at the 960px minimum window.
+pub const INSPECTOR_BREAKPOINT_W: f32 = 1008.0;
+/// Minimum viable centre-canvas width when restoring persisted panel
+/// widths on a narrow window (Task F8 clamp floor).
+pub const CENTRE_MIN_W: f32 = 380.0;
 
 pub const PROFILES_MAX_H: f32 = 220.0;
 pub const RATIO_INPUT_W: f32 = 56.0;
-pub const HOTKEY_NAME_W: f32 = 140.0;
+pub const HOTKEY_NAME_W: f32 = 160.0;
 pub const SETTINGS_FIELD_W: f32 = 200.0;
 pub const FORM_MAX_W: f32 = 720.0;
 pub const FORM_LABEL_W: f32 = 180.0;

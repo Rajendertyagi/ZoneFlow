@@ -4,6 +4,7 @@ impl RootView {
     pub(crate) fn editor_view(
         &self,
         snapshot: Option<&StateSnapshot>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.try_global::<CanvasTokens>().cloned().unwrap_or_default();
@@ -12,11 +13,45 @@ impl RootView {
             selected_zone.and_then(|id| snapshot.and_then(|s| s.zones.iter().find(|z| z.id == id)));
         let logs = snapshot.map(|s| s.logs.as_slice()).unwrap_or(&[]);
 
+        // Responsive inspector (Task F8): below the breakpoint the
+        // inspector auto-collapses unless the user force-opened it at
+        // this size; restored panel widths clamp so the centre canvas
+        // stays viable at the current window width.
+        let viewport_w = f32::from(window.viewport_size().width);
+        let (inspector_open, inspector_override) = {
+            let e = self.editor_store.read(cx);
+            (e.inspector_open, e.inspector_override)
+        };
+        let inspector_visible =
+            inspector_effective_visible(inspector_open, inspector_override, viewport_w);
+        let (sidebar_w, inspector_w) = crate::gui::panel_prefs::clamp_panel_widths(
+            self.panel_widths
+                .sidebar_w
+                .unwrap_or(crate::gui::metrics::SIDEBAR_W),
+            self.panel_widths
+                .inspector_w
+                .unwrap_or(crate::gui::metrics::INSPECTOR_W),
+            viewport_w,
+            inspector_visible,
+        );
+
         h_resizable("editor-panes")
             .with_state(&self.resizable_state)
+            // Drag-end persistence (Task F8): the pinned group callback
+            // fires on mouse-up / drag completion, not per frame.
+            .on_resize(|state, _window, cx| {
+                let sizes: Vec<f32> = state
+                    .read(cx)
+                    .sizes()
+                    .iter()
+                    .map(|p| f32::from(*p))
+                    .collect();
+                crate::gui::panel_prefs::PanelWidths::save_widths(&sizes);
+            })
             .child(
                 resizable_panel()
-                    .size(px(crate::gui::metrics::SIDEBAR_W))
+                    .fixed()
+                    .size(px(sidebar_w))
                     .size_range(
                         px(crate::gui::metrics::SIDEBAR_MIN_W)
                             ..px(crate::gui::metrics::SIDEBAR_MAX_W),
@@ -60,7 +95,9 @@ impl RootView {
             )
             .child(
                 resizable_panel()
-                    .size(px(crate::gui::metrics::INSPECTOR_W))
+                    .fixed()
+                    .visible(inspector_visible)
+                    .size(px(inspector_w))
                     .size_range(
                         px(crate::gui::metrics::INSPECTOR_MIN_W)
                             ..px(crate::gui::metrics::INSPECTOR_MAX_W),
@@ -269,6 +306,12 @@ impl RootView {
                     .into_any_element(),
             );
         }
+        controls.push(
+            div()
+                .debug_selector(|| "toolbar-ratio-label".to_string())
+                .child(Label::new("Ratio").text_color(cx.theme().muted_foreground))
+                .into_any_element(),
+        );
         controls.push(
             div()
                 .flex_none()

@@ -292,11 +292,18 @@ impl InspectorState {
         this: Entity<InspectorState>,
         cx: &App,
     ) -> AnyElement {
-        // Process/Browser/Macro need a selected zone: disabled (and not
-        // selected-styled) while none is selected or pre-snapshot. The
-        // chosen tab is preserved across deselect/reselect — only its
-        // button state changes. Console shows logs independent of
-        // selection, so it stays enabled and live.
+        // No selection (or pre-snapshot): no tab bar at all — Console
+        // content directly (Task F7). The chosen tab stays preserved
+        // in self.tab and returns on reselect.
+        if zone.is_none() {
+            return div()
+                .v_flex()
+                .gap_2()
+                .p_2()
+                .size_full()
+                .child(console_tab(&self.console_scroll, logs))
+                .into_any_element();
+        }
         let has_zone = zone.is_some();
         let mut tabs: Vec<AnyElement> = Vec::new();
         for (id, label, tab) in [

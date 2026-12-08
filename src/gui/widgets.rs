@@ -36,7 +36,7 @@ pub(crate) fn profile_state_pills(
                 .child(
                     Label::new("Applied")
                         .text_color(cx.theme().success_foreground)
-                        .text_size(px(10.0)),
+                        .text_size(rems(0.625)),
                 )
                 .into_any_element(),
         );
@@ -54,7 +54,7 @@ pub(crate) fn profile_state_pills(
                 .child(
                     Label::new("Selected")
                         .text_color(cx.theme().secondary_foreground)
-                        .text_size(px(10.0)),
+                        .text_size(rems(0.625)),
                 )
                 .into_any_element(),
         );
@@ -181,7 +181,28 @@ pub(crate) fn status_segment_labeled(label: &str, value: &str) -> AnyElement {
         .into_any_element()
 }
 
+/// Zone-count text with correct pluralization ("1 zone" / "N zones").
+pub(crate) fn pluralize_zones(n: usize) -> String {
+    if n == 1 {
+        "1 zone".to_string()
+    } else {
+        format!("{n} zones")
+    }
+}
+
 /// Toned status-bar segment (explicit theme colour).
 pub(crate) fn status_segment_toned(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
     Label::new(text).text_color(color).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pluralize_zones;
+
+    #[test]
+    fn pluralize_zones_singular_plural() {
+        assert_eq!(pluralize_zones(0), "0 zones");
+        assert_eq!(pluralize_zones(1), "1 zone");
+        assert_eq!(pluralize_zones(2), "2 zones");
+    }
 }

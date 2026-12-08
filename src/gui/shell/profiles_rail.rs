@@ -43,6 +43,7 @@ impl RootView {
             let selected = summary.map(|s| s.selected).unwrap_or(false);
             let zone_count = profile.zones.len();
             let state_pills = crate::gui::widgets::profile_state_pills(name, applied, selected, cx);
+            let name_sel = name.clone();
 
             let n_row = name.clone();
             let n_sel = name.clone();
@@ -55,6 +56,7 @@ impl RootView {
             rows.push(
                 div()
                     .id(ElementId::Name(format!("profile-row-{name}").into()))
+                    .debug_selector(move || format!("profile-row-{name}"))
                     .v_flex()
                     .gap_1()
                     .p_1()
@@ -71,17 +73,21 @@ impl RootView {
                     })
                     .child(
                         div()
-                            .h_flex()
+                            .flex()
+                            .flex_wrap()
                             .gap_2()
                             .items_center()
                             .child(crate::gui::widgets::profile_thumbnail(profile, cx))
-                            // Name truncates first (flex_1 + min_w_0); zone
-                            // count, state pills, and ⋯ are flex_none so the
+                            // Name truncates first (flex_1 + min_w_0) with a
+                            // 72px floor: below it the pills wrap to a second
+                            // line instead of crushing the name (Task F7).
+                            // Zone count, pills, and ⋯ are flex_none so the
                             // menu button is always visible at min width.
                             .child(
                                 div()
+                                    .debug_selector(move || format!("profile-name-{name_sel}"))
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(rems(4.5))
                                     .child(Label::new(name.clone()).truncate()),
                             )
                             .child(

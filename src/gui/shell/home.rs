@@ -96,13 +96,14 @@ impl RootView {
                     div()
                         .h_flex()
                         .flex_wrap()
-                        .gap_2()
+                        .gap_4()
                         .children(vec![
                             section(
                                 "Applied profile",
                                 vec![Label::new(format!(
-                                    "{} · {} zones",
-                                    snap.applied, applied_zones
+                                    "{} · {}",
+                                    snap.applied,
+                                    crate::gui::widgets::pluralize_zones(applied_zones)
                                 ))
                                 .into_any_element()],
                             ),
@@ -146,7 +147,7 @@ impl RootView {
                         div()
                             .id(ElementId::Name(format!("home-profile-{name}").into()))
                             .debug_selector(move || format!("home-profile-{sel_name}"))
-                            .w(px(220.0))
+                            .w(rems(13.75))
                             .v_flex()
                             .gap_2()
                             .p_3()
@@ -166,7 +167,7 @@ impl RootView {
                                     .child(Label::new(name.clone()).truncate()),
                             )
                             .child(
-                                Label::new(format!("{zone_count} zones"))
+                                Label::new(crate::gui::widgets::pluralize_zones(zone_count))
                                     .text_color(cx.theme().muted_foreground),
                             )
                             .child(div().h_flex().gap_1().children(
@@ -174,6 +175,9 @@ impl RootView {
                                     name, applied, selected, cx,
                                 ),
                             ))
+                            // Spacer pins the button row to the card bottom
+                            // so cards in a wrap row align (Task F7).
+                            .child(div().flex_1())
                             .child(
                                 div()
                                     .h_flex()
@@ -206,6 +210,7 @@ impl RootView {
                     div()
                         .h_flex()
                         .flex_wrap()
+                        .items_stretch()
                         .gap_2()
                         .children(profile_cards)
                         .into_any_element(),

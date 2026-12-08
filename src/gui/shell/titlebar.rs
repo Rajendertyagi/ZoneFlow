@@ -6,9 +6,8 @@ use super::*;
 fn caption_button(
     id: &'static str,
     aria: &'static str,
-    icon: gpui_kit::assets::IconName,
+    content: AnyElement,
     hover_bg: Hsla,
-    fg: Hsla,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
     div()
@@ -23,7 +22,7 @@ fn caption_button(
         .cursor_pointer()
         .hover(move |this| this.bg(hover_bg))
         .on_click(on_click)
-        .child(gpui_kit::component::Icon::new(icon).text_color(fg))
+        .child(content)
         .into_any_element()
 }
 
@@ -88,8 +87,8 @@ impl RootView {
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
-                            .w(px(18.0))
-                            .h(px(18.0))
+                            .w(rems(1.125))
+                            .h(rems(1.125))
                             .rounded_sm()
                             .bg(cx.theme().primary)
                             .flex()
@@ -112,32 +111,77 @@ impl RootView {
                     .debug_selector(|| "caption-drag".to_string())
                     .window_control_area(WindowControlArea::Drag),
             )
+            .child({
+                // Inspector toggle (Task F8): always visible so the
+                // inspector can be hidden at wide widths and force-opened
+                // below the auto-collapse breakpoint. aria-pressed
+                // (selected/toggled) reflects effective visibility.
+                let (open, override_) = {
+                    let e = self.editor_store.read(cx);
+                    (e.inspector_open, e.inspector_override)
+                };
+                let vw = f32::from(window.viewport_size().width);
+                let effective = inspector_effective_visible(open, override_, vw);
+                let store = self.editor_store.clone();
+                Button::new("caption-inspector")
+                    .label("Inspector")
+                    .ghost()
+                    .selected(effective)
+                    .toggled(effective)
+                    .on_click(move |_, window, cx| {
+                        let vw = f32::from(window.viewport_size().width);
+                        store.update(cx, |e, cx| {
+                            let effective = inspector_effective_visible(
+                                e.inspector_open,
+                                e.inspector_override,
+                                vw,
+                            );
+                            if effective {
+                                e.inspector_open = false;
+                                e.inspector_override = false;
+                            } else {
+                                e.inspector_open = true;
+                                if vw < crate::gui::metrics::INSPECTOR_BREAKPOINT_W {
+                                    e.inspector_override = true;
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+            })
             .child(caption_button(
                 "caption-minimize",
                 "Minimize",
-                gpui_kit::assets::IconName::Minus,
+                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Minus)
+                    .text_color(fg)
+                    .into_any_element(),
                 cx.theme().muted,
-                fg,
                 |_, window, _cx| window.minimize_window(),
             ))
             .child(caption_button(
                 "caption-maximize",
                 if maximized { "Restore" } else { "Maximize" },
-                if maximized {
+                gpui_kit::component::Icon::new(if maximized {
                     gpui_kit::assets::IconName::Copy
                 } else {
                     gpui_kit::assets::IconName::Square
-                },
+                })
+                .text_color(fg)
+                .into_any_element(),
                 cx.theme().muted,
-                fg,
                 |_, window, _cx| window.zoom_window(),
             ))
             .child(caption_button(
                 "caption-close",
                 "Close",
-                gpui_kit::assets::IconName::X,
+                // Task F8: IconName::Close (icons/close.svg, in the
+                // default bundle) replaces the F7 text-glyph fallback;
+                // pixel-verified in smoke (revert to "×" if blank).
+                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Close)
+                    .text_color(fg)
+                    .into_any_element(),
                 cx.theme().danger,
-                fg,
                 |_, window, cx| {
                     crate::gui::window::handle_should_close(window, cx);
                 },

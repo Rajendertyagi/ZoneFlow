@@ -43,6 +43,7 @@ pub(crate) fn console_tab(
                 .child(
                     div()
                         .id("insp-console-scroll")
+                        .debug_selector(|| "insp-console-scroll".to_string())
                         .h_full()
                         .overflow_y_scroll()
                         .pr_4()

@@ -20,6 +20,13 @@ pub struct EditorStore {
     /// Appearance preference (persisted in `appearance.json`, independent
     /// of the workspace draft).
     pub appearance: crate::gui::theme::AppearancePreference,
+    /// Inspector user preference (Task F8): the caption-bar toggle.
+    /// Session-only (not persisted), like other view state.
+    pub inspector_open: bool,
+    /// Force-open override (Task F8): set when the user explicitly
+    /// opens the inspector below the auto-collapse breakpoint; cleared
+    /// when the window crosses back above it.
+    pub inspector_override: bool,
 }
 
 impl EditorStore {
@@ -35,6 +42,8 @@ impl EditorStore {
             wizard_replace: true,
             wizard_busy: false,
             appearance: crate::gui::theme::load_preference(),
+            inspector_open: true,
+            inspector_override: false,
         }
     }
 }

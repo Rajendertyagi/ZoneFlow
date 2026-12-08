@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 
-use gpui_kit::base::Selectable;
 use gpui_kit::base::{Disableable, StyledExt};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
@@ -877,34 +876,43 @@ impl SettingsForm {
                         .into_any_element(),
                 );
                 startup_rows.push(Label::new("Close action").into_any_element());
-                let mut close_buttons: Vec<AnyElement> = Vec::new();
-                for (id, label, action) in [
-                    ("form-close-ask", "Ask", CloseAction::Ask),
-                    ("form-close-min", "Minimize", CloseAction::Minimize),
-                    ("form-close-exit", "Exit", CloseAction::Exit),
-                ] {
-                    let button = Button::new(id)
-                        .label(label)
-                        .disabled(!self.synced)
-                        .selected(self.close_action == action)
-                        .toggled(self.close_action == action);
-                    let this = this.clone();
-                    close_buttons.push(
-                        button
-                            .on_click(move |_, _, cx| {
-                                this.update(cx, |f, cx| {
-                                    f.close_action = action;
-                                    cx.notify();
-                                });
-                            })
-                            .into_any_element(),
-                    );
-                }
+                // Segmented control (Task F8): selected_index derived
+                // from the draft value each render; clicks set the
+                // draft value (dirty tracking unchanged). TabBar has
+                // no disabled state, so pre-sync clicks are ignored.
+                const CLOSE_ACTIONS: [CloseAction; 3] =
+                    [CloseAction::Ask, CloseAction::Minimize, CloseAction::Exit];
+                let close_index = CLOSE_ACTIONS
+                    .iter()
+                    .position(|a| *a == self.close_action)
+                    .unwrap_or(0);
+                let synced = self.synced;
+                let this_close = this.clone();
                 startup_rows.push(
-                    div()
-                        .h_flex()
-                        .gap_1()
-                        .children(close_buttons)
+                    gpui_kit::component::tab::TabBar::new("form-close-action")
+                        .segmented()
+                        .selected_index(close_index)
+                        .on_click(move |ix, _window, cx| {
+                            if !synced {
+                                return;
+                            }
+                            let action = CLOSE_ACTIONS[*ix];
+                            this_close.update(cx, |f, cx| {
+                                f.close_action = action;
+                                cx.notify();
+                            });
+                        })
+                        .children([
+                            gpui_kit::component::tab::Tab::new()
+                                .label("Ask")
+                                .debug_selector(|| "form-close-ask-tab".to_string()),
+                            gpui_kit::component::tab::Tab::new()
+                                .label("Minimize")
+                                .debug_selector(|| "form-close-min-tab".to_string()),
+                            gpui_kit::component::tab::Tab::new()
+                                .label("Exit")
+                                .debug_selector(|| "form-close-exit-tab".to_string()),
+                        ])
                         .into_any_element(),
                 );
                 children.push(section("Startup & close", startup_rows));
@@ -985,18 +993,21 @@ impl SettingsForm {
                 for (name, input) in &self.hotkey_rows {
                     let capturing_this =
                         self.capturing == Some(CaptureTarget::Global(name.clone()));
-                    let error = self
-                        .hotkey_errors
-                        .get(name)
-                        .cloned()
-                        .or_else(|| failures.get(name).cloned());
+                    // Snapshot registration failures show a short text
+                    // (Task F7): the full "{name} ({binding})" entry
+                    // repeats the row name/binding already visible.
+                    let error =
+                        self.hotkey_errors.get(name).cloned().or_else(|| {
+                            failures.get(name).map(|_| "Failed to register".to_string())
+                        });
                     // Registry human label; unknown keys show raw name.
                     let display = defs
                         .iter()
                         .find(|d| &d.name == name)
                         .map(|d| d.label.clone())
                         .unwrap_or_else(|| name.clone());
-                    let mut name_label = Label::new(display);
+                    // Single line always (Task F7): truncate instead of wrapping.
+                    let mut name_label = Label::new(display).truncate();
                     if error.is_some() {
                         name_label = name_label.text_color(cx.theme().danger);
                     }
@@ -1065,6 +1076,9 @@ impl SettingsForm {
                     }
                     rows.push(div().v_flex().gap_1().children(col).into_any_element());
                 }
+                // Bottom slack (Task F7): last row's error line must
+                // clear the scroll viewport bottom at max scroll.
+                rows.push(div().h_4().into_any_element());
                 children.push(section("Global hotkeys", rows));
 
                 // In-app shortcuts (Task 5.10): same row shape, GPUI
@@ -1078,7 +1092,8 @@ impl SettingsForm {
                         .find(|d| d.name == name.as_str())
                         .map(|d| d.label.to_string())
                         .unwrap_or_else(|| name.clone());
-                    let mut name_label = Label::new(display);
+                    // Single line always (Task F7): truncate instead of wrapping.
+                    let mut name_label = Label::new(display).truncate();
                     if error.is_some() {
                         name_label = name_label.text_color(cx.theme().danger);
                     }
@@ -1151,6 +1166,10 @@ impl SettingsForm {
                     app_rows_el.push(div().v_flex().gap_1().children(col).into_any_element());
                 }
                 children.push(section("In-app shortcuts", app_rows_el));
+                // End-of-content slack (Task F7): container bottom
+                // padding is outside the scrollable child bounds, so
+                // the last row could sit flush/clipped at max scroll.
+                children.push(div().h_4().into_any_element());
                 // Save/Reload/Reset + dirty indicator: fixed footer
                 // (`render_actions`, Task 5.1/5.6). Save persists both
                 // maps (global via HotkeysSet, in-app via SettingsApply

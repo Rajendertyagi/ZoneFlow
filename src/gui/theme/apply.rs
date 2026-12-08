@@ -166,15 +166,14 @@ pub fn apply_appearance(
                 .cloned(),
         )
     };
-    {
-        let theme = Theme::global_mut(cx);
+    Theme::update(cx, |theme| {
         if let Some(cfg) = light_cfg {
             theme.light_theme = cfg;
         }
         if let Some(cfg) = dark_cfg {
             theme.dark_theme = cfg;
         }
-    }
+    });
     Theme::change(mode, window, cx);
 
     if let Some(text) = preset_json(preset) {

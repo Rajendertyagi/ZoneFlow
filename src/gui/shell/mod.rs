@@ -49,6 +49,9 @@ pub struct RootView {
     editor_store: Entity<EditorStore>,
     dialog_service: Entity<DialogService>,
     resizable_state: Entity<gpui_kit::component::ResizableState>,
+    /// Persisted panel widths loaded at startup (Task F8 sidecar);
+    /// used as the panels' initial sizes (state sizes win afterwards).
+    panel_widths: crate::gui::panel_prefs::PanelWidths,
     canvas_store: Entity<CanvasStore>,
     library: Entity<LibraryState>,
     inspector: Entity<InspectorState>,
@@ -169,6 +172,7 @@ impl RootView {
             editor_store,
             dialog_service,
             resizable_state,
+            panel_widths: crate::gui::panel_prefs::PanelWidths::load(),
             canvas_store,
             library,
             inspector,
@@ -384,6 +388,17 @@ impl Render for RootView {
         };
         self.toast_on_connection_change(connection, window, cx);
 
+        // Crossing back above the inspector breakpoint clears the
+        // force-open override (Task F8); no notify — this render reads
+        // the cleared value below.
+        let viewport_w = f32::from(window.viewport_size().width);
+        if viewport_w >= crate::gui::metrics::INSPECTOR_BREAKPOINT_W
+            && self.editor_store.read(cx).inspector_override
+        {
+            self.editor_store
+                .update(cx, |e, _cx| e.inspector_override = false);
+        }
+
         let editor = self.editor_store.read(cx);
         let view = editor.view;
         let close_remember = editor.close_remember;
@@ -466,6 +481,7 @@ impl Render for RootView {
                 view,
                 snapshot.as_ref(),
                 &appearance,
+                window,
                 cx,
             )))
             .child(self.status_bar(connection, snapshot.as_ref(), cx));
@@ -683,11 +699,12 @@ impl RootView {
         view: View,
         snapshot: Option<&StateSnapshot>,
         appearance: &AppearancePreference,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match view {
             View::Home => self.home_view(snapshot, cx),
-            View::Editor => self.editor_view(snapshot, cx),
+            View::Editor => self.editor_view(snapshot, window, cx),
             View::Hotkeys => self.hotkeys_view(snapshot, cx),
             View::Settings => self.settings_view(snapshot, appearance, cx),
         }
@@ -735,12 +752,19 @@ impl RootView {
                     .p_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(self.settings_form.read(cx).render_actions(
-                        FormTab::Hotkeys,
-                        snapshot,
-                        self.settings_form.clone(),
-                        cx,
-                    )),
+                    .child(
+                        div().w_full().flex().justify_center().child(
+                            div()
+                                .w_full()
+                                .max_w(px(crate::gui::metrics::FORM_MAX_W))
+                                .child(self.settings_form.read(cx).render_actions(
+                                    FormTab::Hotkeys,
+                                    snapshot,
+                                    self.settings_form.clone(),
+                                    cx,
+                                )),
+                        ),
+                    ),
             )
             .into_any_element()
     }
@@ -757,57 +781,65 @@ impl RootView {
             .child(Label::new("Settings").text_2xl().font_semibold())
             .into_any_element()];
 
-        // Mode + preset controls are functional now (they only write
-        // appearance.json; the draft is never dirtied).
-        let mode_row = |editor_store: Entity<EditorStore>| {
-            let mut row: Vec<AnyElement> = Vec::new();
-            for (id, label, mode) in [
-                ("appearance-system", "System", AppearanceMode::System),
-                ("appearance-light", "Light", AppearanceMode::Light),
-                ("appearance-dark", "Dark", AppearanceMode::Dark),
-            ] {
-                let store = editor_store.clone();
-                let button = Button::new(id)
-                    .label(label)
-                    .selected(appearance.mode == mode)
-                    .toggled(appearance.mode == mode);
-                row.push(
-                    button
-                        .on_click(move |_, window, cx| {
-                            set_appearance(&store, window, cx, |p| p.mode = mode);
-                        })
-                        .into_any_element(),
-                );
-            }
-            div().h_flex().gap_2().children(row)
-        };
-        let mode_row_el = mode_row(editor_store.clone()).into_any_element();
+        // Segmented controls (Task F8): TabBar segmented variant;
+        // selected_index derived from the current value each render.
+        // Clicks apply immediately via the same set_appearance path
+        // (appearance.json only; the draft is never dirtied).
+        const MODES: [AppearanceMode; 3] = [
+            AppearanceMode::System,
+            AppearanceMode::Light,
+            AppearanceMode::Dark,
+        ];
+        let mode_index = MODES
+            .iter()
+            .position(|m| *m == appearance.mode)
+            .unwrap_or(0);
+        let mode_store = editor_store.clone();
+        let mode_bar = gpui_kit::component::tab::TabBar::new("appearance-mode")
+            .segmented()
+            .selected_index(mode_index)
+            .on_click(move |ix, window, cx| {
+                let mode = MODES[*ix];
+                set_appearance(&mode_store, window, cx, |p| p.mode = mode);
+            })
+            .children([
+                gpui_kit::component::tab::Tab::new()
+                    .label("System")
+                    .debug_selector(|| "appearance-mode-system".to_string()),
+                gpui_kit::component::tab::Tab::new()
+                    .label("Light")
+                    .debug_selector(|| "appearance-mode-light".to_string()),
+                gpui_kit::component::tab::Tab::new()
+                    .label("Dark")
+                    .debug_selector(|| "appearance-mode-dark".to_string()),
+            ])
+            .into_any_element();
 
-        let preset_row = |editor_store: Entity<EditorStore>| {
-            let mut row: Vec<AnyElement> = Vec::new();
-            for (id, label, preset) in [
-                ("preset-amber", "Amber", "zoneflow-amber"),
-                ("preset-caffeine", "Caffeine", "caffeine"),
-            ] {
-                let store = editor_store.clone();
-                let button = Button::new(id)
-                    .label(label)
-                    .selected(appearance.preset == preset)
-                    .toggled(appearance.preset == preset);
-                row.push(
-                    button
-                        .on_click(move |_, window, cx| {
-                            set_appearance(&store, window, cx, |p| p.preset = preset.to_string());
-                        })
-                        .into_any_element(),
-                );
-            }
-            div().h_flex().gap_2().children(row)
-        };
-        let preset_row_el = preset_row(editor_store).into_any_element();
+        const PRESETS: [&str; 2] = ["zoneflow-amber", "caffeine"];
+        let preset_index = PRESETS
+            .iter()
+            .position(|p| *p == appearance.preset.as_str())
+            .unwrap_or(0);
+        let preset_store = editor_store.clone();
+        let preset_bar = gpui_kit::component::tab::TabBar::new("appearance-preset")
+            .segmented()
+            .selected_index(preset_index)
+            .on_click(move |ix, window, cx| {
+                let preset = PRESETS[*ix];
+                set_appearance(&preset_store, window, cx, |p| p.preset = preset.to_string());
+            })
+            .children([
+                gpui_kit::component::tab::Tab::new()
+                    .label("Amber")
+                    .debug_selector(|| "appearance-preset-amber".to_string()),
+                gpui_kit::component::tab::Tab::new()
+                    .label("Caffeine")
+                    .debug_selector(|| "appearance-preset-caffeine".to_string()),
+            ])
+            .into_any_element();
         // Appearance gets the same card treatment as the form sections
         // (Task 5.2) and joins the same centred column.
-        children.push(section("Appearance", vec![mode_row_el, preset_row_el]));
+        children.push(section("Appearance", vec![mode_bar, preset_bar]));
 
         // Form after the appearance controls, sharing the single scroll
         // container (the form itself no longer scrolls). Apply/Reload
@@ -850,12 +882,19 @@ impl RootView {
                     .p_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(self.settings_form.read(cx).render_actions(
-                        FormTab::Settings,
-                        snapshot,
-                        self.settings_form.clone(),
-                        cx,
-                    )),
+                    .child(
+                        div().w_full().flex().justify_center().child(
+                            div()
+                                .w_full()
+                                .max_w(px(crate::gui::metrics::FORM_MAX_W))
+                                .child(self.settings_form.read(cx).render_actions(
+                                    FormTab::Settings,
+                                    snapshot,
+                                    self.settings_form.clone(),
+                                    cx,
+                                )),
+                        ),
+                    ),
             )
             .into_any_element()
     }
@@ -890,6 +929,19 @@ impl RootView {
             )))
             .into_any_element()
     }
+}
+
+/// Effective inspector visibility (Task F8 breakpoint semantics):
+/// visible iff the user toggle is on AND (the window is at/above the
+/// auto-collapse breakpoint OR the user force-opened it below the
+/// breakpoint via the caption toggle). The override is cleared when
+/// the window crosses back above the breakpoint (see `render`).
+pub(crate) fn inspector_effective_visible(
+    user_open: bool,
+    override_open: bool,
+    viewport_w: f32,
+) -> bool {
+    user_open && (viewport_w >= crate::gui::metrics::INSPECTOR_BREAKPOINT_W || override_open)
 }
 
 /// Apply an appearance change from a settings control: update the store,
@@ -1453,6 +1505,30 @@ mod tests {
         assert!(
             window.update(|window, _app| menu_apply_bounds(window).is_none()),
             "outside click must dismiss the menu"
+        );
+
+        // F7: at minimum window width the name keeps a readable floor
+        // (pills wrap instead of crushing it) and ⋯ stays in the row.
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)));
+        window.run_until_parked();
+        let name_bounds = window
+            .debug_bounds("profile-name-Website")
+            .expect("profile name wrapper renders");
+        assert!(
+            name_bounds.size.width >= gpui_kit::px(64.0),
+            "profile name keeps readable width at 960px, got {:?}",
+            name_bounds.size.width
+        );
+        let row_bounds = window
+            .debug_bounds("profile-row-Website")
+            .expect("profile row renders");
+        let menu_bounds =
+            window.update(|window, _app| window.find("profile-menu-Website").bounds());
+        assert!(
+            menu_bounds.origin.x >= row_bounds.origin.x
+                && menu_bounds.origin.x + menu_bounds.size.width
+                    <= row_bounds.origin.x + row_bounds.size.width,
+            "⋯ button must stay inside the row at 960px: menu {menu_bounds:?} row {row_bounds:?}"
         );
     }
 
@@ -2516,11 +2592,9 @@ mod tests {
         });
         window.run_until_parked();
 
-        // Switch to the Console tab and confirm the log region renders
-        // (header + Refresh reachable) with 50 lines present.
-        window.update(|window, app| {
-            window.click("insp-tab-console", app);
-        });
+        // No zone selected: Console renders directly (no tab bar,
+        // Task F7). Confirm the log region renders (header + Refresh
+        // reachable) with 50 lines present.
         window.run_until_parked();
         let refresh = window.update(|window, _app| {
             window
@@ -2682,6 +2756,28 @@ mod tests {
             save.origin.y + save.size.height <= gpui_kit::px(600.0),
             "Save hotkeys must be fully visible at 960×600: {save:?}"
         );
+
+        // F7: footer buttons align with the centred column's left edge.
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(1280.0), gpui_kit::px(800.0)));
+        window.run_until_parked();
+        let column = window
+            .debug_bounds("hotkeys-column")
+            .expect("hotkeys column must render");
+        // First footer button (Reload) starts at the column's left edge.
+        let reload_wide = window
+            .update(|window, _app| {
+                window
+                    .find_all_by_label("Reload")
+                    .first()
+                    .map(|s| s.bounds())
+            })
+            .expect("Reload button must render at 1280px");
+        assert!(
+            (f32::from(reload_wide.origin.x) - f32::from(column.origin.x)).abs() <= 8.0,
+            "footer buttons align with column left edge: reload {:?} column {:?}",
+            reload_wide,
+            column
+        );
     }
 
     /// Task 5.2 (#16): at wide window (1280px) the settings form column
@@ -2818,6 +2914,65 @@ mod tests {
         assert!(
             tints.size.width >= gpui_kit::px(480.0),
             "zone tints field must stretch to the form edge: {tints:?}"
+        );
+
+        // Task F8: segmented appearance controls apply on click
+        // (Tab accessible name = label).
+        let light = window.update(|window, _app| window.find_by_label("Light").bounds());
+        window.simulate_click(
+            gpui_kit::point(
+                light.origin.x + light.size.width / 2.0,
+                light.origin.y + light.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let mode = window.update(|_, app| {
+            app.global::<AppServices>()
+                .editor_store
+                .read(app)
+                .appearance
+                .mode
+        });
+        assert_eq!(
+            mode,
+            crate::gui::theme::AppearanceMode::Light,
+            "Light tab must apply light mode"
+        );
+
+        // Task F8: segmented close-action sets the draft value (dirty).
+        let settings_dirty = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|_, app| {
+                let services = app.global::<AppServices>();
+                let snap = services
+                    .app_store
+                    .read(app)
+                    .snapshot
+                    .clone()
+                    .expect("snapshot present");
+                services
+                    .settings_form
+                    .as_ref()
+                    .expect("settings form registered")
+                    .read(app)
+                    .is_settings_dirty(app, &snap)
+            })
+        };
+        assert!(!settings_dirty(&mut window), "form starts clean");
+        let exit_tab = window
+            .debug_bounds("form-close-exit-tab")
+            .expect("Exit tab must render");
+        window.simulate_click(
+            gpui_kit::point(
+                exit_tab.origin.x + exit_tab.size.width / 2.0,
+                exit_tab.origin.y + exit_tab.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert!(
+            settings_dirty(&mut window),
+            "Exit tab must dirty the settings form"
         );
     }
 
@@ -4793,6 +4948,9 @@ mod tests {
         );
         let (cmd_requests_tx, mut cmd_requests_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let root_slot: std::rc::Rc<std::cell::RefCell<Option<gpui_kit::Entity<RootView>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let root_slot_in = root_slot.clone();
         let (_root, window) = cx.add_window_view(move |window, cx| {
             gpui_kit::init(cx);
             cx.spawn(async move |_this, _cx| {
@@ -4855,12 +5013,81 @@ mod tests {
                     canvas_store,
                 )
             });
+            *root_slot_in.borrow_mut() = Some(root_view.clone());
             gpui_kit::component::Root::new(root_view, window, cx)
         });
         window.run_until_parked();
         assert!(
             window.debug_bounds("hk-error-profile_1").is_some(),
             "registration failure must highlight its row"
+        );
+
+        // F7: snapshot failures display short text; the last row's
+        // error stays fully visible at max scroll (bottom spacer),
+        // and the longest name label stays on one line.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                if let Some(snap) = s.snapshot.as_mut() {
+                    snap.hotkey_failures = vec!["toggle_layout (Ctrl+Alt+T)".to_string()];
+                }
+                cx.notify();
+            });
+        });
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)));
+        window.run_until_parked();
+        // Label text is exposed as the node value, not the accessible label.
+        assert!(
+            window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("Failed to register"))),
+            "snapshot failure must display short text"
+        );
+        let name_label = window.update(|window, _app| {
+            window
+                .elements()
+                .iter()
+                .find(|e| e.value() == Some("Toggle layout on/off"))
+                .map(|e| e.bounds())
+                .expect("toggle_layout name label renders")
+        });
+        assert!(
+            name_label.size.height <= gpui_kit::px(20.0),
+            "hotkey name label must stay on one line, got {:?}",
+            name_label.size.height
+        );
+        // Bottom visibility: scroll the last global row's error
+        // (toggle_layout) to the viewport bottom; it must be fully
+        // visible, not clipped (bottom slack, Task F7).
+        let scroll0 = window
+            .debug_bounds("hotkeys-scroll")
+            .expect("hotkeys scroll region renders");
+        let err0 = window
+            .debug_bounds("hk-error-toggle_layout")
+            .expect("toggle_layout error renders");
+        let desired = err0.origin.y + err0.size.height - scroll0.origin.y - scroll0.size.height
+            + gpui_kit::px(8.0);
+        let root = root_slot.borrow().clone().expect("root captured");
+        window.update(|_, app| {
+            root.read(app)
+                .hotkeys_scroll
+                .set_offset(gpui_kit::point(gpui_kit::px(0.0), -desired));
+        });
+        // Direct offset changes do not notify; force a frame.
+        window.update(|window, cx| window.render_frame(cx));
+        window.run_until_parked();
+        let scroll = window
+            .debug_bounds("hotkeys-scroll")
+            .expect("hotkeys scroll region renders");
+        let err = window
+            .debug_bounds("hk-error-toggle_layout")
+            .expect("toggle_layout error renders");
+        assert!(
+            err.origin.y >= scroll.origin.y - gpui_kit::px(1.0)
+                && err.origin.y + err.size.height
+                    <= scroll.origin.y + scroll.size.height + gpui_kit::px(1.0),
+            "last error line fully visible at max scroll: err {err:?} scroll {scroll:?}"
         );
     }
 
@@ -5285,6 +5512,35 @@ mod tests {
         let _heading = window
             .debug_bounds("home-heading")
             .expect("home heading renders");
+
+        // F7: cards in the wrap row share one height and their
+        // Apply buttons align on the same y.
+        let mut card_heights: Vec<f32> = Vec::new();
+        let mut apply_ys: Vec<f32> = Vec::new();
+        for name in ["Coding", "Trading", "Website"] {
+            let card = window
+                .debug_bounds(format!("home-profile-{name}").leak())
+                .unwrap_or_else(|| panic!("{name} card must render"));
+            card_heights.push(f32::from(card.size.height));
+            let apply = window.update(|window, _app| {
+                window
+                    .find(gpui_kit::ElementId::Name(
+                        format!("home-apply-{name}").into(),
+                    ))
+                    .bounds()
+            });
+            apply_ys.push(f32::from(apply.origin.y));
+        }
+        let h0 = card_heights[0];
+        assert!(
+            card_heights.iter().all(|h| (h - h0).abs() < 1.0),
+            "profile cards must share one height, got {card_heights:?}"
+        );
+        let y0 = apply_ys[0];
+        assert!(
+            apply_ys.iter().all(|y| (y - y0).abs() < 1.0),
+            "Apply buttons must align on one y, got {apply_ys:?}"
+        );
 
         // Card click (centre) loads the profile.
         window.simulate_click(
@@ -5797,6 +6053,15 @@ mod tests {
             "ratio input bounds {ratio:?} must be inside the 960x600 window"
         );
 
+        let ratio_label = window
+            .debug_bounds("toolbar-ratio-label")
+            .expect("ratio label must render");
+        assert!(
+            ratio_label.origin.x >= gpui_kit::px(0.0)
+                && ratio_label.origin.x + ratio_label.size.width <= gpui_kit::px(960.0),
+            "ratio label bounds {ratio_label:?} must be inside the 960x600 window"
+        );
+
         // Wide width: single row — all controls share one y band.
         window.simulate_resize(gpui_kit::size(gpui_kit::px(1920.0), gpui_kit::px(1080.0)));
         window.run_until_parked();
@@ -5984,12 +6249,12 @@ mod tests {
         );
     }
 
-    /// Task 3.12 (#11): with no zone selected, Process/Browser/Macro tabs
-    /// are disabled (clicks are no-ops, no active styling) while Console
-    /// stays live; selecting a zone enables them, and the chosen tab is
+    /// Task 3.12 (#11) + F7: with no zone selected the inspector tab
+    /// bar is not rendered at all — Console content shows directly.
+    /// Selecting a zone brings the tabs back, and the chosen tab is
     /// preserved across deselect/reselect.
     #[gpui_kit::test]
-    fn inspector_tabs_disabled_without_selection(cx: &mut gpui_kit::TestAppContext) {
+    fn inspector_tabs_hidden_without_selection(cx: &mut gpui_kit::TestAppContext) {
         let (cmd_requests_tx, _cmd_requests_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let (root, window) = cx.add_window_view(move |window, cx| {
@@ -6077,33 +6342,24 @@ mod tests {
             window.run_until_parked();
         };
 
-        // No selection: Browser click is a no-op (tab stays Process);
-        // Console click works and shows live log content (Refresh).
-        window.update(|window, app| {
-            window.click("insp-tab-browser", app);
-        });
-        window.run_until_parked();
-        assert_eq!(
-            tab(window),
-            crate::gui::inspector::InspectorTab::Process,
-            "disabled Browser tab must not become active without a selection"
-        );
-        window.update(|window, app| {
-            window.click("insp-tab-console", app);
-        });
-        window.run_until_parked();
-        assert_eq!(
-            tab(window),
-            crate::gui::inspector::InspectorTab::Console,
-            "Console tab stays enabled without a selection"
-        );
+        // No selection: no tab bar at all; Console content directly.
+        for label in ["Process", "Browser", "Macro", "Console"] {
+            assert!(
+                window.update(|window, _app| window.try_find_by_label(label).is_none()),
+                "{label} tab must be hidden without a selection"
+            );
+        }
         assert!(
             window.update(|window, _app| window.try_find_by_label("Refresh").is_some()),
-            "Console content (Refresh button) must be live without a selection"
+            "Console content (Refresh button) must show without a selection"
         );
 
-        // Select the zone: tabs enable; Browser becomes clickable.
+        // Select the zone: tabs return; Browser becomes clickable.
         set_selected(window, Some(1));
+        assert!(
+            window.update(|window, _app| window.try_find_by_label("Browser").is_some()),
+            "tabs must return once a zone is selected"
+        );
         window.update(|window, app| {
             window.click("insp-tab-browser", app);
         });
@@ -6114,23 +6370,77 @@ mod tests {
             "Browser tab must activate once a zone is selected"
         );
 
-        // Deselect: tabs disable again (Process click no-op, choice kept);
-        // reselect: Browser is still the active tab (choice preserved).
+        // Deselect: tabs hide again (choice kept); reselect: Browser
+        // is still the active tab (choice preserved).
         set_selected(window, None);
-        window.update(|window, app| {
-            window.click("insp-tab-process", app);
-        });
-        window.run_until_parked();
+        assert!(
+            window.update(|window, _app| window.try_find_by_label("Browser").is_none()),
+            "tabs must hide again on deselect"
+        );
         assert_eq!(
             tab(window),
             crate::gui::inspector::InspectorTab::Browser,
-            "disabled Process click must not change the preserved tab choice"
+            "tab choice must be preserved while hidden"
         );
         set_selected(window, Some(1));
         assert_eq!(
             tab(window),
             crate::gui::inspector::InspectorTab::Browser,
             "tab choice must be preserved across deselect/reselect"
+        );
+
+        // Task F8 breakpoint: below 1008px the inspector panel
+        // auto-collapses (Console scroll region unrendered); the
+        // caption toggle force-opens it (override), and crossing back
+        // above the breakpoint clears the override.
+        set_selected(window, None);
+        assert!(
+            window.debug_bounds("insp-console-scroll").is_some(),
+            "inspector visible at default wide size"
+        );
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)));
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("insp-console-scroll").is_none(),
+            "inspector auto-collapses below the breakpoint"
+        );
+        window.update(|window, app| {
+            window.click("caption-inspector", app);
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("insp-console-scroll").is_some(),
+            "caption toggle force-opens the inspector below the breakpoint"
+        );
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(1280.0), gpui_kit::px(800.0)));
+        window.run_until_parked();
+        let override_cleared = window.update(|_, app| {
+            !app.global::<AppServices>()
+                .editor_store
+                .read(app)
+                .inspector_override
+        });
+        assert!(override_cleared, "override clears above the breakpoint");
+        assert!(
+            window.debug_bounds("insp-console-scroll").is_some(),
+            "inspector visible again above the breakpoint"
+        );
+        // Toggle hides at wide width and re-opens.
+        window.update(|window, app| {
+            window.click("caption-inspector", app);
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("insp-console-scroll").is_none(),
+            "caption toggle hides the inspector at wide width"
+        );
+        window.update(|window, app| {
+            window.click("caption-inspector", app);
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("insp-console-scroll").is_some(),
+            "caption toggle re-opens the inspector"
         );
     }
 }

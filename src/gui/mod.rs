@@ -11,6 +11,7 @@ pub mod commands;
 pub mod inspector;
 pub mod library;
 pub mod metrics;
+pub mod panel_prefs;
 pub mod picker;
 pub mod profiles;
 pub mod services;

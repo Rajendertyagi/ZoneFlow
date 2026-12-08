@@ -66,10 +66,14 @@ impl RootView {
                 div()
                     .id(ElementId::Name(format!("wiz-cell-{i}").into()))
                     .absolute()
-                    .left(px(r.x / 100.0 * 320.0))
-                    .top(px(r.y / 100.0 * 180.0))
-                    .w(px((r.w / 100.0 * 320.0).max(1.0)))
-                    .h(px((r.h / 100.0 * 180.0).max(1.0)))
+                    .left(px(r.x / 100.0 * crate::gui::metrics::WIZARD_PREVIEW_W))
+                    .top(px(r.y / 100.0 * crate::gui::metrics::WIZARD_PREVIEW_H))
+                    .w(px(
+                        (r.w / 100.0 * crate::gui::metrics::WIZARD_PREVIEW_W).max(1.0)
+                    ))
+                    .h(px(
+                        (r.h / 100.0 * crate::gui::metrics::WIZARD_PREVIEW_H).max(1.0)
+                    ))
                     .border_1()
                     .border_color(cx.theme().border)
                     .child(Label::new(format!("{}", i + 1)))

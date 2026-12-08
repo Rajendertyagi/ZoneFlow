@@ -41,7 +41,7 @@ impl RootView {
                     div()
                         .debug_selector(|| "status-applied".to_string())
                         .min_w_0()
-                        .max_w(px(180.0))
+                        .max_w(rems(11.25))
                         .child(crate::gui::widgets::status_segment_labeled(
                             "Applied", applied,
                         ))
@@ -51,7 +51,7 @@ impl RootView {
                     div()
                         .debug_selector(|| "status-selected".to_string())
                         .min_w_0()
-                        .max_w(px(180.0))
+                        .max_w(rems(11.25))
                         .child(crate::gui::widgets::status_segment_labeled(
                             "Selected", selected,
                         ))
@@ -86,7 +86,7 @@ impl RootView {
                     "status-zones",
                     crate::gui::widgets::status_segment_labeled(
                         "Zones",
-                        &snap.zones.len().to_string(),
+                        &format!("{}", snap.zones.len()),
                     ),
                 ));
                 if !snap.hotkey_failures.is_empty() {
