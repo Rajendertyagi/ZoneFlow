@@ -6029,6 +6029,60 @@ mod tests {
             payloads.iter().any(|p| p.contains("Save")),
             "dirty Save button must dispatch Save, got: {payloads:?}"
         );
+
+        // F15a: the layout Switch renders checked from snap.enabled
+        // (the harness snapshot defaults to enabled), keeps the old
+        // "home-toggle" debug selector on its wrapper, and clicking
+        // it dispatches Disable; with the snapshot flipped off it
+        // renders unchecked and clicking dispatches Enable.
+        assert!(
+            window.debug_bounds("home-toggle").is_some(),
+            "home-toggle wrapper must keep its debug selector"
+        );
+        let checked = window.update(|window, _app| window.find("home-layout-toggle").checked());
+        assert_eq!(
+            checked,
+            Some(true),
+            "switch must render checked when snap.enabled is true"
+        );
+        let _ = drain(&mut cmd_requests_rx);
+        window.update(|window, app| {
+            window.click("home-layout-toggle", app);
+        });
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads.iter().any(|p| p.contains("Disable")),
+            "clicking a checked layout switch must dispatch Disable, got: {payloads:?}"
+        );
+
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                if let Some(snap) = s.snapshot.as_mut() {
+                    snap.enabled = false;
+                    snap.status.enabled = false;
+                }
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let checked = window.update(|window, _app| window.find("home-layout-toggle").checked());
+        assert_eq!(
+            checked,
+            Some(false),
+            "switch must render unchecked when snap.enabled is false"
+        );
+        let _ = drain(&mut cmd_requests_rx);
+        window.update(|window, app| {
+            window.click("home-layout-toggle", app);
+        });
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads.iter().any(|p| p.contains("Enable")),
+            "clicking an unchecked layout switch must dispatch Enable, got: {payloads:?}"
+        );
     }
 
     /// Task 4.8 (#37): the apply-results panel is height-capped — many

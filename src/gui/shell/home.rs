@@ -1,5 +1,7 @@
 use super::*;
 use crate::gui::widgets::section;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Sizable, Size as UiSize};
 
 impl RootView {
     pub(crate) fn home_view(&self, snapshot: Option<&StateSnapshot>, cx: &App) -> AnyElement {
@@ -50,23 +52,33 @@ impl RootView {
                                 }),
                         )
                         .child(
-                            Button::new("home-toggle")
-                                .label(if enabled {
-                                    "Disable layout"
-                                } else {
-                                    "Enable layout"
-                                })
-                                .on_click(move |_, _, cx| {
-                                    crate::gui::commands::run_command(
-                                        cx,
-                                        if enabled {
-                                            CommandPayload::Disable
-                                        } else {
-                                            CommandPayload::Enable
-                                        },
-                                        "toggle layout",
-                                    );
-                                }),
+                            // Layout enable switch (Task F15a): XSmall
+                            // Switch with the semantic success colour for
+                            // the checked track; the wrapper keeps the
+                            // old "home-toggle" debug selector stable.
+                            div()
+                                .debug_selector(|| "home-toggle".to_string())
+                                .h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Switch::new("home-layout-toggle")
+                                        .with_size(UiSize::XSmall)
+                                        .label("Layout enabled")
+                                        .checked(enabled)
+                                        .color(cx.theme().success)
+                                        .on_click(move |requested, _, cx| {
+                                            crate::gui::commands::run_command(
+                                                cx,
+                                                if *requested {
+                                                    CommandPayload::Enable
+                                                } else {
+                                                    CommandPayload::Disable
+                                                },
+                                                "toggle layout",
+                                            );
+                                        }),
+                                ),
                         )
                         .into_any_element(),
                 );
