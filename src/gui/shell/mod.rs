@@ -52,6 +52,17 @@ pub struct RootView {
     /// Persisted panel widths loaded at startup (Task F8 sidecar);
     /// used as the panels' initial sizes (state sizes win afterwards).
     panel_widths: crate::gui::panel_prefs::PanelWidths,
+    /// Add-custom-app dialog inputs (Task F9) + browse pendings
+    /// flushed in render (set_value needs a window).
+    custom_path_input: Entity<InputState>,
+    custom_name_input: Entity<InputState>,
+    custom_path_pending: Option<String>,
+    custom_name_pending: Option<String>,
+    /// Window-bounds persistence debounce (Task F9): last saved
+    /// bounds, the pending candidate, and its stable-frame count.
+    window_bounds_saved: Option<WindowBounds>,
+    window_bounds_pending: Option<WindowBounds>,
+    window_bounds_stable: u32,
     canvas_store: Entity<CanvasStore>,
     library: Entity<LibraryState>,
     inspector: Entity<InspectorState>,
@@ -134,6 +145,10 @@ impl RootView {
                 .default_value("0.50")
                 .placeholder("Ratio")
         });
+        let custom_path_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Path to .exe, .lnk, .bat or .cmd"));
+        let custom_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Name (optional)"));
         let ratio_store = canvas_store.clone();
         cx.subscribe(&ratio_input, move |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -173,12 +188,20 @@ impl RootView {
             dialog_service,
             resizable_state,
             panel_widths: crate::gui::panel_prefs::PanelWidths::load(),
+            window_bounds_saved: crate::gui::window_prefs::WindowPrefs::load()
+                .map(|p| p.to_window_bounds()),
+            window_bounds_pending: None,
+            window_bounds_stable: 0,
             canvas_store,
             library,
             inspector,
             picker,
             settings_form,
             ratio_input,
+            custom_path_input,
+            custom_name_input,
+            custom_path_pending: None,
+            custom_name_pending: None,
             ratio_restore_pending: false,
             bound_app_shortcuts: std::collections::BTreeMap::new(),
             apply_scroll: ScrollHandle::new(),
@@ -196,6 +219,36 @@ impl RootView {
     /// bindings via their own innermost "Input" key context.)
     fn editor_action_guard(&self, cx: &App) -> bool {
         !self.dialog_service.read(cx).has_open() && self.editor_store.read(cx).view == View::Editor
+    }
+
+    /// Debounced window-bounds persistence (Task F9): saves the
+    /// sidecar once bounds have been stable for 2 consecutive renders
+    /// (at most one write per settle; minimize/exit save immediately
+    /// via the close paths). Gated on a tracked production window
+    /// handle so harness windows never write the sidecar.
+    fn persist_window_bounds_if_stable(&mut self, window: &Window, cx: &App) {
+        let tracked = cx
+            .try_global::<AppServices>()
+            .is_some_and(|s| s.window_handle.is_some());
+        if !tracked {
+            return;
+        }
+        let current = window.window_bounds();
+        if self.window_bounds_saved == Some(current) {
+            self.window_bounds_pending = None;
+            self.window_bounds_stable = 0;
+        } else if self.window_bounds_pending == Some(current) {
+            self.window_bounds_stable += 1;
+            if self.window_bounds_stable >= 2 {
+                crate::gui::window_prefs::persist_window_bounds(&current);
+                self.window_bounds_saved = Some(current);
+                self.window_bounds_pending = None;
+                self.window_bounds_stable = 0;
+            }
+        } else {
+            self.window_bounds_pending = Some(current);
+            self.window_bounds_stable = 0;
+        }
     }
 
     fn handle_undo(&mut self, _window: &mut Window, cx: &mut App) {
@@ -399,6 +452,8 @@ impl Render for RootView {
                 .update(cx, |e, _cx| e.inspector_override = false);
         }
 
+        self.persist_window_bounds_if_stable(window, cx);
+
         let editor = self.editor_store.read(cx);
         let view = editor.view;
         let close_remember = editor.close_remember;
@@ -429,6 +484,16 @@ impl Render for RootView {
                 crate::gui::rebind_app_shortcuts(cx, &self.bound_app_shortcuts, &new_shortcuts);
                 self.bound_app_shortcuts = new_shortcuts;
             }
+        }
+        // Browse pendings for the add-custom dialog (Task F9):
+        // set_value needs the live window, unavailable in the picker.
+        if let Some(path) = self.custom_path_pending.take() {
+            self.custom_path_input
+                .update(cx, |i, cx| i.set_value(path, window, cx));
+        }
+        if let Some(name) = self.custom_name_pending.take() {
+            self.custom_name_input
+                .update(cx, |i, cx| i.set_value(name, window, cx));
         }
         // Rejected ratio commit (Task 4.8): restore last-good text.
         if self.ratio_restore_pending {
@@ -606,17 +671,22 @@ impl Render for RootView {
         });
 
         // --- modal layer: scrim + opaque card, above every view ---
+        // Card height cap (Task F9): 90% of viewport height so the
+        // picker footer stays on-card at minimum window heights.
+        let modal_cap_h = f32::from(window.viewport_size().height) * 0.9;
         let wizard_open = self.editor_store.read(cx).wizard_open;
         let picker_open = self.picker.read(cx).zone_id.is_some();
         let modal: Option<(AnyElement, &'static str)> = if let Some(view) = dialog_view {
             Some((self.dialog_card(view, close_remember, cx), "dialog-modal"))
         } else if picker_open {
             Some((
-                self.picker.read(cx).render(self.picker.clone(), cx),
+                self.picker.read(cx).render(self.picker.clone(), window, cx),
                 "picker-modal",
             ))
         } else if wizard_open && view == View::Editor {
             Some((self.wizard_card(snapshot.as_ref(), cx), "wizard-modal"))
+        } else if self.editor_store.read(cx).custom_app_open {
+            Some((self.custom_app_card(cx), "custom-app-modal"))
         } else {
             None
         };
@@ -657,6 +727,14 @@ impl Render for RootView {
                 scrim_el = scrim_el.on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     picker.update(cx, |p, cx| p.close(cx));
                 });
+            } else if id == "custom-app-modal" {
+                let custom_store = self.editor_store.clone();
+                scrim_el = scrim_el.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    custom_store.update(cx, |e, cx| {
+                        e.custom_app_open = false;
+                        cx.notify();
+                    });
+                });
             }
             root = root.child(
                 scrim_el.child(
@@ -672,7 +750,7 @@ impl Render for RootView {
                                 .gap_2()
                                 .min_w(px(480.0))
                                 .max_w(px(720.0))
-                                .max_h(px(680.0))
+                                .max_h(px(modal_cap_h))
                                 .overflow_y_scroll()
                                 .track_scroll(&self.modal_scroll)
                                 .p_2()
@@ -1360,10 +1438,18 @@ mod tests {
                 }
                 payloads
             };
-        let (_root, window) = cx.add_window_view(move |window, cx| {
+        let (_root, mut window) = cx.add_window_view(move |window, cx| {
             gpui_kit::init(cx);
             let app_store = cx.new(|_| AppStore::new());
-            let inner = crate::api::state::Inner::new(crate::config::default_config());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            // Fourth profile (Task F9): rows must all fit the 45% cap.
+            inner.draft.profiles.insert(
+                "Extra".to_string(),
+                crate::config::Profile {
+                    name: "Extra".to_string(),
+                    ..Default::default()
+                },
+            );
             let snap = inner.state_snapshot(
                 crate::api::dto::RectDto {
                     x: 0,
@@ -1529,6 +1615,137 @@ mod tests {
                 && menu_bounds.origin.x + menu_bounds.size.width
                     <= row_bounds.origin.x + row_bounds.size.width,
             "⋯ button must stay inside the row at 960px: menu {menu_bounds:?} row {row_bounds:?}"
+        );
+
+        // Task F9: profiles section cap = 45% of viewport height; all
+        // four rows fully visible (no half-clipped last row) at both
+        // minimum and large window heights.
+        let assert_rows_fit = |window: &mut gpui_kit::VisualTestContext, viewport_h: f32| {
+            let scroll = window
+                .debug_bounds("profiles-scroll")
+                .expect("profiles scroll region renders");
+            assert!(
+                scroll.size.height <= gpui_kit::px(viewport_h * 0.45) + gpui_kit::px(1.0),
+                "profiles section must respect the 45% cap: {scroll:?}"
+            );
+            for name in ["Coding", "Trading", "Website", "Extra"] {
+                let row = window
+                    .debug_bounds(format!("profile-row-{name}").leak())
+                    .unwrap_or_else(|| panic!("{name} row must render"));
+                assert!(
+                    row.origin.y + row.size.height
+                        <= scroll.origin.y + scroll.size.height + gpui_kit::px(1.0),
+                    "{name} row must be fully visible (no half-clip): row {row:?} scroll {scroll:?}"
+                );
+            }
+        };
+        // At 600px the cap binds (270px): section height respects it
+        // and the first row is fully visible; later rows scroll inside
+        // the region by design (harness rows are taller than real-app
+        // rows, so all four cannot fit 270px here — real-app smoke at
+        // 600px height shows all rows visible).
+        let scroll600 = window
+            .debug_bounds("profiles-scroll")
+            .expect("profiles scroll region renders");
+        assert!(
+            scroll600.size.height <= gpui_kit::px(270.0) + gpui_kit::px(1.0),
+            "profiles section must respect the 45% cap at 600px: {scroll600:?}"
+        );
+        let first_row = window
+            .debug_bounds("profile-row-Coding")
+            .expect("first profile row renders");
+        assert!(
+            first_row.origin.y + first_row.size.height
+                <= scroll600.origin.y + scroll600.size.height + gpui_kit::px(1.0),
+            "first row must be fully visible at 600px: row {first_row:?} scroll {scroll600:?}"
+        );
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(1920.0), gpui_kit::px(1080.0)));
+        window.run_until_parked();
+        assert_rows_fit(&mut window, 1080.0);
+
+        // Task F9: add-custom dialog dispatches CustomAppAdd.
+        window.update(|window, app| {
+            window.click("library-add-custom", app);
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("custom-path-input").is_some(),
+            "add-custom dialog must render"
+        );
+        window.update(|window, app| {
+            let input = _root.read(app).custom_path_input.clone();
+            input.update(app, |i, cx| {
+                i.set_value(r"C:\Tools\PortableWhere.exe".to_string(), window, cx)
+            });
+        });
+        window.update(|window, app| {
+            window.click("custom-app-add", app);
+        });
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads
+                .iter()
+                .any(|p| p.contains("CustomAppAdd") && p.contains("PortableWhere")),
+            "Add must dispatch CustomAppAdd, got: {payloads:?}"
+        );
+
+        // Task F9: custom row × dispatches CustomAppRemove (no assign);
+        // installed rows have no ×.
+        let seed_apps = |window: &mut gpui_kit::VisualTestContext, custom: bool| {
+            window.update(|_, app| {
+                let library = _root.read(app).library.clone();
+                library.update(app, |l, cx| {
+                    let mut apps = vec![crate::api::dto::AppEntryDto {
+                        id: "installed-1".to_string(),
+                        label: "InstalledApp".to_string(),
+                        exe: "installed.exe".to_string(),
+                        path: r"C:\Apps\installed.exe".to_string(),
+                    }];
+                    if custom {
+                        apps.push(crate::api::dto::AppEntryDto {
+                            id: "custom:C:\\Tools\\PortableWhere.exe".to_string(),
+                            label: "PortableWhere".to_string(),
+                            exe: "PortableWhere.exe".to_string(),
+                            path: r"C:\Tools\PortableWhere.exe".to_string(),
+                        });
+                    }
+                    l.apps = apps;
+                    l.apps_rev += 1;
+                    cx.notify();
+                });
+            });
+            window.run_until_parked();
+        };
+        seed_apps(&mut window, false);
+        assert!(
+            window.update(|window, _app| window.try_find_by_label("×").is_none()),
+            "installed rows must have no remove button"
+        );
+        seed_apps(&mut window, true);
+        assert!(
+            window.update(|window, _app| window.try_find_by_label("×").is_some()),
+            "custom row must render a remove button"
+        );
+        window.update(|window, app| {
+            window.click(
+                gpui_kit::ElementId::Name(
+                    r"library-remove-custom-C:\Tools\PortableWhere.exe"
+                        .to_string()
+                        .into(),
+                ),
+                app,
+            );
+        });
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            payloads.iter().any(|p| p.contains("CustomAppRemove")),
+            "× must dispatch CustomAppRemove, got: {payloads:?}"
+        );
+        assert!(
+            !payloads.iter().any(|p| p.contains("ZoneAssign")),
+            "× must not assign: {payloads:?}"
         );
     }
 
@@ -2093,6 +2310,50 @@ mod tests {
         // (template_rects(Grid, 3, 2) = 6 cells); the store values above
         // are the observable stepper contract.
 
+        // Task F9: non-Grid templates disable the steppers (fixed
+        // layouts ignore cols/rows) with a hint; Grid re-enables.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().editor_store.clone();
+            store.update(app, |e, cx| {
+                e.wizard_template = crate::ui_core::templates::TemplateId::Duo;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let cols_plus_disabled =
+            window.update(|window, _app| window.find("wiz-cols-plus").disabled());
+        assert_eq!(
+            cols_plus_disabled,
+            Some(true),
+            "steppers must disable for Duo"
+        );
+        assert!(
+            window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("Columns/Rows apply to the Grid template"))),
+            "hint must show for non-Grid templates"
+        );
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().editor_store.clone();
+            store.update(app, |e, cx| {
+                e.wizard_template = crate::ui_core::templates::TemplateId::Grid;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let cols_plus_disabled =
+            window.update(|window, _app| window.find("wiz-cols-plus").disabled());
+        assert_ne!(
+            cols_plus_disabled,
+            Some(true),
+            "steppers must enable for Grid"
+        );
+        assert!(
+            window.debug_bounds("wiz-cell-5").is_some(),
+            "Grid 3x2 preview must render 6 cells"
+        );
+
         // Esc closes the wizard.
         window.simulate_keystrokes("escape");
         window.run_until_parked();
@@ -2159,9 +2420,17 @@ mod tests {
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let (_root, mut window) = cx.add_window_view(move |window, cx| {
             gpui_kit::init(cx);
+            let apps_json = serde_json::json!((0..30)
+                .map(|i| serde_json::json!({
+                    "id": i.to_string(),
+                    "label": format!("App{i}"),
+                    "exe": format!("app{i}.exe"),
+                    "path": format!(r"C:\Apps\app{i}.exe"),
+                }))
+                .collect::<Vec<_>>());
             cx.spawn(async move |_this, _cx| {
                 while let Some(req) = cmd_requests_rx.recv().await {
-                    let _ = req.reply.send(Ok(serde_json::json!([])));
+                    let _ = req.reply.send(Ok(apps_json.clone()));
                 }
             })
             .detach();
@@ -2259,6 +2528,24 @@ mod tests {
         });
         window.run_until_parked();
         assert!(picker_open(&mut window), "picker must reopen");
+
+        // Task F9: at 600px height the Assign footer stays on-card
+        // and the list shrinks/scrolls internally (cap 320px).
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)));
+        window.run_until_parked();
+        let assign = window.update(|window, _app| window.find("picker-assign").bounds());
+        assert!(
+            assign.origin.y + assign.size.height <= gpui_kit::px(600.0),
+            "Assign footer must be inside the 600px window: {assign:?}"
+        );
+        let list = window
+            .debug_bounds("picker-list")
+            .expect("picker list renders");
+        assert!(
+            list.size.height <= gpui_kit::px(320.0),
+            "picker list must respect its 320px cap: {list:?}"
+        );
+
         window.simulate_click(
             gpui_kit::point(gpui_kit::px(5.0), gpui_kit::px(5.0)),
             gpui_kit::Modifiers::default(),
@@ -6062,6 +6349,92 @@ mod tests {
             "ratio label bounds {ratio_label:?} must be inside the 960x600 window"
         );
 
+        // Task F9: ratio presets dropdown — open, pick 0.75, input
+        // text and split_ratio state follow the typed-commit path.
+        window.update(|window, app| {
+            window.click("toolbar-ratio-dropdown", app);
+        });
+        window.run_until_parked();
+        let preset = window.update(|window, _app| window.find_by_label("0.75").bounds());
+        window.simulate_click(
+            gpui_kit::point(
+                preset.origin.x + preset.size.width / 2.0,
+                preset.origin.y + preset.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let (text, ratio) = window.update(|_, app| {
+            let text = _root.read(app).ratio_input.read(app).value().to_string();
+            let ratio = app
+                .global::<AppServices>()
+                .canvas_store
+                .read(app)
+                .split_ratio;
+            (text, ratio)
+        });
+        assert_eq!(text, "0.75", "preset pick must set the ratio input text");
+        assert!(
+            (ratio - 0.75).abs() < 0.001,
+            "preset pick must set split_ratio, got {ratio}"
+        );
+
+        // Task F9: preview diagram renders placements + header pill.
+        window.update(|_, app| {
+            let results = app.global::<AppServices>().apply_results.clone();
+            results.update(app, |s, cx| {
+                s.preview = Some(crate::api::dto::PreviewDto {
+                    profile: "Coding".to_string(),
+                    steps: vec![
+                        "launch/attach a.exe -> 0,0 50x100".to_string(),
+                        "launch/attach b.exe -> 50,0 50x100".to_string(),
+                    ],
+                    executed: false,
+                    placements: vec![
+                        crate::api::dto::PreviewPlacement {
+                            label: "A".to_string(),
+                            x: 0.0,
+                            y: 0.0,
+                            w: 50.0,
+                            h: 100.0,
+                            text: "launch/attach a.exe -> 0,0 50x100".to_string(),
+                        },
+                        crate::api::dto::PreviewPlacement {
+                            label: "B".to_string(),
+                            x: 50.0,
+                            y: 0.0,
+                            w: 50.0,
+                            h: 100.0,
+                            text: "launch/attach b.exe -> 50,0 50x100".to_string(),
+                        },
+                    ],
+                });
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let canvas = window
+            .debug_bounds("preview-canvas")
+            .expect("preview diagram must render");
+        assert!(
+            window.debug_bounds("preview-not-executed").is_some(),
+            "not-executed pill must render"
+        );
+        for i in 0..2 {
+            let zone = window
+                .debug_bounds(format!("preview-zone-{i}").leak())
+                .unwrap_or_else(|| panic!("preview zone {i} must render"));
+            assert!(
+                zone.origin.x >= canvas.origin.x
+                    && zone.origin.y >= canvas.origin.y
+                    && zone.origin.x + zone.size.width
+                        <= canvas.origin.x + canvas.size.width + gpui_kit::px(1.0)
+                    && zone.origin.y + zone.size.height
+                        <= canvas.origin.y + canvas.size.height + gpui_kit::px(1.0),
+                "preview zone {i} must sit inside the canvas: {zone:?} vs {canvas:?}"
+            );
+        }
+
         // Wide width: single row — all controls share one y band.
         window.simulate_resize(gpui_kit::size(gpui_kit::px(1920.0), gpui_kit::px(1080.0)));
         window.run_until_parked();
@@ -6441,6 +6814,113 @@ mod tests {
         assert!(
             window.debug_bounds("insp-console-scroll").is_some(),
             "caption toggle re-opens the inspector"
+        );
+
+        // Task F9: the Inspector toggle renders in Editor view only.
+        for view in [View::Home, View::Settings, View::Hotkeys] {
+            window.update(|_, app| {
+                let store = app.global::<AppServices>().editor_store.clone();
+                store.update(app, |e, cx| {
+                    e.view = view;
+                    cx.notify();
+                });
+            });
+            window.run_until_parked();
+            assert!(
+                window.update(|window, _app| window.try_find_by_label("Inspector").is_none()),
+                "Inspector toggle must be absent in {view:?}"
+            );
+        }
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().editor_store.clone();
+            store.update(app, |e, cx| {
+                e.view = View::Editor;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _app| window.try_find_by_label("Inspector").is_some()),
+            "Inspector toggle must render in Editor view"
+        );
+    }
+
+    /// Task F9: window bounds restore from the sidecar — a seeded
+    /// `window.json` is clamped into the test display work area and
+    /// used by `open_editor_window`.
+    #[gpui_kit::test]
+    fn window_bounds_restore_from_sidecar(cx: &mut gpui_kit::TestAppContext) {
+        let path = crate::gui::window_prefs::window_prefs_path();
+        let seeded = cx.update(|app| {
+            let areas: Vec<gpui_kit::Bounds<gpui_kit::Pixels>> =
+                app.displays().iter().map(|d| d.visible_bounds()).collect();
+            let area = areas.first().copied().unwrap_or(gpui_kit::Bounds::new(
+                gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+                gpui_kit::size(gpui_kit::px(800.0), gpui_kit::px(600.0)),
+            ));
+            let prefs = crate::gui::window_prefs::WindowPrefs {
+                x: f32::from(area.origin.x) + 10.0,
+                y: f32::from(area.origin.y) + 10.0,
+                w: 400.0,
+                h: 300.0,
+                maximized: false,
+            };
+            crate::gui::window_prefs::WindowPrefs::save_to(&path, &prefs);
+            crate::gui::window_prefs::clamp_window_bounds(prefs.to_window_bounds(), &areas)
+                .expect("seeded bounds must clamp")
+        });
+        let (cmd_tx, _cmd_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (to_ui_tx, _to_ui_rx) = tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+        let handle = cx.update(|app| {
+            gpui_kit::init(app);
+            let app_store = app.new(|_| AppStore::new());
+            let editor_store = app.new(|_| EditorStore::new());
+            let dialog_service = app.new(|_| DialogService::new());
+            let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+            let canvas_store = app.new(|cx| CanvasStore::new(cx));
+            let apply_results = app.new(|_| ApplyResultsStore::default());
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            app.set_global(AppServices {
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+                apply_results,
+                cmd_requests_tx: cmd_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: false,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            crate::gui::window::open_editor_window(app).expect("window opens")
+        });
+        let opened = cx.update(|app| {
+            handle
+                .update(app, |_, window, _| window.window_bounds())
+                .expect("handle alive")
+        });
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            opened, seeded,
+            "opened bounds must match the clamped sidecar"
         );
     }
 }

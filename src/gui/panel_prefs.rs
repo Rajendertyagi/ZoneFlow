@@ -70,24 +70,38 @@ impl PanelWidths {
         }
     }
 
-    /// Persist the sidebar (index 0) and inspector (index 2) widths
-    /// from a `ResizableState::sizes()` snapshot taken at drag end.
-    /// A hidden inspector reports no usable width and keeps its last
-    /// persisted value.
-    pub fn save_widths(sizes: &[f32]) {
-        let mut prefs = Self::load();
-        if let Some(w) = sizes.first() {
-            if *w > 0.0 {
-                prefs.sidebar_w = Some(*w);
-            }
+    /// Persist corrected widths (see `widths_from_sizes`) to the
+    /// sidecar. Disk format unchanged: `{sidebar_w, inspector_w}`.
+    pub fn save_widths(prefs: &PanelWidths) {
+        Self::save_to(&panels_path(), prefs);
+    }
+}
+
+/// Derive corrected panel widths from a drag-end
+/// `ResizableState::sizes()` snapshot (Task F9): the sidebar (index 0)
+/// always updates; the inspector (index 2) updates only when it was
+/// effectively visible — when hidden, `sizes[2]` holds the stretched
+/// centre width and must not be persisted as the inspector width.
+/// Short/zero sizes keep the previous values.
+pub fn widths_from_sizes(
+    sizes: &[f32],
+    inspector_visible: bool,
+    prev: &PanelWidths,
+) -> PanelWidths {
+    let mut out = prev.clone();
+    if let Some(w) = sizes.first() {
+        if *w > 0.0 {
+            out.sidebar_w = Some(*w);
         }
+    }
+    if inspector_visible {
         if let Some(w) = sizes.get(2) {
             if *w > 0.0 {
-                prefs.inspector_w = Some(*w);
+                out.inspector_w = Some(*w);
             }
         }
-        Self::save_to(&panels_path(), &prefs);
     }
+    out
 }
 
 /// Clamp restored panel widths into their size ranges and guarantee
@@ -119,7 +133,7 @@ pub fn clamp_panel_widths(
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_panel_widths, PanelWidths};
+    use super::{clamp_panel_widths, widths_from_sizes, PanelWidths};
     use crate::gui::metrics::{INSPECTOR_W, SIDEBAR_W};
 
     #[test]
@@ -134,6 +148,42 @@ mod tests {
         PanelWidths::save_to(&path, &prefs);
         assert_eq!(PanelWidths::load_from(&path), prefs);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widths_from_sizes_visible_updates_both() {
+        let prev = PanelWidths {
+            sidebar_w: Some(260.0),
+            inspector_w: Some(320.0),
+        };
+        let out = widths_from_sizes(&[300.0, 500.0, 360.0], true, &prev);
+        assert_eq!(out.sidebar_w, Some(300.0));
+        assert_eq!(out.inspector_w, Some(360.0));
+    }
+
+    #[test]
+    fn widths_from_sizes_hidden_preserves_inspector() {
+        let prev = PanelWidths {
+            sidebar_w: Some(260.0),
+            inspector_w: Some(320.0),
+        };
+        // Hidden: sizes[2] is the stretched centre width — ignored.
+        let out = widths_from_sizes(&[300.0, 660.0, 660.0], false, &prev);
+        assert_eq!(out.sidebar_w, Some(300.0));
+        assert_eq!(out.inspector_w, Some(320.0));
+    }
+
+    #[test]
+    fn widths_from_sizes_short_vec_keeps_prev() {
+        let prev = PanelWidths {
+            sidebar_w: Some(260.0),
+            inspector_w: Some(320.0),
+        };
+        assert_eq!(widths_from_sizes(&[], true, &prev), prev);
+        assert_eq!(widths_from_sizes(&[0.0], true, &prev), prev);
+        let out = widths_from_sizes(&[280.0], true, &prev);
+        assert_eq!(out.sidebar_w, Some(280.0));
+        assert_eq!(out.inspector_w, Some(320.0));
     }
 
     #[test]

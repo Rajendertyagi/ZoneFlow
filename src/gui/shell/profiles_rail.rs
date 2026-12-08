@@ -1,9 +1,11 @@
 use super::*;
+use gpui_kit::prelude::FluentBuilder as _;
 
 impl RootView {
     pub(crate) fn profiles_section(
         &self,
         snapshot: Option<&StateSnapshot>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(snap) = snapshot else {
@@ -62,6 +64,12 @@ impl RootView {
                     .p_1()
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    // Selected row fill (Task F9): secondary raised
+                    // surface; applied-only rows keep the pill only so
+                    // selected vs applied stay distinguishable.
+                    .when(selected, |this| {
+                        this.bg(cx.theme().secondary).rounded_md()
+                    })
                     .cursor_pointer()
                     // Row click loads the profile into the editor (same
                     // path as ⋯→Edit: ProfileLoad via run_discardable, so
@@ -220,6 +228,10 @@ impl RootView {
             );
         }
 
+        // Height cap (Task F9): 45% of the window viewport height so
+        // all profile rows stay fully visible at common sizes (1080p
+        // ≈486px, 600px minimum ≈270px) instead of clipping mid-row.
+        let cap_h = f32::from(window.viewport_size().height) * 0.45;
         div()
             .relative()
             .child(
@@ -227,13 +239,13 @@ impl RootView {
                     .id("profiles-scroll")
                     .debug_selector(|| "profiles-scroll".to_string())
                     .v_flex()
-                    .max_h(px(crate::gui::metrics::PROFILES_MAX_H))
+                    .max_h(px(cap_h))
                     .overflow_y_scroll()
                     // Right gutter (Task 5.8 fix): keep row ⋯ buttons
                     // clear of the 16px scrollbar track overlay.
                     .pr_4()
                     .track_scroll(&self.profiles_scroll)
-                    .child(div().v_flex().children(rows)),
+                    .child(div().v_flex().gap_2().children(rows)),
             )
             .child(vertical_scrollbar(
                 &self.profiles_scroll,

@@ -184,7 +184,7 @@ async fn close_step(
 }
 
 fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAction>) {
-    let (shutdown, cmd_requests_tx, mut auto_start, mut gap, lost, pending_result) = {
+    let (shutdown, cmd_requests_tx, mut auto_start, mut gap, lost, pending_result, window_handle) = {
         let Some(s) = app.try_global::<AppServices>() else {
             return;
         };
@@ -213,8 +213,16 @@ fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAct
             gap,
             store.is_lost(),
             pending_result,
+            s.window_handle,
         )
     };
+    // Persist window bounds now (Task F9): the window is still alive
+    // and bounds cannot change during the async close sequence.
+    if let Some(handle) = window_handle {
+        if let Ok(bounds) = handle.update(app, |_, window, _| window.window_bounds()) {
+            crate::gui::window_prefs::persist_window_bounds(&bounds);
+        }
+    }
     let pending = match pending_result {
         Ok(pending) => pending,
         Err(message) => {
@@ -318,6 +326,11 @@ pub fn minimize_current(window: &mut Window, app: &mut App) {
     window.remove_window();
     if app.try_global::<AppServices>().is_some() {
         let s = app.global_mut::<AppServices>();
+        // Persist sidecar (Task F9) only for the tracked production
+        // window (harness windows have no handle and must not write).
+        if s.window_handle.is_some() {
+            crate::gui::window_prefs::persist_window_bounds(&bounds);
+        }
         s.last_window_bounds = Some(bounds);
         s.window_open = false;
         s.window_handle = None;
@@ -341,6 +354,8 @@ fn minimize_via_handle(app: &mut App) {
     });
     let s = app.global_mut::<AppServices>();
     if let Ok(bounds) = bounds {
+        // Handle existed (production path): persist sidecar (Task F9).
+        crate::gui::window_prefs::persist_window_bounds(&bounds);
         s.last_window_bounds = Some(bounds);
     }
     s.window_open = false;

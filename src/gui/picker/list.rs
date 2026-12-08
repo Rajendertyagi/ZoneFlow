@@ -108,14 +108,17 @@ impl PickerState {
                 }
             } else {
                 // Native uniform_list in a bounded-height container:
-                // height fits the rows up to the cap, overflow hidden.
-                let list_height = px((filtered.len() as f32 * PICKER_ROW_H).min(PICKER_LIST_MAX_H));
+                // flexes to available space up to the cap and shrinks
+                // (min_h_0) so the picker footer stays pinned (Task F9).
                 let list_this = this.clone();
                 let scroll_handle = self.scroll_handle.clone();
                 rows.push(
                     div()
+                        .debug_selector(|| "picker-list".to_string())
                         .relative()
-                        .h(list_height)
+                        .flex_1()
+                        .min_h_0()
+                        .max_h(px(PICKER_LIST_MAX_H))
                         .overflow_y_hidden()
                         .pr_4()
                         .child(

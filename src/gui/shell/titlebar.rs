@@ -72,6 +72,44 @@ impl RootView {
                     .label("Settings")
                     .debug_selector(|| "nav-tab-settings".to_string()),
             ]);
+        // Inspector toggle (Task F8/F9): Editor view only — the
+        // inspector lives there; other views render nothing (the
+        // flex_1 drag spacer absorbs the space). aria-pressed
+        // (selected/toggled) reflects effective visibility.
+        let inspector_toggle: AnyElement = if view == View::Editor {
+            let (open, override_) = {
+                let e = self.editor_store.read(cx);
+                (e.inspector_open, e.inspector_override)
+            };
+            let vw = f32::from(window.viewport_size().width);
+            let effective = inspector_effective_visible(open, override_, vw);
+            let store = self.editor_store.clone();
+            Button::new("caption-inspector")
+                .label("Inspector")
+                .ghost()
+                .selected(effective)
+                .toggled(effective)
+                .on_click(move |_, window, cx| {
+                    let vw = f32::from(window.viewport_size().width);
+                    store.update(cx, |e, cx| {
+                        let effective =
+                            inspector_effective_visible(e.inspector_open, e.inspector_override, vw);
+                        if effective {
+                            e.inspector_open = false;
+                            e.inspector_override = false;
+                        } else {
+                            e.inspector_open = true;
+                            if vw < crate::gui::metrics::INSPECTOR_BREAKPOINT_W {
+                                e.inspector_override = true;
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
         div()
             .h_9()
             .w_full()
@@ -111,45 +149,7 @@ impl RootView {
                     .debug_selector(|| "caption-drag".to_string())
                     .window_control_area(WindowControlArea::Drag),
             )
-            .child({
-                // Inspector toggle (Task F8): always visible so the
-                // inspector can be hidden at wide widths and force-opened
-                // below the auto-collapse breakpoint. aria-pressed
-                // (selected/toggled) reflects effective visibility.
-                let (open, override_) = {
-                    let e = self.editor_store.read(cx);
-                    (e.inspector_open, e.inspector_override)
-                };
-                let vw = f32::from(window.viewport_size().width);
-                let effective = inspector_effective_visible(open, override_, vw);
-                let store = self.editor_store.clone();
-                Button::new("caption-inspector")
-                    .label("Inspector")
-                    .ghost()
-                    .selected(effective)
-                    .toggled(effective)
-                    .on_click(move |_, window, cx| {
-                        let vw = f32::from(window.viewport_size().width);
-                        store.update(cx, |e, cx| {
-                            let effective = inspector_effective_visible(
-                                e.inspector_open,
-                                e.inspector_override,
-                                vw,
-                            );
-                            if effective {
-                                e.inspector_open = false;
-                                e.inspector_override = false;
-                            } else {
-                                e.inspector_open = true;
-                                if vw < crate::gui::metrics::INSPECTOR_BREAKPOINT_W {
-                                    e.inspector_override = true;
-                                }
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .into_any_element()
-            })
+            .child(inspector_toggle)
             .child(caption_button(
                 "caption-minimize",
                 "Minimize",

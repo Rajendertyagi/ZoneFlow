@@ -105,6 +105,15 @@ pub enum CommandPayload {
     AppsList {
         source: String,
     },
+    /// Add a portable/standalone executable to the library (Task F9).
+    CustomAppAdd {
+        name: String,
+        path: String,
+    },
+    /// Remove a custom library entry by path (Task F9).
+    CustomAppRemove {
+        path: String,
+    },
 
     // --- actions (D1–D5) ---
     Save,
@@ -216,6 +225,8 @@ impl CommandPayload {
             | CommandPayload::AppOptionsSet { .. }
             | CommandPayload::SettingsApply { .. }
             | CommandPayload::HotkeysSet { .. }
+            | CommandPayload::CustomAppAdd { .. }
+            | CommandPayload::CustomAppRemove { .. }
             | CommandPayload::Action(_)
             | CommandPayload::MoveWindow { .. }
             | CommandPayload::HotkeyRegistrationFinished => true,
@@ -287,6 +298,48 @@ fn not_found(what: &str) -> ApiError {
 
 fn bad_request(msg: impl Into<String>) -> ApiError {
     ApiError::BadRequest(msg.into())
+}
+
+/// Normalised comparison key for Windows paths (Task F9): trimmed,
+/// forward slashes folded to backslashes, lowercased.
+fn normalize_path_key(path: &str) -> String {
+    path.trim().replace('/', "\\").to_lowercase()
+}
+
+/// Validate a custom library entry (Task F9): extension must be
+/// exe/lnk/bat/cmd (case-insensitive), the file must exist, and the
+/// name falls back to the file stem when blank.
+fn validate_custom_app(name: &str, path: &str) -> Result<crate::config::CustomApp, ApiError> {
+    let path = path.trim();
+    let p = std::path::Path::new(path);
+    let ext_ok = p.extension().is_some_and(|e| {
+        ["exe", "lnk", "bat", "cmd"]
+            .iter()
+            .any(|k| e.eq_ignore_ascii_case(k))
+    });
+    if !ext_ok {
+        return Err(bad_request(format!(
+            "'{path}' is not an .exe, .lnk, .bat or .cmd file"
+        )));
+    }
+    if !p.is_file() {
+        return Err(bad_request(format!("'{path}' does not exist")));
+    }
+    let name = name.trim();
+    let name = if name.is_empty() {
+        p.file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else {
+        name.to_string()
+    };
+    if name.is_empty() {
+        return Err(bad_request("application name is empty"));
+    }
+    Ok(crate::config::CustomApp {
+        name,
+        path: path.to_string(),
+    })
 }
 
 /// Map an autostart registry failure to the API error the UI surfaces. Kept as
@@ -1080,8 +1133,72 @@ pub fn handle(
                     .map(|(_, _, v)| v.clone())
                     .unwrap_or_default()
             };
-            let dtos = Inner::app_dtos(&list);
+            let mut dtos = Inner::app_dtos(&list);
+            if source.eq_ignore_ascii_case("installed") {
+                // Merge custom entries post-cache (Task F9): always
+                // from the current draft, so adds/removes appear
+                // immediately without waiting out the enumeration TTL.
+                // Installed enumeration wins on duplicate paths.
+                let installed: std::collections::HashSet<String> =
+                    list.iter().map(|e| normalize_path_key(&e.path)).collect();
+                for ca in &inner.draft.custom_apps {
+                    if installed.contains(&normalize_path_key(&ca.path)) {
+                        continue;
+                    }
+                    let exe = std::path::Path::new(&ca.path)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    dtos.push(super::dto::AppEntryDto {
+                        id: format!("custom:{}", ca.path),
+                        label: ca.name.clone(),
+                        exe,
+                        path: ca.path.clone(),
+                    });
+                }
+            }
             Ok(serde_json::to_value(dtos).map_err(|e| ApiError::Internal(e.to_string()))?)
+        }
+        CommandPayload::CustomAppAdd { name, path } => {
+            let entry = validate_custom_app(&name, &path)?;
+            if inner
+                .draft
+                .custom_apps
+                .iter()
+                .any(|c| normalize_path_key(&c.path) == normalize_path_key(&entry.path))
+            {
+                return Err(bad_request(format!(
+                    "'{}' is already in your library",
+                    entry.path
+                )));
+            }
+            inner.draft.custom_apps.push(entry);
+            // Persist immediately (explicit user action); roll back on
+            // save failure so memory never diverges from disk silently.
+            if let Err(e) = inner.save() {
+                inner.draft.custom_apps.pop();
+                return Err(ApiError::Internal(e.to_string()));
+            }
+            inner.log("info", "Added custom application");
+            ok()
+        }
+        CommandPayload::CustomAppRemove { path } => {
+            let key = normalize_path_key(&path);
+            let Some(ix) = inner
+                .draft
+                .custom_apps
+                .iter()
+                .position(|c| normalize_path_key(&c.path) == key)
+            else {
+                return Err(bad_request(format!("'{path}' is not in your library")));
+            };
+            let removed = inner.draft.custom_apps.remove(ix);
+            if let Err(e) = inner.save() {
+                inner.draft.custom_apps.insert(ix, removed);
+                return Err(ApiError::Internal(e.to_string()));
+            }
+            inner.log("info", "Removed custom application");
+            ok()
         }
         CommandPayload::Save => {
             inner.save().map_err(ApiError::Internal)?;
@@ -1119,28 +1236,35 @@ pub fn handle(
             cfg.active_profile = name.clone();
             let area = crate::engine::work_area();
             let zones = crate::engine_core::compute_zones(cfg.active(), area, cfg.gap);
-            let steps: Vec<String> = cfg
-                .active()
-                .zones
-                .iter()
-                .map(|z| {
-                    let r = crate::engine_core::zone_by_id(&zones, z.id)
-                        .map(|r| format!("{},{} {}x{}", r.x, r.y, r.w, r.h))
-                        .unwrap_or_else(|| "?".into());
-                    // D5: describe what would actually run. A launcher script
-                    // replaces the EXE — never claim the EXE will be launched.
-                    let what = if z.launcher_path.trim().is_empty() {
-                        format!("launch/attach {}", z.exe)
-                    } else {
-                        format!("run script {} (arrange its window)", z.launcher_path.trim())
-                    };
-                    format!("{what} -> {r}")
-                })
-                .collect();
+            let mut steps: Vec<String> = Vec::new();
+            let mut placements: Vec<super::dto::PreviewPlacement> = Vec::new();
+            for z in cfg.active().zones.iter() {
+                let r = crate::engine_core::zone_by_id(&zones, z.id)
+                    .map(|r| format!("{},{} {}x{}", r.x, r.y, r.w, r.h))
+                    .unwrap_or_else(|| "?".into());
+                // D5: describe what would actually run. A launcher script
+                // replaces the EXE — never claim the EXE will be launched.
+                let what = if z.launcher_path.trim().is_empty() {
+                    format!("launch/attach {}", z.exe)
+                } else {
+                    format!("run script {} (arrange its window)", z.launcher_path.trim())
+                };
+                let step = format!("{what} -> {r}");
+                placements.push(super::dto::PreviewPlacement {
+                    label: z.label.clone(),
+                    x: z.x,
+                    y: z.y,
+                    w: z.w,
+                    h: z.h,
+                    text: step.clone(),
+                });
+                steps.push(step);
+            }
             let dto = PreviewDto {
                 profile: name,
                 steps,
                 executed: false,
+                placements,
             };
             Ok(serde_json::to_value(dto).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
@@ -2044,11 +2168,40 @@ mod tests {
             .active_mut()
             .zones
             .push(Zone::new(1, "A", "a.exe", 0.0, 0.0, 50.0, 100.0));
+        inner
+            .draft
+            .active_mut()
+            .zones
+            .push(Zone::new(2, "B", "b.exe", 50.0, 0.0, 50.0, 100.0));
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
         let v = handle(CommandPayload::Preview, &mut inner, &mut ctx).unwrap();
         let dto: PreviewDto = serde_json::from_value(v).unwrap();
         assert!(!dto.executed);
-        assert_eq!(dto.steps.len(), 1);
+        assert_eq!(dto.steps.len(), 2);
+        // Task F9: structured placements mirror the steps.
+        assert_eq!(dto.placements.len(), 2);
+        assert_eq!(dto.placements[0].label, "A");
+        assert_eq!(
+            (
+                dto.placements[0].x,
+                dto.placements[0].y,
+                dto.placements[0].w,
+                dto.placements[0].h
+            ),
+            (0.0, 0.0, 50.0, 100.0)
+        );
+        assert_eq!(dto.placements[1].label, "B");
+        assert_eq!(
+            (
+                dto.placements[1].x,
+                dto.placements[1].y,
+                dto.placements[1].w,
+                dto.placements[1].h
+            ),
+            (50.0, 0.0, 50.0, 100.0)
+        );
+        assert_eq!(dto.placements[0].text, dto.steps[0]);
+        assert_eq!(dto.placements[1].text, dto.steps[1]);
     }
 
     #[test]
@@ -2067,6 +2220,124 @@ mod tests {
             !dto.steps[0].contains("launch/attach a.exe"),
             "preview must not claim the EXE will be launched"
         );
+    }
+
+    #[test]
+    fn custom_app_add_merge_remove_and_persist() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let dir = std::env::temp_dir().join(format!("zoneflow-custom-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_path = dir.join("PortableWhere.exe");
+        std::fs::write(&exe_path, b"").unwrap();
+        let exe_str = exe_path.to_string_lossy().to_string();
+
+        // Invalid extension rejected.
+        let txt_path = dir.join("notes.txt");
+        std::fs::write(&txt_path, b"").unwrap();
+        let err = handle(
+            CommandPayload::CustomAppAdd {
+                name: "Notes".into(),
+                path: txt_path.to_string_lossy().to_string(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(".exe"), "got {err}");
+        // Missing file rejected.
+        assert!(handle(
+            CommandPayload::CustomAppAdd {
+                name: "Nope".into(),
+                path: dir.join("nope.exe").to_string_lossy().to_string(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .is_err());
+
+        // Add with blank name → file-stem fallback.
+        handle(
+            CommandPayload::CustomAppAdd {
+                name: String::new(),
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.custom_apps.len(), 1);
+        assert_eq!(inner.draft.custom_apps[0].name, "PortableWhere");
+
+        // Duplicate (case/slash variant) rejected.
+        let dup = exe_str.replace('\\', "/").to_uppercase();
+        assert!(handle(
+            CommandPayload::CustomAppAdd {
+                name: "Dup".into(),
+                path: dup,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .is_err());
+
+        // Merged into the installed AppsList with the custom: id.
+        let v = handle(
+            CommandPayload::AppsList {
+                source: "installed".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        let dtos: Vec<crate::api::dto::AppEntryDto> = serde_json::from_value(v).unwrap();
+        let entry = dtos
+            .iter()
+            .find(|d| d.id == format!("custom:{exe_str}"))
+            .expect("custom entry merged into installed list");
+        assert_eq!(entry.label, "PortableWhere");
+        assert_eq!(entry.exe, "PortableWhere.exe");
+        assert_eq!(entry.path, exe_str);
+
+        // Persisted to the save-path config on disk.
+        let saved = std::fs::read_to_string(inner.save_path.clone().unwrap()).unwrap();
+        assert!(
+            saved.contains("PortableWhere"),
+            "config must persist custom app"
+        );
+
+        // Remove → gone from draft, list, and a second remove errors.
+        handle(
+            CommandPayload::CustomAppRemove {
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(inner.draft.custom_apps.is_empty());
+        let v = handle(
+            CommandPayload::AppsList {
+                source: "installed".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        let dtos: Vec<crate::api::dto::AppEntryDto> = serde_json::from_value(v).unwrap();
+        assert!(dtos.iter().all(|d| !d.id.starts_with("custom:")));
+        assert!(handle(
+            CommandPayload::CustomAppRemove {
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

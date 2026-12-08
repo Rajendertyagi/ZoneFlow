@@ -27,6 +27,8 @@ pub struct EditorStore {
     /// opens the inspector below the auto-collapse breakpoint; cleared
     /// when the window crosses back above it.
     pub inspector_override: bool,
+    /// Add-custom-app dialog open (Task F9).
+    pub custom_app_open: bool,
 }
 
 impl EditorStore {
@@ -44,6 +46,7 @@ impl EditorStore {
             appearance: crate::gui::theme::load_preference(),
             inspector_open: true,
             inspector_override: false,
+            custom_app_open: false,
         }
     }
 }

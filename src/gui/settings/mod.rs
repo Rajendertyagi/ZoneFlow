@@ -13,6 +13,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::{Sizable, Size as UiSize};
 use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
@@ -862,6 +863,7 @@ impl SettingsForm {
                         .child(Label::new("Start with Windows"))
                         .child(
                             Switch::new("form-auto-start")
+                                .with_size(UiSize::Large)
                                 .accessibility_label("Start with Windows")
                                 .disabled(!self.synced)
                                 .checked(self.auto_start)

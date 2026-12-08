@@ -23,7 +23,6 @@ pub const INSPECTOR_BREAKPOINT_W: f32 = 1008.0;
 /// widths on a narrow window (Task F8 clamp floor).
 pub const CENTRE_MIN_W: f32 = 380.0;
 
-pub const PROFILES_MAX_H: f32 = 220.0;
 pub const RATIO_INPUT_W: f32 = 56.0;
 pub const HOTKEY_NAME_W: f32 = 160.0;
 pub const SETTINGS_FIELD_W: f32 = 200.0;

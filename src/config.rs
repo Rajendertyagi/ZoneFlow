@@ -354,6 +354,15 @@ pub fn loaded_settings() -> Settings {
 
 /* ============================ AppConfig ============================ */
 
+/// A user-added portable/standalone executable (Task F9): shown in
+/// the library's Installed list alongside enumerated apps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomApp {
+    pub name: String,
+    pub path: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -373,6 +382,11 @@ pub struct AppConfig {
     /// no schema bump needed (same precedent as other additive fields).
     #[serde(default = "default_app_shortcuts")]
     pub app_shortcuts: BTreeMap<String, Vec<String>>,
+    /// User-added portable/standalone executables shown in the
+    /// library's Installed list (Task F9). Additive field: old
+    /// configs without it deserialize to empty — no schema bump.
+    #[serde(default)]
+    pub custom_apps: Vec<CustomApp>,
     pub settings: Settings,
     /// Panic-free fallback for `active()` when the invariant is temporarily broken.
     /// Never serialized; `validate()` repairs the real map on load.
@@ -401,6 +415,7 @@ impl Default for AppConfig {
             auto_start: false,
             hotkeys: default_hotkeys(),
             app_shortcuts: default_app_shortcuts(),
+            custom_apps: Vec::new(),
             settings: Settings::default(),
             fallback: Profile::default(),
         }

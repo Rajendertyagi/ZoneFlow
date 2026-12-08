@@ -37,16 +37,32 @@ impl RootView {
 
         h_resizable("editor-panes")
             .with_state(&self.resizable_state)
-            // Drag-end persistence (Task F8): the pinned group callback
-            // fires on mouse-up / drag completion, not per frame.
-            .on_resize(|state, _window, cx| {
-                let sizes: Vec<f32> = state
-                    .read(cx)
-                    .sizes()
-                    .iter()
-                    .map(|p| f32::from(*p))
-                    .collect();
-                crate::gui::panel_prefs::PanelWidths::save_widths(&sizes);
+            // Drag-end persistence (Task F8/F9): the pinned group
+            // callback fires on mouse-up / drag completion, not per
+            // frame. Updates the in-memory widths (via weak entity)
+            // and persists the corrected values — the inspector width
+            // only when it was effectively visible at render time.
+            .on_resize({
+                let weak = cx.weak_entity();
+                move |state, _window, cx| {
+                    let sizes: Vec<f32> = state
+                        .read(cx)
+                        .sizes()
+                        .iter()
+                        .map(|p| f32::from(*p))
+                        .collect();
+                    let updated = weak.update(cx, |root, _cx| {
+                        root.panel_widths = crate::gui::panel_prefs::widths_from_sizes(
+                            &sizes,
+                            inspector_visible,
+                            &root.panel_widths,
+                        );
+                        root.panel_widths.clone()
+                    });
+                    if let Ok(prefs) = updated {
+                        crate::gui::panel_prefs::PanelWidths::save_widths(&prefs);
+                    }
+                }
             })
             .child(
                 resizable_panel()
@@ -62,7 +78,8 @@ impl RootView {
                             .v_flex()
                             .size_full()
                             .min_h_0()
-                            .child(self.profiles_section(snapshot, cx))
+                            .pt_3()
+                            .child(self.profiles_section(snapshot, window, cx))
                             .child(div().p_2().child(Label::new("Library")))
                             .child(
                                 div()
@@ -321,6 +338,50 @@ impl RootView {
                 .into_any_element(),
         );
         {
+            // Ratio presets dropdown (Task F9): Word-style combo —
+            // the editable input stays primary; the chevron opens
+            // fixed presets merged with snapshot snap points.
+            let presets = ratio_presets(
+                snapshot
+                    .map(|s| s.settings.snap_points.as_slice())
+                    .unwrap_or(&[]),
+            );
+            let ratio_input = self.ratio_input.clone();
+            let s = store.clone();
+            controls.push(
+                Button::new("toolbar-ratio-dropdown")
+                    .icon(gpui_kit::assets::IconName::ChevronDown)
+                    .ghost()
+                    .accessibility_label("Ratio presets")
+                    .dropdown_menu(move |menu, _, _| {
+                        // Builder runs on every menu build; clone captures.
+                        let presets = presets.clone();
+                        let ratio_input = ratio_input.clone();
+                        let s = s.clone();
+                        let mut menu = menu;
+                        for preset in &presets {
+                            let text = format!("{preset:.2}");
+                            let input = ratio_input.clone();
+                            let store = s.clone();
+                            menu = menu.item(PopupMenuItem::new(text.clone()).on_click(
+                                move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(v) = parse_split_ratio(&text) {
+                                        store.update(cx, |c, cx| {
+                                            c.split_ratio = v;
+                                            cx.notify();
+                                        });
+                                    }
+                                    input.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
+                                },
+                            ));
+                        }
+                        menu
+                    })
+                    .into_any_element(),
+            );
+        }
+        {
             let s = store.clone();
             let b = Button::new("gap")
                 .label("Gap")
@@ -430,14 +491,84 @@ impl RootView {
                 }
             }
         }
+        // Visual preview diagram (Task F9): mini layout canvas from
+        // structured placements, above the scroll rows.
+        let mut preview_diagram: Option<AnyElement> = None;
         if let Some(preview) = &store.preview {
-            rows.push(
-                Label::new(format!(
-                    "Preview {} (executed: {})",
-                    preview.profile, preview.executed
-                ))
-                .into_any_element(),
-            );
+            let mut header = div()
+                .h_flex()
+                .gap_2()
+                .items_center()
+                .child(Label::new(format!("Preview — {}", preview.profile)));
+            if !preview.executed {
+                header = header.child(
+                    div()
+                        .debug_selector(|| "preview-not-executed".to_string())
+                        .rounded_full()
+                        .bg(cx.theme().muted)
+                        .px_1()
+                        .child(
+                            Label::new("not executed")
+                                .text_color(cx.theme().muted_foreground)
+                                .text_size(rems(0.625)),
+                        ),
+                );
+            }
+            rows.push(header.into_any_element());
+            if !preview.placements.is_empty() {
+                let (area_w, area_h, tints) = cx
+                    .try_global::<AppServices>()
+                    .and_then(|s| s.app_store.read(cx).snapshot.clone())
+                    .map(|s| {
+                        (
+                            s.status.work_area.w.max(1) as f32,
+                            s.status.work_area.h.max(1) as f32,
+                            s.settings.zone_tints.clone(),
+                        )
+                    })
+                    .unwrap_or((16.0, 9.0, Vec::new()));
+                let mut cells: Vec<AnyElement> = Vec::new();
+                for (i, p) in preview.placements.iter().enumerate() {
+                    let mut fill: Hsla = crate::gui::canvas::tint_for_index(&tints, i).into();
+                    fill.a = 0.35;
+                    cells.push(
+                        div()
+                            .id(ElementId::Name(format!("preview-zone-{i}").into()))
+                            .debug_selector(move || format!("preview-zone-{i}"))
+                            .absolute()
+                            .left(frac(p.x / 100.0))
+                            .top(frac(p.y / 100.0))
+                            .w(frac(p.w / 100.0))
+                            .h(frac(p.h / 100.0))
+                            .bg(fill)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                Label::new(p.label.clone())
+                                    .truncate()
+                                    .text_size(rems(0.625))
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                // Diagram size (Task F9): work-area aspect, width
+                // capped at 520px and height at 170px so the steps
+                // scroll keeps usable space inside the 340px panel.
+                let diagram_h = (520.0 * area_h / area_w).clamp(90.0, 170.0);
+                let diagram_w = (diagram_h * area_w / area_h).min(520.0);
+                preview_diagram = Some(
+                    div()
+                        .debug_selector(|| "preview-canvas".to_string())
+                        .relative()
+                        .w(px(diagram_w))
+                        .h(px(diagram_h))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .children(cells)
+                        .into_any_element(),
+                );
+            }
             for (index, step) in preview.steps.iter().enumerate() {
                 rows.push(
                     div()
@@ -466,14 +597,23 @@ impl RootView {
             .into_any_element();
         // Bounded height (Task 4.8): long outcome lists scroll inside
         // the panel instead of squeezing the canvas stage; Dismiss
-        // stays fixed below the scroll region.
-        div()
+        // stays fixed below the scroll region. With a preview diagram
+        // the cap grows so diagram + rows fit (Task F9).
+        let mut panel = div()
             .v_flex()
             .gap_1()
             .p_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .max_h(px(crate::gui::metrics::APPLY_PANEL_MAX_H))
+            .max_h(px(if preview_diagram.is_some() {
+                340.0
+            } else {
+                crate::gui::metrics::APPLY_PANEL_MAX_H
+            }));
+        if let Some(diagram) = preview_diagram {
+            panel = panel.child(diagram);
+        }
+        panel
             .child(
                 div()
                     .relative()
@@ -493,5 +633,55 @@ impl RootView {
             )
             .child(dismiss)
             .into_any_element()
+    }
+}
+
+/// Fractional length for preview-diagram positioning (Task F9).
+fn frac(v: f32) -> Length {
+    Length::Definite(DefiniteLength::Fraction(v.clamp(0.0, 1.0)))
+}
+
+/// Ratio preset values for the toolbar dropdown (Task F9): the fixed
+/// set merged with snapshot snap points (percent → fraction),
+/// deduplicated by rounded 2dp value, clamped to the worker's
+/// 0.05–0.95 split range, sorted ascending.
+pub(crate) fn ratio_presets(snap_points: &[f32]) -> Vec<f32> {
+    let mut values: Vec<f32> = vec![
+        0.10, 0.20, 0.25, 0.33, 0.40, 0.50, 0.60, 0.67, 0.75, 0.80, 0.90,
+    ];
+    values.extend(snap_points.iter().map(|p| p / 100.0));
+    let mut out: Vec<f32> = Vec::new();
+    for v in values {
+        let v = ((v * 100.0).round() / 100.0).clamp(0.05, 0.95);
+        if !out
+            .iter()
+            .any(|e: &f32| (e * 100.0).round() == (v * 100.0).round())
+        {
+            out.push(v);
+        }
+    }
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ratio_presets;
+
+    #[test]
+    fn ratio_presets_merge_dedup_clamp_sort() {
+        // Defaults 25/50/75 already in the fixed set → unchanged.
+        assert_eq!(
+            ratio_presets(&[25.0, 50.0, 75.0]),
+            vec![0.10, 0.20, 0.25, 0.33, 0.40, 0.50, 0.60, 0.67, 0.75, 0.80, 0.90]
+        );
+        // Custom points merge in sorted position; out-of-range clamps.
+        assert_eq!(
+            ratio_presets(&[15.0, 33.3, 5.0, 200.0]),
+            vec![
+                0.05, 0.10, 0.15, 0.20, 0.25, 0.33, 0.40, 0.50, 0.60, 0.67, 0.75, 0.80, 0.90, 0.95
+            ]
+        );
+        assert_eq!(ratio_presets(&[]).len(), 11);
     }
 }

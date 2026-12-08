@@ -16,7 +16,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
-use crate::api::dto::{AppEntryDto, AssignDto, StateSnapshot, ZoneDto, ZoneGeometryUpdateDto};
+use crate::api::dto::{AppEntryDto, StateSnapshot, ZoneDto, ZoneGeometryUpdateDto};
 use crate::engine_core::SharedBoundary;
 use crate::gui::bridge::CommandRequest;
 use crate::gui::commands::push_error;
@@ -39,6 +39,7 @@ use interact::{
 };
 use menu::{context_menu_overlay, open_context_menu_at, open_keyboard_context_menu};
 use paint::paint_canvas;
+pub(crate) use paint::tint_for_index;
 
 /// Everything one frame of painting/interaction needs, cloned out of the
 /// stores at render time.
@@ -306,13 +307,7 @@ pub fn zone_canvas(
                 Some(HitTarget::ZoneBody(id)) => id,
                 _ => return,
             };
-            let spec = AssignDto {
-                label: entry.label.clone(),
-                exe: entry.exe.clone(),
-                path: entry.path.clone(),
-                launcher_path: String::new(),
-                launcher_show_console: true,
-            };
+            let spec = crate::gui::library::assign_spec_for_entry(entry);
             crate::gui::assign::assign_app_guarded(cx, zone_id, spec);
         });
 

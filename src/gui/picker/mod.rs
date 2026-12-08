@@ -12,6 +12,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::{Sizable, Size as UiSize};
 use gpui_kit::*;
 use tokio::sync::oneshot;
 
@@ -312,7 +313,7 @@ impl PickerState {
         cx.notify();
     }
 
-    pub fn render(&self, this: Entity<PickerState>, cx: &App) -> AnyElement {
+    pub fn render(&self, this: Entity<PickerState>, window: &Window, cx: &App) -> AnyElement {
         let Some(zone_id) = self.zone_id else {
             return div().into_any_element();
         };
@@ -392,6 +393,7 @@ impl PickerState {
                 .child(Label::new("Show console when running script"))
                 .child(
                     Switch::new("picker-console")
+                        .with_size(UiSize::Large)
                         .accessibility_label("Show console when running script")
                         .checked(show_console)
                         .on_click(move |requested, _, cx| {
@@ -474,12 +476,18 @@ impl PickerState {
                 .into_any_element(),
         );
 
+        // Footer pinning (Task F9): root capped at 90% viewport minus
+        // card padding; the list flexes/shrinks inside so Assign stays
+        // on-card at minimum window heights.
+        let cap_h = (f32::from(window.viewport_size().height) * 0.9 - 24.0).max(200.0);
         div()
             .v_flex()
             .gap_1()
             .p_3()
             .border_1()
             .border_color(cx.theme().border)
+            .max_h(px(cap_h))
+            .min_h_0()
             .children(panel)
             .into_any_element()
     }

@@ -7,7 +7,7 @@
 
 use gpui_kit::base::Selectable;
 use gpui_kit::base::StyledExt;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::theme::ActiveTheme;
@@ -24,6 +24,36 @@ use crate::gui::services::AppServices;
 /// Row height for app rows (logical px). Single source of truth: rows are
 /// built at exactly this height, which is what `uniform_list` measures.
 const APP_ROW_H: f32 = 34.0;
+
+/// Assign mapping per entry kind (Task F9): custom `.bat`/`.cmd`
+/// entries use launcher semantics mirroring the picker (script always
+/// wins; exe/path empty — the engine attributes windows from the
+/// script's job PID set, and Apply/Attach without launch reports
+/// unresolved truthfully). Everything else (installed + custom
+/// `.exe`/`.lnk`) is a direct exe assignment.
+pub(crate) fn assign_spec_for_entry(entry: &AppEntryDto) -> AssignDto {
+    let is_custom_script = entry.id.starts_with("custom:")
+        && std::path::Path::new(&entry.path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
+    if is_custom_script {
+        AssignDto {
+            label: entry.label.clone(),
+            exe: String::new(),
+            path: String::new(),
+            launcher_path: entry.path.clone(),
+            launcher_show_console: true,
+        }
+    } else {
+        AssignDto {
+            label: entry.label.clone(),
+            exe: entry.exe.clone(),
+            path: entry.path.clone(),
+            launcher_path: String::new(),
+            launcher_show_console: true,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppSource {
@@ -61,7 +91,7 @@ pub struct LibraryState {
     pub apps: Vec<AppEntryDto>,
     /// Bumped whenever `apps` is replaced/cleared; part of the filter
     /// cache key so a stale filtered list is never served.
-    apps_rev: u64,
+    pub(crate) apps_rev: u64,
     /// Cached filtered view of `apps` for `(query, apps_rev)`; recomputed
     /// only when the key changes, never cloned per render.
     visible: Arc<Vec<AppEntryDto>>,
@@ -111,7 +141,7 @@ impl LibraryState {
         cx.notify();
     }
 
-    fn load(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
         let Some(tx) = cx
             .try_global::<AppServices>()
             .map(|s| s.cmd_requests_tx.clone())
@@ -193,18 +223,19 @@ impl LibraryState {
         self.visible.clone()
     }
 
-    fn app_row(&self, app: &AppEntryDto, cx: &App) -> AnyElement {
+    fn app_row(&self, app: &AppEntryDto, this: &Entity<LibraryState>, cx: &App) -> AnyElement {
         let drag_app = app.clone();
         let label = app.label.clone();
         let exe = app.exe.clone();
-        let path = app.path.clone();
-        let label_click = label.clone();
-        let exe_click = exe.clone();
-        let path_click = path.clone();
+        let entry_click = app.clone();
+        let is_custom = app.id.starts_with("custom:");
+        let remove_path = app.path.clone();
+        let this_remove = this.clone();
 
-        div()
+        let mut row = div()
             .id(ElementId::Name(format!("lib-app-{}", app.id).into()))
             .debug_selector(move || format!("library-row-{}", app.id))
+            .w_full()
             .h(px(APP_ROW_H))
             .h_flex()
             .items_center()
@@ -212,48 +243,80 @@ impl LibraryState {
             .px_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_1().min_w_0().child(Label::new(label).truncate()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(Label::new(label).truncate()),
+            )
             .child(
                 div()
                     .debug_selector(move || format!("library-exe-{}", app.id))
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .child(
                         Label::new(exe)
                             .truncate()
                             .text_color(cx.theme().muted_foreground),
                     ),
-            )
-            .on_drag(drag_app, |value, _offset, _window, cx| {
-                cx.new(|_| DragGhostView {
-                    label: value.label.clone(),
-                })
+            );
+        if is_custom {
+            // Remove affordance (Task F9): custom entries only; removal
+            // is library-only (no confirm — reversible by re-adding).
+            row = row.child(
+                div().flex_none().child(
+                    Button::new(format!("library-remove-custom-{remove_path}"))
+                        .label("×")
+                        .ghost()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let path = remove_path.clone();
+                            let this = this_remove.clone();
+                            crate::gui::commands::run_command_capture(
+                                cx,
+                                CommandPayload::CustomAppRemove { path },
+                                move |app, result| match result {
+                                    Ok(_) => {
+                                        this.update(app, |l, cx| l.load(cx));
+                                    }
+                                    Err(e) => push_error(app, &e.to_string()),
+                                },
+                            );
+                        }),
+                ),
+            );
+        }
+        row.on_drag(drag_app, |value, _offset, _window, cx| {
+            cx.new(|_| DragGhostView {
+                label: value.label.clone(),
             })
-            .on_click(move |_, _, cx| {
-                let spec = AssignDto {
-                    label: label_click.clone(),
-                    exe: exe_click.clone(),
-                    path: path_click.clone(),
-                    launcher_path: String::new(),
-                    launcher_show_console: true,
-                };
-                match cx
-                    .try_global::<AppServices>()
-                    .and_then(|s| s.canvas_store.read(cx).selected_zone)
-                {
-                    Some(zone_id) => crate::gui::assign::assign_app_guarded(cx, zone_id, spec),
-                    None => push_error(cx, "Select a zone on the canvas first"),
-                }
-            })
-            .into_any_element()
+        })
+        .on_click(move |_, _, cx| {
+            let spec = assign_spec_for_entry(&entry_click);
+            match cx
+                .try_global::<AppServices>()
+                .and_then(|s| s.canvas_store.read(cx).selected_zone)
+            {
+                Some(zone_id) => crate::gui::assign::assign_app_guarded(cx, zone_id, spec),
+                None => push_error(cx, "Select a zone on the canvas first"),
+            }
+        })
+        .into_any_element()
     }
 
-    fn rows_for(&self, range: std::ops::Range<usize>, cx: &App) -> Vec<AnyElement> {
+    fn rows_for(
+        &self,
+        range: std::ops::Range<usize>,
+        this: &Entity<LibraryState>,
+        cx: &App,
+    ) -> Vec<AnyElement> {
         self.visible
             .get(range)
             .unwrap_or(&[])
             .iter()
-            .map(|app| self.app_row(app, cx))
+            .map(|app| self.app_row(app, this, cx))
             .collect()
     }
 }
@@ -277,7 +340,7 @@ impl Render for LibraryState {
             .pr_4()
             .child(
                 uniform_list("library-apps", count, move |range, _window, cx| {
-                    list_this.read(cx).rows_for(range, cx)
+                    list_this.read(cx).rows_for(range, &list_this, cx)
                 })
                 .track_scroll(&scroll_handle)
                 .h_full(),
@@ -311,10 +374,31 @@ impl Render for LibraryState {
                 }),
         );
 
-        let mut children: Vec<AnyElement> = vec![
-            tabs.into_any_element(),
-            Input::new(&self.query).into_any_element(),
-        ];
+        // Header row (Task F9): source tabs left, Add-exe button right.
+        let add_button = Button::new("library-add-custom")
+            .label("Add exe…")
+            .ghost()
+            .on_click(|_, _, cx| {
+                if let Some(s) = cx.try_global::<AppServices>() {
+                    let editor_store = s.editor_store.clone();
+                    editor_store.update(cx, |e, cx| {
+                        e.custom_app_open = true;
+                        cx.notify();
+                    });
+                }
+            })
+            .into_any_element();
+        let header_row = div()
+            .h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(tabs)
+            .child(add_button)
+            .into_any_element();
+
+        let mut children: Vec<AnyElement> =
+            vec![header_row, Input::new(&self.query).into_any_element()];
         if self.loading {
             children.push(Label::new("Loading…").into_any_element());
         } else {

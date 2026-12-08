@@ -389,12 +389,28 @@ pub struct AssignDto {
     pub launcher_show_console: bool,
 }
 
+/// One zone placement in a preview (Task F9): percent rect plus the
+/// human-readable step text that describes it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PreviewPlacement {
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub text: String,
+}
+
 /// Result of `POST /api/preview` (D5 — inspect steps, never execute).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PreviewDto {
     pub profile: String,
     pub steps: Vec<String>,
     pub executed: bool,
+    /// Structured placements mirroring `steps` (Task F9; empty for
+    /// older payloads).
+    #[serde(default)]
+    pub placements: Vec<PreviewPlacement>,
 }
 
 /// What was asked for. Kept separate from [`ZoneOutcomeDto`] so an operation's

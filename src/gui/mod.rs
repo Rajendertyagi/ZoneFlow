@@ -21,6 +21,7 @@ pub mod state;
 pub mod theme;
 pub mod widgets;
 pub mod window;
+pub mod window_prefs;
 pub mod wizard;
 
 use std::sync::atomic::{AtomicBool, Ordering};

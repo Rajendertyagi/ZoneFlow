@@ -3,16 +3,21 @@ use crate::engine_core::snap_percent;
 use crate::gui::theme::{parse_color, parse_color_or};
 
 fn tint_for(frame: &CanvasFrame, index: usize) -> Rgba {
+    tint_for_index(&frame.tints, index)
+}
+
+/// Zone tint by index (Task F9: shared with the preview diagram).
+pub(crate) fn tint_for_index(tints: &[String], index: usize) -> Rgba {
     let fallback = parse_color(m::DEFAULT_ZONE_TINT).unwrap_or(Rgba {
         r: 0.53,
         g: 0.53,
         b: 0.53,
         a: 1.0,
     });
-    if frame.tints.is_empty() {
+    if tints.is_empty() {
         return fallback;
     }
-    parse_color_or(&frame.tints[index % frame.tints.len()], fallback)
+    parse_color_or(&tints[index % tints.len()], fallback)
 }
 
 /// Fully transparent color (theme-independent).

@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::prelude::FluentBuilder as _;
 
 pub(crate) enum DialogView {
     Close,
@@ -22,6 +23,155 @@ pub(crate) enum DialogView {
 }
 
 impl RootView {
+    /// Add-custom-app dialog (Task F9): path input + native browse +
+    /// optional name; Add dispatches `CustomAppAdd` (worker validates
+    /// existence/extension/dedup and persists). Errors toast via
+    /// `push_error` and the dialog stays open.
+    pub(crate) fn custom_app_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let store = self.editor_store.clone();
+        let path_input = self.custom_path_input.clone();
+        let name_input = self.custom_name_input.clone();
+        let library = self.library.clone();
+        let weak = cx.weak_entity();
+
+        let browse_weak = weak.clone();
+
+        div()
+            .v_flex()
+            .gap_2()
+            .p_3()
+            .border_1()
+            .border_color(cx.theme().border)
+            .max_w(px(560.0))
+            .child(Label::new("Add application"))
+            .child(
+                Label::new(
+                    "Portable executable or script — shown in the library's Installed list.",
+                )
+                .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .debug_selector(|| "custom-path-input".to_string())
+                            .child(Input::new(&path_input)),
+                    )
+                    .child(Button::new("custom-browse").label("Browse…").on_click(
+                        move |_, _, cx| {
+                            let browse_weak = browse_weak.clone();
+                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: None,
+                            });
+                            cx.spawn(async move |cx| {
+                                let picked = match rx.await {
+                                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                                    _ => None,
+                                };
+                                let Some(path) = picked else {
+                                    return;
+                                };
+                                let stem = path
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                let _ = browse_weak.update(cx, |root, _cx| {
+                                    root.custom_path_pending = Some(path.display().to_string());
+                                    root.custom_name_pending = Some(stem);
+                                });
+                            })
+                            .detach();
+                        },
+                    ))
+                    .into_any_element(),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(Label::new("Name"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .debug_selector(|| "custom-name-input".to_string())
+                            .child(Input::new(&name_input)),
+                    )
+                    .into_any_element(),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(Button::new("custom-cancel").label("Cancel").on_click({
+                        let store = store.clone();
+                        move |_, _, cx| {
+                            store.update(cx, |e, cx| {
+                                e.custom_app_open = false;
+                                cx.notify();
+                            });
+                        }
+                    }))
+                    .child(
+                        Button::new("custom-app-add")
+                            .primary()
+                            .label("Add")
+                            .on_click({
+                                let store = store.clone();
+                                let library = library.clone();
+                                move |_, _, cx| {
+                                    let path = path_input.read(cx).value().to_string();
+                                    let name = name_input.read(cx).value().to_string();
+                                    // GUI pre-check for instant feedback;
+                                    // the worker re-validates authoritatively.
+                                    let ext_ok = std::path::Path::new(path.trim())
+                                        .extension()
+                                        .is_some_and(|e| {
+                                            ["exe", "lnk", "bat", "cmd"]
+                                                .iter()
+                                                .any(|k| e.eq_ignore_ascii_case(k))
+                                        });
+                                    if !ext_ok {
+                                        crate::gui::commands::push_error(
+                                            cx,
+                                            "Pick an .exe, .lnk, .bat or .cmd file",
+                                        );
+                                        return;
+                                    }
+                                    let store = store.clone();
+                                    let library = library.clone();
+                                    crate::gui::commands::run_command_capture(
+                                        cx,
+                                        CommandPayload::CustomAppAdd { name, path },
+                                        move |app, result| match result {
+                                            Ok(_) => {
+                                                store.update(app, |e, cx| {
+                                                    e.custom_app_open = false;
+                                                    cx.notify();
+                                                });
+                                                library.update(app, |l, cx| l.load(cx));
+                                            }
+                                            Err(e) => crate::gui::commands::push_error(
+                                                app,
+                                                &e.to_string(),
+                                            ),
+                                        },
+                                    );
+                                }
+                            }),
+                    )
+                    .into_any_element(),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn wizard_card(
         &self,
         snapshot: Option<&StateSnapshot>,
@@ -65,6 +215,7 @@ impl RootView {
             preview_cells.push(
                 div()
                     .id(ElementId::Name(format!("wiz-cell-{i}").into()))
+                    .debug_selector(move || format!("wiz-cell-{i}"))
                     .absolute()
                     .left(px(r.x / 100.0 * crate::gui::metrics::WIZARD_PREVIEW_W))
                     .top(px(r.y / 100.0 * crate::gui::metrics::WIZARD_PREVIEW_H))
@@ -81,6 +232,9 @@ impl RootView {
             );
         }
 
+        // Only the Grid template consumes cols/rows (Task F9): other
+        // templates are fixed layouts, so steppers disable with a hint.
+        let grid_only = template != TemplateId::Grid;
         let cols_store = store.clone();
         let cols_plus_store = store.clone();
         let rows_store = store.clone();
@@ -118,7 +272,7 @@ impl RootView {
                     .child(
                         Button::new("wiz-cols-minus")
                             .label("−")
-                            .disabled(cols <= 1)
+                            .disabled(grid_only || cols <= 1)
                             .on_click(move |_, _, cx| {
                                 cols_store.update(cx, |e, cx| {
                                     e.wizard_cols = e.wizard_cols.saturating_sub(1).max(1);
@@ -130,7 +284,7 @@ impl RootView {
                     .child(
                         Button::new("wiz-cols-plus")
                             .label("+")
-                            .disabled(cols >= 12)
+                            .disabled(grid_only || cols >= 12)
                             .on_click(move |_, _, cx| {
                                 cols_plus_store.update(cx, |e, cx| {
                                     e.wizard_cols = (e.wizard_cols + 1).min(12);
@@ -142,7 +296,7 @@ impl RootView {
                     .child(
                         Button::new("wiz-rows-minus")
                             .label("−")
-                            .disabled(rows <= 1)
+                            .disabled(grid_only || rows <= 1)
                             .on_click(move |_, _, cx| {
                                 rows_store.update(cx, |e, cx| {
                                     e.wizard_rows = e.wizard_rows.saturating_sub(1).max(1);
@@ -154,7 +308,7 @@ impl RootView {
                     .child(
                         Button::new("wiz-rows-plus")
                             .label("+")
-                            .disabled(rows >= 12)
+                            .disabled(grid_only || rows >= 12)
                             .on_click(move |_, _, cx| {
                                 rows_plus_store.update(cx, |e, cx| {
                                     e.wizard_rows = (e.wizard_rows + 1).min(12);
@@ -163,6 +317,12 @@ impl RootView {
                             }),
                     ),
             )
+            .when(grid_only, |this| {
+                this.child(
+                    Label::new("Columns/Rows apply to the Grid template")
+                        .text_color(cx.theme().muted_foreground),
+                )
+            })
             .child(
                 div()
                     .relative()

@@ -11,6 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Sizable, Size as UiSize};
 use gpui_kit::InteractiveElement;
 use gpui_kit::*;
 
@@ -387,6 +388,7 @@ pub(crate) fn switch_row(
         .child(Label::new(label));
     row = row.child(
         Switch::new(id)
+            .with_size(UiSize::Large)
             .accessibility_label(label)
             .checked(checked)
             .on_click(move |requested, _, cx| {

@@ -19,16 +19,25 @@ pub fn open_editor_window(app: &mut App) -> Result<AnyWindowHandle, String> {
         )
     };
 
-    let bounds = last_bounds.unwrap_or_else(|| {
-        WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(
-                px(crate::gui::metrics::WINDOW_DEFAULT_W),
-                px(crate::gui::metrics::WINDOW_DEFAULT_H),
-            ),
-            app,
-        ))
-    });
+    // Restore precedence (Task F9): persisted sidecar (clamped into a
+    // current display work area) → in-memory last bounds (same-session
+    // reopen) → default centred.
+    let sidecar = crate::gui::window_prefs::WindowPrefs::load().map(|p| p.to_window_bounds());
+    let work_areas: Vec<Bounds<Pixels>> =
+        app.displays().iter().map(|d| d.visible_bounds()).collect();
+    let bounds = sidecar
+        .and_then(|b| crate::gui::window_prefs::clamp_window_bounds(b, &work_areas))
+        .or(last_bounds)
+        .unwrap_or_else(|| {
+            WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(
+                    px(crate::gui::metrics::WINDOW_DEFAULT_W),
+                    px(crate::gui::metrics::WINDOW_DEFAULT_H),
+                ),
+                app,
+            ))
+        });
     let options = WindowOptions {
         window_bounds: Some(bounds),
         window_min_size: Some(size(
