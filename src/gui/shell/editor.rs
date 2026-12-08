@@ -42,6 +42,11 @@ impl RootView {
             // frame. Updates the in-memory widths (via weak entity)
             // and persists the corrected values — the inspector width
             // only when it was effectively visible at render time.
+            // Task F13a: keep the group (its handles are the kit
+            // standalone `resize_handle` with the kit appearance);
+            // it already owns drag/cancel/settling and fixed-panel
+            // sizing, so a hand-rolled standalone handle would only
+            // duplicate that logic around our `panel_widths`.
             .on_resize({
                 let weak = cx.weak_entity();
                 move |state, _window, cx| {

@@ -50,7 +50,7 @@ contract.
 | Surface | Today | gpui-kit component | Verdict |
 | --- | --- | --- | --- |
 | Settings page | scrolling GroupBox column | `Settings` (`SettingPage`/`SettingGroup`/`SettingItem`/`SettingField`) | **Adopt (F12, in progress)** |
-| Sidebar/inspector dividers | custom drag divs | `Resizable` (`h_resizable`, `resizable_panel().fixed()`, `resize_handle`) | **Adopt (F13a)** |
+| Sidebar/inspector dividers | already `h_resizable` + `resizable_panel().fixed()` since the migration | `Resizable` (standalone handle lacks drag-end) | **Already adopted (F13a verified + regression test)** |
 | Editor toolbar | hand-rolled `h_flex` | `Toolbar` + `ToolbarGroup` | **Adopt (F13b)** |
 | Status bar | hand-rolled segments | `StatusBar` | **Adopt (F13c)** |
 | Modals (wizard, picker, dirty/confirm) | custom overlays | `Dialog` / `AlertDialog` via `window.open_dialog` | **Adopt (F13d)** |
@@ -109,13 +109,14 @@ Each entry must name the missing contract; revisit if the library grows one.
 
 ### F13 - Shell structure
 
-- **F13a Resizable panels.** Replace the hand-rolled sidebar/inspector
-  dividers with `h_resizable` + `resizable_panel().fixed()` (the documented
-  fixed-panel behaviour matches F8/F9) or the standalone `resize_handle`
-  where the layout is app-owned. Persist sizes to `panels.json` from the
-  resize callback/event (keep the clamp and the hidden-inspector guard).
-  Acceptance: drag, double-click reset if adopted, min/max, persistence
-  across restart, existing breakpoint behaviour unchanged.
+- **F13a Resizable panels (closed).** Premise check showed the Editor has
+  used `h_resizable` + fixed panels since the GPUI migration; the standalone
+  `resize_handle` was rejected (no drag-end hook - the group owns drag/cancel/
+  settling/drag-end), so no component swap was needed. Added a regression
+  test proving drag-end-only persistence (layout moves live, `panels.json`
+  untouched mid-drag, saved on release), the hidden-inspector guard and the
+  force-open override. No behaviour change. iceman-free APPROVE WITH CHANGES
+  (mid-drag bounds assertion + panic-safe sidecar restore) - both applied.
 - **F13b Toolbar.** Wrap the Editor toolbar controls in `Toolbar` (xsmall or
   small) with `ToolbarGroup` for related runs and `Separator` contents.
   Keep every control visible (no overflow menu - user preference).

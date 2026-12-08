@@ -7029,6 +7029,264 @@ mod tests {
         );
     }
 
+    /// Task F13a: dragging a panel divider (the gpui-kit `h_resizable`
+    /// resize handle between the fixed panels) moves the layout live
+    /// but persists to `panels.json` only on drag end; the
+    /// hidden-inspector save guard keeps the stored inspector width
+    /// while the inspector is auto-collapsed below the breakpoint,
+    /// and the caption force-open override re-enables inspector
+    /// drags at that size. The sidecar is seeded with the metrics
+    /// defaults (so a concurrent reader sees default widths) and the
+    /// original bytes are restored afterwards.
+    #[gpui_kit::test]
+    fn editor_panel_drag_persists_on_drag_end_only(cx: &mut gpui_kit::TestAppContext) {
+        let panels_path = {
+            let mut p = crate::config::config_path();
+            p.pop();
+            p.push("panels.json");
+            p
+        };
+        let backup = std::fs::read(&panels_path).ok();
+        // This test mutates the real config dir, so restore the
+        // sidecar on every exit path - including a panic mid-test.
+        struct RestorePanels {
+            path: std::path::PathBuf,
+            backup: Option<Vec<u8>>,
+        }
+        impl Drop for RestorePanels {
+            fn drop(&mut self) {
+                match &self.backup {
+                    Some(bytes) => {
+                        let _ = std::fs::write(&self.path, bytes);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&self.path);
+                    }
+                }
+                let _ = std::fs::remove_file(self.path.with_extension("json.tmp"));
+            }
+        }
+        let _restore_panels = RestorePanels {
+            path: panels_path.clone(),
+            backup: backup.clone(),
+        };
+        crate::gui::panel_prefs::PanelWidths::save_to(
+            &panels_path,
+            &crate::gui::panel_prefs::PanelWidths {
+                sidebar_w: Some(crate::gui::metrics::SIDEBAR_W),
+                inspector_w: Some(crate::gui::metrics::INSPECTOR_W),
+            },
+        );
+
+        let (cmd_requests_tx, _cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let app_store = cx.new(|_| AppStore::new());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            inner
+                .draft
+                .active_mut()
+                .zones
+                .push(crate::config::Zone::new(
+                    1, "Z1", "z.exe", 0.0, 0.0, 50.0, 100.0,
+                ));
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(1280.0), gpui_kit::px(800.0)));
+        window.run_until_parked();
+
+        let saved = |path: &std::path::Path| crate::gui::panel_prefs::PanelWidths::load_from(path);
+        let centre_bounds = |window: &mut gpui_kit::VisualTestContext| {
+            window
+                .debug_bounds("editor-centre-panel")
+                .expect("centre panel renders")
+        };
+        // Drag the handle at `boundary_x` to `to_x`, asserting the
+        // layout already moved live mid-drag while the sidecar still
+        // holds `before`, and only updates after mouse-up.
+        // `left_handle` picks which centre edge the handle owns.
+        let drag = |window: &mut gpui_kit::VisualTestContext,
+                    boundary_x: f32,
+                    to_x: f32,
+                    before: crate::gui::panel_prefs::PanelWidths,
+                    left_handle: bool| {
+            let centre = centre_bounds(window);
+            let y = f32::from(centre.origin.y) + f32::from(centre.size.height) / 2.0;
+            let pt = |x: f32| gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+            window.simulate_mouse_down(
+                pt(boundary_x - 2.0),
+                gpui_kit::MouseButton::Left,
+                gpui_kit::Modifiers::default(),
+            );
+            window.simulate_mouse_move(
+                pt(to_x),
+                gpui_kit::MouseButton::Left,
+                gpui_kit::Modifiers::default(),
+            );
+            window.run_until_parked();
+            let moved = centre_bounds(window);
+            let boundary_now = if left_handle {
+                f32::from(moved.origin.x)
+            } else {
+                f32::from(moved.origin.x) + f32::from(moved.size.width)
+            };
+            assert!(
+                (boundary_now - to_x).abs() < 1.5,
+                "layout must move live with the drag: boundary {boundary_now} vs {to_x}"
+            );
+            assert_eq!(
+                saved(&panels_path),
+                before,
+                "panels.json must not change mid-drag"
+            );
+            window.simulate_mouse_up(
+                pt(to_x),
+                gpui_kit::MouseButton::Left,
+                gpui_kit::Modifiers::default(),
+            );
+            window.run_until_parked();
+        };
+
+        // Seeded defaults are the restored widths at 1280px.
+        let sidebar = window
+            .debug_bounds("editor-sidebar")
+            .expect("sidebar renders");
+        assert!(
+            (f32::from(sidebar.size.width) - crate::gui::metrics::SIDEBAR_W).abs() < 1.5,
+            "sidebar restores at the seeded width, got {:?}",
+            sidebar.size.width
+        );
+
+        // Sidebar drag +40px: persists sidebar 300 on release only.
+        let seeded = saved(&panels_path);
+        let boundary = f32::from(centre_bounds(window).origin.x);
+        drag(window, boundary, boundary + 40.0, seeded, true);
+        let after = saved(&panels_path);
+        assert!(
+            (after.sidebar_w.unwrap_or_default() - 300.0).abs() < 1.5,
+            "sidebar width persists on drag end, got {:?}",
+            after.sidebar_w
+        );
+        assert_eq!(after.inspector_w, Some(crate::gui::metrics::INSPECTOR_W));
+
+        // Inspector drag -40px (wider): persists inspector 360.
+        let centre = centre_bounds(window);
+        let boundary = f32::from(centre.origin.x) + f32::from(centre.size.width);
+        drag(window, boundary, boundary - 40.0, after.clone(), false);
+        let after = saved(&panels_path);
+        assert!(
+            (after.inspector_w.unwrap_or_default() - 360.0).abs() < 1.5,
+            "inspector width persists on drag end, got {:?}",
+            after.inspector_w
+        );
+        assert!(
+            (after.sidebar_w.unwrap_or_default() - 300.0).abs() < 1.5,
+            "sidebar width untouched by inspector drag, got {:?}",
+            after.sidebar_w
+        );
+
+        // Below the breakpoint the inspector auto-collapses; a
+        // sidebar drag there must not overwrite the stored
+        // inspector width (hidden-inspector save guard).
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)));
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("insp-console-scroll").is_none(),
+            "inspector auto-collapses below the breakpoint"
+        );
+        let boundary = f32::from(centre_bounds(window).origin.x);
+        drag(window, boundary, boundary + 20.0, after.clone(), true);
+        let after = saved(&panels_path);
+        assert!(
+            (after.sidebar_w.unwrap_or_default() - 320.0).abs() < 1.5,
+            "sidebar drag persists below the breakpoint, got {:?}",
+            after.sidebar_w
+        );
+        assert!(
+            (after.inspector_w.unwrap_or_default() - 360.0).abs() < 1.5,
+            "hidden inspector width must be preserved, got {:?}",
+            after.inspector_w
+        );
+
+        // Caption toggle force-opens the inspector at 960px; its
+        // divider drags and persists again.
+        window.update(|window, app| {
+            window.click("caption-inspector", app);
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("insp-console-scroll").is_some(),
+            "caption toggle force-opens the inspector below the breakpoint"
+        );
+        let centre = centre_bounds(window);
+        let boundary = f32::from(centre.origin.x) + f32::from(centre.size.width);
+        drag(window, boundary, boundary - 20.0, after, false);
+        let after = saved(&panels_path);
+        assert!(
+            (after.inspector_w.unwrap_or_default() - 380.0).abs() < 1.5,
+            "force-opened inspector drag persists, got {:?}",
+            after.inspector_w
+        );
+    }
+
     /// Task F9: window bounds restore from the sidecar — a seeded
     /// `window.json` is clamped into the test display work area and
     /// used by `open_editor_window`.
