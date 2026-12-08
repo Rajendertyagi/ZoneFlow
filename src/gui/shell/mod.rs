@@ -21,12 +21,12 @@ use crate::api::dto::StateSnapshot;
 use crate::gui::inspector::InspectorState;
 use crate::gui::library::LibraryState;
 use crate::gui::picker::{PickerState, PickerStores};
-use crate::gui::settings::{section, FormTab, SettingsForm};
+use crate::gui::settings::{FormTab, SettingsForm};
 use crate::gui::state::{
     AppStore, ApplyDtoOrInactive, CanvasMode, CanvasStore, ConnectionState, DialogService,
     DialogState, EditorStore,
 };
-use crate::gui::theme::{AppearanceMode, AppearancePreference, CanvasTokens};
+use crate::gui::theme::{AppearancePreference, CanvasTokens};
 use crate::gui::{
     DeleteZone, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, Redo, ResizeDown, ResizeLeft,
     ResizeRight, ResizeUp, Save, Undo,
@@ -79,10 +79,10 @@ pub struct RootView {
     /// compared against each snapshot; differences rebind live.
     bound_app_shortcuts: std::collections::BTreeMap<String, Vec<String>>,
     /// Retained scroll handles for the shell-owned scroll regions
-    /// (Task 5.8): modal card, home, settings, hotkeys, profiles.
+    /// (Task 5.8): modal card, home, hotkeys, profiles. (Settings
+    /// scroll is internal to the gpui-kit Settings component, F12.)
     modal_scroll: ScrollHandle,
     home_scroll: ScrollHandle,
-    settings_scroll: ScrollHandle,
     hotkeys_scroll: ScrollHandle,
     profiles_scroll: ScrollHandle,
     last_connection: ConnectionState,
@@ -132,6 +132,13 @@ impl RootView {
             )
         });
         let settings_form = cx.new(|cx| SettingsForm::new(window, cx, app_store.clone()));
+        // Re-render on two-pane page/search changes (Task F12): the
+        // Settings component reads this state during render, and
+        // observing it guarantees sidebar clicks/search typing
+        // repaint even where read-tracking alone would not.
+        let settings_state = settings_form.read(cx).settings_state().clone();
+        cx.observe(&settings_state, |_this, _, cx| cx.notify())
+            .detach();
         // Register the live form so the close flow can apply unsaved edits
         // before persisting (Task 1.5-B). Guarded: gui-tests build a
         // RootView without the AppServices global. The window-closed
@@ -207,7 +214,6 @@ impl RootView {
             apply_scroll: ScrollHandle::new(),
             modal_scroll: ScrollHandle::new(),
             home_scroll: ScrollHandle::new(),
-            settings_scroll: ScrollHandle::new(),
             hotkeys_scroll: ScrollHandle::new(),
             profiles_scroll: ScrollHandle::new(),
             last_connection: ConnectionState::Connecting,
@@ -853,82 +859,28 @@ impl RootView {
         appearance: &AppearancePreference,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let editor_store = self.editor_store.clone();
-        let mut children: Vec<AnyElement> = vec![div()
-            .debug_selector(|| "settings-heading".to_string())
-            .child(Label::new("Settings").text_2xl().font_semibold())
-            .into_any_element()];
-
-        // Segmented controls (Task F8): TabBar segmented variant;
-        // selected_index derived from the current value each render.
-        // Clicks apply immediately via the same set_appearance path
-        // (appearance.json only; the draft is never dirtied).
-        const MODES: [AppearanceMode; 3] = [
-            AppearanceMode::System,
-            AppearanceMode::Light,
-            AppearanceMode::Dark,
-        ];
-        let mode_index = MODES
-            .iter()
-            .position(|m| *m == appearance.mode)
-            .unwrap_or(0);
-        let mode_store = editor_store.clone();
-        let mode_bar = gpui_kit::component::tab::TabBar::new("appearance-mode")
-            .segmented()
-            .selected_index(mode_index)
-            .on_click(move |ix, window, cx| {
-                let mode = MODES[*ix];
-                set_appearance(&mode_store, window, cx, |p| p.mode = mode);
-            })
-            .children([
-                gpui_kit::component::tab::Tab::new()
-                    .label("System")
-                    .debug_selector(|| "appearance-mode-system".to_string()),
-                gpui_kit::component::tab::Tab::new()
-                    .label("Light")
-                    .debug_selector(|| "appearance-mode-light".to_string()),
-                gpui_kit::component::tab::Tab::new()
-                    .label("Dark")
-                    .debug_selector(|| "appearance-mode-dark".to_string()),
-            ])
-            .into_any_element();
-
-        const PRESETS: [&str; 2] = ["zoneflow-amber", "caffeine"];
-        let preset_index = PRESETS
-            .iter()
-            .position(|p| *p == appearance.preset.as_str())
-            .unwrap_or(0);
-        let preset_store = editor_store.clone();
-        let preset_bar = gpui_kit::component::tab::TabBar::new("appearance-preset")
-            .segmented()
-            .selected_index(preset_index)
-            .on_click(move |ix, window, cx| {
-                let preset = PRESETS[*ix];
-                set_appearance(&preset_store, window, cx, |p| p.preset = preset.to_string());
-            })
-            .children([
-                gpui_kit::component::tab::Tab::new()
-                    .label("Amber")
-                    .debug_selector(|| "appearance-preset-amber".to_string()),
-                gpui_kit::component::tab::Tab::new()
-                    .label("Caffeine")
-                    .debug_selector(|| "appearance-preset-caffeine".to_string()),
-            ])
-            .into_any_element();
-        // Appearance gets the same card treatment as the form sections
-        // (Task 5.2) and joins the same centred column.
-        children.push(section("Appearance", vec![mode_bar, preset_bar]));
-
-        // Form after the appearance controls, sharing the single scroll
-        // container (the form itself no longer scrolls). Apply/Reload
-        // live in the fixed footer below it (Task 5.1).
-        children.push(self.settings_form.read(cx).render(
-            FormTab::Settings,
-            snapshot,
+        // Two-pane Settings (Task F12): the gpui-kit Settings
+        // component owns its sidebar, search and detail scroll; the
+        // shell keeps only the fixed Apply/Reload footer below it
+        // (Task 5.1) and the pre-sync loading note. The wrapper keeps
+        // the `settings-scroll` selector for the footer geometry.
+        let loading = !self.settings_form.read(cx).is_synced();
+        let pane = self.settings_form.read(cx).render_settings_pane(
+            appearance,
+            self.editor_store.clone(),
             self.settings_form.clone(),
-            cx,
-        ));
-
+        );
+        let mut pane_children: Vec<AnyElement> = Vec::new();
+        if loading {
+            pane_children.push(
+                div()
+                    .debug_selector(|| "settings-loading".to_string())
+                    .p_4()
+                    .child(Label::new("Loading settings\u{2026}"))
+                    .into_any_element(),
+            );
+        }
+        pane_children.push(div().flex_1().min_h_0().child(pane).into_any_element());
         div()
             .v_flex()
             .size_full()
@@ -937,22 +889,8 @@ impl RootView {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        div()
-                            .id("settings-scroll")
-                            .debug_selector(|| "settings-scroll".to_string())
-                            .v_flex()
-                            .gap_2()
-                            .p_4()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.settings_scroll)
-                            .child(centered_column("settings-column", children)),
-                    )
-                    .child(vertical_scrollbar(
-                        &self.settings_scroll,
-                        "settings-scrollbar",
-                    )),
+                    .debug_selector(|| "settings-scroll".to_string())
+                    .child(div().v_flex().size_full().children(pane_children)),
             )
             .child(
                 div()
@@ -1020,23 +958,6 @@ pub(crate) fn inspector_effective_visible(
     viewport_w: f32,
 ) -> bool {
     user_open && (viewport_w >= crate::gui::metrics::INSPECTOR_BREAKPOINT_W || override_open)
-}
-
-/// Apply an appearance change from a settings control: update the store,
-/// persist, then apply to the live theme.
-fn set_appearance(
-    editor_store: &Entity<EditorStore>,
-    window: &mut Window,
-    cx: &mut App,
-    mutate: impl FnOnce(&mut AppearancePreference),
-) {
-    let pref = editor_store.update(cx, |e, cx| {
-        mutate(&mut e.appearance);
-        cx.notify();
-        e.appearance.clone()
-    });
-    crate::gui::theme::save_preference(&pref);
-    crate::gui::theme::apply_appearance(cx, Some(window), &pref);
 }
 
 #[cfg(all(test, feature = "gui-test"))]
@@ -3067,11 +2988,13 @@ mod tests {
         );
     }
 
-    /// Task 5.2 (#16): at wide window (1280px) the settings form column
-    /// is centred (balanced margins, capped width) and sections render
-    /// as cards inside it.
+    /// Task F12 (replaces Task 5.2 centred-column test): at wide
+    /// window (1280px) the Settings view is the gpui-kit two-pane
+    /// layout — sidebar pages switch the detail pane, appearance
+    /// applies immediately, draft edits dirty the form and Apply
+    /// persists, and search filters pages.
     #[gpui_kit::test]
-    fn settings_form_column_centred_with_cards_at_wide_window(cx: &mut gpui_kit::TestAppContext) {
+    fn settings_two_pane_pages_switch_search_and_draft_apply(cx: &mut gpui_kit::TestAppContext) {
         use std::ops::Deref;
 
         let inner = crate::api::state::Inner::new(crate::config::default_config());
@@ -3085,6 +3008,8 @@ mod tests {
             &crate::system::HotkeyFailures::default(),
             false,
         );
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded_in_pump = recorded.clone();
         let (cmd_requests_tx, mut cmd_requests_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let handle = cx.open_window(
@@ -3093,6 +3018,10 @@ mod tests {
                 gpui_kit::init(cx);
                 cx.spawn(async move |_this, _cx| {
                     while let Some(req) = cmd_requests_rx.recv().await {
+                        recorded_in_pump
+                            .lock()
+                            .unwrap()
+                            .push(format!("{:?}", req.payload));
                         let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
                     }
                 })
@@ -3159,52 +3088,38 @@ mod tests {
 
         let scroll = window
             .debug_bounds("settings-scroll")
-            .expect("settings scroll region must render");
-        let column = window
-            .debug_bounds("settings-column")
-            .expect("centred settings column must render");
-        assert!(
-            column.size.width <= gpui_kit::px(crate::gui::metrics::FORM_MAX_W + 1.0),
-            "column must respect the width cap: {column:?}"
-        );
-        let left_gap = column.origin.x - scroll.origin.x;
-        let right_gap =
-            (scroll.origin.x + scroll.size.width) - (column.origin.x + column.size.width);
-        assert!(
-            left_gap > gpui_kit::px(100.0),
-            "column must be inset from the left edge at 1280px: left gap {left_gap:?}"
-        );
-        assert!(
-            (left_gap - right_gap).abs() <= gpui_kit::px(8.0),
-            "column must be centred: left {left_gap:?} right {right_gap:?}"
-        );
+            .expect("settings pane wrapper must render");
+        assert!(scroll.size.width > gpui_kit::px(0.0));
 
-        // Section cards render inside the column (Appearance + Editor).
-        for selector in ["section-Appearance", "section-Editor"] {
-            let card = window
-                .debug_bounds(selector)
-                .unwrap_or_else(|| panic!("{selector} card must render"));
-            assert!(
-                card.origin.x >= column.origin.x - gpui_kit::px(1.0)
-                    && card.origin.x + card.size.width
-                        <= column.origin.x + column.size.width + gpui_kit::px(1.0),
-                "{selector} card must sit inside the column: {card:?} vs {column:?}"
-            );
+        // Sidebar lists all five pages (Editor also matches the top
+        // navigation tab, hence non-empty rather than unique).
+        for label in [
+            "Appearance",
+            "Editor",
+            "Startup & close",
+            "Overlay",
+            "Advanced",
+        ] {
+            let found = window.update(|window, _app| !window.find_all_by_label(label).is_empty());
+            assert!(found, "sidebar page must be findable by label: {label}");
         }
 
-        // Task 5.4 (#15): the zone-tints text field flexes to the card
-        // edge (720 − 180 label − gaps − card padding ≈ 500px), so the
-        // full default tint list fits at rest instead of clipping.
-        let tints = window
-            .debug_bounds("field-input-Zone tints (hex, comma separated)")
-            .expect("zone tints field must render");
+        // Default page is Appearance: its segmented controls render,
+        // Editor fields do not.
         assert!(
-            tints.size.width >= gpui_kit::px(480.0),
-            "zone tints field must stretch to the form edge: {tints:?}"
+            window.debug_bounds("appearance-mode-system").is_some(),
+            "Appearance page must be shown by default"
+        );
+        assert!(
+            !window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("Grid columns"))),
+            "Editor fields must not render on the Appearance page"
         );
 
         // Task F8: segmented appearance controls apply on click
-        // (Tab accessible name = label).
+        // (Tab accessible name = label), without dirtying the draft.
         let light = window.update(|window, _app| window.find_by_label("Light").bounds());
         window.simulate_click(
             gpui_kit::point(
@@ -3227,7 +3142,34 @@ mod tests {
             "Light tab must apply light mode"
         );
 
-        // Task F8: segmented close-action sets the draft value (dirty).
+        // Helpers: page switching through the owned SettingsState,
+        // dirty tracking, and direct draft-field edits.
+        let select_page = |window: &mut gpui_kit::VisualTestContext, page_ix: usize| {
+            window.update(|_, app| {
+                let form = app
+                    .global::<AppServices>()
+                    .settings_form
+                    .clone()
+                    .expect("settings form registered");
+                let state = form.read(app).settings_state().clone();
+                state.update(app, |s, cx| {
+                    s.set_selected_index(
+                        gpui_kit::component::setting::SelectIndex {
+                            page_ix,
+                            group_ix: None,
+                        },
+                        cx,
+                    )
+                });
+            });
+            window.run_until_parked();
+            // The page list rebuilds unmeasured on a switch; force
+            // frames so its items are measured and painted.
+            for _ in 0..3 {
+                window.update(|window, cx| window.render_frame(cx));
+                window.run_until_parked();
+            }
+        };
         let settings_dirty = |window: &mut gpui_kit::VisualTestContext| {
             window.update(|_, app| {
                 let services = app.global::<AppServices>();
@@ -3246,9 +3188,91 @@ mod tests {
             })
         };
         assert!(!settings_dirty(&mut window), "form starts clean");
+
+        // Editor page: fields render; a draft edit dirties and Apply
+        // persists (recorded SettingsApply command).
+        select_page(&mut window, 1);
+        assert!(
+            window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("Grid columns"))),
+            "Editor page must show Grid columns"
+        );
+        window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let input = form
+                .read(app)
+                .input_for_key("grid_cols")
+                .expect("grid_cols input")
+                .clone();
+            input.update(app, |i, cx| i.set_value("13".to_string(), window, cx));
+            window.click("form-apply", app);
+        });
+        window.run_until_parked();
+        assert!(
+            settings_dirty(&mut window),
+            "edited grid_cols must dirty the form (snapshot unchanged in harness)"
+        );
+        assert!(
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("SettingsApply")),
+            "Apply must dispatch SettingsApply: {:?}",
+            recorded.lock().unwrap()
+        );
+        // Revert to baseline: clean again.
+        window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let input = form
+                .read(app)
+                .input_for_key("grid_cols")
+                .expect("grid_cols input")
+                .clone();
+            input.update(app, |i, cx| i.set_value("12".to_string(), window, cx));
+        });
+        window.run_until_parked();
+        assert!(!settings_dirty(&mut window), "reverted edit must be clean");
+
+        // Overlay page: zone tints flexes to the detail edge
+        // (Task 5.4 intent, two-pane widths).
+        select_page(&mut window, 3);
+        let tints_width = window.update(|window, _app| {
+            assert!(
+                window
+                    .elements()
+                    .iter()
+                    .any(|e| e.value() == Some("Zone tints (hex, comma separated)")),
+                "zone tints field must render on Overlay page"
+            );
+            window
+                .elements()
+                .iter()
+                .filter(|e| e.value().is_some_and(|v| v.contains('#')))
+                .map(|e| e.bounds().size.width)
+                .max()
+        });
+        assert!(
+            tints_width.is_some_and(|w| w >= gpui_kit::px(480.0)),
+            "zone tints field must stretch to the detail edge: {tints_width:?}"
+        );
+
+        // Startup & close page: segmented close-action sets the
+        // draft value (dirty) — Task F8 behaviour preserved.
+        select_page(&mut window, 2);
         let exit_tab = window
             .debug_bounds("form-close-exit-tab")
-            .expect("Exit tab must render");
+            .expect("Exit row must render on Startup & close page");
         window.simulate_click(
             gpui_kit::point(
                 exit_tab.origin.x + exit_tab.size.width / 2.0,
@@ -3260,6 +3284,66 @@ mod tests {
         assert!(
             settings_dirty(&mut window),
             "Exit tab must dirty the settings form"
+        );
+
+        // Advanced page via a real sidebar click.
+        select_page(&mut window, 0);
+        let advanced = window
+            .update(|window, _app| {
+                window
+                    .find_all_by_label("Advanced")
+                    .first()
+                    .map(|s| s.bounds())
+            })
+            .expect("Advanced sidebar entry must render");
+        window.simulate_click(
+            gpui_kit::point(
+                advanced.origin.x + advanced.size.width / 2.0,
+                advanced.origin.y + advanced.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("DWM snap retries"))),
+            "sidebar click must switch to the Advanced page"
+        );
+
+        // Search filters pages: a matching query shows its page, a
+        // non-matching query shows the component empty state.
+        window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let state = form.read(app).settings_state().clone();
+            state.update(app, |s, cx| s.set_query("overlay", window, cx));
+        });
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("Zone tints (hex, comma separated)"))),
+            "search 'overlay' must show the Overlay page"
+        );
+        window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let state = form.read(app).settings_state().clone();
+            state.update(app, |s, cx| s.set_query("zzzz-no-match", window, cx));
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("settings-no-results").is_some(),
+            "non-matching search must show the empty state"
         );
     }
 
@@ -3344,6 +3428,25 @@ mod tests {
                 )
             });
             gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+        // Task F12: the switch lives on the Startup & close page.
+        window.update(|_, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let state = form.read(app).settings_state().clone();
+            state.update(app, |s, cx| {
+                s.set_selected_index(
+                    gpui_kit::component::setting::SelectIndex {
+                        page_ix: 2,
+                        group_ix: None,
+                    },
+                    cx,
+                )
+            });
         });
         window.run_until_parked();
         let found = window
@@ -3436,6 +3539,27 @@ mod tests {
                 )
             });
             gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+
+        // Task F12: Grid columns lives on the Editor page; show it so
+        // the inline error renders there.
+        window.update(|_, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let state = form.read(app).settings_state().clone();
+            state.update(app, |s, cx| {
+                s.set_selected_index(
+                    gpui_kit::component::setting::SelectIndex {
+                        page_ix: 1,
+                        group_ix: None,
+                    },
+                    cx,
+                )
+            });
         });
         window.run_until_parked();
 
@@ -3721,12 +3845,11 @@ mod tests {
             window.debug_bounds("settings-loading").is_some(),
             "loading note must show pre-snapshot"
         );
-        // Heading renders (title-scale via text_2xl + font_semibold in
-        // settings_view). Bounds height can't prove the font size here:
-        // the harness line-height is a fixed 20px for every label size.
-        let _heading = window
-            .debug_bounds("settings-heading")
-            .expect("settings heading renders");
+        // Task F12: the two-pane Settings component renders behind
+        // the loading note (no separate heading any more).
+        let _pane = window
+            .debug_bounds("settings-scroll")
+            .expect("settings pane renders pre-sync");
 
         // First snapshot lands: note gone, form synced.
         window.update(|_, app| {
@@ -5378,11 +5501,13 @@ mod tests {
         );
     }
 
-    /// Task 5.8 (#51): the settings scroll region has a visible
-    /// scrollbar element and its retained handle reports overflow
-    /// (content taller than the viewport at test size).
+    /// Task 5.8 (#51), updated for Task F12: the settings scroll
+    /// region is now internal to the gpui-kit Settings component
+    /// (its page list owns the scroll state), so the shell handle
+    /// assertion is replaced by rendering assertions: the pane
+    /// wrapper and the default page's fields render.
     #[gpui_kit::test]
-    fn settings_scrollbar_present_and_handle_overflows(cx: &mut gpui_kit::TestAppContext) {
+    fn settings_pane_wrapper_and_default_page_render(cx: &mut gpui_kit::TestAppContext) {
         let inner = crate::api::state::Inner::new(crate::config::default_config());
         let snap = inner.state_snapshot(
             crate::api::dto::RectDto {
@@ -5466,20 +5591,25 @@ mod tests {
         });
         window.run_until_parked();
 
-        // The pinned Scrollbar element is not registered in the test
-        // observation tree (find_all by id finds nothing even after a
-        // completed frame), so presence is proven via the retained
-        // handle's overflow state below — the same handle the bar
-        // binds to.
-        let root_view = captured
+        // The Settings component owns its detail scroll internally
+        // (page list state keyed inside the component), so presence
+        // is proven by the pane wrapper rendering with the default
+        // Appearance page's controls inside it.
+        let _root_view = captured
             .lock()
             .unwrap()
             .clone()
             .expect("root view captured");
-        let max_offset = window.update(|_, app| root_view.read(app).settings_scroll.max_offset());
+        let scroll = window
+            .debug_bounds("settings-scroll")
+            .expect("settings pane wrapper must render");
         assert!(
-            max_offset.y > gpui_kit::px(0.0),
-            "settings content must overflow its viewport (handle max_offset {max_offset:?})"
+            scroll.size.height > gpui_kit::px(0.0),
+            "settings pane must have height: {scroll:?}"
+        );
+        assert!(
+            window.debug_bounds("appearance-mode-system").is_some(),
+            "default Appearance page must render inside the pane"
         );
     }
 

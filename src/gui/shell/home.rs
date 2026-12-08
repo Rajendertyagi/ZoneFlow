@@ -1,4 +1,5 @@
 use super::*;
+use crate::gui::widgets::section;
 
 impl RootView {
     pub(crate) fn home_view(&self, snapshot: Option<&StateSnapshot>, cx: &App) -> AnyElement {

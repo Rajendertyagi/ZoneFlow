@@ -11,9 +11,8 @@ use gpui_kit::base::{Disableable, StyledExt};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::setting::SettingsState;
 use gpui_kit::component::theme::ActiveTheme;
-use gpui_kit::component::{Sizable, Size as UiSize};
 use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
@@ -26,6 +25,7 @@ use crate::gui::state::AppStore;
 mod app_shortcuts;
 mod form;
 mod hotkeys;
+mod pages;
 
 pub(crate) use crate::gui::widgets::section;
 
@@ -140,6 +140,11 @@ pub struct SettingsForm {
     auto_start: bool,
     close_action: CloseAction,
     app_store: Entity<AppStore>,
+    /// Two-pane Settings state (Task F12): selected page + search
+    /// query for the gpui-kit `Settings` component. Owned here so the
+    /// selection survives re-renders and view switches, and so tests
+    /// can drive page switching through it.
+    settings_state: Entity<SettingsState>,
 }
 
 pub(crate) fn make_input(
@@ -170,6 +175,7 @@ impl SettingsForm {
             zone_tints: f(&crate::config::Settings::default().zone_tints.join(", ")),
             gap: f("8"),
         };
+        let settings_state = cx.new(|cx| SettingsState::new(window, cx));
         Self {
             fields,
             synced: false,
@@ -188,7 +194,20 @@ impl SettingsForm {
             auto_start: false,
             close_action: CloseAction::Ask,
             app_store,
+            settings_state,
         }
+    }
+
+    /// Two-pane Settings state (selected page + search), for the
+    /// shell/tests to drive page switching (Task F12).
+    pub(crate) fn settings_state(&self) -> &Entity<SettingsState> {
+        &self.settings_state
+    }
+
+    /// Whether the first snapshot sync has landed (fields render
+    /// disabled and the shell shows the loading note until then).
+    pub(crate) fn is_synced(&self) -> bool {
+        self.synced
     }
 
     /// Reseed from a snapshot when its signature changed. Called from the
@@ -825,162 +844,10 @@ impl SettingsForm {
 
         match tab {
             FormTab::Settings => {
-                let mut editor_rows: Vec<AnyElement> = Vec::new();
-                editor_rows.extend(self.number_row(
-                    "grid_cols",
-                    "Grid columns",
-                    &self.fields.grid_cols,
-                    cx,
-                ));
-                editor_rows.extend(self.number_row(
-                    "grid_rows",
-                    "Grid rows",
-                    &self.fields.grid_rows,
-                    cx,
-                ));
-                editor_rows.extend(self.text_row(
-                    "snap_points",
-                    "Snap points (comma separated)",
-                    &self.fields.snap_points,
-                    cx,
-                ));
-                editor_rows.extend(self.number_row(
-                    "min_zone_pct",
-                    "Minimum zone %",
-                    &self.fields.min_zone_pct,
-                    cx,
-                ));
-                editor_rows.extend(self.number_row(
-                    "boundary_tolerance",
-                    "Boundary tolerance %",
-                    &self.fields.boundary_tolerance,
-                    cx,
-                ));
-                editor_rows.extend(self.number_row(
-                    "undo_depth",
-                    "Undo depth",
-                    &self.fields.undo_depth,
-                    cx,
-                ));
-                editor_rows.extend(self.number_row("gap", "Zone gap (0–20)", &self.fields.gap, cx));
-                children.push(section("Editor", editor_rows));
-
-                let mut startup_rows: Vec<AnyElement> = Vec::new();
-                let this_auto = this.clone();
-                startup_rows.push(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Label::new("Start with Windows"))
-                        .child(
-                            Switch::new("form-auto-start")
-                                .with_size(UiSize::Large)
-                                .accessibility_label("Start with Windows")
-                                .disabled(!self.synced)
-                                .checked(self.auto_start)
-                                .on_click(move |requested, _, cx| {
-                                    let requested = *requested;
-                                    this_auto.update(cx, |f, cx| {
-                                        f.auto_start = requested;
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .into_any_element(),
-                );
-                startup_rows.push(Label::new("Close action").into_any_element());
-                // Segmented control (Task F8): selected_index derived
-                // from the draft value each render; clicks set the
-                // draft value (dirty tracking unchanged). TabBar has
-                // no disabled state, so pre-sync clicks are ignored.
-                const CLOSE_ACTIONS: [CloseAction; 3] =
-                    [CloseAction::Ask, CloseAction::Minimize, CloseAction::Exit];
-                let close_index = CLOSE_ACTIONS
-                    .iter()
-                    .position(|a| *a == self.close_action)
-                    .unwrap_or(0);
-                let synced = self.synced;
-                let this_close = this.clone();
-                startup_rows.push(
-                    gpui_kit::component::tab::TabBar::new("form-close-action")
-                        .segmented()
-                        .selected_index(close_index)
-                        .on_click(move |ix, _window, cx| {
-                            if !synced {
-                                return;
-                            }
-                            let action = CLOSE_ACTIONS[*ix];
-                            this_close.update(cx, |f, cx| {
-                                f.close_action = action;
-                                cx.notify();
-                            });
-                        })
-                        .children([
-                            gpui_kit::component::tab::Tab::new()
-                                .label("Ask")
-                                .debug_selector(|| "form-close-ask-tab".to_string()),
-                            gpui_kit::component::tab::Tab::new()
-                                .label("Minimize")
-                                .debug_selector(|| "form-close-min-tab".to_string()),
-                            gpui_kit::component::tab::Tab::new()
-                                .label("Exit")
-                                .debug_selector(|| "form-close-exit-tab".to_string()),
-                        ])
-                        .into_any_element(),
-                );
-                children.push(section("Startup & close", startup_rows));
-
-                let mut overlay_rows: Vec<AnyElement> = Vec::new();
-                overlay_rows.extend(self.number_row(
-                    "inactive_alpha",
-                    "Inactive alpha",
-                    &self.fields.inactive_alpha,
-                    cx,
-                ));
-                overlay_rows.extend(self.number_row(
-                    "active_alpha",
-                    "Active alpha",
-                    &self.fields.active_alpha,
-                    cx,
-                ));
-                overlay_rows.extend(self.text_row(
-                    "zone_tints",
-                    "Zone tints (hex, comma separated)",
-                    &self.fields.zone_tints,
-                    cx,
-                ));
-                children.push(section("Overlay", overlay_rows));
-
-                let mut advanced_rows: Vec<AnyElement> = Vec::new();
-                advanced_rows.extend(self.number_row(
-                    "dwm_retries",
-                    "DWM snap retries",
-                    &self.fields.dwm_retries,
-                    cx,
-                ));
-                advanced_rows.extend(self.number_row(
-                    "min_window_px",
-                    "Minimum window px",
-                    &self.fields.min_window_px,
-                    cx,
-                ));
-                advanced_rows.extend(self.number_row(
-                    "app_list_cap",
-                    "App list cap",
-                    &self.fields.app_list_cap,
-                    cx,
-                ));
-                advanced_rows.extend(self.number_row(
-                    "running_ttl",
-                    "Running apps cache (s)",
-                    &self.fields.running_ttl,
-                    cx,
-                ));
-                children.push(section("Advanced", advanced_rows));
-                // Dirty indicator + Reload/Apply live in the fixed
-                // footer (`render_actions`, Task 5.1) so they stay
-                // visible without scrolling.
+                // Two-pane Settings (Task F12) is rendered by
+                // render_settings_pane (pages.rs); the shell no
+                // longer calls this arm. The loading note above is
+                // shared with the Hotkeys tab.
             }
             FormTab::Hotkeys => {
                 // Same card treatment as Settings sections (Task 5.2).
