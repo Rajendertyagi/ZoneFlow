@@ -1,8 +1,37 @@
 use super::*;
 
+/// Restore from maximized (Task F11/D2): pinned GPUI's `zoom()` only
+/// ever calls `ShowWindowAsync(SW_MAXIMIZE)` — it never restores — so
+/// the caption Restore button needs an app-side `SW_RESTORE`; the OS
+/// returns the window to its pre-maximize rect automatically. The
+/// editor window title is fixed ("ZoneFlow Studio", see
+/// `window/options.rs`) and the single-instance mutex guarantees at
+/// most one such window, so `FindWindowW` by title is unambiguous.
+#[cfg(windows)]
+fn restore_from_maximized() {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_RESTORE};
+    let title: Vec<u16> = "ZoneFlow Studio\0".encode_utf16().collect();
+    let found = unsafe {
+        FindWindowW(
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR(title.as_ptr()),
+        )
+    };
+    if let Ok(hwnd) = found {
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_from_maximized() {}
+
 /// One caption-bar window button (Task 7.4 #52): ghost icon button with
 /// hover background; clicks run the pinned Window APIs (minimize /
-/// zoom toggle / the shared should-close veto path for Close).
+/// zoom-or-restore / the shared should-close veto path for Close).
 fn caption_button(
     id: &'static str,
     aria: &'static str,
@@ -13,6 +42,11 @@ fn caption_button(
     div()
         .id(id)
         .debug_selector(move || id.to_string())
+        // Explicit Button role (Task F11/M2): a plain div defaults to
+        // GenericContainer, which GPUI filters out of the a11y tree —
+        // without a role the caption buttons are invisible to UIA /
+        // screen readers despite the aria_label.
+        .role(Role::Button)
         .aria_label(aria)
         .w(px(46.0))
         .h_full()
@@ -170,7 +204,13 @@ impl RootView {
                 .text_color(fg)
                 .into_any_element(),
                 cx.theme().muted,
-                |_, window, _cx| window.zoom_window(),
+                |_, window, _cx| {
+                    if window.is_maximized() {
+                        restore_from_maximized();
+                    } else {
+                        window.zoom_window();
+                    }
+                },
             ))
             .child(caption_button(
                 "caption-close",

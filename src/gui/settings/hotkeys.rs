@@ -97,7 +97,30 @@ impl SettingsForm {
         input.update(cx, |i, cx| {
             i.set_value("Press keys…".to_string(), window, cx)
         });
+        // Focus the row-tracked handle so real keydowns dispatch
+        // through the row and bubble to the root capture handler
+        // (Task F11/D1). The capture input is disabled and cannot
+        // take focus itself; without a focused element the root
+        // `on_key_down` never fires in the real app.
+        window.focus(&self.capture_focus, cx);
+        // Suspend global registration so combos that are currently
+        // registered reach the window as keydowns instead of being
+        // eaten by the OS as WM_HOTKEY (Task F11/D1).
+        self.set_hotkeys_suspended(cx, true);
         cx.notify();
+    }
+
+    /// Suspend/resume global hotkey registration around capture
+    /// (Task F11/D1). Fire-and-forget: the worker's
+    /// registration-finished ack republishes state either way, and
+    /// the services-unavailable path is a silent no-op.
+    pub(crate) fn set_hotkeys_suspended(&self, cx: &mut Context<Self>, suspended: bool) {
+        let payload = if suspended {
+            CommandPayload::HotkeysSuspend
+        } else {
+            CommandPayload::HotkeysResume
+        };
+        crate::gui::commands::run_command_capture(cx, payload, |_, _| {});
     }
 
     pub(crate) fn is_capturing(&self) -> bool {
@@ -115,6 +138,7 @@ impl SettingsForm {
         ) {
             input.update(cx, |i, cx| i.set_value(prev, window, cx));
         }
+        self.set_hotkeys_suspended(cx, false);
         cx.notify();
     }
 
@@ -164,6 +188,7 @@ impl SettingsForm {
             }
             self.capturing = None;
             self.capture_prev = None;
+            self.set_hotkeys_suspended(cx, false);
             cx.notify();
         }
         true
@@ -181,8 +206,12 @@ impl SettingsForm {
             .as_ref()
             .map(|s| s.profiles.len())
             .unwrap_or(9);
+        let was_capturing = self.capturing.is_some();
         self.capturing = None;
         self.capture_prev = None;
+        if was_capturing {
+            self.set_hotkeys_suspended(cx, false);
+        }
         self.hotkey_errors.clear();
         self.hotkey_rows = crate::system::hotkey_defs(profile_count)
             .iter()
@@ -330,6 +359,36 @@ pub(crate) fn format_key_combo(
     shift: bool,
     platform: bool,
 ) -> Option<String> {
+    // GPUI's Windows keyboard layer converts Shift+digit/punctuation
+    // presses to the shifted character and clears the Shift modifier
+    // (gpui-pre-windows `get_keystroke_key`), so Ctrl+Shift+9 arrives
+    // as key="(" with shift=false. Map the US-layout shifted char
+    // back to its unshifted key and restore Shift (Task F11/D1) —
+    // the stored grammar names the unshifted key (`Ctrl+Shift+9`).
+    let (key, shift) = match (key, shift) {
+        ("~", false) => ("`", true),
+        ("!", false) => ("1", true),
+        ("@", false) => ("2", true),
+        ("#", false) => ("3", true),
+        ("$", false) => ("4", true),
+        ("%", false) => ("5", true),
+        ("^", false) => ("6", true),
+        ("&", false) => ("7", true),
+        ("*", false) => ("8", true),
+        ("(", false) => ("9", true),
+        (")", false) => ("0", true),
+        ("_", false) => ("-", true),
+        ("+", false) => ("=", true),
+        ("{", false) => ("[", true),
+        ("}", false) => ("]", true),
+        ("|", false) => ("\\", true),
+        (":", false) => (";", true),
+        ("\"", false) => ("'", true),
+        ("<", false) => (",", true),
+        (">", false) => (".", true),
+        ("?", false) => ("/", true),
+        (other, shift) => (other, shift),
+    };
     let key_name = normalize_key_name(key)?;
     let mut parts: Vec<String> = Vec::new();
     if control {
@@ -427,6 +486,20 @@ mod tests {
         assert_eq!(
             format_key_combo("f9", true, false, false, false).as_deref(),
             Some("Ctrl+F9")
+        );
+        // GPUI Windows reports Shift+digit as the shifted char with
+        // Shift cleared (Task F11/D1): unshift back to the stored key.
+        assert_eq!(
+            format_key_combo("(", true, false, false, false).as_deref(),
+            Some("Ctrl+Shift+9")
+        );
+        assert_eq!(
+            format_key_combo("$", true, false, false, false).as_deref(),
+            Some("Ctrl+Shift+4")
+        );
+        assert_eq!(
+            format_key_combo("?", false, false, false, true).as_deref(),
+            Some("Shift+Win+/")
         );
         // Modifier-only presses and empty keys: keep capturing.
         assert_eq!(format_key_combo("control", true, false, false, false), None);
@@ -586,6 +659,12 @@ mod tests {
                 f.start_capture(CaptureTarget::Global("profile_1".to_string()), window, cx)
             });
             assert!(form.read(app).is_capturing());
+            assert_eq!(
+                window.focused(app),
+                Some(form.read(app).capture_focus.clone()),
+                "start_capture must focus the capture handle so real keydowns \
+                 dispatch through the row to the root handler (Task F11/D1)"
+            );
             let snap5 = snapshot_with_profiles(5, &[]);
             store.update(app, |s, _cx| s.snapshot = Some(snap5.clone()));
             form.update(app, |f, cx| f.sync(Some(&snap5), window, cx));

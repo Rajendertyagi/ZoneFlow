@@ -113,6 +113,12 @@ pub struct SettingsForm {
     capturing: Option<CaptureTarget>,
     /// Input text before capture started, restored on Esc/cancel.
     capture_prev: Option<String>,
+    /// Focus handle tracked by every hotkey row container (Task F11/D1):
+    /// `start_capture` focuses it so real keydowns dispatch through the
+    /// row and bubble to the root capture handler — the disabled
+    /// capture input itself can never take focus. The default handle
+    /// has `tab_stop=false`, so rows never enter the tab order.
+    capture_focus: FocusHandle,
     /// In-app shortcut rows (action name, input), rebuilt from the
     /// registry + snapshot map (Task 5.10).
     app_rows: Vec<(String, Entity<InputState>)>,
@@ -171,6 +177,7 @@ impl SettingsForm {
             hotkey_rows: Vec::new(),
             capturing: None,
             capture_prev: None,
+            capture_focus: cx.focus_handle(),
             app_rows: Vec::new(),
             signature_app_shortcuts: String::new(),
             hotkey_errors: BTreeMap::new(),
@@ -372,8 +379,12 @@ impl SettingsForm {
                         }
                     }
                 }
+                let was_capturing = self.capturing.is_some();
                 self.capturing = None;
                 self.capture_prev = None;
+                if was_capturing {
+                    self.set_hotkeys_suspended(cx, false);
+                }
                 self.hotkey_errors.clear();
                 let mut new_rows: Vec<(String, Entity<InputState>)> = Vec::new();
                 for name in &desired {
@@ -436,6 +447,7 @@ impl SettingsForm {
                 if matches!(self.capturing, Some(CaptureTarget::App(_))) {
                     self.capturing = None;
                     self.capture_prev = None;
+                    self.set_hotkeys_suspended(cx, false);
                 }
                 let mut new_rows: Vec<(String, Entity<InputState>)> = Vec::new();
                 for name in &desired {
@@ -1019,6 +1031,7 @@ impl SettingsForm {
                     let clear_name = name.clone();
                     let mut col: Vec<AnyElement> = vec![div()
                         .id(ElementId::Name(format!("hk-row-{name}").into()))
+                        .track_focus(&self.capture_focus)
                         .h_flex()
                         .gap_2()
                         .items_center()
@@ -1105,6 +1118,7 @@ impl SettingsForm {
                     let clear_name = name.clone();
                     let mut col: Vec<AnyElement> = vec![div()
                         .id(ElementId::Name(format!("app-row-{name}").into()))
+                        .track_focus(&self.capture_focus)
                         .h_flex()
                         .gap_2()
                         .items_center()

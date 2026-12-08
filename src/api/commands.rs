@@ -154,6 +154,16 @@ pub enum CommandPayload {
     HotkeysSet {
         hotkeys: BTreeMap<String, String>,
     },
+    /// Temporarily unregister all global hotkeys so the GUI capture
+    /// flow can receive keydowns for currently-registered combos
+    /// (Task F11/D1): the OS delivers registered combos as WM_HOTKEY,
+    /// never WM_KEYDOWN. Draft/config bindings are untouched; the
+    /// native thread's Finished ack still bumps the registration
+    /// sequence and republishes failures (empty while suspended).
+    HotkeysSuspend,
+    /// Re-register global hotkeys from the current draft bindings
+    /// after a capture-time suspend (Task F11/D1).
+    HotkeysResume,
     LogsGet {
         since: u64,
     },
@@ -193,6 +203,10 @@ impl CommandPayload {
             | CommandPayload::Preview
             | CommandPayload::SettingsGet
             | CommandPayload::HotkeysGet
+            // Suspend/Resume only queue a native re-registration; the
+            // Finished ack (emits=true) publishes the resulting state.
+            | CommandPayload::HotkeysSuspend
+            | CommandPayload::HotkeysResume
             | CommandPayload::LogsGet { .. } => false,
 
             // --- mutations / actions ---
@@ -1380,6 +1394,20 @@ pub fn handle(
             inner.save().map_err(ApiError::Internal)?;
             ctx.notifier.reregister_hotkeys(&hotkeys);
             inner.log("info", "Hotkeys updated");
+            ok()
+        }
+        // Capture-time registration suspend/resume (Task F11/D1): no
+        // draft/config mutation, no history — only the live OS-level
+        // registrations change, via the same native-thread path as
+        // HotkeysSet. The Finished ack bumps the sequence and
+        // republishes failures for both directions.
+        CommandPayload::HotkeysSuspend => {
+            ctx.notifier.reregister_hotkeys(&BTreeMap::new());
+            ok()
+        }
+        CommandPayload::HotkeysResume => {
+            ctx.notifier
+                .reregister_hotkeys(&inner.draft.hotkeys.clone());
             ok()
         }
         CommandPayload::LogsGet { since } => {
@@ -3625,6 +3653,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(snap(&inner), 2, "each ack advances the sequence once");
+    }
+
+    #[test]
+    fn hotkeys_suspend_resume_reregister_without_touching_draft() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let before = inner.draft.hotkeys.clone();
+        let before_dirty = inner.is_dirty();
+        handle(CommandPayload::HotkeysSuspend, &mut inner, &mut ctx).unwrap();
+        assert!(
+            queue.drain().iter().any(|m| matches!(
+                m,
+                NativeMessage::ReregisterHotkeys { hotkeys } if hotkeys.is_empty()
+            )),
+            "suspend must unregister all live bindings"
+        );
+        handle(CommandPayload::HotkeysResume, &mut inner, &mut ctx).unwrap();
+        assert!(
+            queue.drain().iter().any(|m| matches!(
+                m,
+                NativeMessage::ReregisterHotkeys { hotkeys } if *hotkeys == before
+            )),
+            "resume must re-register the draft bindings"
+        );
+        assert_eq!(
+            inner.draft.hotkeys, before,
+            "suspend/resume must not touch bindings"
+        );
+        assert_eq!(
+            inner.is_dirty(),
+            before_dirty,
+            "suspend/resume must not dirty the draft"
+        );
     }
 
     #[test]
