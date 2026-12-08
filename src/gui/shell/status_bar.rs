@@ -1,4 +1,6 @@
 use super::*;
+use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::Sizable;
 
 /// Wrap a status segment in a debug-selector div (harness bounds).
 fn segment(selector: &'static str, element: AnyElement) -> AnyElement {
@@ -15,9 +17,17 @@ impl RootView {
         snapshot: Option<&StateSnapshot>,
         cx: &App,
     ) -> AnyElement {
-        let mut items: Vec<AnyElement> = Vec::new();
+        // Task F13c: gpui-kit `StatusBar` replaces the hand-rolled
+        // container. The segments keep their original order and
+        // styling: connection/snapshot segments pin to `left`, and
+        // the trailing message segment (formerly the `flex_1`
+        // `justify_end` tail) pins to `right`. The center region
+        // stays empty. Read-only segments stay plain labels; the
+        // one clickable segment (hotkey failures) is a ghost
+        // xsmall `Button` keeping its danger tone at rest.
+        let mut left: Vec<AnyElement> = Vec::new();
         if connection == ConnectionState::Lost {
-            items.push(segment(
+            left.push(segment(
                 "status-connection-lost",
                 crate::gui::widgets::status_segment_toned("Connection lost", cx.theme().danger),
             ));
@@ -37,7 +47,7 @@ impl RootView {
                 // Applied/Selected carry unbounded profile names: cap
                 // their width (label truncates) so the message segment
                 // keeps its flex space at minimum window width.
-                items.push(
+                left.push(
                     div()
                         .debug_selector(|| "status-applied".to_string())
                         .min_w_0()
@@ -47,7 +57,7 @@ impl RootView {
                         ))
                         .into_any_element(),
                 );
-                items.push(
+                left.push(
                     div()
                         .debug_selector(|| "status-selected".to_string())
                         .min_w_0()
@@ -57,14 +67,14 @@ impl RootView {
                         ))
                         .into_any_element(),
                 );
-                items.push(segment(
+                left.push(segment(
                     "status-layout",
                     crate::gui::widgets::status_segment_labeled(
                         "Layout",
                         if snap.enabled { "Enabled" } else { "Disabled" },
                     ),
                 ));
-                items.push(segment(
+                left.push(segment(
                     "status-draft",
                     crate::gui::widgets::status_segment_labeled(
                         "Draft",
@@ -75,14 +85,14 @@ impl RootView {
                         },
                     ),
                 ));
-                items.push(segment(
+                left.push(segment(
                     "status-work-area",
                     crate::gui::widgets::status_segment_labeled(
                         "Work area",
                         &format!("{}×{}", snap.status.work_area.w, snap.status.work_area.h),
                     ),
                 ));
-                items.push(segment(
+                left.push(segment(
                     "status-zones",
                     crate::gui::widgets::status_segment_labeled(
                         "Zones",
@@ -91,11 +101,13 @@ impl RootView {
                 ));
                 if !snap.hotkey_failures.is_empty() {
                     let editor_store = self.editor_store.clone();
-                    items.push(
-                        div()
-                            .id("status-hotkey-failures")
+                    left.push(
+                        Button::new("status-hotkey-failures")
+                            .label(format!("Hotkey failures: {}", snap.hotkey_failures.len()))
+                            .ghost()
+                            .xsmall()
+                            .text_color(cx.theme().danger)
                             .debug_selector(|| "status-hotkey-failures".to_string())
-                            .cursor_pointer()
                             .on_click(move |_, _, cx| {
                                 editor_store.update(cx, |e, cx| {
                                     e.view = View::Hotkeys;
@@ -103,17 +115,13 @@ impl RootView {
                                     cx.notify();
                                 });
                             })
-                            .child(crate::gui::widgets::status_segment_toned(
-                                format!("Hotkey failures: {}", snap.hotkey_failures.len()),
-                                cx.theme().danger,
-                            ))
                             .into_any_element(),
                     );
                 }
             }
             None => {
                 if connection != ConnectionState::Lost {
-                    items.push(segment(
+                    left.push(segment(
                         "status-connecting",
                         crate::gui::widgets::status_segment_toned(
                             "Connecting…",
@@ -123,32 +131,27 @@ impl RootView {
                 }
             }
         }
+
+        let mut bar = StatusBar::new();
+        for item in left {
+            bar = bar.left(item);
+        }
         if let Some((message, tone)) = self.app_store.read(cx).last_status_message.clone() {
             let color = match tone {
                 crate::gui::state::StatusTone::Error => cx.theme().danger,
                 crate::gui::state::StatusTone::Neutral => cx.theme().muted_foreground,
             };
-            items.push(
+            bar = bar.right(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .justify_end()
                     .debug_selector(|| "status-message".to_string())
-                    .child(Label::new(message).truncate().text_color(color))
-                    .into_any_element(),
+                    .child(Label::new(message).truncate().text_color(color)),
             );
         }
 
-        div()
-            .h_flex()
-            .gap_3()
-            .items_center()
-            .px_3()
-            .py_1()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .children(items)
-            .into_any_element()
+        bar.into_any_element()
     }
 }

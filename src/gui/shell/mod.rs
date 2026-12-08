@@ -3997,7 +3997,10 @@ mod tests {
     /// Applied/Selected/Layout/Draft/Work area/Zones segments, the
     /// hotkey-failures segment only when failures exist (click →
     /// Hotkeys), the last notification mirrored as the message segment,
-    /// and a Lost segment when the connection drops.
+    /// and a Lost segment when the connection drops. Task F13c: the
+    /// segments now live in the gpui-kit `StatusBar` (left region,
+    /// message in the right region, failures as a ghost xsmall
+    /// button); selectors, texts, and order are unchanged.
     #[gpui_kit::test]
     fn status_bar_segments_message_and_lost(cx: &mut gpui_kit::TestAppContext) {
         let inner = crate::api::state::Inner::new(crate::config::default_config());
@@ -4089,6 +4092,13 @@ mod tests {
             "pre-snapshot shows Connecting segment"
         );
         assert!(
+            window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("Connecting…") || e.label() == Some("Connecting…"))),
+            "pre-snapshot Connecting segment keeps its text"
+        );
+        assert!(
             window.update(|window, _app| window.try_find_by_label("Connected").is_none()),
             "header/status must not show Connected"
         );
@@ -4123,6 +4133,35 @@ mod tests {
             window.debug_bounds("status-message").is_none(),
             "no message segment before any notification"
         );
+        // Task F13c: segment texts survive the move into the
+        // gpui-kit StatusBar left region verbatim. Asserted via
+        // painted-text snapshots matched against each segment's
+        // debug bounds: the labeled segments share one `Label::new`
+        // call-site id, so their accessibility registrations
+        // collide and cannot be told apart by value.
+        let expected_segments: Vec<(&str, String)> = vec![
+            ("status-applied", "Applied: Coding".to_string()),
+            ("status-selected", "Selected: Other".to_string()),
+            ("status-layout", "Layout: Enabled".to_string()),
+            ("status-draft", "Draft: Saved".to_string()),
+            ("status-work-area", "Work area: 1920×1040".to_string()),
+            ("status-zones", format!("Zones: {}", snap.zones.len())),
+        ];
+        for (selector, label) in &expected_segments {
+            let seg = window
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} segment must render"));
+            let inside = window.update(|window, _app| {
+                gpui_kit::base::test_support::texts(window).iter().any(|t| {
+                    t.text() == label.as_str()
+                        && t.bounds().origin.x >= seg.origin.x
+                        && t.bounds().origin.x < seg.origin.x + seg.size.width
+                        && t.bounds().origin.y >= seg.origin.y
+                        && t.bounds().origin.y < seg.origin.y + seg.size.height
+                })
+            });
+            assert!(inside, "{label} segment text must paint inside {selector}");
+        }
 
         // push_error mirrors into the message segment.
         window.update(|_, app| crate::gui::commands::push_error(app, "boom"));
@@ -4130,6 +4169,13 @@ mod tests {
         assert!(
             window.debug_bounds("status-message").is_some(),
             "push_error must surface in the status message segment"
+        );
+        assert!(
+            window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("boom") || e.label() == Some("boom"))),
+            "message segment keeps the notification text"
         );
 
         // Failures appear and navigate to Hotkeys on click.
@@ -4146,6 +4192,36 @@ mod tests {
         let failures = window
             .debug_bounds("status-hotkey-failures")
             .expect("failures segment renders when failures exist");
+        assert!(
+            window.update(|window, _app| window.elements().iter().any(|e| {
+                e.value() == Some("Hotkey failures: 1") || e.label() == Some("Hotkey failures: 1")
+            })),
+            "failures button keeps its text"
+        );
+        // Task F13c: segment order in the StatusBar matches the
+        // former hand-rolled row, message segment last.
+        let mut prev_x: Option<gpui_kit::Pixels> = None;
+        for selector in [
+            "status-applied",
+            "status-selected",
+            "status-layout",
+            "status-draft",
+            "status-work-area",
+            "status-zones",
+            "status-hotkey-failures",
+            "status-message",
+        ] {
+            let bounds = window
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} segment must render"));
+            if let Some(prev) = prev_x {
+                assert!(
+                    bounds.origin.x > prev,
+                    "{selector} must follow the previous segment in the StatusBar"
+                );
+            }
+            prev_x = Some(bounds.origin.x);
+        }
         // Mirror nav semantics: leaving for Hotkeys dismisses the wizard.
         window.update(|_, app| {
             let editor = app.global::<AppServices>().editor_store.clone();
@@ -4214,6 +4290,24 @@ mod tests {
         assert!(
             message.size.width > gpui_kit::px(0.0),
             "message segment must retain width beside capped segments"
+        );
+
+        // Task F13c: a long trailing message truncates inside the
+        // StatusBar instead of overflowing the window width.
+        let long_message = "x".repeat(120);
+        window.update(|_, app| crate::gui::commands::push_error(app, &long_message));
+        window.run_until_parked();
+        let message = window
+            .debug_bounds("status-message")
+            .expect("long message segment renders");
+        let viewport_w = window.update(|window, _app| window.viewport_size().width);
+        assert!(
+            message.size.width > gpui_kit::px(0.0),
+            "long message segment must retain width"
+        );
+        assert!(
+            message.origin.x + message.size.width <= viewport_w + gpui_kit::px(1.0),
+            "long message must truncate within the bar, got {message:?} viewport {viewport_w:?}"
         );
     }
 

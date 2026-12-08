@@ -176,7 +176,10 @@ impl RenderOnce for EmptyState {
 /// Labelled status-bar segment ("Label: value"); truncates when the
 /// caller constrains its width (long profile names in the status bar).
 pub(crate) fn status_segment_labeled(label: &str, value: &str) -> AnyElement {
+    // Explicit unique id: Label defaults to its call-site location,
+    // which would collide across every segment rendered by this helper.
     Label::new(format!("{label}: {value}"))
+        .id(ElementId::Name(format!("status-label-{label}").into()))
         .truncate()
         .into_any_element()
 }
@@ -192,7 +195,12 @@ pub(crate) fn pluralize_zones(n: usize) -> String {
 
 /// Toned status-bar segment (explicit theme colour).
 pub(crate) fn status_segment_toned(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
-    Label::new(text).text_color(color).into_any_element()
+    let text = text.into();
+    // Same reason as `status_segment_labeled`: unique id per text.
+    Label::new(text.clone())
+        .id(ElementId::Name(format!("status-toned-{text}").into()))
+        .text_color(color)
+        .into_any_element()
 }
 
 #[cfg(test)]

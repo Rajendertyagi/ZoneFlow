@@ -52,7 +52,7 @@ contract.
 | Settings page | scrolling GroupBox column | `Settings` (`SettingPage`/`SettingGroup`/`SettingItem`/`SettingField`) | **Adopt (F12, in progress)** |
 | Sidebar/inspector dividers | already `h_resizable` + `resizable_panel().fixed()` since the migration | `Resizable` (standalone handle lacks drag-end) | **Already adopted (F13a verified + regression test)** |
 | Editor toolbar | gpui-kit `Toolbar` + groups | `Toolbar` (small, wrapping) | **Adopted (F13b)** |
-| Status bar | hand-rolled segments | `StatusBar` | **Adopt (F13c)** |
+| Status bar | gpui-kit `StatusBar` regions | `StatusBar` | **Adopted (F13c)** |
 | Modals (wizard, picker, dirty/confirm) | custom overlays | `Dialog` / `AlertDialog` via `window.open_dialog` | **Adopt (F13d)** |
 | Canvas context menu | custom overlay + div items | `PopupMenu` via `ContextMenuExt::context_menu` | **Adopt (F13e)** |
 | Numeric settings | text inputs | `NumberInput` (+ `Slider` for alphas) | **Adopt (F14a)** |
@@ -126,8 +126,16 @@ Each entry must name the missing contract; revisit if the library grows one.
   (misleading size comment, narrow wrap proof) - both applied. Known visual
   change: hosted buttons are now ghost+compact Small (24px) instead of Medium
   (32px); the bar's 32px min height is unchanged.
-- **F13c StatusBar.** Move the status segments into `StatusBar` left/center/
-  right regions. Keep the same text and tones.
+- **F13c StatusBar (closed).** Bottom bar moved onto `StatusBar` (status
+  segments on the left, trailing message on the right, centre unused). Same
+  text, order, tones, width caps, debug selectors and dynamic fields; the
+  hotkey-failures segment remains the only clickable one as a ghost xsmall
+  Button with identical click semantics. Inherent component deltas: card
+  background, `text_xs`, tighter padding. Pre-existing a11y defect fixed:
+  status Labels shared one call-site ElementId; they now get unique ids.
+  iceman-free APPROVE WITH CHANGES - id de-dup applied; the ghost hover
+  foreground change is accepted as standard button feedback (a custom
+  variant would lose the ghost treatment).
 - **F13d Dialogs.** Move wizard, picker and confirm/dirty dialogs onto
   `Dialog`/`AlertDialog` (Root already present). Preserve initial focus,
   Esc/scrim behaviour, dirty-dialog decision semantics, and the wizard's
