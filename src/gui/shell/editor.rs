@@ -1,4 +1,6 @@
 use super::*;
+use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
+use gpui_kit::component::Sizable;
 
 impl RootView {
     pub(crate) fn editor_view(
@@ -160,189 +162,208 @@ impl RootView {
         // + overflow-menu design per user preference). Handlers are
         // the former overflow-menu item handlers, verbatim (minus the
         // menu-only stop_propagation).
-        let mut controls: Vec<AnyElement> = Vec::new();
-        {
+        //
+        // Task F13b: the flow now lives in the kit `Toolbar`. The
+        // pinned component Toolbar renders a non-wrapping row
+        // (`flex_row_dir` + `flex_shrink_0`, gpui-component toolbar.rs
+        // render), so wrapping is restored through its `Styled`
+        // refinement: `.flex_wrap().w_full().min_w_0()` (applied after
+        // the component's own row styles via `refine_style`) gives the
+        // bar a definite width inside the outer wrapper below, and
+        // its items wrap exactly like the former hand-rolled div.
+        // Groups are added with `content()` (not `child()`) so a
+        // group can itself wrap/shrink instead of being trapped in
+        // the fixed-height sized wrapper `child()` puts around items
+        // (component toolbar.rs `ToolbarItem::into_element`); each
+        // group is `.small()` to match the toolbar size, and its
+        // `child()` buttons inherit that size from the group.
+        // Size choice: Small — the Small toolbar's `min_h_8` (32px)
+        // keeps the one-row toolbar min-height, but note the hosted
+        // buttons are Small `h_6` (24px) and `child()` renders them
+        // ghost+compact, so controls are visually lighter/smaller than
+        // the former default Medium (`h_8`) buttons; XSmall
+        // (`min_h_7`, 28px) would shrink the bar further. This is the
+        // kit Toolbar's intended look, accepted for F13b.
+        // Roving arrow-key focus is disabled: Left/Right are the
+        // default Editor nudge bindings and must stay
+        // focus-independent (Task 3.3), whereas the base Toolbar
+        // consumes Left/Right for roving and stops propagation.
+        let mode_group = {
             let s = store.clone();
             let b = Button::new("mode-layout")
                 .label("Layout")
                 .selected(mode == CanvasMode::Layout)
                 .toggled(mode == CanvasMode::Layout);
-            controls.push(
-                b.on_click(move |_, _, cx| {
-                    s.update(cx, |c, cx| {
-                        c.mode = CanvasMode::Layout;
-                        cx.notify();
-                    });
-                })
-                .into_any_element(),
-            );
-        }
-        {
+            let layout = b.on_click(move |_, _, cx| {
+                s.update(cx, |c, cx| {
+                    c.mode = CanvasMode::Layout;
+                    cx.notify();
+                });
+            });
             let s = store.clone();
             let b = Button::new("mode-draw")
                 .label("Draw")
                 .selected(mode == CanvasMode::Draw)
                 .toggled(mode == CanvasMode::Draw);
-            controls.push(
-                b.on_click(move |_, _, cx| {
-                    s.update(cx, |c, cx| {
-                        c.mode = CanvasMode::Draw;
+            let draw = b.on_click(move |_, _, cx| {
+                s.update(cx, |c, cx| {
+                    c.mode = CanvasMode::Draw;
+                    cx.notify();
+                });
+            });
+            ToolbarGroup::new("toolbar-mode-group")
+                .label("Canvas mode")
+                .gap_1()
+                .flex_wrap()
+                .min_w_0()
+                .flex_shrink_1()
+                .small()
+                .child(layout)
+                .child(draw)
+        };
+        let file_group = {
+            let s = store.clone();
+            let add = Button::new("add-zone")
+                .label("＋ Add")
+                .on_click(move |_, _, cx| {
+                    crate::gui::canvas::add_zone_at_first_free(cx, &s);
+                });
+            let editor_store = self.editor_store.clone();
+            let wizard = Button::new("wizard")
+                .label("Wizard")
+                .on_click(move |_, _, cx| {
+                    editor_store.update(cx, |e, cx| {
+                        e.wizard_open = true;
                         cx.notify();
                     });
-                })
-                .into_any_element(),
+                });
+            let save = Button::new("save").label("Save").on_click(|_, _, cx| {
+                crate::gui::commands::run_command(cx, CommandPayload::Save, "save");
+            });
+            ToolbarGroup::new("toolbar-file-group")
+                .label("File")
+                .gap_1()
+                .flex_wrap()
+                .min_w_0()
+                .flex_shrink_1()
+                .small()
+                .child(add)
+                .child(wizard)
+                .child(save)
+        };
+        // Launch & Arrange goes through `content()`, not `child()`:
+        // `child()` runs `prepare_for_toolbar()` on buttons, which
+        // forces ghost+compact (gpui-component button.rs) and would
+        // strip its primary emphasis. `content()` keeps the button
+        // verbatim; `.small()` matches the group/toolbar size.
+        let apply_group = ToolbarGroup::new("toolbar-apply-group")
+            .label("Apply actions")
+            .gap_1()
+            .flex_wrap()
+            .min_w_0()
+            .flex_shrink_1()
+            .small()
+            .child(Button::new("apply").label("Apply").on_click(|_, _, cx| {
+                crate::gui::commands::run_apply(
+                    cx,
+                    CommandPayload::Apply {
+                        discard_dirty: false,
+                    },
+                );
+            }))
+            .content(
+                Button::new("launch-arrange")
+                    .primary()
+                    .label("Launch & Arrange")
+                    .small()
+                    .on_click(|_, _, cx| {
+                        crate::gui::commands::run_apply(
+                            cx,
+                            CommandPayload::LaunchArrange {
+                                discard_dirty: false,
+                            },
+                        );
+                    }),
             );
-        }
-        {
+        let history_group = ToolbarGroup::new("toolbar-history-group")
+            .label("History")
+            .gap_1()
+            .flex_wrap()
+            .min_w_0()
+            .flex_shrink_1()
+            .small()
+            .child(
+                Button::new("undo")
+                    .label("Undo")
+                    .disabled(!can_undo)
+                    .on_click(|_, _, cx| {
+                        crate::gui::commands::run_history(cx, CommandPayload::Undo);
+                    }),
+            )
+            .child(
+                Button::new("redo")
+                    .label("Redo")
+                    .disabled(!can_redo)
+                    .on_click(|_, _, cx| {
+                        crate::gui::commands::run_history(cx, CommandPayload::Redo);
+                    }),
+            );
+        let zones_group = {
             let s = store.clone();
-            controls.push(
-                Button::new("add-zone")
-                    .label("＋ Add")
-                    .on_click(move |_, _, cx| {
-                        crate::gui::canvas::add_zone_at_first_free(cx, &s);
-                    })
-                    .into_any_element(),
-            );
-        }
-        {
-            let editor_store = self.editor_store.clone();
-            controls.push(
-                Button::new("wizard")
-                    .label("Wizard")
-                    .on_click(move |_, _, cx| {
-                        editor_store.update(cx, |e, cx| {
-                            e.wizard_open = true;
-                            cx.notify();
-                        });
-                    })
-                    .into_any_element(),
-            );
-        }
-        controls.push(
-            Button::new("save")
-                .label("Save")
-                .on_click(|_, _, cx| {
-                    crate::gui::commands::run_command(cx, CommandPayload::Save, "save");
-                })
-                .into_any_element(),
-        );
-        controls.push(
-            Button::new("apply")
-                .label("Apply")
-                .on_click(|_, _, cx| {
-                    crate::gui::commands::run_apply(
-                        cx,
-                        CommandPayload::Apply {
-                            discard_dirty: false,
-                        },
-                    );
-                })
-                .into_any_element(),
-        );
-        controls.push(
-            Button::new("launch-arrange")
-                .primary()
-                .label("Launch & Arrange")
-                .on_click(|_, _, cx| {
-                    crate::gui::commands::run_apply(
-                        cx,
-                        CommandPayload::LaunchArrange {
-                            discard_dirty: false,
-                        },
-                    );
-                })
-                .into_any_element(),
-        );
-        controls.push(
-            Button::new("undo")
-                .label("Undo")
-                .disabled(!can_undo)
-                .on_click(|_, _, cx| {
-                    crate::gui::commands::run_history(cx, CommandPayload::Undo);
-                })
-                .into_any_element(),
-        );
-        controls.push(
-            Button::new("redo")
-                .label("Redo")
-                .disabled(!can_redo)
-                .on_click(|_, _, cx| {
-                    crate::gui::commands::run_history(cx, CommandPayload::Redo);
-                })
-                .into_any_element(),
-        );
-        {
+            let split_x = Button::new("split-x")
+                .label("Split ↔")
+                .disabled(!has_selection)
+                .on_click(move |_, _, cx| {
+                    crate::gui::canvas::split_selected(cx, &s, SplitAxis::X);
+                });
             let s = store.clone();
-            controls.push(
-                Button::new("split-x")
-                    .label("Split ↔")
-                    .disabled(!has_selection)
-                    .on_click(move |_, _, cx| {
-                        crate::gui::canvas::split_selected(cx, &s, SplitAxis::X);
-                    })
-                    .into_any_element(),
-            );
-        }
-        {
-            let s = store.clone();
-            controls.push(
-                Button::new("split-y")
-                    .label("Split ↕")
-                    .disabled(!has_selection)
-                    .on_click(move |_, _, cx| {
-                        crate::gui::canvas::split_selected(cx, &s, SplitAxis::Y);
-                    })
-                    .into_any_element(),
-            );
-        }
-        {
+            let split_y = Button::new("split-y")
+                .label("Split ↕")
+                .disabled(!has_selection)
+                .on_click(move |_, _, cx| {
+                    crate::gui::canvas::split_selected(cx, &s, SplitAxis::Y);
+                });
             let s = store.clone();
             let b = Button::new("merge")
                 .label("Merge")
                 .selected(merge_armed)
                 .toggled(merge_armed);
-            controls.push(
-                b.on_click(move |_, _, cx| {
-                    s.update(cx, |c, cx| {
-                        c.merge_armed = !c.merge_armed;
-                        if !c.merge_armed {
-                            c.merge_source = None;
-                        }
-                        cx.notify();
-                    });
-                })
-                .into_any_element(),
-            );
-        }
-        {
+            let merge = b.on_click(move |_, _, cx| {
+                s.update(cx, |c, cx| {
+                    c.merge_armed = !c.merge_armed;
+                    if !c.merge_armed {
+                        c.merge_source = None;
+                    }
+                    cx.notify();
+                });
+            });
             let s = store.clone();
-            controls.push(
-                Button::new("remove")
-                    .label("Remove")
-                    .disabled(!has_selection)
-                    .on_click(move |_, _, cx| {
-                        if let Some(id) = s.read(cx).selected_zone {
-                            crate::gui::canvas::commit_delete(cx, &s, id);
-                        }
-                    })
-                    .into_any_element(),
-            );
-        }
-        controls.push(
-            div()
-                .debug_selector(|| "toolbar-ratio-label".to_string())
-                .child(Label::new("Ratio").text_color(cx.theme().muted_foreground))
-                .into_any_element(),
-        );
-        controls.push(
-            div()
-                .flex_none()
-                .debug_selector(|| "toolbar-ratio".to_string())
-                .w(px(crate::gui::metrics::RATIO_INPUT_W))
-                .child(Input::new(&self.ratio_input))
-                .into_any_element(),
-        );
-        {
+            let remove = Button::new("remove")
+                .label("Remove")
+                .disabled(!has_selection)
+                .on_click(move |_, _, cx| {
+                    if let Some(id) = s.read(cx).selected_zone {
+                        crate::gui::canvas::commit_delete(cx, &s, id);
+                    }
+                });
+            ToolbarGroup::new("toolbar-zones-group")
+                .label("Zone editing")
+                .gap_1()
+                .flex_wrap()
+                .min_w_0()
+                .flex_shrink_1()
+                .small()
+                .child(split_x)
+                .child(split_y)
+                .child(merge)
+                .child(remove)
+        };
+        // Ratio label/input are plain divs (not `Sizable`), so they
+        // enter the group via `content()`, as does the dropdown
+        // (its popover wrapper is not `Sizable` either). The input
+        // is `.small()` to match the toolbar/group size (formerly
+        // Medium, like the buttons).
+        let ratio_group = {
             // Ratio presets dropdown (Task F9): Word-style combo —
             // the editable input stays primary; the chevron opens
             // fixed presets merged with snapshot snap points.
@@ -353,88 +374,129 @@ impl RootView {
             );
             let ratio_input = self.ratio_input.clone();
             let s = store.clone();
-            controls.push(
-                Button::new("toolbar-ratio-dropdown")
-                    .icon(gpui_kit::assets::IconName::ChevronDown)
-                    .ghost()
-                    .accessibility_label("Ratio presets")
-                    .dropdown_menu(move |menu, _, _| {
-                        // Builder runs on every menu build; clone captures.
-                        let presets = presets.clone();
-                        let ratio_input = ratio_input.clone();
-                        let s = s.clone();
-                        let mut menu = menu;
-                        for preset in &presets {
-                            let text = format!("{preset:.2}");
-                            let input = ratio_input.clone();
-                            let store = s.clone();
-                            menu = menu.item(PopupMenuItem::new(text.clone()).on_click(
-                                move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(v) = parse_split_ratio(&text) {
-                                        store.update(cx, |c, cx| {
-                                            c.split_ratio = v;
-                                            cx.notify();
-                                        });
-                                    }
-                                    input.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
-                                },
-                            ));
-                        }
-                        menu
-                    })
-                    .into_any_element(),
-            );
-        }
-        {
+            // `.dropdown_menu()` wraps the button in a popover type
+            // that is not `Sizable`, so this control enters the
+            // group via `content()` below; `.small()` here (before
+            // the wrap) matches the group size.
+            let dropdown = Button::new("toolbar-ratio-dropdown")
+                .small()
+                .icon(gpui_kit::assets::IconName::ChevronDown)
+                .ghost()
+                .accessibility_label("Ratio presets")
+                .dropdown_menu(move |menu, _, _| {
+                    // Builder runs on every menu build; clone captures.
+                    let presets = presets.clone();
+                    let ratio_input = ratio_input.clone();
+                    let s = s.clone();
+                    let mut menu = menu;
+                    for preset in &presets {
+                        let text = format!("{preset:.2}");
+                        let input = ratio_input.clone();
+                        let store = s.clone();
+                        menu = menu.item(PopupMenuItem::new(text.clone()).on_click(
+                            move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(v) = parse_split_ratio(&text) {
+                                    store.update(cx, |c, cx| {
+                                        c.split_ratio = v;
+                                        cx.notify();
+                                    });
+                                }
+                                input.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
+                            },
+                        ));
+                    }
+                    menu
+                });
+            ToolbarGroup::new("toolbar-ratio-group")
+                .label("Split ratio")
+                .gap_1()
+                .flex_wrap()
+                .min_w_0()
+                .flex_shrink_1()
+                .small()
+                .content(
+                    div()
+                        .debug_selector(|| "toolbar-ratio-label".to_string())
+                        .child(Label::new("Ratio").text_color(cx.theme().muted_foreground)),
+                )
+                .content(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "toolbar-ratio".to_string())
+                        .w(px(crate::gui::metrics::RATIO_INPUT_W))
+                        .child(Input::new(&self.ratio_input).small()),
+                )
+                .content(dropdown)
+        };
+        let gap_button = {
             let s = store.clone();
             let b = Button::new("gap")
                 .label("Gap")
                 .selected(show_gap)
                 .toggled(show_gap);
-            controls.push(
-                b.on_click(move |_, _, cx| {
-                    s.update(cx, |c, cx| {
-                        c.show_gap = !c.show_gap;
-                        cx.notify();
-                    });
-                })
-                .into_any_element(),
-            );
-        }
-        controls.push(
-            Button::new("preview")
-                .label("Preview")
-                .on_click(|_, _, cx| {
-                    crate::gui::commands::run_apply(cx, CommandPayload::Preview);
-                })
-                .into_any_element(),
-        );
-        controls.push(
-            Button::new("revert")
-                .label("Revert")
-                .on_click(|_, _, cx| {
-                    crate::gui::commands::run_command(cx, CommandPayload::Revert, "revert");
-                })
-                .into_any_element(),
-        );
-        controls.push(
-            Button::new("toggle-layout")
-                .label(if enabled {
-                    "Disable layout"
-                } else {
-                    "Enable layout"
-                })
-                .on_click(move |_, _, cx| {
-                    let payload = if enabled {
-                        CommandPayload::Disable
+            b.on_click(move |_, _, cx| {
+                s.update(cx, |c, cx| {
+                    c.show_gap = !c.show_gap;
+                    cx.notify();
+                });
+            })
+        };
+        let actions_group = ToolbarGroup::new("toolbar-actions-group")
+            .label("Preview and layout")
+            .gap_1()
+            .flex_wrap()
+            .min_w_0()
+            .flex_shrink_1()
+            .small()
+            .child(
+                Button::new("preview")
+                    .label("Preview")
+                    .on_click(|_, _, cx| {
+                        crate::gui::commands::run_apply(cx, CommandPayload::Preview);
+                    }),
+            )
+            .child(Button::new("revert").label("Revert").on_click(|_, _, cx| {
+                crate::gui::commands::run_command(cx, CommandPayload::Revert, "revert");
+            }))
+            .child(
+                Button::new("toggle-layout")
+                    .label(if enabled {
+                        "Disable layout"
                     } else {
-                        CommandPayload::Enable
-                    };
-                    crate::gui::commands::run_command(cx, payload, "toggle layout");
-                })
-                .into_any_element(),
-        );
+                        "Enable layout"
+                    })
+                    .on_click(move |_, _, cx| {
+                        let payload = if enabled {
+                            CommandPayload::Disable
+                        } else {
+                            CommandPayload::Enable
+                        };
+                        crate::gui::commands::run_command(cx, payload, "toggle layout");
+                    }),
+            );
+
+        // The outer wrapper keeps the former hand-rolled bar's
+        // debug selector, padding and bottom border verbatim (the
+        // component Toolbar has no `debug_selector` of its own);
+        // the Toolbar inside carries the wrapping flow. `.p_0()`
+        // cancels the Small toolbar's own `p_1` so the wrapper's
+        // `p_2` remains the only padding, as before.
+        let toolbar = Toolbar::new("editor-toolbar-bar")
+            .disabled(true)
+            .small()
+            .flex_wrap()
+            .w_full()
+            .min_w_0()
+            .p_0()
+            .content(mode_group)
+            .content(file_group)
+            .content(apply_group)
+            .content(history_group)
+            .content(zones_group)
+            .content(ratio_group)
+            .child(gap_button)
+            .content(actions_group);
 
         div()
             .debug_selector(|| "editor-toolbar".to_string())
@@ -445,7 +507,7 @@ impl RootView {
             .p_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .children(controls)
+            .child(toolbar)
             .into_any_element()
     }
 

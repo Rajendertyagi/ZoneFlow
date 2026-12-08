@@ -51,7 +51,7 @@ contract.
 | --- | --- | --- | --- |
 | Settings page | scrolling GroupBox column | `Settings` (`SettingPage`/`SettingGroup`/`SettingItem`/`SettingField`) | **Adopt (F12, in progress)** |
 | Sidebar/inspector dividers | already `h_resizable` + `resizable_panel().fixed()` since the migration | `Resizable` (standalone handle lacks drag-end) | **Already adopted (F13a verified + regression test)** |
-| Editor toolbar | hand-rolled `h_flex` | `Toolbar` + `ToolbarGroup` | **Adopt (F13b)** |
+| Editor toolbar | gpui-kit `Toolbar` + groups | `Toolbar` (small, wrapping) | **Adopted (F13b)** |
 | Status bar | hand-rolled segments | `StatusBar` | **Adopt (F13c)** |
 | Modals (wizard, picker, dirty/confirm) | custom overlays | `Dialog` / `AlertDialog` via `window.open_dialog` | **Adopt (F13d)** |
 | Canvas context menu | custom overlay + div items | `PopupMenu` via `ContextMenuExt::context_menu` | **Adopt (F13e)** |
@@ -117,11 +117,15 @@ Each entry must name the missing contract; revisit if the library grows one.
   untouched mid-drag, saved on release), the hidden-inspector guard and the
   force-open override. No behaviour change. iceman-free APPROVE WITH CHANGES
   (mid-drag bounds assertion + panic-safe sidecar restore) - both applied.
-- **F13b Toolbar.** Wrap the Editor toolbar controls in `Toolbar` (xsmall or
-  small) with `ToolbarGroup` for related runs and `Separator` contents.
-  Keep every control visible (no overflow menu - user preference).
-  Acceptance: same commands/order, roving arrow-key focus works, wrapping
-  behaviour preserved at narrow widths.
+- **F13b Toolbar (closed).** Adopted `Toolbar` (Small) with wrapping groups
+  rendered through `content()` so `Launch & Arrange` keeps its primary style
+  and groups can wrap as units; roving focus is disabled so the Editor's
+  Left/Right nudge bindings stay focus-independent. Wrap is preserved via the
+  component's trailing style refinement (pinned-verified) and guarded by
+  640px in-bounds + multi-row tests. iceman-free APPROVE WITH CHANGES
+  (misleading size comment, narrow wrap proof) - both applied. Known visual
+  change: hosted buttons are now ghost+compact Small (24px) instead of Medium
+  (32px); the bar's 32px min height is unchanged.
 - **F13c StatusBar.** Move the status segments into `StatusBar` left/center/
   right regions. Keep the same text and tones.
 - **F13d Dialogs.** Move wizard, picker and confirm/dirty dialogs onto

@@ -6636,6 +6636,56 @@ mod tests {
             max_cy - min_cy
         );
 
+        // Task F13b: the kit Toolbar wrapper keeps the
+        // `editor-toolbar` debug selector, and at a narrow width
+        // (below the real 960px window minimum, to stress the
+        // wrapping groups) every control still wraps inside the
+        // window — no group overflows as an atomic unit.
+        let toolbar_bounds = window
+            .debug_bounds("editor-toolbar")
+            .expect("editor-toolbar debug selector must resolve");
+        assert!(
+            toolbar_bounds.origin.x >= gpui_kit::px(0.0)
+                && toolbar_bounds.origin.x + toolbar_bounds.size.width <= gpui_kit::px(1920.0),
+            "editor-toolbar bounds {toolbar_bounds:?} must be inside the window"
+        );
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(640.0), gpui_kit::px(600.0)));
+        window.run_until_parked();
+        for label in labels {
+            let b = window.update(|window, _app| window.find_by_label(label).bounds());
+            assert!(
+                b.origin.x >= gpui_kit::px(0.0)
+                    && b.origin.y >= gpui_kit::px(0.0)
+                    && b.origin.x + b.size.width <= gpui_kit::px(640.0)
+                    && b.origin.y + b.size.height <= gpui_kit::px(600.0),
+                "{label} bounds {b:?} must be inside the 640x600 window (wrapping)"
+            );
+        }
+        // Wrapping is real, not just in-bounds: at 640px the controls
+        // occupy more than one row (a single row's center-y spread is
+        // below 40px, as asserted at 1920px above).
+        let mut min_cy = f32::MAX;
+        let mut max_cy = f32::MIN;
+        for label in labels {
+            let b = window.update(|window, _app| window.find_by_label(label).bounds());
+            let cy = f32::from(b.origin.y + b.size.height / 2.0);
+            min_cy = min_cy.min(cy);
+            max_cy = max_cy.max(cy);
+        }
+        assert!(
+            max_cy - min_cy > 40.0,
+            "toolbar must wrap at 640px (center-y spread {:.1}px)",
+            max_cy - min_cy
+        );
+        let ratio_narrow = window
+            .debug_bounds("toolbar-ratio")
+            .expect("ratio input bounds must be recorded at narrow width");
+        assert!(
+            ratio_narrow.origin.x >= gpui_kit::px(0.0)
+                && ratio_narrow.origin.x + ratio_narrow.size.width <= gpui_kit::px(640.0),
+            "ratio input bounds {ratio_narrow:?} must be inside the 640px window"
+        );
+
         // Revert button dispatches Revert (former overflow item handler).
         window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)));
         window.run_until_parked();
@@ -6656,6 +6706,28 @@ mod tests {
         assert!(
             payloads.iter().any(|p| p.contains("Revert")),
             "Revert button must dispatch Revert, got: {payloads:?}"
+        );
+
+        // Task F13b: Toolbar roving focus is disabled, so Right on a
+        // focused toolbar button must not move focus to the next
+        // button (Left/Right stay the focus-independent Editor
+        // nudge keys, Task 3.3; this test binds no nudge keys, so
+        // the keystroke is a no-op and focus must stay put).
+        window.update(|window, app| {
+            window.click("mode-layout", app);
+        });
+        window.run_until_parked();
+        let focused_before = window.update(|window, app| window.focused(app));
+        assert!(
+            focused_before.is_some(),
+            "precondition: mode-layout button must hold focus after click"
+        );
+        window.simulate_keystrokes("right");
+        window.run_until_parked();
+        let focused_after = window.update(|window, app| window.focused(app));
+        assert_eq!(
+            focused_after, focused_before,
+            "Right must not rove toolbar focus (roving disabled, Task F13b)"
         );
     }
 
