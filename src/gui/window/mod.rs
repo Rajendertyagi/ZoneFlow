@@ -20,6 +20,9 @@ use crate::host::View;
 mod close;
 mod options;
 
+/// Tray/second-instance focus may switch views away from Hotkeys
+/// (Task P2): cancel any active capture there too.
+pub(crate) use close::cancel_capture_for_close;
 /// Caption-bar Close routes through the exact OS-close veto path
 /// (Task 7.4 #52): same handler `on_window_should_close` registered.
 pub(crate) use close::handle_should_close;

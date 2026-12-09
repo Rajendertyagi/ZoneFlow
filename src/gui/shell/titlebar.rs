@@ -80,11 +80,19 @@ impl RootView {
         let fg = cx.theme().foreground;
         let maximized = window.is_maximized();
         let editor_store = self.editor_store.clone();
+        let settings_form = self.settings_form.clone();
         let tabs = gpui_kit::component::tab::TabBar::new("caption-tabs")
             .pill()
             .selected_index(view_index(view))
-            .on_click(move |ix, _window, cx| {
+            .on_click(move |ix, window, cx| {
                 let target = NAV_VIEWS[*ix];
+                // Task P2: leaving the Hotkeys view ends any active
+                // capture (restoring the row text) and resumes global
+                // hotkeys — the capture UI is gone on other views, so
+                // nothing else would ever resume them.
+                if target != View::Hotkeys {
+                    settings_form.update(cx, |f, cx| f.cancel_capture_if_capturing(window, cx));
+                }
                 editor_store.update(cx, |e, cx| {
                     // Leaving the view dismisses editor-scoped overlays.
                     e.view = target;
@@ -184,15 +192,25 @@ impl RootView {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(inspector_toggle)
-            .child(caption_button(
-                "caption-minimize",
-                "Minimize",
-                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Minus)
-                    .text_color(fg)
-                    .into_any_element(),
-                cx.theme().muted,
-                |_, window, _cx| window.minimize_window(),
-            ))
+            .child({
+                let minimize_form = self.settings_form.clone();
+                caption_button(
+                    "caption-minimize",
+                    "Minimize",
+                    gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Minus)
+                        .text_color(fg)
+                        .into_any_element(),
+                    cx.theme().muted,
+                    move |_, window, cx| {
+                        // Task P2: OS-minimize keeps the window (and
+                        // form) alive; cancel any active capture first
+                        // so global hotkeys are not left suspended
+                        // while minimized.
+                        minimize_form.update(cx, |f, cx| f.cancel_capture_if_capturing(window, cx));
+                        window.minimize_window();
+                    },
+                )
+            })
             .child(caption_button(
                 "caption-maximize",
                 if maximized { "Restore" } else { "Maximize" },

@@ -5431,6 +5431,205 @@ mod tests {
         );
     }
 
+    /// Task P2 regression: leaving the Hotkeys view via the caption
+    /// tabs must cancel an active capture (restoring the row text) and
+    /// resume global hotkeys exactly once — otherwise the app keeps
+    /// running (e.g. in the tray) with every global hotkey suspended
+    /// until restart.
+    #[gpui_kit::test]
+    fn leaving_hotkeys_view_via_caption_tab_cancels_capture_and_resumes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            &crate::system::HotkeyFailures::default(),
+            false,
+        );
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let drain =
+            |rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::gui::bridge::CommandRequest>| {
+                let mut payloads = Vec::new();
+                while let Ok(req) = rx.try_recv() {
+                    payloads.push(format!("{:?}", req.payload));
+                }
+                payloads
+            };
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            editor_store.update(cx, |e, cx| {
+                e.view = View::Hotkeys;
+                cx.notify();
+            });
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            let root_view = cx.new(|cx| {
+                RootView::new(
+                    window,
+                    cx,
+                    app_store,
+                    editor_store,
+                    dialog_service,
+                    resizable_state,
+                    canvas_store,
+                )
+            });
+            gpui_kit::component::Root::new(root_view, window, cx)
+        });
+        window.run_until_parked();
+
+        let (form, input) = window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let snap = app
+                .global::<AppServices>()
+                .app_store
+                .read(app)
+                .snapshot
+                .clone();
+            form.update(app, |f, cx| f.sync(snap.as_ref(), window, cx));
+            let input = form
+                .read(app)
+                .hotkey_input("profile_1")
+                .expect("profile_1 row")
+                .clone();
+            (form, input)
+        });
+        let _ = drain(&mut cmd_requests_rx);
+
+        // Arm capture on a Hotkeys row: exactly one Suspend, no Resume.
+        window.update(|window, app| {
+            window.click("hk-capture-profile_1", app);
+        });
+        window.run_until_parked();
+        assert!(
+            window.update(|_, app| form.read(app).is_capturing()),
+            "capture must be active after arming"
+        );
+        let payloads = drain(&mut cmd_requests_rx);
+        assert_eq!(
+            payloads
+                .iter()
+                .filter(|p| p.contains("HotkeysSuspend"))
+                .count(),
+            1,
+            "arming capture must suspend global hotkeys once: {payloads:?}"
+        );
+        assert_eq!(
+            payloads
+                .iter()
+                .filter(|p| p.contains("HotkeysResume"))
+                .count(),
+            0,
+            "no resume may fire while capture is active: {payloads:?}"
+        );
+
+        // Switch to Home via the caption tab: capture must be cancelled
+        // (row text restored) and hotkeys resumed exactly once.
+        let home_bounds = window
+            .debug_bounds("nav-tab-home")
+            .expect("Home tab must render");
+        window.simulate_click(
+            gpui_kit::point(
+                home_bounds.origin.x + home_bounds.size.width / 2.0,
+                home_bounds.origin.y + home_bounds.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        assert_eq!(
+            window.update(|_, app| app.global::<AppServices>().editor_store.read(app).view),
+            View::Home,
+            "Home tab must navigate"
+        );
+        assert!(
+            !window.update(|_, app| form.read(app).is_capturing()),
+            "leaving the Hotkeys view must clear capture"
+        );
+        assert_eq!(
+            window.update(|_, app| input.read(app).value().to_string()),
+            "Ctrl+Shift+1",
+            "leaving the Hotkeys view must restore the pre-capture row text"
+        );
+        let payloads = drain(&mut cmd_requests_rx);
+        assert_eq!(
+            payloads
+                .iter()
+                .filter(|p| p.contains("HotkeysResume"))
+                .count(),
+            1,
+            "leaving the Hotkeys view must resume global hotkeys exactly once: {payloads:?}"
+        );
+
+        // A further tab switch must not resume a second time.
+        let editor_bounds = window
+            .debug_bounds("nav-tab-editor")
+            .expect("Editor tab must render");
+        window.simulate_click(
+            gpui_kit::point(
+                editor_bounds.origin.x + editor_bounds.size.width / 2.0,
+                editor_bounds.origin.y + editor_bounds.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let payloads = drain(&mut cmd_requests_rx);
+        assert_eq!(
+            payloads
+                .iter()
+                .filter(|p| p.contains("HotkeysResume"))
+                .count(),
+            0,
+            "tab switches with no active capture must not resume again: {payloads:?}"
+        );
+    }
+
     /// Task 5.6 (#39): a registration failure from the snapshot
     /// highlights its row with inline error text.
     #[gpui_kit::test]

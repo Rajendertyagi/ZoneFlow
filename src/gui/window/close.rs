@@ -1,10 +1,67 @@
 use super::options::open_editor_window;
 use super::*;
 
+use crate::gui::settings::SettingsForm;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CloseDecision {
     Minimize,
     Exit,
+}
+
+/// The live settings form registered by the open window, if any.
+fn live_settings_form(app: &App) -> Option<Entity<SettingsForm>> {
+    app.try_global::<AppServices>()
+        .and_then(|s| s.settings_form.clone())
+}
+
+/// Resume global hotkeys if a capture is active (Task P2), for paths
+/// with no `Window` in hand. Idempotent: the form helper no-ops when
+/// no capture is active, so overlapping exit paths (close flow,
+/// minimize, window-closed observer) resume exactly once.
+fn resume_capture_if_any(app: &mut App) {
+    if let Some(form) = live_settings_form(app) {
+        form.update(app, |f, cx| f.resume_hotkeys_if_capturing(cx));
+    }
+}
+
+/// Cancel an active capture with a `Window` in hand (Task P2),
+/// restoring the row's pre-capture text as well as resuming.
+fn cancel_capture_if_any(window: &mut Window, app: &mut App) {
+    if let Some(form) = live_settings_form(app) {
+        form.update(app, |f, cx| f.cancel_capture_if_capturing(window, cx));
+    }
+}
+
+/// Cancel/resume an active capture at the start of the close flow
+/// (Task P2): try the tracked window handle first so the row text is
+/// restored before pending values are read; fall back to a
+/// resume-only when there is no handle (harness, already-closed
+/// window) or the handle update fails (window mid-update in a
+/// should-close/click handler — those callers cancel with their own
+/// `Window` first, so this is only a safety net there).
+pub(crate) fn cancel_capture_for_close(app: &mut App) {
+    let (form, handle) = match app.try_global::<AppServices>() {
+        Some(s) => (s.settings_form.clone(), s.window_handle),
+        None => return,
+    };
+    let Some(form) = form else {
+        return;
+    };
+    if !form.read(app).is_capturing() {
+        return;
+    }
+    let mut cancelled = false;
+    if let Some(handle) = handle {
+        cancelled = handle
+            .update(app, |_, window, cx| {
+                form.update(cx, |f, cx| f.cancel_capture_if_capturing(window, cx));
+            })
+            .is_ok();
+    }
+    if !cancelled {
+        form.update(app, |f, cx| f.resume_hotkeys_if_capturing(cx));
+    }
 }
 
 /// Show the tray dirty-draft confirmation, opening the window first if
@@ -67,12 +124,24 @@ pub fn show_dirty_confirm(
 /// channel or stale handle survives a destroyed window.
 pub fn register_window_closed_observer(app: &mut App) -> Subscription {
     app.on_window_closed(|app, _window_id| {
-        let (dialog_service, canvas_store) = {
+        let (dialog_service, canvas_store, settings_form) = {
             let Some(s) = app.try_global::<AppServices>() else {
                 return;
             };
-            (s.dialog_service.clone(), s.canvas_store.clone())
+            (
+                s.dialog_service.clone(),
+                s.canvas_store.clone(),
+                s.settings_form.clone(),
+            )
         };
+        // Task P2: a capture active when the window dies suspended
+        // every global hotkey; resume before the form is dropped
+        // below so the tray-running app is never left hotkey-less.
+        // No Window survives here, so this is resume-only (the form
+        // is dropped right after and never renders again).
+        if let Some(form) = settings_form {
+            form.update(app, |f, cx| f.resume_hotkeys_if_capturing(cx));
+        }
         dialog_service.update(app, |d, _cx| d.resolve_all());
         // A drag in flight when the window dies must not survive into the
         // recreated window as a stuck preview.
@@ -100,7 +169,7 @@ pub fn register_window_closed_observer(app: &mut App) -> Subscription {
 
 /// `WM_CLOSE` handler. Always vetoes (`false`) except for a real exit, and
 /// drives the close state machine instead.
-pub(crate) fn handle_should_close(_window: &mut Window, app: &mut App) -> bool {
+pub(crate) fn handle_should_close(window: &mut Window, app: &mut App) -> bool {
     let (action, lost) = {
         let Some(s) = app.try_global::<AppServices>() else {
             return true;
@@ -121,6 +190,7 @@ pub(crate) fn handle_should_close(_window: &mut Window, app: &mut App) -> bool {
     if lost {
         // Worker unreachable: skip persist/save and stop directly. Veto the
         // close; the impending app quit tears the window down.
+        cancel_capture_if_any(window, app);
         let shutdown = {
             let s = app.global_mut::<AppServices>();
             s.exiting = true;
@@ -133,10 +203,16 @@ pub(crate) fn handle_should_close(_window: &mut Window, app: &mut App) -> bool {
 
     match action {
         CloseAction::Minimize => {
+            // Task P2: cancel with this Window so the row text is
+            // restored before `finish_close` reads pending values;
+            // the Ask branch below deliberately does not cancel
+            // (the window stays open behind the dialog).
+            cancel_capture_if_any(window, app);
             finish_close(app, CloseDecision::Minimize, None);
             false
         }
         CloseAction::Exit => {
+            cancel_capture_if_any(window, app);
             begin_exit(app, None);
             false
         }
@@ -184,6 +260,12 @@ async fn close_step(
 }
 
 fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAction>) {
+    // Task P2: never enter the async close sequence (which ends in
+    // minimize-to-tray or exit) with a capture still suspending every
+    // global hotkey. Cancelling here — before pending values are
+    // read — also keeps the capturing row's "Press keys…" placeholder
+    // out of the pending hotkey map when the window cancel lands.
+    cancel_capture_for_close(app);
     let (shutdown, cmd_requests_tx, mut auto_start, mut gap, lost, pending_result, window_handle) = {
         let Some(s) = app.try_global::<AppServices>() else {
             return;
@@ -322,6 +404,10 @@ fn abort_close(app: &mut App, message: &str) {
 /// Minimize with a `Window` in hand (dialog buttons, Lost-state paths):
 /// capture bounds, destroy the window, clear bookkeeping.
 pub fn minimize_current(window: &mut Window, app: &mut App) {
+    // Task P2: destroying the window drops the form; cancel any
+    // active capture first so global hotkeys are resumed, not left
+    // suspended in the tray.
+    cancel_capture_if_any(window, app);
     let bounds = window.window_bounds();
     window.remove_window();
     if app.try_global::<AppServices>().is_some() {
@@ -345,13 +431,27 @@ fn minimize_via_handle(app: &mut App) {
         .try_global::<AppServices>()
         .and_then(|s| s.window_handle)
     else {
+        // No window to destroy, but a capture may still be active
+        // (Task P2): resume so the tray app is never hotkey-less.
+        resume_capture_if_any(app);
         return;
     };
-    let bounds = handle.update(app, |_, window, _| {
+    let form = live_settings_form(app);
+    let bounds = handle.update(app, |_, window, cx| {
+        // Task P2: cancel with the window before destroying it, so
+        // the resume lands even if the closed observer never fires.
+        if let Some(form) = &form {
+            form.update(cx, |f, cx| f.cancel_capture_if_capturing(window, cx));
+        }
         let bounds = window.window_bounds();
         window.remove_window();
         bounds
     });
+    if bounds.is_err() {
+        // Stale handle: the window is already gone, so the observer
+        // may have dropped the form without resuming (Task P2).
+        resume_capture_if_any(app);
+    }
     let s = app.global_mut::<AppServices>();
     if let Ok(bounds) = bounds {
         // Handle existed (production path): persist sidecar (Task F9).
@@ -397,6 +497,8 @@ pub fn close_dialog_minimize(window: &mut Window, app: &mut App) {
         let store = s.app_store.read(app);
         (editor.close_remember, store.is_lost())
     };
+    // Task P2: minimizing to the tray ends any active capture.
+    cancel_capture_if_any(window, app);
     dismiss_dialog(app);
     if lost {
         minimize_current(window, app);
@@ -641,6 +743,141 @@ mod tests {
             recorded[2].contains("Save"),
             "Save must run last: {}",
             recorded[2]
+        );
+    }
+
+    /// Task P2 regression: closing to the tray (the `finish_close`
+    /// Minimize path) while a hotkey capture is active must clear the
+    /// capture and resume global hotkeys exactly once — the window is
+    /// destroyed by the minimize, so without a resume the app would
+    /// keep running in the tray with every global hotkey suspended
+    /// until restart. The harness window has no tracked handle, so
+    /// this exercises the resume-only fallback (the form is dropped
+    /// by the window-closed observer right after a real minimize).
+    #[gpui_kit::test]
+    fn finish_close_minimize_resumes_hotkeys_when_capturing(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let (recorded, form) = window.update(|window, app| {
+            gpui_kit::init(app);
+            let inner = crate::api::state::Inner::new(crate::config::default_config());
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+
+            let (cmd_requests_tx, mut cmd_requests_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded_pump = recorded.clone();
+            app.spawn(async move |_cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_pump
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+
+            let app_store = app.new(|_| crate::gui::state::AppStore::new());
+            app_store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app
+                .new(|cx| crate::gui::settings::SettingsForm::new(window, cx, app_store.clone()));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+
+            let dialog_service = app.new(|_| crate::gui::state::DialogService::new());
+            let editor_store = app.new(|_| crate::gui::state::EditorStore::new());
+            let canvas_store = app.new(|cx| crate::gui::state::CanvasStore::new(cx));
+            let apply_results = app.new(|_| crate::gui::state::ApplyResultsStore::default());
+            let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+            app.set_global(AppServices {
+                app_store,
+                editor_store,
+                dialog_service,
+                canvas_store,
+                apply_results,
+                resizable_state,
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: true,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: Some(form.clone()),
+            });
+
+            // Arm capture on a Hotkeys row (suspends global hotkeys).
+            form.update(app, |f, cx| {
+                f.start_capture(
+                    crate::gui::settings::CaptureTarget::Global("profile_1".to_string()),
+                    window,
+                    cx,
+                )
+            });
+            assert!(
+                form.read(app).is_capturing(),
+                "capture must be active before the close"
+            );
+            recorded.lock().unwrap().clear();
+
+            finish_close(app, CloseDecision::Minimize, None);
+            (recorded.clone(), form)
+        });
+        window.run_until_parked();
+        assert!(
+            !window.update(|_, app| form.read(app).is_capturing()),
+            "close-to-tray while capturing must clear the capture"
+        );
+        {
+            let recorded = recorded.lock().unwrap();
+            assert_eq!(
+                recorded
+                    .iter()
+                    .filter(|p| p.contains("HotkeysResume"))
+                    .count(),
+                1,
+                "close-to-tray while capturing must resume global hotkeys exactly once: {recorded:?}"
+            );
+        }
+
+        // Second close pass: capture is already cleared, so no second
+        // resume may fire.
+        window.update(|_, app| {
+            finish_close(app, CloseDecision::Minimize, None);
+        });
+        window.run_until_parked();
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|p| p.contains("HotkeysResume"))
+                .count(),
+            1,
+            "a repeated close must not resume a second time: {recorded:?}"
         );
     }
 

@@ -110,6 +110,12 @@ pub fn focus_or_open(app: &mut App, view: View) {
         };
         (s.window_open, s.window_handle, s.editor_store.clone())
     };
+    // Task P2: tray/second-instance focus switching away from the
+    // Hotkeys view must not leave a capture (and its hotkey
+    // suspension) behind.
+    if view != View::Hotkeys {
+        cancel_capture_for_close(app);
+    }
     editor_store.update(app, |e, cx| {
         e.view = view;
         cx.notify();

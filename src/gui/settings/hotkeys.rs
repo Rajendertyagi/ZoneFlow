@@ -127,6 +127,38 @@ impl SettingsForm {
         self.capturing.is_some()
     }
 
+    /// Resume global hotkeys if a capture is active, exactly once
+    /// (Task P2): clears the capture state and sends `HotkeysResume`
+    /// without touching row inputs, for paths that have no `Window`
+    /// (window-closed observer, close flow without a handle). The
+    /// capturing row keeps its "Press keys…" text; callers that drop
+    /// the form right after (minimize-to-tray) never render it again.
+    /// Idempotent: a second call with no active capture is a no-op,
+    /// so overlapping exit paths cannot double-resume.
+    pub(crate) fn resume_hotkeys_if_capturing(&mut self, cx: &mut Context<Self>) {
+        if self.capturing.is_none() {
+            return;
+        }
+        self.capturing = None;
+        self.capture_prev = None;
+        self.set_hotkeys_suspended(cx, false);
+        cx.notify();
+    }
+
+    /// Window-taking counterpart of `resume_hotkeys_if_capturing`:
+    /// cancels an active capture via `cancel_capture`, restoring the
+    /// row's pre-capture text as well as resuming global hotkeys.
+    /// Idempotent for the same reason.
+    pub(crate) fn cancel_capture_if_capturing(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.capturing.is_some() {
+            self.cancel_capture(window, cx);
+        }
+    }
+
     /// Cancel capture, restoring the row's pre-capture text.
     pub(crate) fn cancel_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.capturing.take() else {
@@ -739,5 +771,151 @@ mod tests {
             assert!(row_value(&form, app, "profile_11").is_none());
             assert!(row_value(&form, app, "profile_10").is_some());
         });
+    }
+
+    /// Task P2: `resume_hotkeys_if_capturing` (the no-Window helper
+    /// used by the window-closed observer and the close flow) sends
+    /// `HotkeysResume` exactly once per capture and is a no-op when
+    /// not capturing; the window-taking wrapper restores the row
+    /// text and likewise resumes exactly once.
+    #[gpui_kit::test]
+    fn resume_hotkeys_if_capturing_resumes_exactly_once(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let (recorded, form) = window.update(|window, app| {
+            gpui_kit::init(app);
+            let snap = snapshot(false, false);
+
+            let (cmd_requests_tx, mut cmd_requests_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded_pump = recorded.clone();
+            app.spawn(async move |_cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_pump
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store.clone()));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+
+            let dialog_service = app.new(|_| crate::gui::state::DialogService::new());
+            let editor_store = app.new(|_| crate::gui::state::EditorStore::new());
+            let canvas_store = app.new(|cx| crate::gui::state::CanvasStore::new(cx));
+            let apply_results = app.new(|_| crate::gui::state::ApplyResultsStore::default());
+            let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+            app.set_global(crate::gui::services::AppServices {
+                app_store: store,
+                editor_store,
+                dialog_service,
+                canvas_store,
+                apply_results,
+                resizable_state,
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: Some(form.clone()),
+            });
+
+            (recorded, form)
+        });
+        window.run_until_parked();
+        let resumes = |recorded: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.contains("HotkeysResume"))
+                .count()
+        };
+
+        // Arm, then resume twice: exactly one Resume, capture gone.
+        window.update(|window, app| {
+            form.update(app, |f, cx| {
+                f.start_capture(CaptureTarget::Global("profile_1".to_string()), window, cx)
+            });
+            assert!(form.read(app).is_capturing());
+            form.update(app, |f, cx| f.resume_hotkeys_if_capturing(cx));
+            form.update(app, |f, cx| f.resume_hotkeys_if_capturing(cx));
+            assert!(!form.read(app).is_capturing());
+        });
+        window.run_until_parked();
+        assert_eq!(resumes(&recorded), 1, "double resume must fire once");
+
+        // Arm again, cancel via the window wrapper twice: row text
+        // restored, exactly one more Resume. (The resume-only phase
+        // above left the placeholder in the row, so reset the row
+        // text first — that is the pre-capture text this arm saves.)
+        window.update(|window, app| {
+            let input = form
+                .read(app)
+                .hotkey_input("profile_1")
+                .expect("profile_1 row")
+                .clone();
+            input.update(app, |i, cx| {
+                i.set_value("Ctrl+Shift+1".to_string(), window, cx)
+            });
+            form.update(app, |f, cx| {
+                f.start_capture(CaptureTarget::Global("profile_1".to_string()), window, cx)
+            });
+            assert!(form.read(app).is_capturing());
+            form.update(app, |f, cx| f.cancel_capture_if_capturing(window, cx));
+            form.update(app, |f, cx| f.cancel_capture_if_capturing(window, cx));
+            assert!(!form.read(app).is_capturing());
+            let value = form
+                .read(app)
+                .hotkey_input("profile_1")
+                .map(|i| i.read(app).value().to_string());
+            assert_eq!(
+                value.as_deref(),
+                Some("Ctrl+Shift+1"),
+                "window cancel must restore the pre-capture text"
+            );
+        });
+        window.run_until_parked();
+        assert_eq!(resumes(&recorded), 2, "second capture resumes once more");
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|p| p.contains("HotkeysSuspend"))
+                .count(),
+            2,
+            "each arm suspends once: {recorded:?}"
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|p| p.contains("HotkeysResume"))
+                .count(),
+            2,
+            "each capture end resumes once: {recorded:?}"
+        );
     }
 }
