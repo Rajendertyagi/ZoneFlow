@@ -205,12 +205,6 @@ pub enum CommandPayload {
     AutoSnapWindow {
         hwnd: isize,
     },
-    /// The native thread restored the cached size at drag start (F4,
-    /// Pass 3); consume the worker cache entry. Idempotent; no state
-    /// change is emitted.
-    UnsnapConsumed {
-        hwnd: isize,
-    },
     /// Fire-and-forget acknowledgement sent by the native thread once it has
     /// finished processing a `ReregisterHotkeys` message (U-03). It carries no
     /// data; its only effects are bumping `hotkey_registration_seq` and making
@@ -246,11 +240,10 @@ impl CommandPayload {
             | CommandPayload::HotkeysResume
             // Drop-outside unsnap restore changes no authoritative state.
             | CommandPayload::RestoreUnsnap { .. }
-            // Auto-snap / drag-start consume are fire-and-forget native
-            // round-trips; the AutoSnapResult/UnsnapMirror messages carry
-            // the outcome, not a state-changed broadcast.
+            // Auto-snap is a fire-and-forget native round-trip; the
+            // AutoSnapResult/UnsnapMirror messages carry the outcome, not
+            // a state-changed broadcast.
             | CommandPayload::AutoSnapWindow { .. }
-            | CommandPayload::UnsnapConsumed { .. }
             | CommandPayload::LogsGet { .. } => false,
 
             // --- mutations / actions ---
@@ -1753,12 +1746,6 @@ pub fn handle(
             ctx.notifier.auto_snap_result(hwnd, snapped);
             ok()
         }
-        CommandPayload::UnsnapConsumed { hwnd } => {
-            // F4 Pass 3: the native thread already restored the size at
-            // drag start; consume the worker cache entry (idempotent).
-            inner.unsnap_cache.remove(hwnd);
-            ok()
-        }
     }
 }
 
@@ -2057,7 +2044,6 @@ mod tests {
             CommandPayload::HotkeysGet,
             CommandPayload::RestoreUnsnap { hwnd: 1 },
             CommandPayload::AutoSnapWindow { hwnd: 1 },
-            CommandPayload::UnsnapConsumed { hwnd: 1 },
             CommandPayload::LogsGet { since: 0 },
         ];
         let mutating: Vec<CommandPayload> = vec![
@@ -2179,10 +2165,10 @@ mod tests {
                 "mutation must emit state-changed: {payload:?}"
             );
         }
-        // 12 read-only + 34 mutations = all 46 variants listed here. Guards
+        // 11 read-only + 34 mutations = all 45 variants listed here. Guards
         // against a new variant being added to the match but forgotten in
         // this test.
-        assert_eq!(read_only.len() + mutating.len(), 46);
+        assert_eq!(read_only.len() + mutating.len(), 45);
     }
 
     /// The native completion ack must be classified as emitting so the worker
@@ -5566,36 +5552,6 @@ mod tests {
             "move-only must keep size {ow}x{oh}, got {w}x{h}"
         );
         destroy_worker_test_window(hwnd_h);
-    }
-
-    #[test]
-    fn unsnap_consumed_removes_cache_entry_idempotently() {
-        let (mut inner, _queue, shutdown, mut cache) = setup();
-        let mut ctx = test_context(&_queue, &shutdown, &mut cache);
-        inner.unsnap_cache.map.insert(
-            4242,
-            windows::Win32::Foundation::RECT {
-                left: 1,
-                top: 2,
-                right: 301,
-                bottom: 202,
-            },
-        );
-        handle(
-            CommandPayload::UnsnapConsumed { hwnd: 4242 },
-            &mut inner,
-            &mut ctx,
-        )
-        .unwrap();
-        assert!(!inner.unsnap_cache.contains(4242));
-        // Second consume (already gone): still ok, no panic.
-        handle(
-            CommandPayload::UnsnapConsumed { hwnd: 4242 },
-            &mut inner,
-            &mut ctx,
-        )
-        .unwrap();
-        assert!(!inner.unsnap_cache.contains(4242));
     }
 
     #[test]

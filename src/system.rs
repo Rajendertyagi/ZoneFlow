@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use global_hotkey::hotkey::HotKey;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tray_icon::menu::{
@@ -246,8 +246,8 @@ impl System {
         let mut actions = Vec::new();
 
         while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-            if let Some(action) = self.hotkey_map.get(&ev.id) {
-                actions.push(action.clone());
+            if let Some(action) = action_for_event(ev.state, ev.id, &self.hotkey_map) {
+                actions.push(action);
             }
         }
 
@@ -325,6 +325,23 @@ impl System {
             });
         }
     }
+}
+
+/// Map one global-hotkey event to an action. `global-hotkey` 0.11 emits
+/// both `Pressed` and `Released` events for every key press, so only
+/// `Pressed` may fire an action — acting on `Released` too double-fires
+/// every hotkey (e.g. cycle-forward on press and again on release).
+/// Pure so the pressed/released matrix is unit-testable without a native
+/// hotkey manager.
+fn action_for_event(
+    state: HotKeyState,
+    id: u32,
+    hotkey_map: &HashMap<u32, Action>,
+) -> Option<Action> {
+    if state != HotKeyState::Pressed {
+        return None;
+    }
+    hotkey_map.get(&id).cloned()
 }
 
 /// Disabled tray header text: brand + the applied profile only. Selected state
@@ -849,6 +866,23 @@ mod tests {
             action_for_name("profile_2"),
             Some(Action::LaunchApp(1))
         ));
+    }
+
+    /// Defect 1: global-hotkey 0.11 emits Pressed AND Released per press;
+    /// only Pressed may map to an action (Released double-fired every
+    /// hotkey, e.g. cycle-in-zone netting to zero).
+    #[test]
+    fn hotkey_event_only_pressed_maps_to_action() {
+        let mut map: HashMap<u32, Action> = HashMap::new();
+        map.insert(7, Action::CycleWindowInZone(1));
+        assert!(matches!(
+            action_for_event(HotKeyState::Pressed, 7, &map),
+            Some(Action::CycleWindowInZone(1))
+        ));
+        assert!(action_for_event(HotKeyState::Released, 7, &map).is_none());
+        assert!(action_for_event(HotKeyState::Pressed, 99, &map).is_none());
+        assert!(action_for_event(HotKeyState::Released, 99, &map).is_none());
+        assert!(action_for_event(HotKeyState::Pressed, 7, &HashMap::new()).is_none());
     }
 
     #[test]

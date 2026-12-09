@@ -1566,7 +1566,7 @@ impl NativeLoop {
         for (hwnd, event, at) in events {
             match event {
                 EVENT_OBJECT_SHOW => self.show_debounce.observe(hwnd, at),
-                EVENT_SYSTEM_MOVESIZESTART => self.on_move_size_start(hwnd, cmd_tx),
+                EVENT_SYSTEM_MOVESIZESTART => self.on_move_size_start(hwnd),
                 _ => {}
             }
         }
@@ -1622,9 +1622,15 @@ impl NativeLoop {
     /// F4 drag-start restore (Pass 3): on MOVESIZESTART, when the setting
     /// is on, the cursor is not a resize cursor, and the mirror holds the
     /// hwnd, synchronously restore the cached size keeping the current
-    /// top-left, drop the mirror entry, and tell the worker to consume
-    /// its cache entry (idempotent there).
-    fn on_move_size_start(&mut self, hwnd: isize, cmd_tx: &mpsc::Sender<Command>) {
+    /// top-left and drop the mirror entry.
+    ///
+    /// The worker cache entry is deliberately NOT consumed here: the
+    /// Windows move loop may override this synchronous restore during the
+    /// drag (the window keeps its zone size while moving), so consuming
+    /// the worker entry at drag start left the drop-outside
+    /// `RestoreUnsnap` with nothing to restore. The worker entry is
+    /// consumed only by drop-outside `RestoreUnsnap` or Win+Down unsnap.
+    fn on_move_size_start(&mut self, hwnd: isize) {
         let Some(rect) = take_drag_start_restore(
             &mut self.unsnap_mirror,
             hwnd,
@@ -1635,13 +1641,6 @@ impl NativeLoop {
         };
         let restored = crate::engine::restore_window_size_keep_top_left(HWND(hwnd as *mut _), rect);
         tracing::info!(hwnd, restored, "drag-start unsnap restore");
-        let (reply, _) = oneshot::channel();
-        if let Err(e) = cmd_tx.send(Command {
-            payload: CommandPayload::UnsnapConsumed { hwnd },
-            reply,
-        }) {
-            tracing::warn!(error = %e, hwnd, "failed to forward unsnap-consumed to worker");
-        }
     }
 
     /// Refresh cached overlay colours/alpha from a Settings change so the next
@@ -2643,7 +2642,10 @@ impl Drop for NativeLoop {
 /// Escape cancels an active gesture OR the layout is disabled while the snap
 /// condition and LeftButton are held, no new gesture may start until the
 /// LeftButton is released. This prevents the next loop iteration (or a
-/// mid-hold re-enable) from restarting the same held gesture.
+/// mid-hold re-enable) from restarting the same held gesture. The snap
+/// condition turning off mid-drag does NOT set this latch (see priority 3
+/// in [`gesture_step`]): re-enabling snap in the same drag Begins again,
+/// while a pre-existing Escape/disabled latch is preserved untouched.
 ///
 /// F1 additions: `right_toggle` is the right-click toggle latch (XORed into
 /// the snap condition while `right_click` is enabled; reset when the
@@ -2693,9 +2695,13 @@ enum GestureStep {
 /// 2. LeftButton released -> clear latch + toggle; end a normal drag with a
 ///    drop, but a drag ended while disabled is still cancelled (D4).
 /// 3. Snap condition off while LMB held (modifier released, always-mode
-///    modifier pressed, or RMB toggled off) -> cancel in-flight WITHOUT a
-///    drop and latch until LMB release, so re-enabling snap mid-hold cannot
-///    restart (or drop) the same drag. Never-active drags just stay Idle.
+///    modifier pressed, or RMB toggled off) -> suppressed idle: hide the
+///    in-flight overlay WITHOUT a drop (`Cancel` step, which only hides)
+///    but do NOT set the cancel latch, so re-enabling snap in the same
+///    drag Begins again. A latch already set by Escape/disabled/resize is
+///    preserved (`held` carries it through), so those paths still cannot
+///    restart mid-hold. Never-active drags just stay Idle. LMB release
+///    while suppressed -> Idle, no drop (priority 2, `active` is false).
 /// 4. Disabled layout while snap held -> never show; cancel in-flight
 ///    without a drop. ALWAYS set the latch so a mid-hold re-enable cannot
 ///    restart the gesture; it still needs an LMB release edge to clear.
@@ -2801,15 +2807,19 @@ fn gesture_step(
         );
     }
 
-    // 3) Snap condition off while LMB is still held: hide without a drop.
-    //    Latching here means toggling snap back on mid-hold (releasing the
-    //    always-mode modifier, pressing RMB again) cannot restart the drag.
+    // 3) Snap condition off while LMB is still held: suppressed idle.
+    //    Hide the in-flight overlay without a drop (`Cancel` only hides +
+    //    clears span in the caller; `Idle` would leave the overlay shown),
+    //    but do NOT set `cancelled_until_release`: toggling snap back on
+    //    mid-hold (re-pressing the modifier, releasing the always-mode
+    //    modifier, pressing RMB again) Begins again in the same drag.
+    //    `held` preserves any latch already set by Escape/disabled/resize,
+    //    so those paths still cannot restart mid-hold.
     if !snap {
         if state.active {
             return (
                 GestureState {
                     active: false,
-                    cancelled_until_release: true,
                     ..held
                 },
                 GestureStep::Cancel,
@@ -3986,9 +3996,11 @@ mod tests {
     }
 
     #[test]
-    fn f1_snap_off_mid_drag_cancels_without_drop_and_latches() {
+    fn f1_snap_off_mid_drag_suppresses_without_latch_and_rebegins() {
         // Always mode: drag begins without modifier; pressing the modifier
-        // mid-drag turns snap off -> Cancel (never End/drop), latched.
+        // mid-drag turns snap off -> Cancel step (hide overlay, never
+        // End/drop) but NO latch, so releasing the modifier in the same
+        // drag Begins again.
         let (s, step) = super::gesture_step(
             true,
             inputs(false, false, true),
@@ -4001,8 +4013,16 @@ mod tests {
             super::gesture_step(true, inputs(true, false, true), false, opts(false, true), s);
         assert_eq!(step, GestureStep::Cancel);
         assert_ne!(step, GestureStep::End, "snap-off must not drop");
-        assert!(s.cancelled_until_release && !s.active);
-        // Releasing the modifier while LMB still held must NOT restart.
+        assert!(
+            !s.cancelled_until_release && !s.active,
+            "snap-off must not latch"
+        );
+        // Still held with snap off: suppressed Idle, no latch set.
+        let (s, step) =
+            super::gesture_step(true, inputs(true, false, true), false, opts(false, true), s);
+        assert_eq!(step, GestureStep::Idle);
+        assert!(!s.active && !s.cancelled_until_release);
+        // Releasing the modifier while LMB still held re-Begins same drag.
         let (s, step) = super::gesture_step(
             true,
             inputs(false, false, true),
@@ -4010,9 +4030,9 @@ mod tests {
             opts(false, true),
             s,
         );
-        assert_eq!(step, GestureStep::Idle);
-        assert!(!s.active);
-        // LMB release clears the latch with no drop; a fresh drag begins.
+        assert_eq!(step, GestureStep::Begin, "snap back on must re-Begin");
+        assert!(s.active);
+        // LMB release now ends the re-begun drag with a drop.
         let (s, step) = super::gesture_step(
             true,
             inputs(false, false, false),
@@ -4020,19 +4040,11 @@ mod tests {
             opts(false, true),
             s,
         );
-        assert_eq!(step, GestureStep::Idle);
+        assert_eq!(step, GestureStep::End);
         assert_eq!(s, GestureState::default());
-        let (_, step) = super::gesture_step(
-            true,
-            inputs(false, false, true),
-            false,
-            opts(false, true),
-            s,
-        );
-        assert_eq!(step, GestureStep::Begin);
 
         // Normal mode: releasing the modifier mid-drag (LMB held) also
-        // cancels without a drop; only LMB release ends a drag with End.
+        // suppresses without a drop or latch; re-pressing re-Begins.
         let (s, _) = super::gesture_step(
             true,
             inputs(true, false, true),
@@ -4049,22 +4061,83 @@ mod tests {
         );
         assert_eq!(step, GestureStep::Cancel);
         assert_ne!(step, GestureStep::End);
-        let (_, step) = super::gesture_step(
+        assert!(!s.cancelled_until_release && !s.active);
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(true, false, true),
+            false,
+            opts(false, false),
+            s,
+        );
+        assert_eq!(step, GestureStep::Begin, "modifier re-press must re-Begin");
+        assert!(s.active);
+    }
+
+    #[test]
+    fn f1_lmb_release_while_snap_suppressed_is_idle_no_drop() {
+        // Snap-off suppressed (active=false, no latch): LMB release must
+        // be Idle (never End/drop) and reset to default.
+        let (s, _) = super::gesture_step(
+            true,
+            inputs(true, false, true),
+            false,
+            opts(false, false),
+            GestureState::default(),
+        );
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(false, false, true),
+            false,
+            opts(false, false),
+            s,
+        );
+        assert_eq!(step, GestureStep::Cancel);
+        assert!(!s.active && !s.cancelled_until_release);
+        let (s, step) = super::gesture_step(
             true,
             inputs(false, false, false),
             false,
             opts(false, false),
             s,
         );
-        assert_eq!(
-            step,
-            GestureStep::Idle,
-            "release after cancel must not drop"
-        );
+        assert_eq!(step, GestureStep::Idle, "release while suppressed: no drop");
+        assert_eq!(s, GestureState::default());
     }
 
     #[test]
-    fn f1_right_click_toggle_edges_and_latch_release() {
+    fn f1_escape_latch_survives_snap_off_on_cycle() {
+        // Escape latch is preserved through a snap-off/on cycle in the
+        // same drag: snap-off must not clear a pre-existing latch, so
+        // re-enabling snap mid-hold still cannot restart after Escape.
+        let o = opts(false, false);
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(true, false, true),
+            false,
+            o,
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Begin);
+        let (s, step) = super::gesture_step(true, inputs(true, false, true), true, o, s);
+        assert_eq!(step, GestureStep::EscapeCancel);
+        assert!(s.cancelled_until_release && !s.active);
+        // Snap off (modifier released, LMB held): Idle, latch preserved.
+        let (s, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
+        assert_eq!(step, GestureStep::Idle);
+        assert!(s.cancelled_until_release && !s.active);
+        // Snap back on: still latched, never Begin.
+        let (s, step) = super::gesture_step(true, inputs(true, false, true), false, o, s);
+        assert_eq!(step, GestureStep::Idle);
+        assert_ne!(step, GestureStep::Begin);
+        assert!(s.cancelled_until_release && !s.active);
+        // LMB release clears with no drop.
+        let (s, step) = super::gesture_step(true, inputs(true, false, false), false, o, s);
+        assert_eq!(step, GestureStep::Idle);
+        assert_eq!(s, GestureState::default());
+    }
+
+    #[test]
+    fn f1_right_click_toggle_edges_rebegin_and_release() {
         let o = opts(true, false);
         // LMB held, no modifier: idle. RMB edge flips toggle -> Begin.
         let (s, step) = super::gesture_step(
@@ -4085,14 +4158,22 @@ mod tests {
         // RMB released: no edge, still tracking.
         let (s, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
         assert_eq!(step, GestureStep::Track);
-        // Second RMB edge toggles snap off: Cancel, never End/drop.
+        // Second RMB edge toggles snap off: Cancel (hide), never End/drop,
+        // and NO latch — a third RMB edge in the same drag re-Begins.
         let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
         assert_eq!(step, GestureStep::Cancel);
         assert_ne!(step, GestureStep::End, "toggle-off must not drop");
-        assert!(!s.right_toggle && s.cancelled_until_release);
-        // LMB release clears latch + toggle; fresh plain drag stays idle.
-        let (s, step) = super::gesture_step(true, inputs(false, false, false), false, o, s);
+        assert!(!s.right_toggle && !s.cancelled_until_release && !s.active);
+        // RMB released (still suppressed), then a fresh edge toggles on.
+        let (s, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
         assert_eq!(step, GestureStep::Idle);
+        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        assert_eq!(step, GestureStep::Begin, "toggle back on must re-Begin");
+        assert!(s.right_toggle && s.active);
+        // LMB release ends the re-begun drag (End/drop) and clears toggle;
+        // fresh plain drag stays idle.
+        let (s, step) = super::gesture_step(true, inputs(false, false, false), false, o, s);
+        assert_eq!(step, GestureStep::End);
         assert_eq!(s, GestureState::default());
         let (_, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
         assert_eq!(

@@ -263,6 +263,7 @@ impl UnsnapCache {
     }
 
     /// Remove and return the remembered rect for `hwnd`, if any.
+    #[cfg(test)]
     pub fn take(&mut self, hwnd: isize) -> Option<RECT> {
         let rect = self.map.remove(&hwnd)?;
         self.order.retain(|h| *h != hwnd);
