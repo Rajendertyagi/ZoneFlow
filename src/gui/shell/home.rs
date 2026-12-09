@@ -368,12 +368,14 @@ impl RootView {
                             .into_any_element(),
                     );
                 }
+                // Responsive fixed-column grid (Task F15c): a grid keeps
+                // every card the same width, so an orphan last card never
+                // stretches to the full row width.
                 children.push(
                     div()
-                        .h_flex()
-                        .flex_wrap()
-                        .items_stretch()
-                        .gap_2()
+                        .grid()
+                        .grid_cols(profile_grid_cols(viewport_w))
+                        .gap_3()
                         .children(profile_cards)
                         .into_any_element(),
                 );
@@ -428,18 +430,22 @@ impl RootView {
                                 .text_color(cx.theme().muted_foreground),
                         )
                         .child(
-                            Button::new("home-active-open-editor")
-                                .small()
-                                .label("Open in Editor")
-                                .on_click(move |_, _, cx| {
-                                    if has_profile {
-                                        crate::gui::profiles::load_profile(cx, &load_name);
-                                    }
-                                    editor_store.update(cx, |e, cx| {
-                                        e.view = View::Editor;
-                                        cx.notify();
-                                    });
-                                }),
+                            // h_flex keeps the button at its natural width:
+                            // in the column it would stretch across the panel.
+                            div().h_flex().child(
+                                Button::new("home-active-open-editor")
+                                    .small()
+                                    .label("Open in Editor")
+                                    .on_click(move |_, _, cx| {
+                                        if has_profile {
+                                            crate::gui::profiles::load_profile(cx, &load_name);
+                                        }
+                                        editor_store.update(cx, |e, cx| {
+                                            e.view = View::Editor;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
                         );
                 } else {
                     let rows: Vec<AnyElement> = app_lines
@@ -546,5 +552,32 @@ impl RootView {
             )
             .child(vertical_scrollbar(&self.home_scroll, "home-scrollbar"))
             .into_any_element()
+    }
+}
+
+/// Responsive column count for the Home profile grid (Task F15c):
+/// three columns when wide, two at medium, one when narrow. Thresholds
+/// are viewport widths, so the grid reflows with the window.
+pub(crate) fn profile_grid_cols(viewport_w: f32) -> u16 {
+    if viewport_w >= 1200.0 {
+        3
+    } else if viewport_w >= 800.0 {
+        2
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profile_grid_cols;
+
+    #[test]
+    fn profile_grid_cols_breakpoints() {
+        assert_eq!(profile_grid_cols(1600.0), 3);
+        assert_eq!(profile_grid_cols(1200.0), 3);
+        assert_eq!(profile_grid_cols(1199.0), 2);
+        assert_eq!(profile_grid_cols(800.0), 2);
+        assert_eq!(profile_grid_cols(799.0), 1);
     }
 }

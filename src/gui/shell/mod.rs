@@ -6151,6 +6151,15 @@ mod tests {
                     3, "C", "c.exe", 0.0, 0.0, 5.0, 10.0,
                 )];
             }
+            // Fourth profile: the orphan card of the 3-column wide grid.
+            let mut fourth = inner
+                .draft
+                .profiles
+                .get("Website")
+                .cloned()
+                .expect("Website profile exists");
+            fourth.name = "Fourth".to_string();
+            inner.draft.profiles.insert("Fourth".to_string(), fourth);
             let snap = inner.state_snapshot(
                 crate::api::dto::RectDto {
                     x: 0,
@@ -6315,7 +6324,7 @@ mod tests {
             let mut card_widths: Vec<f32> = Vec::new();
             let mut apply_ys: Vec<f32> = Vec::new();
             let mut card_bounds: Vec<gpui_kit::Bounds<gpui_kit::Pixels>> = Vec::new();
-            for name in ["Coding", "Trading", "Website"] {
+            for name in ["Coding", "Fourth", "Trading", "Website"] {
                 let card = window
                     .debug_bounds(format!("home-profile-{name}").leak())
                     .unwrap_or_else(|| panic!("{name} card must render at {vw}"));
@@ -6379,8 +6388,8 @@ mod tests {
                 "profile cards must share one height at {vw}, got {card_heights:?}"
             );
             if vw > 1200.0 {
-                // One row: cards share the width evenly (flex_1)
-                // and their Apply buttons align on one y.
+                // 3-column grid: the first row shares one width and the
+                // orphan 4th card matches it instead of stretching.
                 let cw0 = card_widths[0];
                 assert!(
                     card_widths.iter().all(|w| (w - cw0).abs() < 1.0),
@@ -6394,30 +6403,44 @@ mod tests {
                 );
                 let card_y0 = f32::from(card_bounds[0].origin.y);
                 assert!(
-                    card_bounds
+                    card_bounds[..3]
                         .iter()
                         .all(|b| (f32::from(b.origin.y) - card_y0).abs() < 1.0),
-                    "all profile cards must sit on one row at {vw}"
+                    "first three cards must share row one at {vw}, got {card_bounds:?}"
+                );
+                assert!(
+                    f32::from(card_bounds[3].origin.y) > card_y0 + 1.0,
+                    "the 4th card must wrap to row two at {vw}, got {card_bounds:?}"
+                );
+                assert!(
+                    (card_widths[3] - cw0).abs() < 1.0,
+                    "orphan 4th card must keep the row width at {vw}, got {card_widths:?}"
                 );
                 let y0 = apply_ys[0];
                 assert!(
-                    apply_ys.iter().all(|y| (y - y0).abs() < 1.0),
-                    "Apply buttons must align on one y at {vw}, got {apply_ys:?}"
+                    apply_ys[..3].iter().all(|y| (y - y0).abs() < 1.0),
+                    "first-row Apply buttons must align at {vw}, got {apply_ys:?}"
                 );
             } else {
-                // 20rem floor wraps to 2+1: row one shares evenly,
-                // the lone card takes the full row width.
+                // 2-column grid at 960: two rows of two, all equal.
                 assert!(
-                    (card_widths[0] - card_widths[1]).abs() < 1.0,
-                    "first-row cards must share one width at {vw}, got {card_widths:?}"
+                    card_widths.iter().all(|w| (w - card_widths[0]).abs() < 1.0),
+                    "2-column cards must share one width at {vw}, got {card_widths:?}"
+                );
+                let y0 = f32::from(card_bounds[0].origin.y);
+                assert!(
+                    (f32::from(card_bounds[1].origin.y) - y0).abs() < 1.0
+                        && (f32::from(card_bounds[2].origin.y) - y0).abs() > 1.0
+                        && (f32::from(card_bounds[3].origin.y)
+                            - f32::from(card_bounds[2].origin.y))
+                        .abs()
+                            < 1.0,
+                    "cards must form 2x2 rows at {vw}, got {card_bounds:?}"
                 );
                 assert!(
-                    card_widths[2] > card_widths[0] + 1.0,
-                    "lone second-row card must take the full row at {vw}, got {card_widths:?}"
-                );
-                assert!(
-                    (apply_ys[0] - apply_ys[1]).abs() < 1.0,
-                    "first-row Apply buttons must align at {vw}, got {apply_ys:?}"
+                    (apply_ys[0] - apply_ys[1]).abs() < 1.0
+                        && (apply_ys[2] - apply_ys[3]).abs() < 1.0,
+                    "Apply buttons must align per row at {vw}, got {apply_ys:?}"
                 );
             }
             // Cards never overlap each other.
