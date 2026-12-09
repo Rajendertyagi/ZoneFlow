@@ -453,3 +453,32 @@ fn commit_via_store(
         );
     }
 }
+
+#[cfg(all(test, feature = "gui-test"))]
+mod tests {
+    // Explicit imports only: `use super::*` would glob in `gpui_kit::*`,
+    // whose `test` macro shadows the builtin (see gui/mod.rs gui_tests).
+    use super::InspectorState;
+    use crate::api::dto::ZoneDto;
+    use crate::gui::state::{AppStore, EditorStore};
+    use gpui_kit::AppContext;
+
+    /// Missing buffered inputs (invariant break) must skip the field
+    /// rows instead of panicking in the tab renderers.
+    #[gpui_kit::test]
+    fn tabs_skip_missing_inputs_without_panicking(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let app_store = app.new(|_| AppStore::new());
+            let editor_store = app.new(|_| EditorStore::new());
+            let inspector = app.new(|cx| InspectorState::new(window, cx, app_store, editor_store));
+            inspector.update(app, |i, _cx| i.inputs.clear());
+            let zone = ZoneDto::default();
+            let state = inspector.read(app);
+            let _ = state.browser_tab(Some(&zone));
+            let _ = state.macro_tab(Some(&zone));
+            let _ = state.process_tab(Some(&zone), app);
+        });
+    }
+}

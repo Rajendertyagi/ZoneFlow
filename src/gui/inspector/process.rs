@@ -10,7 +10,9 @@ impl InspectorState {
         let mut children: Vec<AnyElement> = Vec::new();
         children.push(Label::new(format!("Zone {} · {}", zone.id, zone.label)).into_any_element());
         children.push(label_row("Label"));
-        children.push(Input::new(self.input(Field::Label).unwrap()).into_any_element());
+        if let Some(input) = self.input(Field::Label) {
+            children.push(Input::new(input).into_any_element());
+        }
         children.push(readonly_row("Executable", &zone.exe));
         children.push(readonly_row("Full path", &zone.path));
 
@@ -29,7 +31,9 @@ impl InspectorState {
         );
 
         children.push(label_row("Launcher script (.bat/.cmd)"));
-        children.push(Input::new(self.input(Field::LauncherPath).unwrap()).into_any_element());
+        if let Some(input) = self.input(Field::LauncherPath) {
+            children.push(Input::new(input).into_any_element());
+        }
         children.push(switch_row(
             "insp-launcher-console",
             "Show console when running script",
@@ -64,9 +68,13 @@ impl InspectorState {
         ));
 
         children.push(label_row("Window title match"));
-        children.push(Input::new(self.input(Field::TitleMatch).unwrap()).into_any_element());
+        if let Some(input) = self.input(Field::TitleMatch) {
+            children.push(Input::new(input).into_any_element());
+        }
         children.push(label_row("Notes"));
-        children.push(Input::new(self.input(Field::Notes).unwrap()).into_any_element());
+        if let Some(input) = self.input(Field::Notes) {
+            children.push(Input::new(input).into_any_element());
+        }
         children.push(
             Button::new("insp-unassign")
                 .label("Remove assignment")

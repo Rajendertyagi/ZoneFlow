@@ -720,29 +720,33 @@ fn paint_snap_guides(
             None,
         );
 
-        if is_active_x {
-            let snapped = snap_percent(cur_x.unwrap(), &frame.snap_points, frame.tolerance);
-            let text = format_snap_hud(cur_x.unwrap(), snapped);
-            paint_text(
-                window,
-                cx,
-                &text,
-                point(px(gx + m::TEXT_PAD), px(stage.origin_y + m::TEXT_PAD)),
-                m::BADGE_FONT,
-                tokens.zone_selected,
-            );
+        if let Some(cur_x) = cur_x {
+            if is_active_x {
+                let snapped = snap_percent(cur_x, &frame.snap_points, frame.tolerance);
+                let text = format_snap_hud(cur_x, snapped);
+                paint_text(
+                    window,
+                    cx,
+                    &text,
+                    point(px(gx + m::TEXT_PAD), px(stage.origin_y + m::TEXT_PAD)),
+                    m::BADGE_FONT,
+                    tokens.zone_selected,
+                );
+            }
         }
-        if is_active_y {
-            let snapped = snap_percent(cur_y.unwrap(), &frame.snap_points, frame.tolerance);
-            let text = format_snap_hud(cur_y.unwrap(), snapped);
-            paint_text(
-                window,
-                cx,
-                &text,
-                point(px(stage.origin_x + m::TEXT_PAD), px(gy + m::TEXT_PAD)),
-                m::BADGE_FONT,
-                tokens.zone_selected,
-            );
+        if let Some(cur_y) = cur_y {
+            if is_active_y {
+                let snapped = snap_percent(cur_y, &frame.snap_points, frame.tolerance);
+                let text = format_snap_hud(cur_y, snapped);
+                paint_text(
+                    window,
+                    cx,
+                    &text,
+                    point(px(stage.origin_x + m::TEXT_PAD), px(gy + m::TEXT_PAD)),
+                    m::BADGE_FONT,
+                    tokens.zone_selected,
+                );
+            }
         }
     }
 }
