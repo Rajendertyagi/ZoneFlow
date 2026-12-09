@@ -84,6 +84,9 @@ pub enum CommandPayload {
     ZoneDelete {
         id: i32,
     },
+    /// Remove every zone from the active profile as ONE history entry,
+    /// so a single Undo restores the whole set.
+    ZoneClear,
     ZoneSplit {
         id: i32,
         spec: SplitDto,
@@ -223,6 +226,7 @@ impl CommandPayload {
             | CommandPayload::ZonesBatchUpdate { .. }
             | CommandPayload::WizardApply { .. }
             | CommandPayload::ZoneDelete { .. }
+            | CommandPayload::ZoneClear
             | CommandPayload::ZoneSplit { .. }
             | CommandPayload::ZoneMerge { .. }
             | CommandPayload::ZoneAssign { .. }
@@ -963,6 +967,18 @@ pub fn handle(
             }
             inner.push_history();
             inner.log("info", format!("Deleted zone {id}"));
+            ok()
+        }
+        CommandPayload::ZoneClear => {
+            let zones = &mut inner.draft.active_mut().zones;
+            let count = zones.len();
+            zones.clear();
+            inner.selected_zone = -1;
+            // One history entry for the whole clear (no-op when already
+            // empty, like every other mutating command), so Ctrl+Z
+            // restores the entire set at once.
+            inner.push_history();
+            inner.log("info", format!("Cleared {count} zones"));
             ok()
         }
         CommandPayload::ZoneSplit { id, spec } => {
@@ -1716,6 +1732,7 @@ mod tests {
             },
             CommandPayload::ZonesBatchUpdate { updates: vec![] },
             CommandPayload::ZoneDelete { id: 1 },
+            CommandPayload::ZoneClear,
             CommandPayload::ZoneSplit {
                 id: 1,
                 spec: SplitDto {
@@ -1785,9 +1802,10 @@ mod tests {
                 "mutation must emit state-changed: {payload:?}"
             );
         }
-        // 9 read-only + 31 mutations = all 40 variants. Guards against a new
-        // variant being added to the match but forgotten in this test.
-        assert_eq!(read_only.len() + mutating.len(), 40);
+        // 9 read-only + 32 mutations = all 41 variants listed here. Guards
+        // against a new variant being added to the match but forgotten in
+        // this test.
+        assert_eq!(read_only.len() + mutating.len(), 41);
     }
 
     /// The native completion ack must be classified as emitting so the worker
@@ -2740,6 +2758,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(inner.draft.active().zones.len(), 1);
+    }
+
+    #[test]
+    fn zone_clear_removes_all_zones_as_one_history_entry() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+
+        // Clearing an already-empty profile is a no-op for history.
+        let before_empty = inner.history.len();
+        handle(CommandPayload::ZoneClear, &mut inner, &mut ctx).unwrap();
+        assert!(inner.draft.active().zones.is_empty());
+        assert_eq!(inner.selected_zone, -1);
+        assert_eq!(
+            inner.history.len(),
+            before_empty,
+            "clearing an empty profile must not add a history entry"
+        );
+
+        seed_two_zones(&mut inner);
+        inner.selected_zone = 2;
+        let before = inner.history.len();
+        handle(CommandPayload::ZoneClear, &mut inner, &mut ctx).unwrap();
+        assert!(
+            inner.draft.active().zones.is_empty(),
+            "ZoneClear must remove every zone from the active profile"
+        );
+        assert_eq!(inner.selected_zone, -1, "selection must be reset");
+        assert_eq!(
+            inner.history.len(),
+            before + 1,
+            "ZoneClear must push exactly one history entry"
+        );
+        assert!(
+            inner
+                .logs
+                .iter()
+                .any(|l| l.level == "info" && l.message == "Cleared 2 zones"),
+            "ZoneClear must log the cleared count, got: {:?}",
+            inner.logs.iter().map(|l| &l.message).collect::<Vec<_>>()
+        );
+
+        // One Undo restores the whole set; Redo clears it again.
+        handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
+        assert_eq!(
+            inner.draft.active().zones.len(),
+            2,
+            "undo must restore all cleared zones"
+        );
+        assert_eq!(inner.draft.active().zones[0].label, "A");
+        assert_eq!(inner.draft.active().zones[1].label, "B");
+        handle(CommandPayload::Redo, &mut inner, &mut ctx).unwrap();
+        assert!(
+            inner.draft.active().zones.is_empty(),
+            "redo must clear the restored zones again"
+        );
     }
 
     /// Seed the active profile with two adjacent zones (a vertical divider).

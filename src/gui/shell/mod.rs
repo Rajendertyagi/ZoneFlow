@@ -4005,7 +4005,23 @@ mod tests {
     /// button); selectors, texts, and order are unchanged.
     #[gpui_kit::test]
     fn status_bar_segments_message_and_lost(cx: &mut gpui_kit::TestAppContext) {
-        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        // Applied/Selected differ from the draft's active profile
+        // (Website, 3 zones): Coding (applied) has 2 zones, so the
+        // Zones segment must show 2, not snap.zones.len() (3).
+        if let Some(website) = inner.draft.profiles.get_mut("Website") {
+            website.zones = vec![
+                crate::config::Zone::new(1, "W1", "w1.exe", 0.0, 0.0, 34.0, 100.0),
+                crate::config::Zone::new(2, "W2", "w2.exe", 34.0, 0.0, 33.0, 100.0),
+                crate::config::Zone::new(3, "W3", "w3.exe", 67.0, 0.0, 33.0, 100.0),
+            ];
+        }
+        if let Some(coding) = inner.draft.profiles.get_mut("Coding") {
+            coding.zones = vec![
+                crate::config::Zone::new(1, "C1", "c1.exe", 0.0, 0.0, 50.0, 100.0),
+                crate::config::Zone::new(2, "C2", "c2.exe", 50.0, 0.0, 50.0, 100.0),
+            ];
+        }
         let mut snap = inner.state_snapshot(
             crate::api::dto::RectDto {
                 x: 0,
@@ -4016,7 +4032,10 @@ mod tests {
             &crate::system::HotkeyFailures::default(),
             false,
         );
+        assert_eq!(snap.zones.len(), 3, "draft active profile is Website");
+        assert_eq!(snap.draft.active_profile, "Website");
         snap.applied = "Coding".to_string();
+        snap.status.applied = "Coding".to_string();
         snap.selected = "Other".to_string();
         snap.enabled = true;
         snap.dirty = false;
@@ -4147,7 +4166,9 @@ mod tests {
             ("status-layout", "Layout: Enabled".to_string()),
             ("status-draft", "Draft: Saved".to_string()),
             ("status-work-area", "Work area: 1920×1040".to_string()),
-            ("status-zones", format!("Zones: {}", snap.zones.len())),
+            // Applied profile (Coding, 2 zones), not the draft's
+            // active profile (Website, snap.zones.len() == 3).
+            ("status-zones", "Zones: 2".to_string()),
         ];
         for (selector, label) in &expected_segments {
             let seg = window
@@ -7634,6 +7655,189 @@ mod tests {
         assert!(
             !menu_open(window),
             "Esc with focus off the canvas must dismiss the menu"
+        );
+    }
+
+    /// "Remove all zones": the canvas context menu shows the item when
+    /// the active profile has zones, clicking it dispatches ZoneClear
+    /// (and clears canvas selection/merge state), and the item is
+    /// absent from the background menu when the profile has no zones.
+    #[gpui_kit::test]
+    fn context_menu_remove_all_zones_dispatches_zone_clear(cx: &mut gpui_kit::TestAppContext) {
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let recorded_in_responder = recorded.clone();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_in_responder
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            inner.draft.active_mut().zones = vec![
+                crate::config::Zone::new(1, "One", "one.exe", 0.0, 0.0, 50.0, 100.0),
+                crate::config::Zone::new(2, "Two", "two.exe", 50.0, 0.0, 50.0, 100.0),
+            ];
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+
+        // Focus the canvas, select zone 1 and arm a merge source, then
+        // open the keyboard context menu on that zone.
+        window.update(|window, app| {
+            let canvas_store = app.global::<AppServices>().canvas_store.clone();
+            let focus = canvas_store.read(app).focus.clone();
+            window.focus(&focus, app);
+            canvas_store.update(app, |c, cx| {
+                c.selected_zone = Some(1);
+                c.merge_source = Some(1);
+                c.merge_armed = true;
+                cx.notify();
+            });
+        });
+        window.simulate_keystrokes("shift-f10");
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _app| window.try_find_by_label("Remove all zones").is_some()),
+            "context menu must show Remove all zones when zones exist"
+        );
+        let item = window.update(|window, _app| window.find("ctx-clear-zones").bounds());
+        let item_pt = gpui_kit::point(
+            item.origin.x + item.size.width / 2.0,
+            item.origin.y + item.size.height / 2.0,
+        );
+
+        recorded.lock().unwrap().clear();
+        window.simulate_mouse_down(
+            item_pt,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        window.simulate_mouse_up(
+            item_pt,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        window.run_until_parked();
+
+        let payloads = recorded.lock().unwrap().clone();
+        assert!(
+            payloads.iter().any(|p| p.contains("ZoneClear")),
+            "Remove all zones must dispatch ZoneClear, got: {payloads:?}"
+        );
+        let (selected, merge_source, merge_armed, menu) = window.update(|_, app| {
+            let c = app.global::<AppServices>().canvas_store.read(app);
+            (
+                c.selected_zone,
+                c.merge_source,
+                c.merge_armed,
+                c.context_menu,
+            )
+        });
+        assert_eq!(selected, None, "clear must reset canvas selection");
+        assert_eq!(merge_source, None, "clear must reset merge source");
+        assert!(!merge_armed, "clear must disarm merge");
+        assert!(menu.is_none(), "item click must close the menu");
+
+        // With no zones left, the background menu must not offer it.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                if let Some(snap) = s.snapshot.as_mut() {
+                    snap.zones.clear();
+                }
+                cx.notify();
+            });
+            let canvas_store = app.global::<AppServices>().canvas_store.clone();
+            let focus = canvas_store.read(app).focus.clone();
+            // Re-focus the canvas for the keyboard menu.
+            canvas_store.update(app, |c, cx| {
+                c.selected_zone = None;
+                cx.notify();
+            });
+            let _ = focus;
+        });
+        window.update(|window, app| {
+            let canvas_store = app.global::<AppServices>().canvas_store.clone();
+            let focus = canvas_store.read(app).focus.clone();
+            window.focus(&focus, app);
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("shift-f10");
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _app| window.try_find_by_label("Add zone").is_some()),
+            "background menu must show Add zone"
+        );
+        assert!(
+            window.update(|window, _app| window.try_find_by_label("Remove all zones").is_none()),
+            "Remove all zones must be absent when the profile has no zones"
         );
     }
 

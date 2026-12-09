@@ -5,8 +5,20 @@ use super::*;
 /// minimum (`MENU_MIN_W` — the widest item label fits under it), height
 /// counts the actual items (buttons at the library's h_8 = 32px, 1px
 /// separators, gap_1 = 4px between rows, p_2 = 8px top/bottom padding).
-fn context_menu_size(has_zone: bool) -> (f32, f32) {
-    let (buttons, separators) = if has_zone { (8.0, 2.0) } else { (3.0, 1.0) };
+fn context_menu_size(has_zone: bool, has_zones: bool) -> (f32, f32) {
+    let (buttons, separators) = if has_zone {
+        // Split x/y, merge, assign, unassign, remove, remove-all, undo, redo.
+        if has_zones {
+            (9.0, 3.0)
+        } else {
+            (8.0, 2.0)
+        }
+    } else if has_zones {
+        // Add, remove-all, undo, redo.
+        (4.0, 2.0)
+    } else {
+        (3.0, 1.0)
+    };
     let rows = buttons + separators;
     let h = buttons * 32.0 + separators * 1.0 + (rows - 1.0) * 4.0 + 16.0;
     (m::MENU_MIN_W, h)
@@ -16,8 +28,15 @@ fn context_menu_size(has_zone: bool) -> (f32, f32) {
 /// rect fits inside the canvas element bounds with a small margin. A
 /// menu larger than the canvas clamps to the origin edge. Pure so the
 /// clamp math is unit-testable without a window.
-fn clamp_menu_anchor(x: f32, y: f32, has_zone: bool, canvas_w: f32, canvas_h: f32) -> (f32, f32) {
-    let (menu_w, menu_h) = context_menu_size(has_zone);
+fn clamp_menu_anchor(
+    x: f32,
+    y: f32,
+    has_zone: bool,
+    has_zones: bool,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> (f32, f32) {
+    let (menu_w, menu_h) = context_menu_size(has_zone, has_zones);
     let max_x = (canvas_w - menu_w - 4.0).max(0.0);
     let max_y = (canvas_h - menu_h - 4.0).max(0.0);
     (x.clamp(0.0, max_x), y.clamp(0.0, max_y))
@@ -43,6 +62,7 @@ pub(crate) fn open_context_menu_at(
         x,
         y,
         zone_id.is_some(),
+        !frame.zones.is_empty(),
         f32::from(bounds.size.width),
         f32::from(bounds.size.height),
     );
@@ -101,6 +121,7 @@ pub(crate) fn open_keyboard_context_menu(
         x,
         y,
         zone_id.is_some(),
+        !frame.zones.is_empty(),
         f32::from(bounds.size.width),
         f32::from(bounds.size.height),
     );
@@ -138,6 +159,7 @@ fn menu_item(
 pub(crate) fn context_menu_overlay(
     menu: ContextMenuState,
     source: Option<i32>,
+    has_zones: bool,
     canvas_store: Entity<CanvasStore>,
     bg: Hsla,
     border: Hsla,
@@ -242,11 +264,47 @@ pub(crate) fn context_menu_overlay(
                 commit_delete(cx, s, zone_id);
             },
         ));
+        if has_zones {
+            items.push(
+                div()
+                    .h(px(1.0))
+                    .border_t_1()
+                    .border_color(border)
+                    .into_any_element(),
+            );
+            let store = canvas_store.clone();
+            items.push(menu_item(
+                "ctx-clear-zones",
+                "Remove all zones",
+                store,
+                move |cx, s| {
+                    commit_clear_zones(cx, s);
+                },
+            ));
+        }
     } else {
         let store = canvas_store.clone();
         items.push(menu_item("ctx-add", "Add zone", store, move |cx, s| {
             add_zone_at_first_free(cx, s);
         }));
+        if has_zones {
+            items.push(
+                div()
+                    .h(px(1.0))
+                    .border_t_1()
+                    .border_color(border)
+                    .into_any_element(),
+            );
+            let store = canvas_store.clone();
+            items.push(menu_item(
+                "ctx-clear-zones",
+                "Remove all zones",
+                store,
+                move |cx, s| {
+                    commit_clear_zones(cx, s);
+                },
+            ));
+        }
     }
 
     items.push(
@@ -299,27 +357,40 @@ mod tests {
     fn clamp_menu_anchor_shifts_near_edges_and_clamps_oversized() {
         // Centre anchor unchanged.
         assert_eq!(
-            clamp_menu_anchor(100.0, 100.0, true, 800.0, 600.0),
+            clamp_menu_anchor(100.0, 100.0, true, true, 800.0, 600.0),
             (100.0, 100.0)
         );
-        // Near right/bottom: shifted left/up to fit (800-180-4, 600-310-4).
+        // Zone menu with zones (incl. Remove all zones): 9 buttons,
+        // 3 separators -> h=351, max_y = 600-351-4.
         assert_eq!(
-            clamp_menu_anchor(790.0, 590.0, true, 800.0, 600.0),
+            clamp_menu_anchor(790.0, 590.0, true, true, 800.0, 600.0),
+            (616.0, 245.0)
+        );
+        // Zone menu without the clear item: 8 buttons, 2 separators
+        // -> h=310, max_y = 600-310-4.
+        assert_eq!(
+            clamp_menu_anchor(790.0, 590.0, true, false, 800.0, 600.0),
             (616.0, 286.0)
+        );
+        // Background menu with zones (Add + Remove all + Undo/Redo):
+        // 4 buttons, 2 separators -> h=166, max_y = 600-166-4.
+        assert_eq!(
+            clamp_menu_anchor(790.0, 590.0, false, true, 800.0, 600.0),
+            (616.0, 430.0)
         );
         // Empty-area menu is shorter: max_y = 600-125-4.
         assert_eq!(
-            clamp_menu_anchor(790.0, 590.0, false, 800.0, 600.0),
+            clamp_menu_anchor(790.0, 590.0, false, false, 800.0, 600.0),
             (616.0, 471.0)
         );
         // Menu larger than the canvas: clamps to the origin edge.
         assert_eq!(
-            clamp_menu_anchor(50.0, 50.0, true, 100.0, 100.0),
+            clamp_menu_anchor(50.0, 50.0, true, true, 100.0, 100.0),
             (0.0, 0.0)
         );
         // Negative anchors clamp to 0.
         assert_eq!(
-            clamp_menu_anchor(-20.0, -5.0, true, 800.0, 600.0),
+            clamp_menu_anchor(-20.0, -5.0, true, true, 800.0, 600.0),
             (0.0, 0.0)
         );
     }

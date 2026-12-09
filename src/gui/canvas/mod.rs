@@ -32,7 +32,7 @@ mod menu;
 mod paint;
 
 pub(crate) use interact::{
-    add_zone_at_first_free, commit_delete, commit_zone_rect, split_selected,
+    add_zone_at_first_free, commit_clear_zones, commit_delete, commit_zone_rect, split_selected,
 };
 use interact::{
     canvas_store_on_down, canvas_store_on_move, canvas_store_on_up, drag_hover_zone, pct_and_grab,
@@ -317,6 +317,7 @@ pub fn zone_canvas(
         canvas_div = canvas_div.child(context_menu_overlay(
             menu,
             source,
+            !snapshot.zones.is_empty(),
             canvas_store.clone(),
             bg,
             cx.theme().border,

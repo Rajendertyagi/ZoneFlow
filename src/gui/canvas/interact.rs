@@ -477,6 +477,16 @@ pub(crate) fn commit_delete(app: &mut App, canvas_store: &Entity<CanvasStore>, i
     crate::gui::commands::run_command(app, CommandPayload::ZoneDelete { id }, "remove zone");
 }
 
+pub(crate) fn commit_clear_zones(app: &mut App, canvas_store: &Entity<CanvasStore>) {
+    canvas_store.update(app, |c, cx| {
+        c.selected_zone = None;
+        c.merge_source = None;
+        c.merge_armed = false;
+        cx.notify();
+    });
+    crate::gui::commands::run_command(app, CommandPayload::ZoneClear, "remove all zones");
+}
+
 pub(crate) fn commit_split(app: &mut App, id: i32, axis: SplitAxis, ratio: f32) {
     let axis_str = match axis {
         SplitAxis::X => "x",

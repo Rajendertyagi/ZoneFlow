@@ -92,12 +92,29 @@ impl RootView {
                         &format!("{}×{}", snap.status.work_area.w, snap.status.work_area.h),
                     ),
                 ));
+                // Zones counts the APPLIED profile, matching the
+                // Applied/Selected segments above: `snap.zones` is the
+                // draft's active profile, which ProfileApply does not
+                // change, so it can belong to a different profile.
+                // Fall back to the draft count only when the applied
+                // profile is empty/missing from the summaries.
+                let applied_name = if snap.applied.is_empty() {
+                    snap.status.applied.as_str()
+                } else {
+                    snap.applied.as_str()
+                };
+                let zone_count = if applied_name.is_empty() {
+                    snap.zones.len()
+                } else {
+                    snap.profiles
+                        .iter()
+                        .find(|p| p.name == applied_name)
+                        .map(|p| p.zone_count)
+                        .unwrap_or_else(|| snap.zones.len())
+                };
                 left.push(segment(
                     "status-zones",
-                    crate::gui::widgets::status_segment_labeled(
-                        "Zones",
-                        &format!("{}", snap.zones.len()),
-                    ),
+                    crate::gui::widgets::status_segment_labeled("Zones", &format!("{zone_count}")),
                 ));
                 if !snap.hotkey_failures.is_empty() {
                     let editor_store = self.editor_store.clone();
