@@ -81,16 +81,29 @@ impl RootView {
                     })
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
+                            .h_flex()
                             .gap_2()
                             .items_center()
-                            .child(crate::gui::widgets::profile_thumbnail(profile, cx))
+                            // Left container wraps (thumbnail/name/count/
+                            // pills); the ⋯ button is a separate trailing
+                            // flex_none sibling outside it, so it stays
+                            // pinned at the row's right edge even when the
+                            // pills wrap to a second line inside.
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(crate::gui::widgets::profile_thumbnail(profile, cx))
                             // Name truncates first (flex_1 + min_w_0) with a
                             // 72px floor: below it the pills wrap to a second
                             // line instead of crushing the name (Task F7).
-                            // Zone count, pills, and ⋯ are flex_none so the
-                            // menu button is always visible at min width.
+                            // Zone count and pills are flex_none so they
+                            // stay visible at min width; the ⋯ button is
+                            // pinned right by the outer row (see above).
                             .child(
                                 div()
                                     .debug_selector(move || format!("profile-name-{name_sel}"))
@@ -104,7 +117,8 @@ impl RootView {
                                         .text_color(cx.theme().muted_foreground),
                                 ),
                             )
-                            .children(state_pills)
+                            .children(state_pills),
+                            )
                             .child(div().flex_none().child(
                                 Button::new(format!("profile-menu-{name}"))
                                     .label("⋯")

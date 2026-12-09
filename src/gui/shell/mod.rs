@@ -6756,6 +6756,33 @@ mod tests {
                 "⋯ button right edge {right:?} must stay inside the sidebar (<= {sidebar_right:?})"
             );
         });
+        // Rail-row pin: with both pills present the Selected pill wraps
+        // to the second line, and the ⋯ button's right edge must stay
+        // at the row's content right edge (row bounds minus the row's
+        // p_1 right padding), not wrap to the left beside the pills.
+        let row_bounds = window
+            .debug_bounds(format!("profile-row-{long_name}").leak())
+            .expect("long-name profile row must render");
+        let name_bounds = window
+            .debug_bounds(format!("profile-name-{long_name}").leak())
+            .expect("long profile name must render");
+        let pill_bounds = window
+            .debug_bounds("profile-selected-badge")
+            .expect("Selected badge must render");
+        assert!(
+            pill_bounds.origin.y > name_bounds.origin.y + gpui_kit::px(8.0),
+            "Selected pill must wrap to the second line: pill {pill_bounds:?} name {name_bounds:?}"
+        );
+        let menu_bounds = window.update(|window, _app| {
+            let menu_id = gpui_kit::ElementId::Name(format!("profile-menu-{long_name}").into());
+            window.find(menu_id).bounds()
+        });
+        let row_right = f32::from(row_bounds.origin.x + row_bounds.size.width);
+        let menu_right = f32::from(menu_bounds.origin.x + menu_bounds.size.width);
+        assert!(
+            (row_right - menu_right - 4.0).abs() <= 2.0,
+            "⋯ right edge must stay pinned at the row right edge (row {row_bounds:?}, menu {menu_bounds:?})"
+        );
         assert!(
             window.debug_bounds("profile-applied-badge").is_some(),
             "Applied badge must be present"
@@ -6888,6 +6915,31 @@ mod tests {
             ratio_label.origin.x >= gpui_kit::px(0.0)
                 && ratio_label.origin.x + ratio_label.size.width <= gpui_kit::px(960.0),
             "ratio label bounds {ratio_label:?} must be inside the 960x600 window"
+        );
+
+        // Ratio chevron reads as attached to the input: same line,
+        // box edge within 1px of the input's right edge (no group
+        // gap), and a still-usable hit target (tightened from the
+        // loose 24px-square Small icon button, but not unclickable).
+        let dropdown_bounds =
+            window.update(|window, _app| window.find("toolbar-ratio-dropdown").bounds());
+        let ratio_right = ratio.origin.x + ratio.size.width;
+        let gap = f32::from(dropdown_bounds.origin.x - ratio_right);
+        assert!(
+            (-1.0..=1.0).contains(&gap),
+            "ratio chevron must sit snug against the input (gap {gap}px): dropdown {dropdown_bounds:?} ratio {ratio:?}"
+        );
+        assert!(
+            dropdown_bounds.size.width >= gpui_kit::px(16.0)
+                && dropdown_bounds.size.width <= gpui_kit::px(21.0)
+                && dropdown_bounds.size.height >= gpui_kit::px(20.0),
+            "ratio chevron hit target must stay usable but tight: {dropdown_bounds:?}"
+        );
+        let ratio_cy = ratio.origin.y + ratio.size.height / 2.0;
+        let dropdown_cy = dropdown_bounds.origin.y + dropdown_bounds.size.height / 2.0;
+        assert!(
+            f32::from(dropdown_cy - ratio_cy).abs() <= 4.0,
+            "ratio chevron must share the input's line: dropdown {dropdown_bounds:?} ratio {ratio:?}"
         );
 
         // Task F9: ratio presets dropdown — open, pick 0.75, input

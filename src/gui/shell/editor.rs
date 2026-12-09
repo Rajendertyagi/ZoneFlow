@@ -378,12 +378,22 @@ impl RootView {
             // `.dropdown_menu()` wraps the button in a popover type
             // that is not `Sizable`, so this control enters the
             // group via `content()` below; `.small()` here (before
-            // the wrap) matches the group size.
+            // the wrap) matches the group size. The chevron reads as
+            // attached to the ratio input: the pinned Small icon
+            // button is a loose 24px square, so its width is
+            // tightened to 20px with no horizontal padding (the
+            // `Styled` refinement is applied after the button's own
+            // size styles in its render, so this wins) while the
+            // 24px height keeps a usable hit target; the input and
+            // chevron also sit in a gap_0 nested flex below instead
+            // of taking the group's gap_1 on the input side.
             let dropdown = Button::new("toolbar-ratio-dropdown")
                 .small()
                 .icon(gpui_kit::assets::IconName::ChevronDown)
                 .ghost()
                 .accessibility_label("Ratio presets")
+                .w(px(20.0))
+                .px_0()
                 .dropdown_menu(move |menu, _, _| {
                     // Builder runs on every menu build; clone captures.
                     let presets = presets.clone();
@@ -421,14 +431,25 @@ impl RootView {
                         .debug_selector(|| "toolbar-ratio-label".to_string())
                         .child(Label::new("Ratio").text_color(cx.theme().muted_foreground)),
                 )
+                // Input + chevron in one gap_0 nested flex so the
+                // chevron attaches to the input instead of floating
+                // a group gap away on both sides; the group gap_1
+                // still separates this unit from the Ratio label.
                 .content(
                     div()
+                        .h_flex()
                         .flex_none()
-                        .debug_selector(|| "toolbar-ratio".to_string())
-                        .w(px(crate::gui::metrics::RATIO_INPUT_W))
-                        .child(Input::new(&self.ratio_input).small()),
+                        .items_center()
+                        .gap_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "toolbar-ratio".to_string())
+                                .w(px(crate::gui::metrics::RATIO_INPUT_W))
+                                .child(Input::new(&self.ratio_input).small()),
+                        )
+                        .child(dropdown),
                 )
-                .content(dropdown)
         };
         let gap_button = {
             let s = store.clone();
