@@ -6135,6 +6135,20 @@ mod tests {
             let app_store = cx.new(|_| AppStore::new());
             let mut inner = crate::api::state::Inner::new(crate::config::default_config());
             inner.draft.gap = 12; // dirty draft (unsaved)
+                                  // Card-preview fixtures: Coding gets two roomy zones
+                                  // (numbered cells), Trading one tiny zone (number skipped),
+                                  // Website stays empty ("No zones" frame).
+            if let Some(coding) = inner.draft.profiles.get_mut("Coding") {
+                coding.zones = vec![
+                    crate::config::Zone::new(1, "A", "a.exe", 0.0, 0.0, 50.0, 100.0),
+                    crate::config::Zone::new(2, "B", "b.exe", 50.0, 0.0, 50.0, 100.0),
+                ];
+            }
+            if let Some(trading) = inner.draft.profiles.get_mut("Trading") {
+                trading.zones = vec![crate::config::Zone::new(
+                    3, "C", "c.exe", 0.0, 0.0, 5.0, 10.0,
+                )];
+            }
             let snap = inner.state_snapshot(
                 crate::api::dto::RectDto {
                     x: 0,
@@ -6210,7 +6224,7 @@ mod tests {
         let _ = drain(&mut cmd_requests_rx);
 
         // Profile card renders; results panel mounted on Home.
-        let card = window
+        let _card = window
             .debug_bounds("home-profile-Coding")
             .expect("Coding profile card must render on Home");
         assert!(
@@ -6258,43 +6272,97 @@ mod tests {
             "Selected pill must render on Home profile cards"
         );
 
-        // F7: cards in the wrap row share one height and their
-        // Apply buttons align on the same y.
-        let mut card_heights: Vec<f32> = Vec::new();
-        let mut card_widths: Vec<f32> = Vec::new();
-        let mut apply_ys: Vec<f32> = Vec::new();
-        for name in ["Coding", "Trading", "Website"] {
-            let card = window
-                .debug_bounds(format!("home-profile-{name}").leak())
-                .unwrap_or_else(|| panic!("{name} card must render"));
-            card_heights.push(f32::from(card.size.height));
-            card_widths.push(f32::from(card.size.width));
-            let apply = window.update(|window, _app| {
-                window
-                    .find(gpui_kit::ElementId::Name(
-                        format!("home-apply-{name}").into(),
-                    ))
-                    .bounds()
-            });
-            apply_ys.push(f32::from(apply.origin.y));
+        // F7 + card preview: at narrow (960) and wide (1600) widths
+        // the cards in the wrap row share one height and width, their
+        // Apply buttons align on the same y, the monitor preview is
+        // 128x74 inside the card on the right, and the left info
+        // column never overlaps it.
+        for (vw, vh) in [(960.0, 900.0), (1600.0, 900.0)] {
+            window.simulate_resize(gpui_kit::size(gpui_kit::px(vw), gpui_kit::px(vh)));
+            window.run_until_parked();
+            let mut card_heights: Vec<f32> = Vec::new();
+            let mut card_widths: Vec<f32> = Vec::new();
+            let mut apply_ys: Vec<f32> = Vec::new();
+            for name in ["Coding", "Trading", "Website"] {
+                let card = window
+                    .debug_bounds(format!("home-profile-{name}").leak())
+                    .unwrap_or_else(|| panic!("{name} card must render at {vw}"));
+                card_heights.push(f32::from(card.size.height));
+                card_widths.push(f32::from(card.size.width));
+                let apply = window.update(|window, _app| {
+                    window
+                        .find(gpui_kit::ElementId::Name(
+                            format!("home-apply-{name}").into(),
+                        ))
+                        .bounds()
+                });
+                apply_ys.push(f32::from(apply.origin.y));
+
+                let preview = window
+                    .debug_bounds(format!("home-profile-preview-{name}").leak())
+                    .unwrap_or_else(|| panic!("{name} card preview must render at {vw}"));
+                assert!(
+                    (f32::from(preview.size.width) - 128.0).abs() < 2.0
+                        && (f32::from(preview.size.height) - 74.0).abs() < 2.0,
+                    "{name} preview must be 128x74 at {vw}, got {preview:?}"
+                );
+                assert!(
+                    preview.origin.x >= card.origin.x
+                        && preview.origin.y >= card.origin.y
+                        && preview.origin.x + preview.size.width
+                            <= card.origin.x + card.size.width + gpui_kit::px(1.0)
+                        && preview.origin.y + preview.size.height
+                            <= card.origin.y + card.size.height + gpui_kit::px(1.0),
+                    "{name} preview must lie inside its card at {vw}: preview {preview:?} card {card:?}"
+                );
+                let info = window
+                    .debug_bounds(format!("home-profile-info-{name}").leak())
+                    .unwrap_or_else(|| panic!("{name} info column must render at {vw}"));
+                assert!(
+                    info.origin.x + info.size.width <= preview.origin.x + gpui_kit::px(1.0),
+                    "{name} left column must not overlap preview at {vw}: info {info:?} preview {preview:?}"
+                );
+                let wrap = window
+                    .debug_bounds(format!("home-profile-preview-wrap-{name}").leak())
+                    .unwrap_or_else(|| panic!("{name} preview wrap must render at {vw}"));
+                assert!(
+                    wrap.origin.x + wrap.size.width
+                        <= card.origin.x + card.size.width + gpui_kit::px(1.0)
+                        && preview.origin.x >= wrap.origin.x
+                        && preview.origin.x + preview.size.width
+                            <= wrap.origin.x + wrap.size.width + gpui_kit::px(1.0),
+                    "{name} preview must sit inside its right wrap at {vw}: wrap {wrap:?} preview {preview:?} card {card:?}"
+                );
+                assert!(
+                    apply.origin.x >= info.origin.x - gpui_kit::px(1.0)
+                        && apply.origin.x + apply.size.width
+                            <= info.origin.x + info.size.width + gpui_kit::px(1.0),
+                    "{name} Apply must sit inside the left column at {vw}: apply {apply:?} info {info:?}"
+                );
+            }
+            let h0 = card_heights[0];
+            assert!(
+                card_heights.iter().all(|h| (h - h0).abs() < 1.0),
+                "profile cards must share one height at {vw}, got {card_heights:?}"
+            );
+            // F15b: profile cards share the row evenly (flex_1) instead
+            // of the old fixed width.
+            let cw0 = card_widths[0];
+            assert!(
+                card_widths.iter().all(|w| (w - cw0).abs() < 1.0),
+                "profile cards must share one width at {vw}, got {card_widths:?}"
+            );
+            let y0 = apply_ys[0];
+            assert!(
+                apply_ys.iter().all(|y| (y - y0).abs() < 1.0),
+                "Apply buttons must align on one y at {vw}, got {apply_ys:?}"
+            );
         }
-        let h0 = card_heights[0];
-        assert!(
-            card_heights.iter().all(|h| (h - h0).abs() < 1.0),
-            "profile cards must share one height, got {card_heights:?}"
-        );
-        // F15b: profile cards share the row evenly (flex_1) instead
-        // of the old fixed 13.75rem width.
-        let cw0 = card_widths[0];
-        assert!(
-            card_widths.iter().all(|w| (w - cw0).abs() < 1.0),
-            "profile cards must share one width, got {card_widths:?}"
-        );
-        let y0 = apply_ys[0];
-        assert!(
-            apply_ys.iter().all(|y| (y - y0).abs() < 1.0),
-            "Apply buttons must align on one y, got {apply_ys:?}"
-        );
+        // Recapture the Coding card at the wide width for the
+        // centre-click below (bounds moved during the resize loop).
+        let card = window
+            .debug_bounds("home-profile-Coding")
+            .expect("Coding profile card must render after resize loop");
 
         // Card click (centre) loads the profile.
         window.simulate_click(

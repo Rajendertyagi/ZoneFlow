@@ -67,6 +67,59 @@ pub(crate) fn profile_state_pills(
 
 const THUMB_W: f32 = crate::gui::metrics::PROFILE_THUMB_W;
 const THUMB_H: f32 = crate::gui::metrics::PROFILE_THUMB_H;
+const CARD_PREVIEW_W: f32 = crate::gui::metrics::PROFILE_CARD_PREVIEW_W;
+const CARD_PREVIEW_H: f32 = crate::gui::metrics::PROFILE_CARD_PREVIEW_H;
+const CARD_PREVIEW_CELL_INSET: f32 = crate::gui::metrics::PROFILE_CARD_PREVIEW_CELL_INSET;
+
+/// One zone cell in preview-local logical pixels (shared by the compact
+/// rail thumbnail and the larger Home card preview).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ZoneCellRect {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+/// Pure cell geometry: map each zone's percent rect into a
+/// `width` x `height` preview, shrinking every cell by `inset` on each
+/// side (centred in its raw rect, never below 1px). `inset = 0` gives
+/// the compact thumbnail's original edge-to-edge cells.
+fn zone_cell_rects(profile: &Profile, width: f32, height: f32, inset: f32) -> Vec<ZoneCellRect> {
+    profile
+        .zones
+        .iter()
+        .map(|zone| {
+            let raw_w = (zone.w / 100.0 * width).max(1.0);
+            let raw_h = (zone.h / 100.0 * height).max(1.0);
+            let cell_w = (raw_w - inset * 2.0).max(1.0);
+            let cell_h = (raw_h - inset * 2.0).max(1.0);
+            ZoneCellRect {
+                left: zone.x / 100.0 * width + ((raw_w - cell_w) / 2.0).max(0.0),
+                top: zone.y / 100.0 * height + ((raw_h - cell_h) / 2.0).max(0.0),
+                width: cell_w,
+                height: cell_h,
+            }
+        })
+        .collect()
+}
+
+/// Shared zone tint: faint primary fill so zoned profiles read as mini
+/// layouts in both previews.
+fn zone_tint(cx: &App) -> Hsla {
+    let mut fill = cx.theme().primary;
+    fill.a *= 0.25;
+    fill
+}
+
+/// Whether a centred zone number fits cleanly in a card-preview cell.
+/// Estimates the 0.625rem (~10px) digit width at ~6px per character
+/// plus padding, and requires the minimum label height; tiny cells
+/// skip the number instead of clipping it.
+fn zone_number_fits(cell_w: f32, cell_h: f32, index: usize) -> bool {
+    let digits = (index + 1).to_string().len() as f32;
+    cell_w >= digits * 6.0 + 6.0 && cell_h >= crate::gui::metrics::PROFILE_CARD_PREVIEW_LABEL_MIN_H
+}
 
 /// Miniature profile preview: zones as absolutely positioned boxes inside a
 /// fixed thumbnail. The first zone is emphasized with a thicker primary
@@ -75,16 +128,18 @@ const THUMB_H: f32 = crate::gui::metrics::PROFILE_THUMB_H;
 /// muted outer frame still shows for 0-zone profiles.
 pub fn profile_thumbnail(profile: &Profile, cx: &App) -> AnyElement {
     let border = cx.theme().border;
-    let mut fill = cx.theme().primary;
-    fill.a *= 0.25;
+    let fill = zone_tint(cx);
     let mut cells: Vec<AnyElement> = Vec::new();
-    for (index, zone) in profile.zones.iter().enumerate() {
+    for (index, rect) in zone_cell_rects(profile, THUMB_W, THUMB_H, 0.0)
+        .iter()
+        .enumerate()
+    {
         let mut cell = div()
             .absolute()
-            .left(px(zone.x / 100.0 * THUMB_W))
-            .top(px(zone.y / 100.0 * THUMB_H))
-            .w(px((zone.w / 100.0 * THUMB_W).max(1.0)))
-            .h(px((zone.h / 100.0 * THUMB_H).max(1.0)))
+            .left(px(rect.left))
+            .top(px(rect.top))
+            .w(px(rect.width))
+            .h(px(rect.height))
             .bg(fill);
         cell = if index == 0 {
             cell.border_2().border_color(cx.theme().primary)
@@ -100,6 +155,82 @@ pub fn profile_thumbnail(profile: &Profile, cx: &App) -> AnyElement {
         .border_1()
         .border_color(border)
         .bg(cx.theme().muted)
+        .children(cells)
+        .into_any_element()
+}
+
+/// Larger monitor-proportioned Home card preview (FancyZones-style):
+/// rounded bezel frame, inset zone cells with tinted fill and crisp
+/// borders, and a centred muted zone number where the cell is large
+/// enough. Empty profiles get a subtle frame with a centred
+/// "No zones" label instead of a blank box.
+pub fn profile_card_preview(profile: &Profile, cx: &App) -> AnyElement {
+    let border = cx.theme().border;
+    let preview_name = profile.name.clone();
+    if profile.zones.is_empty() {
+        return div()
+            .debug_selector(move || format!("home-profile-preview-{preview_name}"))
+            .relative()
+            .w(px(CARD_PREVIEW_W))
+            .h(px(CARD_PREVIEW_H))
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().muted)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Label::new("No zones")
+                    .text_size(rems(0.625))
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .into_any_element();
+    }
+    let fill = zone_tint(cx);
+    let mut cells: Vec<AnyElement> = Vec::new();
+    for (index, rect) in zone_cell_rects(
+        profile,
+        CARD_PREVIEW_W,
+        CARD_PREVIEW_H,
+        CARD_PREVIEW_CELL_INSET,
+    )
+    .iter()
+    .enumerate()
+    {
+        let mut cell = div()
+            .absolute()
+            .left(px(rect.left))
+            .top(px(rect.top))
+            .w(px(rect.width))
+            .h(px(rect.height))
+            .rounded_sm()
+            .bg(fill);
+        cell = if index == 0 {
+            cell.border_2().border_color(cx.theme().primary)
+        } else {
+            cell.border_1().border_color(border)
+        };
+        if zone_number_fits(rect.width, rect.height, index) {
+            cell = cell.flex().items_center().justify_center().child(
+                Label::new((index + 1).to_string())
+                    .text_size(rems(0.625))
+                    .text_color(cx.theme().muted_foreground),
+            );
+        }
+        cells.push(cell.into_any_element());
+    }
+    div()
+        .debug_selector(move || format!("home-profile-preview-{preview_name}"))
+        .relative()
+        .w(px(CARD_PREVIEW_W))
+        .h(px(CARD_PREVIEW_H))
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(border)
+        .bg(cx.theme().muted)
+        .overflow_hidden()
         .children(cells)
         .into_any_element()
 }
@@ -232,12 +363,58 @@ pub(crate) fn status_segment_toned(text: impl Into<SharedString>, color: Hsla) -
 
 #[cfg(test)]
 mod tests {
-    use super::pluralize_zones;
+    use super::{pluralize_zones, zone_cell_rects, zone_number_fits};
+    use crate::config::{Profile, Zone};
 
     #[test]
     fn pluralize_zones_singular_plural() {
         assert_eq!(pluralize_zones(0), "0 zones");
         assert_eq!(pluralize_zones(1), "1 zone");
         assert_eq!(pluralize_zones(2), "2 zones");
+    }
+
+    #[test]
+    fn zone_cell_rects_thumbnail_is_edge_to_edge() {
+        let profile = Profile {
+            name: "P".into(),
+            hotkey: String::new(),
+            zones: vec![Zone::new(1, "A", "", 0.0, 0.0, 50.0, 100.0)],
+        };
+        let rects = zone_cell_rects(&profile, 40.0, 26.0, 0.0);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].left, 0.0);
+        assert_eq!(rects[0].width, 20.0);
+        assert_eq!(rects[0].height, 26.0);
+    }
+
+    #[test]
+    fn zone_cell_rects_card_preview_insets_and_clamps() {
+        let profile = Profile {
+            name: "P".into(),
+            hotkey: String::new(),
+            zones: vec![
+                Zone::new(1, "A", "", 0.0, 0.0, 50.0, 100.0),
+                Zone::new(2, "B", "", 50.0, 0.0, 50.0, 100.0),
+                Zone::new(3, "C", "", 0.0, 0.0, 1.0, 1.0),
+            ],
+        };
+        let rects = zone_cell_rects(&profile, 128.0, 74.0, 1.5);
+        assert_eq!(rects[0].left, 1.5);
+        assert_eq!(rects[0].width, 61.0);
+        assert_eq!(rects[1].left, 65.5);
+        // Tiny cells clamp to 1px instead of going negative.
+        assert_eq!(rects[2].width, 1.0);
+        assert_eq!(rects[2].height, 1.0);
+    }
+
+    #[test]
+    fn zone_number_fits_only_roomy_cells() {
+        assert!(zone_number_fits(64.0, 74.0, 0));
+        assert!(zone_number_fits(20.0, 20.0, 9));
+        assert!(!zone_number_fits(10.0, 74.0, 0));
+        assert!(!zone_number_fits(64.0, 10.0, 0));
+        // Two-digit numbers need more width than one-digit ones.
+        assert!(!zone_number_fits(14.0, 20.0, 10));
+        assert!(zone_number_fits(20.0, 20.0, 10));
     }
 }

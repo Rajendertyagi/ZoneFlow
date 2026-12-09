@@ -39,6 +39,15 @@ pub const WIZARD_PREVIEW_H: f32 = 180.0;
 pub const PROFILE_THUMB_W: f32 = 40.0;
 pub const PROFILE_THUMB_H: f32 = 26.0;
 
+// --- Home profile card previews (monitor-proportioned, 8rem x 4.625rem) ---
+pub const PROFILE_CARD_PREVIEW_W: f32 = 128.0;
+pub const PROFILE_CARD_PREVIEW_H: f32 = 74.0;
+/// Per-side visual inset for card-preview zone cells (logical px): the
+/// gap between neighbouring cells reads as half on each side.
+pub const PROFILE_CARD_PREVIEW_CELL_INSET: f32 = 1.5;
+/// Minimum cell height for a centred zone number in the card preview.
+pub const PROFILE_CARD_PREVIEW_LABEL_MIN_H: f32 = 14.0;
+
 // --- canvas typography & geometry (logical px) ---
 pub const HAIRLINE: f32 = 1.0;
 pub const ACCENT_BAR_H: f32 = 3.0;
