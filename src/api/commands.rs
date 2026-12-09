@@ -11,7 +11,7 @@ use super::dto::{
 use super::state::Inner;
 use super::ApiError;
 use crate::apps::{self, AppEntry};
-use crate::config::{Profile, Zone};
+use crate::config::{AppConfig, Profile, Zone};
 use crate::native_loop::{NativeNotifier, ShutdownHandle};
 use crate::system::{validate_binding, Action, HotkeyFailures};
 use serde_json::{json, Value};
@@ -198,6 +198,19 @@ pub enum CommandPayload {
         hwnd: isize,
         rect: RectDto,
     },
+    /// Auto-snap a newly shown window into its assigned zone (F7, Pass 3).
+    /// Sent by the native thread after the SHOW settle debounce; the
+    /// worker replies via `NativeMessage::AutoSnapResult`. No state
+    /// change is emitted.
+    AutoSnapWindow {
+        hwnd: isize,
+    },
+    /// The native thread restored the cached size at drag start (F4,
+    /// Pass 3); consume the worker cache entry. Idempotent; no state
+    /// change is emitted.
+    UnsnapConsumed {
+        hwnd: isize,
+    },
     /// Fire-and-forget acknowledgement sent by the native thread once it has
     /// finished processing a `ReregisterHotkeys` message (U-03). It carries no
     /// data; its only effects are bumping `hotkey_registration_seq` and making
@@ -233,6 +246,11 @@ impl CommandPayload {
             | CommandPayload::HotkeysResume
             // Drop-outside unsnap restore changes no authoritative state.
             | CommandPayload::RestoreUnsnap { .. }
+            // Auto-snap / drag-start consume are fire-and-forget native
+            // round-trips; the AutoSnapResult/UnsnapMirror messages carry
+            // the outcome, not a state-changed broadcast.
+            | CommandPayload::AutoSnapWindow { .. }
+            | CommandPayload::UnsnapConsumed { .. }
             | CommandPayload::LogsGet { .. } => false,
 
             // --- mutations / actions ---
@@ -591,6 +609,77 @@ fn union_rect_matches_zones(
         && (target.y - bbox.y).abs() <= 2
         && ((target.x + target.w) - (bbox.x + bbox.w)).abs() <= 2
         && ((target.y + target.h) - (bbox.y + bbox.h)).abs() <= 2
+}
+
+/// First zone (in profile order) whose assignment resolves to `exe_path`,
+/// with its pixel rect (F7). Pure: matching goes through
+/// `engine::resolve_zone_paths` against the single running path, so a
+/// path-assigned zone matches only on exact (normalized) equality and an
+/// exe-only zone matches on basename — the same strict rules Apply uses.
+fn auto_snap_zone_for_path(
+    cfg: &AppConfig,
+    exe_path: &str,
+    area: crate::engine_core::Rect,
+) -> Option<(String, crate::engine_core::Rect)> {
+    let running = [exe_path.to_string()];
+    let normalized_exe = normalize_path_key(exe_path);
+    for zone in &cfg.active().zones {
+        let candidates = match crate::engine::resolve_zone_paths(zone, &running) {
+            crate::engine::ZoneResolution::Resolved { candidates, .. } => candidates,
+            _ => continue,
+        };
+        if candidates
+            .iter()
+            .any(|c| normalize_path_key(c) == normalized_exe)
+        {
+            let rect = crate::engine_core::zone_pixels(zone, area, cfg.gap);
+            return Some((zone.label.clone(), rect));
+        }
+    }
+    None
+}
+
+/// F7 auto-snap execution: snap `hwnd` into its assigned zone in the
+/// APPLIED profile. Returns whether the window was snapped. Every
+/// failure path (disabled, setting off, elevation-blocked, unknown exe,
+/// no matching zone) returns `false` so the native side drops the hwnd
+/// from `attempted` and it becomes eligible again on the next SHOW.
+fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
+    if !inner.layout_enabled || !inner.draft.settings.auto_snap_new_windows {
+        return false;
+    }
+    let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+    if crate::engine::elevation_blocks(h) {
+        inner.log(
+            "warn",
+            format!("Skipped auto-snap for elevated window {hwnd}"),
+        );
+        return false;
+    }
+    let pid = crate::engine::window_pid(h);
+    let Some(exe_path) = crate::engine::process_path(pid) else {
+        return false;
+    };
+    // Resolve against the APPLIED profile, not the draft's active one.
+    let mut cfg = inner.draft.clone();
+    cfg.active_profile = inner.applied_profile.clone();
+    let area = crate::engine::work_area();
+    let Some((label, rect)) = auto_snap_zone_for_path(&cfg, &exe_path, area) else {
+        return false;
+    };
+    // F4: remember the pre-snap rect (first-seen only) before the move.
+    inner.unsnap_cache.record(hwnd);
+    if crate::engine::window_has_sizebox(h) {
+        crate::engine::move_window_with_retries(h, rect, inner.draft.settings.dwm_snap_retries);
+    } else {
+        // Non-resizable window: move-only, keep size (F7).
+        crate::engine::move_window_keep_size(h, rect.x, rect.y);
+    }
+    inner.log(
+        "info",
+        format!("Auto-snapped window {hwnd} into zone {label}"),
+    );
+    true
 }
 
 fn inactive_result(inner: &Inner) -> Value {
@@ -1410,6 +1499,7 @@ pub fn handle(
             // thread, so a Settings edit must refresh them (§3.3 step 4).
             ctx.notifier.sync_overlay_style(&inner.draft.settings);
             ctx.notifier.sync_drag_snap_options(&inner.draft.settings);
+            ctx.notifier.sync_auto_snap(&inner.draft.settings);
             inner.log("info", "Settings updated");
             ok()
         }
@@ -1448,6 +1538,7 @@ pub fn handle(
             commit_autostart(auto_start_target)?;
             ctx.notifier.sync_overlay_style(&inner.draft.settings);
             ctx.notifier.sync_drag_snap_options(&inner.draft.settings);
+            ctx.notifier.sync_auto_snap(&inner.draft.settings);
             // F5: re-register only when the hotkey map actually changed
             // (SettingsApply carries no hotkeys today, so this is inert
             // until a caller can change them here).
@@ -1654,6 +1745,20 @@ pub fn handle(
             );
             ok()
         }
+        CommandPayload::AutoSnapWindow { hwnd } => {
+            // F7: snap a newly shown window into its assigned zone in the
+            // APPLIED profile. Every failure path replies snapped=false so
+            // the native side drops the hwnd from `attempted`.
+            let snapped = auto_snap_window(inner, hwnd);
+            ctx.notifier.auto_snap_result(hwnd, snapped);
+            ok()
+        }
+        CommandPayload::UnsnapConsumed { hwnd } => {
+            // F4 Pass 3: the native thread already restored the size at
+            // drag start; consume the worker cache entry (idempotent).
+            inner.unsnap_cache.remove(hwnd);
+            ok()
+        }
     }
 }
 
@@ -1745,6 +1850,7 @@ fn handle_action(
                 .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
             ctx.notifier.sync_overlay_style(&inner.draft.settings);
             ctx.notifier.sync_drag_snap_options(&inner.draft.settings);
+            ctx.notifier.sync_auto_snap(&inner.draft.settings);
             inner.log("info", "Reloaded config from disk");
             ok()
         }
@@ -1950,6 +2056,8 @@ mod tests {
             CommandPayload::SettingsGet,
             CommandPayload::HotkeysGet,
             CommandPayload::RestoreUnsnap { hwnd: 1 },
+            CommandPayload::AutoSnapWindow { hwnd: 1 },
+            CommandPayload::UnsnapConsumed { hwnd: 1 },
             CommandPayload::LogsGet { since: 0 },
         ];
         let mutating: Vec<CommandPayload> = vec![
@@ -2071,10 +2179,10 @@ mod tests {
                 "mutation must emit state-changed: {payload:?}"
             );
         }
-        // 10 read-only + 34 mutations = all 44 variants listed here. Guards
+        // 12 read-only + 34 mutations = all 46 variants listed here. Guards
         // against a new variant being added to the match but forgotten in
         // this test.
-        assert_eq!(read_only.len() + mutating.len(), 44);
+        assert_eq!(read_only.len() + mutating.len(), 46);
     }
 
     /// The native completion ack must be classified as emitting so the worker
@@ -4891,7 +4999,7 @@ mod tests {
         let maps = reregistered_maps(&queue);
         let expected = crate::system::combined_bindings(&inner.draft);
         assert!(
-            maps.iter().any(|m| *m == expected),
+            maps.contains(&expected),
             "resume must re-register the combined map: {maps:?} vs {expected:?}"
         );
         assert!(expected.contains_key("profile_switch:Coding"));
@@ -5185,6 +5293,309 @@ mod tests {
             "setting off must not consult/consume the entry"
         );
         destroy_worker_test_window(hwnd_h);
+    }
+
+    /* ---------------- F7: auto-snap (Pass 3) ---------------- */
+
+    /// Seed one zone (left half) with the given assignment on the active
+    /// profile and make it the history baseline.
+    fn seed_auto_snap_zone(inner: &mut Inner, exe: &str, path: &str) {
+        let mut zone = Zone::new(1, "A", exe, 0.0, 0.0, 50.0, 100.0);
+        zone.path = path.to_string();
+        inner.draft.active_mut().zones.push(zone);
+        inner.push_history();
+    }
+
+    fn drain_auto_snap_result(queue: &NativeQueue) -> Option<(isize, bool)> {
+        queue.drain().iter().find_map(|m| match m {
+            NativeMessage::AutoSnapResult { hwnd, snapped } => Some((*hwnd, *snapped)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn auto_snap_zone_for_path_matches_path_and_exe_assignments() {
+        use crate::engine_core::Rect;
+        let mut cfg = default_config();
+        let mut z1 = Zone::new(1, "PathZone", "a.exe", 0.0, 0.0, 50.0, 100.0);
+        z1.path = r"C:\Apps\a.exe".into();
+        let z2 = Zone::new(2, "ExeZone", "b.exe", 50.0, 0.0, 50.0, 100.0);
+        let z3 = Zone::new(3, "ExeZoneDup", "b.exe", 50.0, 0.0, 50.0, 100.0);
+        cfg.active_mut().zones = vec![z1, z2, z3];
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        // Path-assigned zone matches its exact path (case/slash-insensitive).
+        let (label, _) = auto_snap_zone_for_path(&cfg, r"c:/apps/A.EXE", area).unwrap();
+        assert_eq!(label, "PathZone");
+        // Exe-only zone matches by basename; first matching zone wins.
+        let (label, _) = auto_snap_zone_for_path(&cfg, r"D:\Other\b.exe", area).unwrap();
+        assert_eq!(label, "ExeZone");
+        // Path-assigned zone does NOT match a different path with the same
+        // basename, and an unassigned exe matches nothing.
+        assert!(auto_snap_zone_for_path(&cfg, r"C:\Elsewhere\a.exe", area).is_none());
+        assert!(auto_snap_zone_for_path(&cfg, r"C:\Apps\c.exe", area).is_none());
+    }
+
+    #[test]
+    fn auto_snap_window_snaps_matching_window_and_records_unsnap() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let exe_path = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        seed_auto_snap_zone(&mut inner, "ignored.exe", &exe_path);
+        inner.draft.settings.auto_snap_new_windows = true;
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+
+        handle(
+            CommandPayload::AutoSnapWindow { hwnd },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+
+        assert_eq!(
+            drain_auto_snap_result(&queue),
+            Some((hwnd, true)),
+            "matching window must report snapped=true"
+        );
+        assert!(
+            inner.unsnap_cache.contains(hwnd),
+            "pre-snap rect must be recorded (F4)"
+        );
+        // Window now sits in zone A (left half of the work area).
+        let area = crate::engine::work_area();
+        let zone_rect =
+            crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area, inner.draft.gap);
+        let (x, _y, w, _h) = worker_window_rect(hwnd_h);
+        assert!(
+            (x - zone_rect.x).abs() <= 8,
+            "window x {x} must match zone x {}",
+            zone_rect.x
+        );
+        // Outer width includes the invisible DWM frame borders the move
+        // compensates for, so allow border-scale slack (but far less than
+        // the original 420px width).
+        assert!(
+            (w - zone_rect.w).abs() <= 24,
+            "window w {w} must match zone w {}",
+            zone_rect.w
+        );
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn auto_snap_window_no_match_reports_false_and_does_not_move() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_auto_snap_zone(&mut inner, "zoneflow-no-such-app-xyz.exe", "");
+        inner.draft.settings.auto_snap_new_windows = true;
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        let before = worker_window_rect(hwnd_h);
+
+        handle(
+            CommandPayload::AutoSnapWindow { hwnd },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+
+        assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, false)));
+        assert_eq!(
+            worker_window_rect(hwnd_h),
+            before,
+            "unmatched window must not move"
+        );
+        assert!(!inner.unsnap_cache.contains(hwnd));
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn auto_snap_window_disabled_or_setting_off_reports_false() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let exe_path = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        seed_auto_snap_zone(&mut inner, "ignored.exe", &exe_path);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+
+        // Setting off (default): false even for a matching assignment.
+        handle(
+            CommandPayload::AutoSnapWindow { hwnd: 424242 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(drain_auto_snap_result(&queue), Some((424242, false)));
+
+        // Setting on but layout disabled: false.
+        inner.draft.settings.auto_snap_new_windows = true;
+        inner.layout_enabled = false;
+        handle(
+            CommandPayload::AutoSnapWindow { hwnd: 424242 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(drain_auto_snap_result(&queue), Some((424242, false)));
+    }
+
+    #[test]
+    fn auto_snap_window_elevation_blocked_reports_false() {
+        // An invalid hwnd has no resolvable owner pid, which the elevation
+        // probe treats conservatively as elevated (blocked when we are
+        // not); either way the outcome must be snapped=false.
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.draft.settings.auto_snap_new_windows = true;
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::AutoSnapWindow { hwnd: 0x7fff_ffff },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            drain_auto_snap_result(&queue),
+            Some((0x7fff_ffff, false)),
+            "elevation-blocked/unknown window must report snapped=false"
+        );
+    }
+
+    /// Create a fixed-style test window WITHOUT WS_SIZEBOX (F7 move-only).
+    fn create_fixed_test_window(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> windows::Win32::Foundation::HWND {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, RegisterClassW, ShowWindow, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WNDCLASSW, WS_OVERLAPPED,
+        };
+        static CLASS_ONCE: std::sync::Once = std::sync::Once::new();
+        CLASS_ONCE.call_once(|| unsafe {
+            let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                .expect("module handle");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(worker_test_wndproc),
+                hInstance: hinstance.into(),
+                lpszClassName: windows::core::w!("ZoneFlow.WorkerTestFixed.7f3a9b7c"),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+        // SAFETY: class registered above; all args by value; handle checked.
+        // WS_OVERLAPPED has no WS_SIZEBOX/WS_THICKFRAME bits.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("ZoneFlow.WorkerTestFixed.7f3a9b7c"),
+                windows::core::w!("ZoneFlow Fixed Test Window"),
+                WINDOW_STYLE(WS_OVERLAPPED.0),
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("fixed test window creation failed");
+        // SAFETY: `hwnd` is the window just created on this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        pump_worker_test_messages();
+        hwnd
+    }
+
+    #[test]
+    fn auto_snap_window_move_only_for_non_sizebox_window() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let exe_path = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        seed_auto_snap_zone(&mut inner, "ignored.exe", &exe_path);
+        inner.draft.settings.auto_snap_new_windows = true;
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_fixed_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        let (_, _, ow, oh) = worker_window_rect(hwnd_h);
+
+        handle(
+            CommandPayload::AutoSnapWindow { hwnd },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+
+        assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, true)));
+        let area = crate::engine::work_area();
+        let zone_rect =
+            crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area, inner.draft.gap);
+        let (x, y, w, h) = worker_window_rect(hwnd_h);
+        assert!(
+            (x - zone_rect.x).abs() <= 8 && (y - zone_rect.y).abs() <= 8,
+            "move-only must land at the zone top-left ({zone_rect:?}), got ({x},{y})"
+        );
+        assert!(
+            (w - ow).abs() <= 4 && (h - oh).abs() <= 4,
+            "move-only must keep size {ow}x{oh}, got {w}x{h}"
+        );
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn unsnap_consumed_removes_cache_entry_idempotently() {
+        let (mut inner, _queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&_queue, &shutdown, &mut cache);
+        inner.unsnap_cache.map.insert(
+            4242,
+            windows::Win32::Foundation::RECT {
+                left: 1,
+                top: 2,
+                right: 301,
+                bottom: 202,
+            },
+        );
+        handle(
+            CommandPayload::UnsnapConsumed { hwnd: 4242 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(!inner.unsnap_cache.contains(4242));
+        // Second consume (already gone): still ok, no panic.
+        handle(
+            CommandPayload::UnsnapConsumed { hwnd: 4242 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(!inner.unsnap_cache.contains(4242));
     }
 
     #[test]

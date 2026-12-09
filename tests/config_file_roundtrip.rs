@@ -108,6 +108,10 @@ fn assert_settings_eq(a: &Settings, b: &Settings) {
         "Settings.restore_unsnap_size"
     );
     assert_eq!(
+        a.auto_snap_new_windows, b.auto_snap_new_windows,
+        "Settings.auto_snap_new_windows"
+    );
+    assert_eq!(
         a.resolutions.len(),
         b.resolutions.len(),
         "Settings.resolutions length"
@@ -183,6 +187,7 @@ fn v0_config_missing_new_fields_uses_defaults() {
     assert_eq!(cfg.settings.stage_lower_h, 200.0);
     assert!(!cfg.settings.auto_launch_on_startup);
     assert!(cfg.settings.restore_unsnap_size);
+    assert!(!cfg.settings.auto_snap_new_windows);
     assert_eq!(cfg.settings.resolutions.len(), 3);
     assert_eq!(cfg.settings.resolutions[2].width, 1920);
     assert_eq!(cfg.settings.resolutions[2].work_height, 1032);
@@ -247,6 +252,7 @@ fn v1_config_round_trips_every_persisted_field() {
         drag_snap_right_click: true,
         drag_snap_always: true,
         restore_unsnap_size: false,
+        auto_snap_new_windows: true,
         resolutions: vec![ResolutionPreset {
             label: "Custom".into(),
             width: 1234,

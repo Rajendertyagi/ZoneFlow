@@ -19,9 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowPlacement, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER,
+    ShowWindow, SystemParametersInfoW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
     SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMINIMIZED,
-    WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_SIZEBOX,
 };
 
 // Pure geometry lives in `engine_core`. Re-exporting keeps the exact `engine::*`
@@ -117,6 +117,43 @@ fn invisible_borders(hwnd: HWND) -> (i32, i32, i32, i32) {
 
 pub fn move_window_raw(raw: isize, zone: Rect) {
     move_window(HWND(raw as *mut _), zone);
+}
+
+/// Owning process id of `hwnd` (0 when the query fails). Used by the F7
+/// auto-snap path to resolve the window's executable path.
+pub fn window_pid(hwnd: HWND) -> u32 {
+    // SAFETY: `hwnd` is a caller-supplied handle used only for this
+    // synchronous call; `pid` is a local out-param.
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid
+    }
+}
+
+/// Whether `hwnd` has the `WS_SIZEBOX` style (user-resizable). Non-resizable
+/// windows are auto-snapped move-only (F7): their size is kept and only the
+/// top-left moves to the zone origin.
+pub fn window_has_sizebox(hwnd: HWND) -> bool {
+    // SAFETY: `hwnd` is a caller-supplied handle used only for this
+    // synchronous call; GetWindowLongPtrW takes no caller pointers.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        (style as u32 & WS_SIZEBOX.0) != 0
+    }
+}
+
+/// Move `hwnd` to (`x`, `y`) keeping its current size (`SWP_NOSIZE`), for
+/// non-resizable windows auto-snapped into a zone (F7).
+pub fn move_window_keep_size(hwnd: HWND, x: i32, y: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+    // SAFETY: `hwnd` is valid for the duration of the call; SetWindowPos
+    // receives no borrowed pointers and is synchronous.
+    unsafe {
+        if let Err(e) = SetWindowPos(hwnd, None, x, y, 0, 0, SET_WINDOW_POS_FLAGS(SWP_NOSIZE.0)) {
+            tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "SetWindowPos(SWP_NOSIZE) failed during auto-snap move-only");
+        }
+    }
 }
 
 pub fn move_window(hwnd: HWND, zone: Rect) {

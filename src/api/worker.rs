@@ -64,6 +64,10 @@ pub fn spawn_worker(
                     // Same source as the MoveWindow drag-release handler so the
                     // overlay always shows exactly where a drop will snap.
                     notifier.set_zones(inner.drag_zones());
+                    // F4 Pass 3: keep the native unsnap mirror in sync with
+                    // the authoritative cache (full-state, kind-coalesced;
+                    // the native loop replaces its mirror wholesale).
+                    notifier.sync_unsnap_mirror(&inner.unsnap_cache);
 
                     if emits_state_change {
                         let event = serde_json::json!({
@@ -212,6 +216,57 @@ mod tests {
                 Err(broadcast::error::TryRecvError::Empty)
             ),
             "HotkeyRegistrationFinished must emit exactly one event"
+        );
+
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    /// F4 Pass 3: after every successful command the worker pushes the
+    /// full unsnap-cache mirror alongside `set_zones`. A trailing
+    /// `StateGet` is the barrier proving the preceding command's
+    /// post-success syncs have been queued.
+    #[test]
+    fn successful_command_pushes_unsnap_mirror() {
+        use crate::native_loop::NativeMessage;
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (sse_tx, _sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue.clone(),
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+        let worker = spawn_worker(
+            rx,
+            default_config(),
+            sse_tx,
+            notifier,
+            shutdown,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        )
+        .expect("spawn worker");
+
+        fn send(tx: &mpsc::Sender<Command>, payload: CommandPayload) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(Command {
+                payload,
+                reply: reply_tx,
+            })
+            .unwrap();
+            reply_rx.blocking_recv().unwrap().unwrap();
+        }
+
+        send(&tx, CommandPayload::Disable);
+        send(&tx, CommandPayload::StateGet); // barrier
+        let drained = queue.drain();
+        assert!(
+            drained
+                .iter()
+                .any(|m| matches!(m, NativeMessage::UnsnapMirror { .. })),
+            "successful command must push an UnsnapMirror: {drained:?}"
         );
 
         drop(tx);

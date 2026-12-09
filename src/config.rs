@@ -277,6 +277,11 @@ pub struct Settings {
     /// it had before it was first snapped (F4). Default true.
     #[serde(default = "default_true")]
     pub restore_unsnap_size: bool,
+    /// When true, newly opened windows whose executable is assigned to a
+    /// zone in the applied profile are automatically snapped into that
+    /// zone (F7, Pass 3). Default false (opt-in).
+    #[serde(default)]
+    pub auto_snap_new_windows: bool,
     /// Retained for config compatibility; currently unused (no resolution
     /// selector in the UI). Kept so older config files still load unchanged.
     #[serde(default = "default_resolutions")]
@@ -314,6 +319,7 @@ impl Default for Settings {
             drag_snap_right_click: false,
             drag_snap_always: false,
             restore_unsnap_size: true,
+            auto_snap_new_windows: false,
             resolutions: default_resolutions(),
             app_list_cap: default_app_list_cap(),
             running_apps_ttl_secs: default_running_apps_ttl_secs(),
@@ -825,6 +831,9 @@ mod tests {
             serde_json::from_str(r#"{"profiles":{},"active_profile":"","settings":{}}"#).unwrap();
         assert!(old.settings.restore_unsnap_size);
         assert!(Settings::default().restore_unsnap_size);
+        // F7: old configs without the field default to false (opt-in).
+        assert!(!old.settings.auto_snap_new_windows);
+        assert!(!Settings::default().auto_snap_new_windows);
         // An explicit opt-out survives a round trip.
         let mut cfg = default_config();
         cfg.settings.restore_unsnap_size = false;

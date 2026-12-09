@@ -266,6 +266,32 @@ impl SettingsForm {
         .keywords(["editor", "drag", "snap", "unsnap", "restore", "size"])
         .disabled(!self.synced);
 
+        // F7: auto-snap newly opened windows into their assigned zone.
+        let form_auto_snap = this.clone();
+        let auto_snap_item = SettingItem::new(
+            "Snap newly opened windows into their zone",
+            SettingField::render(move |options, _window, cx| {
+                let form_inner = form_auto_snap.clone();
+                Switch::new("form-auto-snap-new-windows")
+                    .with_size(UiSize::XSmall)
+                    .accessibility_label("Snap newly opened windows into their zone")
+                    .disabled(options.is_disabled())
+                    .checked(form_auto_snap.read(cx).auto_snap_new_windows)
+                    .on_click(move |requested, _, cx| {
+                        let requested = *requested;
+                        form_inner.update(cx, |f, cx| {
+                            f.auto_snap_new_windows = requested;
+                            cx.notify();
+                        });
+                    })
+            }),
+        )
+        .description(
+            "Windows whose app is assigned to a zone in the applied profile move into that zone when they open",
+        )
+        .keywords(["editor", "snap", "auto", "new", "windows", "zone"])
+        .disabled(!self.synced);
+
         let editor_page =
             SettingPage::new("Editor")
                 .resettable(false)
@@ -330,6 +356,7 @@ impl SettingsForm {
                     drag_right_item,
                     drag_always_item,
                     restore_unsnap_item,
+                    auto_snap_item,
                 ]));
 
         // --- Startup & close (draft) ---

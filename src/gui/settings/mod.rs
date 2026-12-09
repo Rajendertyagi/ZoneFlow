@@ -161,6 +161,9 @@ pub struct SettingsForm {
     /// F4 unsnap-restore draft value (Editor page); mirrors
     /// `Settings.restore_unsnap_size`.
     restore_unsnap_size: bool,
+    /// F7 auto-snap draft value (Editor page); mirrors
+    /// `Settings.auto_snap_new_windows`.
+    auto_snap_new_windows: bool,
     app_store: Entity<AppStore>,
     /// Two-pane Settings state (Task F12): selected page + search
     /// query for the gpui-kit `Settings` component. Owned here so the
@@ -222,6 +225,7 @@ impl SettingsForm {
             drag_snap_always: false,
             auto_launch_on_startup: false,
             restore_unsnap_size: true,
+            auto_snap_new_windows: false,
             app_store,
             settings_state,
         }
@@ -343,6 +347,7 @@ impl SettingsForm {
             self.drag_snap_always = snap.settings.drag_snap_always;
             self.auto_launch_on_startup = snap.settings.auto_launch_on_startup;
             self.restore_unsnap_size = snap.settings.restore_unsnap_size;
+            self.auto_snap_new_windows = snap.settings.auto_snap_new_windows;
 
             let s = &snap.settings;
             let values = [
@@ -738,6 +743,7 @@ impl SettingsForm {
         settings.drag_snap_always = self.drag_snap_always;
         settings.auto_launch_on_startup = self.auto_launch_on_startup;
         settings.restore_unsnap_size = self.restore_unsnap_size;
+        settings.auto_snap_new_windows = self.auto_snap_new_windows;
         let mut errors: FieldErrors = BTreeMap::new();
 
         if let Some(v) = read_int(&self.fields.grid_cols, cx, "grid_cols", &mut errors) {
@@ -1854,6 +1860,54 @@ mod tests {
             applied.settings.restore_unsnap_size = false;
             form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
             assert!(!form.read(app).restore_unsnap_size);
+            assert!(!form.read(app).is_settings_dirty(app, &applied));
+        });
+    }
+
+    /// F7: Editor "Snap newly opened windows into their zone" switch seeds
+    /// from the snapshot (default off), dirties the form, and collects
+    /// into SettingsDto.
+    #[gpui_kit::test]
+    fn auto_snap_switch_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let snap = snapshot(false, false);
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+            // Default off, clean.
+            assert!(!form.read(app).auto_snap_new_windows);
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            form.update(app, |f, cx| {
+                f.auto_snap_new_windows = true;
+                cx.notify();
+            });
+            assert!(
+                form.read(app).is_settings_dirty(app, &snap),
+                "auto-snap toggle must dirty the form"
+            );
+            let (settings, _options) = form
+                .read(app)
+                .collect_settings(app, &snap)
+                .expect("auto-snap value must collect");
+            assert!(settings.auto_snap_new_windows);
+            let pending = form.read(app).pending_close_values(app).unwrap().unwrap();
+            assert!(pending.settings.as_ref().unwrap().0.auto_snap_new_windows);
+
+            form.update(app, |f, cx| {
+                f.auto_snap_new_windows = false;
+                cx.notify();
+            });
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            // Snapshot with the opt-in on reseeds the switch.
+            let mut applied = snapshot(false, false);
+            applied.settings.auto_snap_new_windows = true;
+            form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
+            assert!(form.read(app).auto_snap_new_windows);
             assert!(!form.read(app).is_settings_dirty(app, &applied));
         });
     }

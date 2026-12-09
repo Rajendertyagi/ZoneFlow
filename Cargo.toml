@@ -44,6 +44,9 @@ tracing-log = { version = "=0.2.0", optional = true }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    # WinEvent hooks (SetWinEventHook/UnhookWinEvent) for auto-snap of newly
+    # opened windows and drag-start unsnap restore (Pass 3, F7/F4).
+    "Win32_UI_Accessibility",
     "Win32_UI_Shell",
     "Win32_System_Threading",
     # Job Objects give authoritative process-tree attribution for BAT/CMD

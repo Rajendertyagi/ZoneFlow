@@ -15,12 +15,13 @@ use crate::engine_core::Rect;
 use crate::host::{DirtyIntent, UiEvent, View};
 use crate::system::{Action, HotkeyFailures, System};
 use serde_json::Value;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -33,16 +34,19 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetEvent;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorInfo, GetCursorPos,
-    KillTimer, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    CURSORINFO, HCURSOR, HWND_MESSAGE, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG,
-    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, ULW_ALPHA,
-    UPDATE_LAYERED_WINDOW_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_QUIT,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorInfo,
+    GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, CURSORINFO, EVENT_OBJECT_SHOW, EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, HCURSOR, HWND_MESSAGE, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, ULW_ALPHA,
+    UPDATE_LAYERED_WINDOW_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY, WM_QUIT, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const CLASS: PCWSTR = w!("ZoneFlow.MsgHost.7f3a9b7c");
@@ -76,6 +80,10 @@ pub struct DragSnapOptions {
     pub modifier_vk: i32,
     pub right_click: bool,
     pub always: bool,
+    /// F4 (Pass 3): restore the cached pre-snap size at drag start
+    /// (`EVENT_SYSTEM_MOVESIZESTART`). Mirrors
+    /// `Settings.restore_unsnap_size` (default true).
+    pub restore_unsnap_size: bool,
 }
 
 impl Default for DragSnapOptions {
@@ -84,6 +92,7 @@ impl Default for DragSnapOptions {
             modifier_vk: VK_CONTROL,
             right_click: false,
             always: false,
+            restore_unsnap_size: true,
         }
     }
 }
@@ -101,6 +110,7 @@ impl DragSnapOptions {
             modifier_vk,
             right_click: settings.drag_snap_right_click,
             always: settings.drag_snap_always,
+            restore_unsnap_size: settings.restore_unsnap_size,
         }
     }
 }
@@ -179,17 +189,40 @@ pub enum NativeMessage {
         active_alpha: u8,
     },
     /// Full-state refresh of the drag-snap trigger options (F1; idempotent,
-    /// kind-coalesced — latest wins).
+    /// kind-coalesced — latest wins). `restore_unsnap_size` rides along
+    /// (F4 Pass 3) so the drag-start restore gate tracks Settings.
     SetDragSnapOptions {
         modifier_vk: i32,
         right_click: bool,
         always: bool,
+        restore_unsnap_size: bool,
     },
     /// Show the profile HUD (F5): profile name + mini zone preview
     /// (percent rects). Full-state, kind-coalesced — latest wins.
     ShowProfileHud {
         name: String,
         zones: Vec<crate::ui_core::geometry::RectPct>,
+    },
+    /// Full-state auto-snap toggle (F7, Pass 3): installs/unhooks the two
+    /// WinEvent hooks on the native thread. Kind-coalesced — latest wins.
+    SetAutoSnap {
+        enabled: bool,
+    },
+    /// Per-hwnd auto-snap outcome (F7): `snapped=true` moves the hwnd from
+    /// the native `attempted` set to `snapped`; `false` drops it from
+    /// `attempted` (eligible again on the next SHOW). Keyed coalescing:
+    /// repeats for the same hwnd collapse, different hwnds never drop
+    /// each other (§12).
+    AutoSnapResult {
+        hwnd: isize,
+        snapped: bool,
+    },
+    /// Full-state unsnap-cache mirror (F4 Pass 3, approved simplification):
+    /// the worker sends its ENTIRE cache after every successful command
+    /// (kind-coalesced, latest wins); the native loop replaces its mirror
+    /// wholesale. Used only for the drag-start size restore decision.
+    UnsnapMirror {
+        entries: Vec<(isize, crate::api::dto::RectDto)>,
     },
     ShowOverlay,
     HideOverlay,
@@ -210,7 +243,22 @@ impl NativeMessage {
             Self::HideOverlay => 6,
             Self::SetDragSnapOptions { .. } => 7,
             Self::ShowProfileHud { .. } => 8,
+            Self::SetAutoSnap { .. } => 9,
+            Self::AutoSnapResult { .. } => 10,
+            Self::UnsnapMirror { .. } => 11,
             Self::Shutdown => 255,
+        }
+    }
+
+    /// Coalesce key (§12 B4-coalesce): full-state messages key on
+    /// `(kind, None)` — kind-only coalescing, latest wins. Per-hwnd
+    /// messages (`AutoSnapResult`) key on `(kind, Some(hwnd))` so repeats
+    /// for the same hwnd collapse but different hwnds never drop each
+    /// other. `Shutdown` is must-not-drop and never coalesces.
+    fn coalesce_key(&self) -> (u8, Option<isize>) {
+        match self {
+            Self::AutoSnapResult { hwnd, .. } => (self.kind(), Some(*hwnd)),
+            _ => (self.kind(), None),
         }
     }
 
@@ -251,8 +299,8 @@ impl NativeQueue {
             return false;
         }
         if msg.is_replaceable() {
-            let kind = msg.kind();
-            g.items.retain(|m| m.kind() != kind);
+            let key = msg.coalesce_key();
+            g.items.retain(|m| m.coalesce_key() != key);
         }
         if g.items.len() >= QUEUE_CAP && msg.is_replaceable() {
             if let Some(pos) = g.items.iter().position(|m| m.is_replaceable()) {
@@ -422,7 +470,45 @@ impl NativeNotifier {
             modifier_vk: opts.modifier_vk,
             right_click: opts.right_click,
             always: opts.always,
+            restore_unsnap_size: opts.restore_unsnap_size,
         });
+    }
+
+    /// Push the auto-snap toggle (F7) derived from Settings. Full-state
+    /// and kind-coalesced; the native thread installs/unhooks its
+    /// WinEvent hooks to match.
+    pub fn sync_auto_snap(&self, settings: &crate::config::Settings) {
+        self.send(NativeMessage::SetAutoSnap {
+            enabled: settings.auto_snap_new_windows,
+        });
+    }
+
+    /// Report one auto-snap attempt's outcome (F7) so the native thread
+    /// can move the hwnd attempted→snapped or drop it from `attempted`.
+    pub fn auto_snap_result(&self, hwnd: isize, snapped: bool) {
+        self.send(NativeMessage::AutoSnapResult { hwnd, snapped });
+    }
+
+    /// Push the worker's ENTIRE unsnap cache as the native mirror (F4
+    /// Pass 3): full-state, kind-coalesced, latest wins. The native loop
+    /// replaces its mirror wholesale on receipt.
+    pub fn sync_unsnap_mirror(&self, cache: &crate::engine::UnsnapCache) {
+        let entries: Vec<(isize, crate::api::dto::RectDto)> = cache
+            .map
+            .iter()
+            .map(|(hwnd, r)| {
+                (
+                    *hwnd,
+                    crate::api::dto::RectDto {
+                        x: r.left,
+                        y: r.top,
+                        w: r.right - r.left,
+                        h: r.bottom - r.top,
+                    },
+                )
+            })
+            .collect();
+        self.send(NativeMessage::UnsnapMirror { entries });
     }
 
     /// Show the profile HUD (F5) with the profile name and its zone
@@ -811,6 +897,266 @@ unsafe extern "system" fn hud_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+/* ===================== WinEvent hooks (F7/F4, Pass 3) ==================== */
+
+/// Settle debounce for SHOW candidates (F7): Electron/UWP windows often
+/// show before they are sized; ~400 ms lets the real size land before the
+/// eligibility re-check at processing time.
+const SHOW_SETTLE: Duration = Duration::from_millis(400);
+/// `attempted` entries older than this expire (dropped `AutoSnapResult`
+/// recovery, F7).
+const ATTEMPTED_TTL: Duration = Duration::from_secs(30);
+/// Hard bound for the callback pending store between tick drains; the
+/// oldest half is dropped when full (event-storm hardening).
+const WIN_EVENT_PENDING_CAP: usize = 1024;
+
+thread_local! {
+    /// Events stored by the WinEvent callback, drained on the native
+    /// 100 ms tick (same thread — thread-local sound, no locks).
+    static WIN_EVENT_PENDING: RefCell<Vec<(isize, u32, Instant)>> =
+        const { RefCell::new(Vec::new()) };
+    /// Reentrancy guard: a nested callback invocation returns immediately.
+    static WIN_EVENT_GUARD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// WinEvent callback (F7/F4): store-only by construction — no Win32 calls,
+/// no locks, no message pumping, no allocation beyond the Vec push. All
+/// real work happens on the native tick in `process_win_events`.
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _ms: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || hwnd.0.is_null() {
+        return;
+    }
+    WIN_EVENT_GUARD.with(|guard| {
+        if guard.get() {
+            return;
+        }
+        guard.set(true);
+        WIN_EVENT_PENDING.with(|pending| {
+            if let Ok(mut v) = pending.try_borrow_mut() {
+                // Bound the store: a SHOW/MOVESIZESTART storm between
+                // 100 ms ticks drops the oldest half instead of growing
+                // without limit (audit Pass 3 fix 2).
+                if v.len() >= WIN_EVENT_PENDING_CAP {
+                    let drop_n = v.len() / 2;
+                    v.drain(..drop_n);
+                }
+                v.push((hwnd.0 as isize, event, Instant::now()));
+            }
+        });
+        guard.set(false);
+    });
+}
+
+/// Facts about one SHOW candidate window, gathered on the native tick
+/// (F7). The pure predicate below decides eligibility so the whole
+/// filter matrix is unit-testable without Win32.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AutoSnapFacts {
+    pub visible: bool,
+    pub minimized: bool,
+    /// Owner exists AND is visible (owned popups/dialogs are excluded).
+    pub owned_visible: bool,
+    pub class: String,
+    pub tool_window: bool,
+    pub child: bool,
+    pub cloaked: bool,
+    pub width: i32,
+    pub height: i32,
+    pub pid: u32,
+    pub own_pid: u32,
+    /// Target elevated while we are not (`engine::elevation_blocks`).
+    pub elevation_blocked: bool,
+    pub in_attempted: bool,
+    pub in_snapped: bool,
+    pub min_window_px: i32,
+}
+
+/// Window classes never auto-snapped (F7): dialogs, menus, tooltips, the
+/// shell tray/desktop. Compared case-insensitively.
+const AUTO_SNAP_EXCLUDED_CLASSES: [&str; 6] = [
+    "#32770",
+    "#32768",
+    "tooltips_class32",
+    "Shell_TrayWnd",
+    "Progman",
+    "WorkerW",
+];
+
+/// Pure F7 eligibility predicate over gathered facts.
+pub(crate) fn auto_snap_eligible(f: &AutoSnapFacts) -> bool {
+    if !f.visible || f.minimized || f.owned_visible || f.tool_window || f.child || f.cloaked {
+        return false;
+    }
+    if AUTO_SNAP_EXCLUDED_CLASSES
+        .iter()
+        .any(|c| f.class.eq_ignore_ascii_case(c))
+    {
+        return false;
+    }
+    if f.width <= 0 || f.height <= 0 || f.width < f.min_window_px || f.height < f.min_window_px {
+        return false;
+    }
+    if f.pid == f.own_pid || f.elevation_blocked || f.in_attempted || f.in_snapped {
+        return false;
+    }
+    true
+}
+
+/// SHOW settle-debounce state (F7): first-seen `Instant` per hwnd; a hwnd
+/// becomes ready once `settle` has elapsed since first sighting. Pure
+/// (injected clock) so the state machine is unit-testable.
+#[derive(Default)]
+struct ShowDebounce {
+    first_seen: HashMap<isize, Instant>,
+}
+
+impl ShowDebounce {
+    fn observe(&mut self, hwnd: isize, at: Instant) {
+        self.first_seen.entry(hwnd).or_insert(at);
+    }
+
+    /// Drain every hwnd whose settle window has elapsed at `now`.
+    fn ready(&mut self, now: Instant, settle: Duration) -> Vec<isize> {
+        let ready: Vec<isize> = self
+            .first_seen
+            .iter()
+            .filter(|(_, t)| now.duration_since(**t) >= settle)
+            .map(|(h, _)| *h)
+            .collect();
+        for h in &ready {
+            self.first_seen.remove(h);
+        }
+        ready
+    }
+
+    fn clear(&mut self) {
+        self.first_seen.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first_seen.is_empty()
+    }
+}
+
+/// Apply one `AutoSnapResult` to the native attempted/snapped sets (F7):
+/// `snapped=true` moves the hwnd attempted→snapped; `false` drops it from
+/// `attempted` (eligible again on the next SHOW). Pure so the transition
+/// matrix is unit-testable.
+fn apply_auto_snap_result(
+    attempted: &mut HashMap<isize, Instant>,
+    snapped: &mut HashSet<isize>,
+    hwnd: isize,
+    snapped_flag: bool,
+) {
+    attempted.remove(&hwnd);
+    if snapped_flag {
+        snapped.insert(hwnd);
+    }
+}
+
+/// Drag-start restore decision (F4 Pass 3): take the mirrored rect for
+/// `hwnd` only when the setting is on, the cursor is not a resize
+/// cursor, and a mirror entry exists. The entry is removed exactly when
+/// the decision passes, so a second MOVESIZESTART for the same drag
+/// cannot restore twice. Pure (no Win32) so the gate matrix is testable.
+fn take_drag_start_restore(
+    mirror: &mut HashMap<isize, windows::Win32::Foundation::RECT>,
+    hwnd: isize,
+    setting_enabled: bool,
+    resize_cursor: bool,
+) -> Option<windows::Win32::Foundation::RECT> {
+    if !setting_enabled || resize_cursor {
+        return None;
+    }
+    mirror.remove(&hwnd)
+}
+
+/// Build a fresh unsnap mirror from one full-state `UnsnapMirror`
+/// payload (F4 Pass 3). Pure: wholesale replacement is inherent — the
+/// returned map contains exactly `entries`, nothing carried over.
+fn mirror_from_entries(
+    entries: Vec<(isize, crate::api::dto::RectDto)>,
+) -> HashMap<isize, windows::Win32::Foundation::RECT> {
+    entries
+        .into_iter()
+        .map(|(hwnd, r)| {
+            (
+                hwnd,
+                windows::Win32::Foundation::RECT {
+                    left: r.x,
+                    top: r.y,
+                    right: r.x + r.w,
+                    bottom: r.y + r.h,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Gather the F7 facts for one candidate hwnd on the native thread.
+/// Every call is synchronous and tolerates a dying handle (false/0
+/// results simply make the window ineligible).
+fn gather_auto_snap_facts(
+    hwnd: isize,
+    min_window_px: i32,
+    attempted: &HashMap<isize, Instant>,
+    snapped: &HashSet<isize>,
+) -> AutoSnapFacts {
+    let h = HWND(hwnd as *mut _);
+    // SAFETY: `h` is a handle value from a SHOW event moments ago, used
+    // only for these synchronous calls. Out-params are locals that live
+    // for the whole call; no pointer escapes.
+    unsafe {
+        let visible = IsWindowVisible(h).as_bool();
+        let minimized = IsIconic(h).as_bool();
+        let owned_visible = match GetWindow(h, GW_OWNER) {
+            Ok(owner) => !owner.0.is_null() && IsWindowVisible(owner).as_bool(),
+            Err(_) => false,
+        };
+        let mut class_buf = [0u16; 256];
+        let n = GetClassNameW(h, &mut class_buf);
+        let class = String::from_utf16_lossy(&class_buf[..(n as usize).min(class_buf.len())]);
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let tool_window = (ex as u32 & WS_EX_TOOLWINDOW.0) != 0;
+        let style = GetWindowLongPtrW(h, GWL_STYLE);
+        let child = (style as u32 & WS_CHILD.0) != 0;
+        let cloaked = crate::engine::is_cloaked(h);
+        let mut r = windows::Win32::Foundation::RECT::default();
+        let (width, height) = if GetWindowRect(h, &mut r).is_ok() {
+            (r.right - r.left, r.bottom - r.top)
+        } else {
+            (0, 0)
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        AutoSnapFacts {
+            visible,
+            minimized,
+            owned_visible,
+            class,
+            tool_window,
+            child,
+            cloaked,
+            width,
+            height,
+            pid,
+            own_pid: std::process::id(),
+            elevation_blocked: crate::engine::elevation_blocks(h),
+            in_attempted: attempted.contains_key(&hwnd),
+            in_snapped: snapped.contains(&hwnd),
+            min_window_px,
+        }
+    }
+}
+
 /* ============================== native loop ============================== */
 
 /// Owns every Win32 object created on the main thread. Dropped on main so
@@ -848,6 +1194,23 @@ pub struct NativeLoop {
     /// F6 span union rect (bounding box of anchor + hovered zones) for the
     /// current drag frame; `None` for a single-zone drag.
     span_union: Option<Rect>,
+    /// F7 auto-snap toggle mirror (`SetAutoSnap`); true only while both
+    /// WinEvent hooks are actually installed.
+    auto_snap_enabled: bool,
+    /// F7 `EVENT_OBJECT_SHOW` hook; null when not installed.
+    show_hook: HWINEVENTHOOK,
+    /// F4 `EVENT_SYSTEM_MOVESIZESTART` hook; null when not installed.
+    movesize_hook: HWINEVENTHOOK,
+    /// F7 SHOW settle-debounce (first-seen per hwnd).
+    show_debounce: ShowDebounce,
+    /// F7 hwnds sent to the worker, awaiting `AutoSnapResult` (send time
+    /// kept for the 30 s TTL expiry).
+    attempted: HashMap<isize, Instant>,
+    /// F7 hwnds successfully auto-snapped (never re-attempted while alive).
+    snapped: HashSet<isize>,
+    /// F4 Pass 3 unsnap mirror: wholesale replacement from `UnsnapMirror`
+    /// messages; consulted only for the drag-start restore decision.
+    unsnap_mirror: HashMap<isize, windows::Win32::Foundation::RECT>,
 }
 
 impl NativeLoop {
@@ -1015,6 +1378,10 @@ impl NativeLoop {
         // very first drag already shows index badges and short zone names.
         let initial_zones = initial.overlay_zones();
         notifier.set_zones(initial_zones.clone());
+        // F1/F4/F7 startup syncs: drag-snap options (incl. restore gate)
+        // and the auto-snap toggle seed the native thread from Settings.
+        notifier.sync_drag_snap_options(&cfg.settings);
+        notifier.sync_auto_snap(&cfg.settings);
         // Drain the initial payloads now (before the loop starts) so they are
         // applied on the first iteration.
         drain_into_pending();
@@ -1028,7 +1395,7 @@ impl NativeLoop {
 
         // The caller publishes the HWND slot after construction (startup step 4).
 
-        Ok(Self {
+        let mut this = Self {
             hidden,
             overlay,
             hud: HWND::default(),
@@ -1045,7 +1412,18 @@ impl NativeLoop {
             drag_snap: DragSnapOptions::from_settings(&cfg.settings),
             span_anchor: None,
             span_union: None,
-        })
+            auto_snap_enabled: false,
+            show_hook: HWINEVENTHOOK(std::ptr::null_mut()),
+            movesize_hook: HWINEVENTHOOK(std::ptr::null_mut()),
+            show_debounce: ShowDebounce::default(),
+            attempted: HashMap::new(),
+            snapped: HashSet::new(),
+            unsnap_mirror: HashMap::new(),
+        };
+        // F7: install the WinEvent hooks now when the setting is on (the
+        // queued SetAutoSnap message re-asserts the same state idempotently).
+        this.set_auto_snap(cfg.settings.auto_snap_new_windows);
+        Ok(this)
     }
 
     /// Publish the hidden HWND to producers (startup step 4 gate).
@@ -1061,9 +1439,209 @@ impl NativeLoop {
     }
 
     /// Refresh the drag-snap trigger options from a Settings change (F1) so
-    /// the next drag uses the new modifier/toggles without a restart.
+    /// the next drag uses the new modifier/toggles without a restart. Also
+    /// gates the MOVESIZESTART hook (F4 drag-start restore) on
+    /// `restore_unsnap_size`, independently of the auto-snap toggle
+    /// (audit Pass 3 fix 1: the two hooks have separate lifecycles).
     pub fn set_drag_snap_options(&mut self, opts: DragSnapOptions) {
         self.drag_snap = opts;
+        self.set_movesize_hook(opts.restore_unsnap_size);
+    }
+
+    /// Install/unhook ONLY the MOVESIZESTART hook (F4 drag-start restore),
+    /// gated by `restore_unsnap_size`. Idempotent via handle null checks.
+    fn set_movesize_hook(&mut self, enabled: bool) {
+        if enabled && self.movesize_hook.0.is_null() {
+            // SAFETY: `win_event_proc` is a plain extern "system" fn with
+            // the WINEVENTPROC signature; hmod None (out-of-context).
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_MOVESIZESTART,
+                    EVENT_SYSTEM_MOVESIZESTART,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if hook.0.is_null() {
+                tracing::warn!(
+                    "MOVESIZESTART hook installation failed; drag-start restore stays off"
+                );
+                return;
+            }
+            self.movesize_hook = hook;
+            tracing::info!("MOVESIZESTART hook installed (drag-start restore)");
+        } else if !enabled && !self.movesize_hook.0.is_null() {
+            // SAFETY: `self.movesize_hook` is a live handle installed on
+            // this thread and not yet unhooked (nulled immediately below).
+            unsafe {
+                let _ = UnhookWinEvent(self.movesize_hook);
+            }
+            self.movesize_hook = HWINEVENTHOOK(std::ptr::null_mut());
+            tracing::info!("MOVESIZESTART hook removed (restore-unsnap off)");
+        }
+    }
+
+    /// Install/unhook ONLY the SHOW hook (F7 auto-snap) to match the
+    /// auto-snap toggle. The MOVESIZESTART hook (F4 drag-start restore) is
+    /// gated separately by `restore_unsnap_size` via
+    /// [`Self::set_movesize_hook`] (audit Pass 3 fix 1: separate lifecycles).
+    /// Idempotent: enabling while enabled (or disabling while disabled) is
+    /// a no-op. A null handle from `SetWinEventHook` logs a warning and
+    /// leaves the feature off.
+    fn set_auto_snap(&mut self, enabled: bool) {
+        if enabled == self.auto_snap_enabled {
+            return;
+        }
+        if enabled {
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            // SAFETY: `win_event_proc` is a plain extern "system" fn with
+            // the WINEVENTPROC signature; hmod None (out-of-context, no
+            // DLL injection); idProcess/idThread 0 = all processes/threads.
+            let show_hook = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_SHOW,
+                    EVENT_OBJECT_SHOW,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                )
+            };
+            if show_hook.0.is_null() {
+                tracing::warn!("SHOW hook installation failed; auto-snap stays off");
+                return;
+            }
+            self.show_hook = show_hook;
+            self.auto_snap_enabled = true;
+            tracing::info!("SHOW hook installed (auto-snap)");
+        } else {
+            if !self.show_hook.0.is_null() {
+                // SAFETY: `self.show_hook` is a live handle installed on
+                // this thread and not yet unhooked (nulled immediately below).
+                unsafe {
+                    let _ = UnhookWinEvent(self.show_hook);
+                }
+                self.show_hook = HWINEVENTHOOK(std::ptr::null_mut());
+            }
+            self.auto_snap_enabled = false;
+            self.show_debounce.clear();
+            self.attempted.clear();
+            self.snapped.clear();
+            tracing::info!("SHOW hook removed (auto-snap off)");
+        }
+    }
+
+    /// Unhook both WinEvent hooks exactly once (handles nulled after the
+    /// call, so repeat calls are no-ops).
+    fn unhook_win_events(&mut self) {
+        for hook in [&mut self.show_hook, &mut self.movesize_hook] {
+            if !hook.0.is_null() {
+                // SAFETY: `hook` is a live handle installed on this thread
+                // and not yet unhooked (nulled immediately below).
+                unsafe {
+                    let _ = UnhookWinEvent(*hook);
+                }
+                *hook = HWINEVENTHOOK(std::ptr::null_mut());
+            }
+        }
+    }
+
+    /// Replace the unsnap mirror wholesale (F4 Pass 3): the worker's
+    /// latest full cache state wins.
+    fn set_unsnap_mirror(&mut self, entries: Vec<(isize, crate::api::dto::RectDto)>) {
+        self.unsnap_mirror = mirror_from_entries(entries);
+    }
+
+    /// Drain WinEvent callback stores and do all hook-driven work on the
+    /// native tick (F7/F4): SHOW debounce → eligibility re-check →
+    /// `AutoSnapWindow`; MOVESIZESTART → drag-start restore. Runs every
+    /// loop iteration; cheap when no events are pending.
+    fn process_win_events(&mut self, cmd_tx: &mpsc::Sender<Command>) {
+        let events = WIN_EVENT_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        let now = Instant::now();
+        for (hwnd, event, at) in events {
+            match event {
+                EVENT_OBJECT_SHOW => self.show_debounce.observe(hwnd, at),
+                EVENT_SYSTEM_MOVESIZESTART => self.on_move_size_start(hwnd, cmd_tx),
+                _ => {}
+            }
+        }
+        self.prune_auto_snap_sets(now);
+        if !self.auto_snap_enabled || !self.enabled {
+            // Feature off or layout disabled: never send, never accumulate.
+            self.show_debounce.clear();
+            return;
+        }
+        let ready = self.show_debounce.ready(now, SHOW_SETTLE);
+        if ready.is_empty() {
+            return;
+        }
+        let min_window_px = crate::config::loaded_settings().min_window_px;
+        for hwnd in ready {
+            if self.attempted.contains_key(&hwnd) || self.snapped.contains(&hwnd) {
+                continue;
+            }
+            let facts = gather_auto_snap_facts(hwnd, min_window_px, &self.attempted, &self.snapped);
+            if !auto_snap_eligible(&facts) {
+                continue;
+            }
+            self.attempted.insert(hwnd, now);
+            let (reply, _) = oneshot::channel();
+            if let Err(e) = cmd_tx.send(Command {
+                payload: CommandPayload::AutoSnapWindow { hwnd },
+                reply,
+            }) {
+                tracing::warn!(error = %e, hwnd, "failed to forward auto-snap to worker");
+                self.attempted.remove(&hwnd);
+            }
+        }
+    }
+
+    /// Prune attempted/snapped/debounce by `IsWindow` (only when
+    /// non-empty) and expire attempted entries older than
+    /// `ATTEMPTED_TTL` (dropped-result recovery).
+    fn prune_auto_snap_sets(&mut self, now: Instant) {
+        if !self.attempted.is_empty() {
+            self.attempted
+                .retain(|h, at| now.duration_since(*at) < ATTEMPTED_TTL && window_alive(*h));
+        }
+        if !self.snapped.is_empty() {
+            self.snapped.retain(|h| window_alive(*h));
+        }
+        if !self.show_debounce.is_empty() {
+            self.show_debounce
+                .first_seen
+                .retain(|h, _| window_alive(*h));
+        }
+    }
+
+    /// F4 drag-start restore (Pass 3): on MOVESIZESTART, when the setting
+    /// is on, the cursor is not a resize cursor, and the mirror holds the
+    /// hwnd, synchronously restore the cached size keeping the current
+    /// top-left, drop the mirror entry, and tell the worker to consume
+    /// its cache entry (idempotent there).
+    fn on_move_size_start(&mut self, hwnd: isize, cmd_tx: &mpsc::Sender<Command>) {
+        let Some(rect) = take_drag_start_restore(
+            &mut self.unsnap_mirror,
+            hwnd,
+            self.drag_snap.restore_unsnap_size,
+            is_resize_cursor(),
+        ) else {
+            return;
+        };
+        let restored = crate::engine::restore_window_size_keep_top_left(HWND(hwnd as *mut _), rect);
+        tracing::info!(hwnd, restored, "drag-start unsnap restore");
+        let (reply, _) = oneshot::channel();
+        if let Err(e) = cmd_tx.send(Command {
+            payload: CommandPayload::UnsnapConsumed { hwnd },
+            reply,
+        }) {
+            tracing::warn!(error = %e, hwnd, "failed to forward unsnap-consumed to worker");
+        }
     }
 
     /// Refresh cached overlay colours/alpha from a Settings change so the next
@@ -1166,6 +1744,10 @@ impl NativeLoop {
 
             // Apply payloads drained by WndProc (and the safety timer).
             self.apply_pending(&cmd_tx, shutdown);
+
+            // WinEvent hook events (F7/F4): the callback only stored them;
+            // all processing happens here on the tick.
+            self.process_win_events(&cmd_tx);
 
             // Native → worker: hotkeys and tray clicks. Tray editor actions
             // are forwarded to the GPUI side directly; everything else goes to
@@ -1367,14 +1949,21 @@ impl NativeLoop {
                     modifier_vk,
                     right_click,
                     always,
+                    restore_unsnap_size,
                 } => self.set_drag_snap_options(DragSnapOptions {
                     modifier_vk,
                     right_click,
                     always,
+                    restore_unsnap_size,
                 }),
                 NativeMessage::ShowProfileHud { name, zones } => {
                     self.show_profile_hud(&name, &zones)
                 }
+                NativeMessage::SetAutoSnap { enabled } => self.set_auto_snap(enabled),
+                NativeMessage::AutoSnapResult { hwnd, snapped } => {
+                    apply_auto_snap_result(&mut self.attempted, &mut self.snapped, hwnd, snapped)
+                }
+                NativeMessage::UnsnapMirror { entries } => self.set_unsnap_mirror(entries),
                 NativeMessage::ShowOverlay => self.show_overlay(),
                 NativeMessage::HideOverlay => self.hide_overlay(),
                 NativeMessage::Shutdown => shutdown.trigger(),
@@ -1968,11 +2557,18 @@ impl NativeLoop {
                     modifier_vk,
                     right_click,
                     always,
+                    restore_unsnap_size,
                 } => self.set_drag_snap_options(DragSnapOptions {
                     modifier_vk,
                     right_click,
                     always,
+                    restore_unsnap_size,
                 }),
+                NativeMessage::SetAutoSnap { enabled } => self.set_auto_snap(enabled),
+                NativeMessage::AutoSnapResult { hwnd, snapped } => {
+                    apply_auto_snap_result(&mut self.attempted, &mut self.snapped, hwnd, snapped)
+                }
+                NativeMessage::UnsnapMirror { entries } => self.set_unsnap_mirror(entries),
                 // Shutdown drain: never show the HUD while finishing.
                 NativeMessage::ShowProfileHud { .. } => {}
                 NativeMessage::ShowOverlay => self.show_overlay(),
@@ -1980,6 +2576,11 @@ impl NativeLoop {
                 NativeMessage::Shutdown => {}
             }
         }
+
+        // Unhook the WinEvent hooks before any window is destroyed (F7/F4);
+        // idempotent — Drop re-checks and finds null handles.
+        self.unhook_win_events();
+        self.auto_snap_enabled = false;
 
         // 9) Kill the safety timer explicitly (DestroyWindow also kills it).
         // SAFETY: `self.hidden` is still valid; KillTimer takes no pointers.
@@ -2025,6 +2626,14 @@ impl NativeLoop {
 
         // Unregistering classes at process exit is optional; skip it to avoid
         // racing any other in-process instance.
+    }
+}
+
+impl Drop for NativeLoop {
+    fn drop(&mut self) {
+        // Backstop for the finish() unhook: handles are nulled after the
+        // first unhook, so this runs exactly once in effect.
+        self.unhook_win_events();
     }
 }
 
@@ -2473,6 +3082,12 @@ unsafe fn draw_zone_labels(
     }
 }
 
+/// Whether `hwnd` still names a live window (F7 set pruning).
+fn window_alive(hwnd: isize) -> bool {
+    // SAFETY: IsWindow takes the handle by value and reads no caller memory.
+    unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() }
+}
+
 fn cursor_pos() -> (i32, i32) {
     // SAFETY: `p` is a local, aligned POINT valid for the call; GetCursorPos
     // writes only to it and no pointer escapes.
@@ -2609,6 +3224,319 @@ mod tests {
         assert!(!q.push(NativeMessage::HideOverlay));
         assert_eq!(q.len(), 0);
         assert!(!q.accepting());
+    }
+
+    /* --------------------- F7/F4 Pass 3: queue keys --------------------- */
+
+    #[test]
+    fn queue_keyed_coalesce_per_hwnd_results() {
+        let q = NativeQueue::new();
+        // Two AutoSnapResults for DIFFERENT hwnds both survive (§12).
+        q.push(NativeMessage::AutoSnapResult {
+            hwnd: 111,
+            snapped: true,
+        });
+        q.push(NativeMessage::AutoSnapResult {
+            hwnd: 222,
+            snapped: false,
+        });
+        let drained = q.drain();
+        assert_eq!(drained.len(), 2);
+        match (&drained[0], &drained[1]) {
+            (
+                NativeMessage::AutoSnapResult {
+                    hwnd: a,
+                    snapped: sa,
+                },
+                NativeMessage::AutoSnapResult {
+                    hwnd: b,
+                    snapped: sb,
+                },
+            ) => {
+                assert_eq!((*a, *sa), (111, true));
+                assert_eq!((*b, *sb), (222, false));
+            }
+            other => panic!("unexpected messages: {other:?}"),
+        }
+
+        // Same-hwnd repeats collapse to the latest only.
+        q.push(NativeMessage::AutoSnapResult {
+            hwnd: 111,
+            snapped: false,
+        });
+        q.push(NativeMessage::AutoSnapResult {
+            hwnd: 111,
+            snapped: true,
+        });
+        let drained = q.drain();
+        assert_eq!(drained.len(), 1);
+        match &drained[0] {
+            NativeMessage::AutoSnapResult { hwnd, snapped } => {
+                assert_eq!(*hwnd, 111);
+                assert!(*snapped, "latest same-hwnd result wins");
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn queue_full_state_messages_still_collapse_by_kind() {
+        let q = NativeQueue::new();
+        q.push(NativeMessage::SetAutoSnap { enabled: true });
+        q.push(NativeMessage::SetAutoSnap { enabled: false });
+        q.push(NativeMessage::UnsnapMirror { entries: vec![] });
+        q.push(NativeMessage::UnsnapMirror {
+            entries: vec![(
+                7,
+                crate::api::dto::RectDto {
+                    x: 1,
+                    y: 2,
+                    w: 3,
+                    h: 4,
+                },
+            )],
+        });
+        let drained = q.drain();
+        assert_eq!(drained.len(), 2, "full-state kinds collapse to latest");
+        match (&drained[0], &drained[1]) {
+            (NativeMessage::SetAutoSnap { enabled }, NativeMessage::UnsnapMirror { entries }) => {
+                assert!(!enabled);
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].0, 7);
+            }
+            other => panic!("unexpected messages: {other:?}"),
+        }
+    }
+
+    /* --------------------- F7: pure filter matrix --------------------- */
+
+    fn eligible_facts() -> AutoSnapFacts {
+        AutoSnapFacts {
+            visible: true,
+            minimized: false,
+            owned_visible: false,
+            class: "Notepad".into(),
+            tool_window: false,
+            child: false,
+            cloaked: false,
+            width: 800,
+            height: 600,
+            pid: 4242,
+            own_pid: 9999,
+            elevation_blocked: false,
+            in_attempted: false,
+            in_snapped: false,
+            min_window_px: 150,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn f7_filter_matrix() {
+        use super::{auto_snap_eligible, AutoSnapFacts};
+        let base = eligible_facts();
+        assert!(auto_snap_eligible(&base), "normal window is eligible");
+
+        let cases: Vec<(&str, fn(&mut AutoSnapFacts))> = vec![
+            ("invisible", |f| f.visible = false),
+            ("minimized", |f| f.minimized = true),
+            ("owned-visible", |f| f.owned_visible = true),
+            ("dialog-class", |f| f.class = "#32770".into()),
+            ("menu-class", |f| f.class = "#32768".into()),
+            ("tooltip-class", |f| f.class = "tooltips_class32".into()),
+            ("tray-class", |f| f.class = "Shell_TrayWnd".into()),
+            ("progman-class", |f| f.class = "Progman".into()),
+            ("workerw-class", |f| f.class = "WorkerW".into()),
+            ("toolwindow", |f| f.tool_window = true),
+            ("child", |f| f.child = true),
+            ("cloaked", |f| f.cloaked = true),
+            ("tiny-width", |f| f.width = 149),
+            ("tiny-height", |f| f.height = 149),
+            ("zero-width", |f| f.width = 0),
+            ("zero-height", |f| f.height = 0),
+            ("own-pid", |f| f.pid = f.own_pid),
+            ("elevated", |f| f.elevation_blocked = true),
+            ("in-attempted", |f| f.in_attempted = true),
+            ("in-snapped", |f| f.in_snapped = true),
+        ];
+        for (name, mutate) in cases {
+            let mut f = base.clone();
+            mutate(&mut f);
+            assert!(!auto_snap_eligible(&f), "{name} must be ineligible");
+        }
+        // Boundary: exactly min_window_px on both axes is eligible.
+        let mut f = base.clone();
+        f.width = 150;
+        f.height = 150;
+        assert!(auto_snap_eligible(&f), "size == min_window_px is eligible");
+        // Class exclusion is case-insensitive.
+        let mut f = base.clone();
+        f.class = "workerw".into();
+        assert!(!auto_snap_eligible(&f));
+    }
+
+    /* --------------------- F7: debounce state machine --------------------- */
+
+    #[test]
+    fn f7_debounce_first_seen_settle_and_dedupe() {
+        use super::{ShowDebounce, SHOW_SETTLE};
+        let t0 = Instant::now();
+        let mut d = ShowDebounce::default();
+        d.observe(10, t0);
+        // Not ready before the settle window elapses.
+        assert!(d.ready(t0 + SHOW_SETTLE / 2, SHOW_SETTLE).is_empty());
+        // Re-observing does NOT reset the first-seen time.
+        d.observe(10, t0 + SHOW_SETTLE / 2);
+        assert!(d
+            .ready(t0 + SHOW_SETTLE - Duration::from_millis(1), SHOW_SETTLE)
+            .is_empty());
+        // Ready exactly at settle; drained (dedupe: second call empty).
+        assert_eq!(d.ready(t0 + SHOW_SETTLE, SHOW_SETTLE), vec![10]);
+        assert!(d.ready(t0 + SHOW_SETTLE * 2, SHOW_SETTLE).is_empty());
+        // Independent hwnds settle independently.
+        d.observe(20, t0);
+        d.observe(30, t0 + SHOW_SETTLE);
+        assert_eq!(d.ready(t0 + SHOW_SETTLE, SHOW_SETTLE), vec![20]);
+        assert_eq!(d.ready(t0 + SHOW_SETTLE * 2, SHOW_SETTLE), vec![30]);
+        assert!(d.is_empty());
+    }
+
+    #[test]
+    fn f7_auto_snap_result_transitions() {
+        use super::apply_auto_snap_result;
+        let mut attempted: HashMap<isize, Instant> = HashMap::new();
+        let mut snapped: HashSet<isize> = HashSet::new();
+        let now = Instant::now();
+        attempted.insert(1, now);
+        attempted.insert(2, now);
+        // snapped=true: attempted -> snapped.
+        apply_auto_snap_result(&mut attempted, &mut snapped, 1, true);
+        assert!(!attempted.contains_key(&1));
+        assert!(snapped.contains(&1));
+        // snapped=false: dropped from attempted, not in snapped.
+        apply_auto_snap_result(&mut attempted, &mut snapped, 2, false);
+        assert!(!attempted.contains_key(&2));
+        assert!(!snapped.contains(&2));
+        // Unknown hwnd: no panic, no spurious snapped entry on false.
+        apply_auto_snap_result(&mut attempted, &mut snapped, 99, false);
+        assert!(!snapped.contains(&99));
+    }
+
+    /* --------------------- F4: mirror + drag-start gate --------------------- */
+
+    #[test]
+    fn f4_mirror_replace_is_wholesale() {
+        use super::mirror_from_entries;
+        use crate::api::dto::RectDto;
+        let first = mirror_from_entries(vec![(
+            1,
+            RectDto {
+                x: 10,
+                y: 20,
+                w: 300,
+                h: 200,
+            },
+        )]);
+        assert_eq!(first.len(), 1);
+        let r = first[&1];
+        assert_eq!((r.left, r.top, r.right, r.bottom), (10, 20, 310, 220));
+        // A later full-state payload replaces wholesale: hwnd 1 is gone.
+        let second = mirror_from_entries(vec![(
+            2,
+            RectDto {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 100,
+            },
+        )]);
+        assert!(!second.contains_key(&1), "stale entries must not survive");
+        assert!(second.contains_key(&2));
+        assert!(mirror_from_entries(vec![]).is_empty());
+    }
+
+    #[test]
+    fn f4_drag_start_restore_gate_matrix() {
+        use super::take_drag_start_restore;
+        use windows::Win32::Foundation::RECT;
+        let rect = RECT {
+            left: 5,
+            top: 6,
+            right: 505,
+            bottom: 406,
+        };
+        let mut mirror: HashMap<isize, RECT> = HashMap::new();
+        mirror.insert(42, rect);
+        // Setting off: no restore, entry kept.
+        assert_eq!(take_drag_start_restore(&mut mirror, 42, false, false), None);
+        assert!(mirror.contains_key(&42));
+        // Resize cursor: no restore, entry kept.
+        assert_eq!(take_drag_start_restore(&mut mirror, 42, true, true), None);
+        assert!(mirror.contains_key(&42));
+        // Unknown hwnd: no restore.
+        assert_eq!(take_drag_start_restore(&mut mirror, 7, true, false), None);
+        // Happy path: rect returned and entry consumed (no double-restore).
+        assert_eq!(
+            take_drag_start_restore(&mut mirror, 42, true, false),
+            Some(rect)
+        );
+        assert!(!mirror.contains_key(&42));
+        assert_eq!(take_drag_start_restore(&mut mirror, 42, true, false), None);
+    }
+
+    #[test]
+    fn f7_notifier_syncs() {
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
+        // sync_auto_snap derives from Settings.
+        let mut settings = crate::config::default_config().settings;
+        settings.auto_snap_new_windows = true;
+        notifier.sync_auto_snap(&settings);
+        let drained = queue.drain();
+        assert_eq!(drained.len(), 1);
+        match &drained[0] {
+            NativeMessage::SetAutoSnap { enabled } => assert!(*enabled),
+            other => panic!("unexpected message: {other:?}"),
+        }
+        // auto_snap_result pushes the per-hwnd outcome.
+        notifier.auto_snap_result(55, true);
+        let drained = queue.drain();
+        match &drained[0] {
+            NativeMessage::AutoSnapResult { hwnd, snapped } => {
+                assert_eq!(*hwnd, 55);
+                assert!(*snapped);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+        // sync_unsnap_mirror converts the whole cache.
+        let mut cache = crate::engine::UnsnapCache::default();
+        cache.map.insert(
+            77,
+            windows::Win32::Foundation::RECT {
+                left: 1,
+                top: 2,
+                right: 301,
+                bottom: 202,
+            },
+        );
+        notifier.sync_unsnap_mirror(&cache);
+        let drained = queue.drain();
+        match &drained[0] {
+            NativeMessage::UnsnapMirror { entries } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].0, 77);
+                assert_eq!(
+                    (
+                        entries[0].1.x,
+                        entries[0].1.y,
+                        entries[0].1.w,
+                        entries[0].1.h
+                    ),
+                    (1, 2, 300, 200)
+                );
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 
     #[test]
@@ -3264,10 +4192,12 @@ mod tests {
                 modifier_vk,
                 right_click,
                 always,
+                restore_unsnap_size,
             } => {
                 assert_eq!(*modifier_vk, VK_MENU);
                 assert!(*right_click);
                 assert!(*always);
+                assert!(*restore_unsnap_size);
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -3281,10 +4211,12 @@ mod tests {
                 modifier_vk,
                 right_click,
                 always,
+                restore_unsnap_size,
             } => {
                 assert_eq!(*modifier_vk, VK_CONTROL);
                 assert!(!*right_click);
                 assert!(!*always);
+                assert!(*restore_unsnap_size);
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -3655,11 +4587,22 @@ mod tests {
                 modifier_vk: VK_CONTROL,
                 right_click: false,
                 always: false,
+                restore_unsnap_size: true,
             }
             .kind(),
             NativeMessage::ShowProfileHud {
                 name: "Coding".into(),
                 zones: Vec::new(),
+            }
+            .kind(),
+            NativeMessage::SetAutoSnap { enabled: true }.kind(),
+            NativeMessage::AutoSnapResult {
+                hwnd: 1,
+                snapped: true,
+            }
+            .kind(),
+            NativeMessage::UnsnapMirror {
+                entries: Vec::new(),
             }
             .kind(),
             NativeMessage::Shutdown.kind(),
@@ -3668,7 +4611,7 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), kinds.len());
-        assert_eq!(unique.len(), 10);
+        assert_eq!(unique.len(), 13);
     }
 
     /* ------------------------- reverse updates ------------------------- */
