@@ -417,7 +417,11 @@ pub fn minimize_current(window: &mut Window, app: &mut App) {
         if s.window_handle.is_some() {
             crate::gui::window_prefs::persist_window_bounds(&bounds);
         }
-        s.last_window_bounds = Some(bounds);
+        // Only keep restorable bounds in memory too (Task P3): a
+        // degenerate placement must not replace the last good one.
+        if crate::gui::window_prefs::persistable_prefs(&bounds).is_some() {
+            s.last_window_bounds = Some(bounds);
+        }
         s.window_open = false;
         s.window_handle = None;
         s.close_in_progress = false;
@@ -456,7 +460,9 @@ fn minimize_via_handle(app: &mut App) {
     if let Ok(bounds) = bounds {
         // Handle existed (production path): persist sidecar (Task F9).
         crate::gui::window_prefs::persist_window_bounds(&bounds);
-        s.last_window_bounds = Some(bounds);
+        if crate::gui::window_prefs::persistable_prefs(&bounds).is_some() {
+            s.last_window_bounds = Some(bounds);
+        }
     }
     s.window_open = false;
     s.window_handle = None;

@@ -89,12 +89,69 @@ impl WindowPrefs {
     }
 }
 
-/// Persist the current window bounds to the sidecar.
-pub fn persist_window_bounds(bounds: &WindowBounds) {
-    WindowPrefs::save_to(
-        &window_prefs_path(),
-        &WindowPrefs::from_window_bounds(bounds),
+/// Windows reports a minimized window at a physical (-32000, -32000).
+/// GPUI coordinates here are logical pixels (physical / scale), so the
+/// same sentinel arrives between -32000 (100% DPI) and -8000 (400% DPI);
+/// -10000 is the conservative logical threshold (Task P3). Rejecting a
+/// legitimate placement only skips persistence - the old file stays.
+const MINIMIZED_SENTINEL_COORD: f32 = -10000.0;
+
+/// Pure guard for persistence (Task P3): `Some(prefs)` only when
+/// `bounds` is a real, restorable placement; `None` for minimized /
+/// degenerate bounds, in which case the caller must not write at all
+/// (the existing `window.json` stays untouched).
+///
+/// Rejects non-finite coordinates/sizes, the Windows minimized
+/// sentinel (`x` or `y <= -10000` logical), and sizes below the app's real
+/// minimum window size (`WINDOW_MIN_W`/`WINDOW_MIN_H`, the same
+/// constants `open_editor_window` passes as `window_min_size`) —
+/// which also covers zero/negative sizes.
+///
+/// Maximized/Fullscreen: the pinned gpui-pre Windows backend returns
+/// `Maximized(rcNormalPosition)` / `Fullscreen(restore_bounds)`, so
+/// the inner bounds are the *restore* size, not the current
+/// maximized/fullscreen rect. Validating the inner bounds and
+/// delegating to `from_window_bounds` therefore preserves the
+/// maximized flag without corrupting the saved windowed size; a
+/// degenerate inner rect is rejected whole rather than persisted
+/// with the flag.
+pub fn persistable_prefs(bounds: &WindowBounds) -> Option<WindowPrefs> {
+    let inner = bounds.get_bounds();
+    let (x, y, w, h) = (
+        f32::from(inner.origin.x),
+        f32::from(inner.origin.y),
+        f32::from(inner.size.width),
+        f32::from(inner.size.height),
     );
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+    if x <= MINIMIZED_SENTINEL_COORD || y <= MINIMIZED_SENTINEL_COORD {
+        return None;
+    }
+    if w < crate::gui::metrics::WINDOW_MIN_W || h < crate::gui::metrics::WINDOW_MIN_H {
+        return None;
+    }
+    Some(WindowPrefs::from_window_bounds(bounds))
+}
+
+/// Persist the current window bounds to the sidecar. Degenerate /
+/// minimized bounds are dropped (existing file untouched) instead of
+/// overwriting the last good placement.
+pub fn persist_window_bounds(bounds: &WindowBounds) {
+    persist_window_bounds_to(&window_prefs_path(), bounds);
+}
+
+fn persist_window_bounds_to(path: &std::path::Path, bounds: &WindowBounds) {
+    match persistable_prefs(bounds) {
+        Some(prefs) => WindowPrefs::save_to(path, &prefs),
+        None => {
+            tracing::warn!(
+                bounds = ?bounds,
+                "not persisting degenerate/minimized window bounds; keeping existing window.json"
+            );
+        }
+    }
 }
 
 fn overlap_area(a: Bounds<Pixels>, b: Bounds<Pixels>) -> f32 {
@@ -173,7 +230,7 @@ pub fn clamp_window_bounds(
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_window_bounds, WindowPrefs};
+    use super::{clamp_window_bounds, persist_window_bounds_to, persistable_prefs, WindowPrefs};
     use gpui_kit::{point, px, size, Bounds, WindowBounds};
 
     fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui_kit::Pixels> {
@@ -209,6 +266,191 @@ mod tests {
         assert_eq!(
             WindowPrefs::from_window_bounds(&maxed.to_window_bounds()),
             maxed
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistable_prefs_accepts_valid_windowed_and_min_size() {
+        let valid = WindowBounds::Windowed(bounds(100.0, 50.0, 1280.0, 800.0));
+        assert_eq!(
+            persistable_prefs(&valid),
+            Some(WindowPrefs {
+                x: 100.0,
+                y: 50.0,
+                w: 1280.0,
+                h: 800.0,
+                maximized: false,
+            })
+        );
+        // Exactly at the app minimum is a real window size.
+        let at_min = WindowBounds::Windowed(bounds(
+            0.0,
+            0.0,
+            crate::gui::metrics::WINDOW_MIN_W,
+            crate::gui::metrics::WINDOW_MIN_H,
+        ));
+        assert!(persistable_prefs(&at_min).is_some());
+    }
+
+    #[test]
+    fn persistable_prefs_preserves_maximized_and_fullscreen_restore_bounds() {
+        // Pinned gpui-pre: inner bounds of Maximized/Fullscreen are the
+        // restore size, so the flag persists without corrupting it.
+        let maximized = WindowBounds::Maximized(bounds(100.0, 50.0, 1280.0, 800.0));
+        assert_eq!(
+            persistable_prefs(&maximized),
+            Some(WindowPrefs {
+                x: 100.0,
+                y: 50.0,
+                w: 1280.0,
+                h: 800.0,
+                maximized: true,
+            })
+        );
+        // Fullscreen restores as windowed (existing from_window_bounds).
+        let fullscreen = WindowBounds::Fullscreen(bounds(100.0, 50.0, 1280.0, 800.0));
+        assert_eq!(
+            persistable_prefs(&fullscreen),
+            Some(WindowPrefs {
+                x: 100.0,
+                y: 50.0,
+                w: 1280.0,
+                h: 800.0,
+                maximized: false,
+            })
+        );
+    }
+
+    #[test]
+    fn persistable_prefs_rejects_minimized_sentinel() {
+        for b in [
+            WindowBounds::Windowed(bounds(-32000.0, -32000.0, 1280.0, 800.0)),
+            WindowBounds::Windowed(bounds(-32000.0, 50.0, 1280.0, 800.0)),
+            WindowBounds::Windowed(bounds(100.0, -32000.0, 1280.0, 800.0)),
+            WindowBounds::Windowed(bounds(-30000.0, 50.0, 1280.0, 800.0)),
+            WindowBounds::Maximized(bounds(-32000.0, -32000.0, 1280.0, 800.0)),
+            WindowBounds::Fullscreen(bounds(-32000.0, -32000.0, 1280.0, 800.0)),
+        ] {
+            assert_eq!(persistable_prefs(&b), None, "must reject {b:?}");
+        }
+    }
+
+    #[test]
+    fn persistable_prefs_rejects_degenerate_and_below_min_sizes() {
+        for b in [
+            WindowBounds::Windowed(bounds(100.0, 50.0, 0.0, 0.0)),
+            WindowBounds::Windowed(bounds(100.0, 50.0, -1280.0, 800.0)),
+            WindowBounds::Windowed(bounds(100.0, 50.0, 1280.0, -800.0)),
+            WindowBounds::Windowed(bounds(
+                100.0,
+                50.0,
+                crate::gui::metrics::WINDOW_MIN_W - 1.0,
+                800.0,
+            )),
+            WindowBounds::Windowed(bounds(
+                100.0,
+                50.0,
+                1280.0,
+                crate::gui::metrics::WINDOW_MIN_H - 1.0,
+            )),
+            WindowBounds::Maximized(bounds(100.0, 50.0, 0.0, 0.0)),
+        ] {
+            assert_eq!(persistable_prefs(&b), None, "must reject {b:?}");
+        }
+    }
+
+    #[test]
+    fn persistable_prefs_rejects_non_finite() {
+        for b in [
+            WindowBounds::Windowed(bounds(f32::NAN, 50.0, 1280.0, 800.0)),
+            WindowBounds::Windowed(bounds(100.0, f32::NAN, 1280.0, 800.0)),
+            WindowBounds::Windowed(bounds(100.0, 50.0, f32::NAN, 800.0)),
+            WindowBounds::Windowed(bounds(100.0, 50.0, 1280.0, f32::NAN)),
+            WindowBounds::Windowed(bounds(f32::INFINITY, 50.0, 1280.0, 800.0)),
+            WindowBounds::Windowed(bounds(100.0, f32::NEG_INFINITY, 1280.0, 800.0)),
+            WindowBounds::Windowed(bounds(100.0, 50.0, f32::INFINITY, 800.0)),
+            WindowBounds::Windowed(bounds(100.0, 50.0, 1280.0, f32::INFINITY)),
+        ] {
+            assert_eq!(persistable_prefs(&b), None, "must reject {b:?}");
+        }
+    }
+
+    #[test]
+    fn persist_window_bounds_to_keeps_existing_file_on_degenerate_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "zoneflow-window-persist-guard-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("window.json");
+        let _ = std::fs::remove_file(&path);
+
+        // Degenerate bounds with no existing file must not create one.
+        persist_window_bounds_to(
+            &path,
+            &WindowBounds::Windowed(bounds(-32000.0, -32000.0, 0.0, 0.0)),
+        );
+        assert!(
+            !path.exists(),
+            "degenerate bounds must not create window.json"
+        );
+
+        // Seed a good file, then degenerate persists must leave it
+        // byte-for-byte unchanged.
+        let seeded = WindowPrefs {
+            x: 100.0,
+            y: 50.0,
+            w: 1280.0,
+            h: 800.0,
+            maximized: false,
+        };
+        WindowPrefs::save_to(&path, &seeded);
+        let before = std::fs::read(&path).expect("seeded window.json");
+        for b in [
+            WindowBounds::Windowed(bounds(-32000.0, -32000.0, 1280.0, 800.0)),
+            WindowBounds::Windowed(bounds(100.0, 50.0, 0.0, 0.0)),
+            WindowBounds::Windowed(bounds(f32::NAN, 50.0, 1280.0, 800.0)),
+            WindowBounds::Maximized(bounds(-32000.0, -32000.0, 0.0, 0.0)),
+        ] {
+            persist_window_bounds_to(&path, &b);
+            assert_eq!(
+                std::fs::read(&path).expect("window.json after degenerate persist"),
+                before,
+                "degenerate bounds {b:?} must leave window.json unchanged"
+            );
+        }
+        assert_eq!(WindowPrefs::load_from(&path), Some(seeded));
+
+        // Valid bounds do write (same JSON shape via save_to).
+        persist_window_bounds_to(
+            &path,
+            &WindowBounds::Windowed(bounds(200.0, 100.0, 1280.0, 800.0)),
+        );
+        assert_eq!(
+            WindowPrefs::load_from(&path),
+            Some(WindowPrefs {
+                x: 200.0,
+                y: 100.0,
+                w: 1280.0,
+                h: 800.0,
+                maximized: false,
+            })
+        );
+        // Valid maximized bounds persist the flag with the restore size.
+        persist_window_bounds_to(
+            &path,
+            &WindowBounds::Maximized(bounds(200.0, 100.0, 1280.0, 800.0)),
+        );
+        assert_eq!(
+            WindowPrefs::load_from(&path),
+            Some(WindowPrefs {
+                x: 200.0,
+                y: 100.0,
+                w: 1280.0,
+                h: 800.0,
+                maximized: true,
+            })
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
