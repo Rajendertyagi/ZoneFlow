@@ -11,7 +11,7 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 
-use crate::config::Profile;
+use crate::config::{Profile, Zone};
 
 /// Compact state pills: gpui-kit `Tag` at Small size — Applied =
 /// success, Selected = secondary (theme token pairs, so contrast
@@ -70,6 +70,7 @@ const THUMB_H: f32 = crate::gui::metrics::PROFILE_THUMB_H;
 const CARD_PREVIEW_W: f32 = crate::gui::metrics::PROFILE_CARD_PREVIEW_W;
 const CARD_PREVIEW_H: f32 = crate::gui::metrics::PROFILE_CARD_PREVIEW_H;
 const CARD_PREVIEW_CELL_INSET: f32 = crate::gui::metrics::PROFILE_CARD_PREVIEW_CELL_INSET;
+const ACTIVE_PREVIEW_CELL_INSET: f32 = crate::gui::metrics::PROFILE_ACTIVE_PREVIEW_CELL_INSET;
 
 /// One zone cell in preview-local logical pixels (shared by the compact
 /// rail thumbnail and the larger Home card preview).
@@ -121,16 +122,74 @@ fn zone_number_fits(cell_w: f32, cell_h: f32, index: usize) -> bool {
     cell_w >= digits * 6.0 + 6.0 && cell_h >= crate::gui::metrics::PROFILE_CARD_PREVIEW_LABEL_MIN_H
 }
 
-/// Miniature profile preview: zones as absolutely positioned boxes inside a
-/// fixed thumbnail. The first zone is emphasized with a thicker primary
-/// border. Borders need an explicit colour to paint at all, and cells get
-/// a faint primary fill so zoned profiles read as mini layouts while the
-/// muted outer frame still shows for 0-zone profiles.
-pub fn profile_thumbnail(profile: &Profile, cx: &App) -> AnyElement {
+/// Whether preview zone numbers are shown at all: dense profiles
+/// (more than 8 zones) hide numbers so digits never overlap cells.
+pub(crate) fn preview_numbers_visible(zone_count: usize) -> bool {
+    zone_count <= crate::gui::metrics::PROFILE_PREVIEW_MAX_NUMBERED_ZONES
+}
+
+/// Minimum cell size for number + label text in the large Active
+/// Workspace preview; smaller cells skip inner text entirely.
+const ACTIVE_LABEL_MIN_W: f32 = 72.0;
+const ACTIVE_LABEL_MIN_H: f32 = 40.0;
+
+pub(crate) fn zone_label_fits(cell_w: f32, cell_h: f32) -> bool {
+    cell_w >= ACTIVE_LABEL_MIN_W && cell_h >= ACTIVE_LABEL_MIN_H
+}
+
+/// Parameterized preview policy: one shared renderer serves the
+/// compact Editor-rail thumbnail, the Home card preview, and the
+/// large Active Workspace preview.
+#[derive(Clone, Copy)]
+struct PreviewSpec {
+    width: f32,
+    height: f32,
+    cell_inset: f32,
+    rounded: bool,
+    show_numbers: bool,
+    show_labels: bool,
+    empty_label: Option<&'static str>,
+}
+
+fn profile_preview(
+    profile: &Profile,
+    cx: &App,
+    spec: PreviewSpec,
+    debug_name: Option<String>,
+) -> AnyElement {
     let border = cx.theme().border;
+    let mut frame = div()
+        .relative()
+        .w(px(spec.width))
+        .h(px(spec.height))
+        .border_1()
+        .border_color(border)
+        .bg(cx.theme().muted);
+    if spec.rounded {
+        frame = frame.rounded(cx.theme().radius).overflow_hidden();
+    }
+    if let Some(name) = debug_name {
+        frame = frame.debug_selector(move || name.clone());
+    }
+    if profile.zones.is_empty() {
+        if let Some(text) = spec.empty_label {
+            return frame
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Label::new(text)
+                        .text_size(rems(0.625))
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .into_any_element();
+        }
+        return frame.into_any_element();
+    }
     let fill = zone_tint(cx);
+    let inner_text_ok = spec.show_numbers && preview_numbers_visible(profile.zones.len());
     let mut cells: Vec<AnyElement> = Vec::new();
-    for (index, rect) in zone_cell_rects(profile, THUMB_W, THUMB_H, 0.0)
+    for (index, rect) in zone_cell_rects(profile, spec.width, spec.height, spec.cell_inset)
         .iter()
         .enumerate()
     {
@@ -141,78 +200,52 @@ pub fn profile_thumbnail(profile: &Profile, cx: &App) -> AnyElement {
             .w(px(rect.width))
             .h(px(rect.height))
             .bg(fill);
+        if spec.rounded {
+            cell = cell.rounded_sm();
+        }
         cell = if index == 0 {
             cell.border_2().border_color(cx.theme().primary)
         } else {
             cell.border_1().border_color(border)
         };
-        cells.push(cell.into_any_element());
-    }
-    div()
-        .relative()
-        .w(px(THUMB_W))
-        .h(px(THUMB_H))
-        .border_1()
-        .border_color(border)
-        .bg(cx.theme().muted)
-        .children(cells)
-        .into_any_element()
-}
-
-/// Larger monitor-proportioned Home card preview (FancyZones-style):
-/// rounded bezel frame, inset zone cells with tinted fill and crisp
-/// borders, and a centred muted zone number where the cell is large
-/// enough. Empty profiles get a subtle frame with a centred
-/// "No zones" label instead of a blank box.
-pub fn profile_card_preview(profile: &Profile, cx: &App) -> AnyElement {
-    let border = cx.theme().border;
-    let preview_name = profile.name.clone();
-    if profile.zones.is_empty() {
-        return div()
-            .debug_selector(move || format!("home-profile-preview-{preview_name}"))
-            .relative()
-            .w(px(CARD_PREVIEW_W))
-            .h(px(CARD_PREVIEW_H))
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(border)
-            .bg(cx.theme().muted)
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                Label::new("No zones")
-                    .text_size(rems(0.625))
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .into_any_element();
-    }
-    let fill = zone_tint(cx);
-    let mut cells: Vec<AnyElement> = Vec::new();
-    for (index, rect) in zone_cell_rects(
-        profile,
-        CARD_PREVIEW_W,
-        CARD_PREVIEW_H,
-        CARD_PREVIEW_CELL_INSET,
-    )
-    .iter()
-    .enumerate()
-    {
-        let mut cell = div()
-            .absolute()
-            .left(px(rect.left))
-            .top(px(rect.top))
-            .w(px(rect.width))
-            .h(px(rect.height))
-            .rounded_sm()
-            .bg(fill);
-        cell = if index == 0 {
-            cell.border_2().border_color(cx.theme().primary)
-        } else {
-            cell.border_1().border_color(border)
-        };
-        if zone_number_fits(rect.width, rect.height, index) {
+        let show_number = inner_text_ok && zone_number_fits(rect.width, rect.height, index);
+        let label_text =
+            if inner_text_ok && spec.show_labels && zone_label_fits(rect.width, rect.height) {
+                let zone = &profile.zones[index];
+                let text = if !zone.label.is_empty() {
+                    zone.label.clone()
+                } else {
+                    zone_assigned_target(zone).unwrap_or_default().to_string()
+                };
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text)
+                }
+            } else {
+                None
+            };
+        if let Some(text) = label_text {
+            cell = cell
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .child(
+                    Label::new((index + 1).to_string())
+                        .text_size(rems(0.625))
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div().min_w_0().px_1().child(
+                        Label::new(text)
+                            .truncate()
+                            .text_size(rems(0.625))
+                            .text_color(cx.theme().foreground),
+                    ),
+                );
+        } else if show_number {
             cell = cell.flex().items_center().justify_center().child(
                 Label::new((index + 1).to_string())
                     .text_size(rems(0.625))
@@ -221,18 +254,187 @@ pub fn profile_card_preview(profile: &Profile, cx: &App) -> AnyElement {
         }
         cells.push(cell.into_any_element());
     }
-    div()
-        .debug_selector(move || format!("home-profile-preview-{preview_name}"))
-        .relative()
-        .w(px(CARD_PREVIEW_W))
-        .h(px(CARD_PREVIEW_H))
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(border)
-        .bg(cx.theme().muted)
-        .overflow_hidden()
-        .children(cells)
-        .into_any_element()
+    frame.children(cells).into_any_element()
+}
+
+/// Miniature profile preview: zones as absolutely positioned boxes inside a
+/// fixed thumbnail. The first zone is emphasized with a thicker primary
+/// border. Borders need an explicit colour to paint at all, and cells get
+/// a faint primary fill so zoned profiles read as mini layouts while the
+/// muted outer frame still shows for 0-zone profiles.
+pub fn profile_thumbnail(profile: &Profile, cx: &App) -> AnyElement {
+    profile_preview(
+        profile,
+        cx,
+        PreviewSpec {
+            width: THUMB_W,
+            height: THUMB_H,
+            cell_inset: 0.0,
+            rounded: false,
+            show_numbers: false,
+            show_labels: false,
+            empty_label: None,
+        },
+        None,
+    )
+}
+
+/// Larger monitor-proportioned Home card preview (FancyZones-style):
+/// rounded bezel frame, inset zone cells with tinted fill and crisp
+/// borders, and a centred muted zone number where the cell is large
+/// enough. Empty profiles get a subtle frame with a centred
+/// "No zones" label instead of a blank box.
+pub fn profile_card_preview(profile: &Profile, cx: &App) -> AnyElement {
+    let preview_name = profile.name.clone();
+    profile_preview(
+        profile,
+        cx,
+        PreviewSpec {
+            width: CARD_PREVIEW_W,
+            height: CARD_PREVIEW_H,
+            cell_inset: CARD_PREVIEW_CELL_INSET,
+            rounded: true,
+            show_numbers: true,
+            show_labels: false,
+            empty_label: Some("No zones"),
+        },
+        Some(format!("home-profile-preview-{preview_name}")),
+    )
+}
+
+/// Large Active Workspace preview: monitor-proportioned frame with
+/// number + label/exe inside roomy cells (tiny/dense cells stay blank).
+pub fn profile_active_preview(profile: &Profile, cx: &App, width: f32, height: f32) -> AnyElement {
+    profile_preview(
+        profile,
+        cx,
+        PreviewSpec {
+            width,
+            height,
+            cell_inset: ACTIVE_PREVIEW_CELL_INSET,
+            rounded: true,
+            show_numbers: true,
+            show_labels: true,
+            empty_label: Some("No zones"),
+        },
+        Some("home-active-preview".to_string()),
+    )
+}
+
+/// Assigned-app target for a zone: first non-empty of exe, url,
+/// launcher_path. `None` means the zone has no app assigned.
+pub(crate) fn zone_assigned_target(zone: &Zone) -> Option<&str> {
+    if !zone.exe.is_empty() {
+        Some(&zone.exe)
+    } else if !zone.url.is_empty() {
+        Some(&zone.url)
+    } else if !zone.launcher_path.is_empty() {
+        Some(&zone.launcher_path)
+    } else {
+        None
+    }
+}
+
+/// Count of zones with an assigned app (exe, url, or launcher_path).
+pub(crate) fn assigned_app_count(profile: &Profile) -> usize {
+    profile
+        .zones
+        .iter()
+        .filter(|z| zone_assigned_target(z).is_some())
+        .count()
+}
+
+fn pluralize_apps(n: usize) -> String {
+    if n == 1 {
+        "1 app".to_string()
+    } else {
+        format!("{n} apps")
+    }
+}
+
+/// Home card summary line: "No zones yet" when empty, otherwise
+/// "{zones} · {apps}" (e.g. "2 zones · 2 apps").
+pub(crate) fn profile_summary_line(profile: &Profile) -> String {
+    if profile.zones.is_empty() {
+        return "No zones yet".to_string();
+    }
+    format!(
+        "{} · {}",
+        pluralize_zones(profile.zones.len()),
+        pluralize_apps(assigned_app_count(profile))
+    )
+}
+
+fn zone_display_name(zone: &Zone) -> String {
+    if !zone.label.is_empty() {
+        zone.label.clone()
+    } else {
+        zone_assigned_target(zone).unwrap_or_default().to_string()
+    }
+}
+
+/// Home card app preview (one truncated line): up to 2 assigned-app
+/// names, then "+N more". Empty profiles prompt to open the Editor;
+/// zoned profiles without apps say so plainly.
+pub(crate) fn profile_app_preview(profile: &Profile) -> String {
+    if profile.zones.is_empty() {
+        return "Open Editor to add zones".to_string();
+    }
+    let names: Vec<String> = profile
+        .zones
+        .iter()
+        .filter(|z| zone_assigned_target(z).is_some())
+        .map(zone_display_name)
+        .collect();
+    if names.is_empty() {
+        return "No apps assigned".to_string();
+    }
+    let shown = names.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+    let extra = names.len().saturating_sub(2);
+    if extra > 0 {
+        format!("{shown}, +{extra} more")
+    } else {
+        shown
+    }
+}
+
+/// Active Workspace assigned-apps rows: "{index}. {label} — {target}"
+/// per zone with an assigned app (index = 1-based zone position).
+pub(crate) fn assigned_app_lines(profile: &Profile) -> Vec<String> {
+    profile
+        .zones
+        .iter()
+        .enumerate()
+        .filter_map(|(index, zone)| {
+            let target = zone_assigned_target(zone)?;
+            if zone.label.is_empty() {
+                Some(format!("{}. {}", index + 1, target))
+            } else {
+                Some(format!("{}. {} — {}", index + 1, zone.label, target))
+            }
+        })
+        .collect()
+}
+
+/// Whether a Home profile card draws the primary selection border
+/// (selected cards only; the Applied pill marks the applied card).
+pub(crate) fn card_selection_border(selected: bool) -> bool {
+    selected
+}
+
+/// Active Workspace preview size (16:9, viewport-derived, clamped).
+pub(crate) fn active_preview_size(viewport_w: f32) -> (f32, f32) {
+    let w = (viewport_w * 0.30).clamp(
+        crate::gui::metrics::PROFILE_ACTIVE_PREVIEW_MIN_W,
+        crate::gui::metrics::PROFILE_ACTIVE_PREVIEW_MAX_W,
+    );
+    (w, w * 9.0 / 16.0)
+}
+
+/// Whether the Active Workspace panel stacks vertically at this
+/// viewport width (reuses the F8 inspector breakpoint).
+pub(crate) fn active_workspace_stacked(viewport_w: f32) -> bool {
+    viewport_w < crate::gui::metrics::INSPECTOR_BREAKPOINT_W
 }
 
 /// A titled card grouping related settings rows (Task 5.2): Fill
@@ -247,30 +449,6 @@ pub(crate) fn section(title: &'static str, rows: Vec<AnyElement>) -> AnyElement 
                 .fill()
                 .title(title)
                 .child(div().v_flex().gap_1().children(rows)),
-        )
-        .into_any_element()
-}
-
-/// Flex-grid variant of [`section`] for the Home stat cards: the
-/// wrapper takes an equal share of its wrapping row (`flex_1` with
-/// an 8rem floor, so cards only wrap when genuinely narrow) and
-/// the GroupBox surface stretches to the row height (`h_full` on
-/// both the box and its content surface; callers keep row heights
-/// equal with a `min_h` value row). Same `section-{title}` debug
-/// selector as [`section`], now on the flex wrapper so harness
-/// bounds measure the card itself.
-pub(crate) fn section_flex(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
-    div()
-        .debug_selector(move || format!("section-{title}"))
-        .flex_1()
-        .min_w(rems(8.0))
-        .child(
-            GroupBox::new()
-                .fill()
-                .title(title)
-                .h_full()
-                .content_style(StyleRefinement::default().p_3().gap_1().h_full().flex_1())
-                .child(div().v_flex().gap_1().flex_1().children(rows)),
         )
         .into_any_element()
 }
@@ -363,7 +541,12 @@ pub(crate) fn status_segment_toned(text: impl Into<SharedString>, color: Hsla) -
 
 #[cfg(test)]
 mod tests {
-    use super::{pluralize_zones, zone_cell_rects, zone_number_fits};
+    use super::{
+        active_preview_size, active_workspace_stacked, assigned_app_count, assigned_app_lines,
+        card_selection_border, pluralize_zones, preview_numbers_visible, profile_app_preview,
+        profile_summary_line, zone_assigned_target, zone_cell_rects, zone_label_fits,
+        zone_number_fits,
+    };
     use crate::config::{Profile, Zone};
 
     #[test]
@@ -416,5 +599,142 @@ mod tests {
         // Two-digit numbers need more width than one-digit ones.
         assert!(!zone_number_fits(14.0, 20.0, 10));
         assert!(zone_number_fits(20.0, 20.0, 10));
+    }
+
+    fn zone_with(id: i32, label: &str, exe: &str) -> Zone {
+        Zone::new(id, label, exe, 0.0, 0.0, 50.0, 100.0)
+    }
+
+    #[test]
+    fn dense_profiles_hide_preview_numbers() {
+        assert!(preview_numbers_visible(0));
+        assert!(preview_numbers_visible(8));
+        assert!(!preview_numbers_visible(9));
+        assert!(!preview_numbers_visible(20));
+    }
+
+    #[test]
+    fn zone_label_fits_only_large_cells() {
+        assert!(zone_label_fits(72.0, 40.0));
+        assert!(zone_label_fits(200.0, 100.0));
+        assert!(!zone_label_fits(71.0, 40.0));
+        assert!(!zone_label_fits(72.0, 39.0));
+    }
+
+    #[test]
+    fn assigned_target_prefers_exe_then_url_then_launcher() {
+        let mut z = zone_with(1, "A", "a.exe");
+        z.url = "https://example.com".into();
+        z.launcher_path = r"C:\run.bat".into();
+        assert_eq!(zone_assigned_target(&z), Some("a.exe"));
+
+        let mut z = zone_with(2, "B", "");
+        z.url = "https://example.com".into();
+        z.launcher_path = r"C:\run.bat".into();
+        assert_eq!(zone_assigned_target(&z), Some("https://example.com"));
+
+        let mut z = zone_with(3, "C", "");
+        z.launcher_path = r"C:\run.bat".into();
+        assert_eq!(zone_assigned_target(&z), Some(r"C:\run.bat"));
+
+        assert_eq!(zone_assigned_target(&zone_with(4, "D", "")), None);
+    }
+
+    #[test]
+    fn profile_summary_and_preview_copy() {
+        let empty = Profile {
+            name: "P".into(),
+            hotkey: String::new(),
+            zones: vec![],
+        };
+        assert_eq!(profile_summary_line(&empty), "No zones yet");
+        assert_eq!(profile_app_preview(&empty), "Open Editor to add zones");
+        assert_eq!(assigned_app_count(&empty), 0);
+
+        let bare = Profile {
+            name: "P".into(),
+            hotkey: String::new(),
+            zones: vec![zone_with(1, "A", ""), zone_with(2, "B", "")],
+        };
+        assert_eq!(profile_summary_line(&bare), "2 zones · 0 apps");
+        assert_eq!(profile_app_preview(&bare), "No apps assigned");
+
+        let mut url_zone = zone_with(3, "Chrome", "");
+        url_zone.url = "https://example.com".into();
+        let mut launcher_zone = zone_with(4, "Script", "");
+        launcher_zone.launcher_path = r"C:\run.bat".into();
+        let full = Profile {
+            name: "P".into(),
+            hotkey: String::new(),
+            zones: vec![
+                zone_with(1, "AgnesCode", "agnes.exe"),
+                url_zone,
+                launcher_zone,
+                zone_with(5, "Extra", "extra.exe"),
+            ],
+        };
+        assert_eq!(assigned_app_count(&full), 4);
+        assert_eq!(profile_summary_line(&full), "4 zones · 4 apps");
+        assert_eq!(profile_app_preview(&full), "AgnesCode, Chrome, +2 more");
+
+        let single = Profile {
+            name: "P".into(),
+            hotkey: String::new(),
+            zones: vec![zone_with(1, "Solo", "solo.exe")],
+        };
+        assert_eq!(profile_summary_line(&single), "1 zone · 1 app");
+        assert_eq!(profile_app_preview(&single), "Solo");
+    }
+
+    #[test]
+    fn assigned_app_lines_format_and_skip_unassigned() {
+        let mut url_zone = zone_with(2, "Chrome", "");
+        url_zone.url = "https://example.com".into();
+        let profile = Profile {
+            name: "P".into(),
+            hotkey: String::new(),
+            zones: vec![
+                zone_with(1, "AgnesCode", "agnes.exe"),
+                zone_with(2, "Empty", ""),
+                url_zone,
+                zone_with(4, "", "noname.exe"),
+            ],
+        };
+        assert_eq!(
+            assigned_app_lines(&profile),
+            vec![
+                "1. AgnesCode — agnes.exe".to_string(),
+                "3. Chrome — https://example.com".to_string(),
+                "4. noname.exe".to_string(),
+            ]
+        );
+        assert!(assigned_app_lines(&Profile::default()).is_empty());
+    }
+
+    #[test]
+    fn card_selection_border_only_when_selected() {
+        assert!(card_selection_border(true));
+        assert!(!card_selection_border(false));
+    }
+
+    #[test]
+    fn active_preview_size_clamps_and_keeps_16_9() {
+        let (w, h) = active_preview_size(1600.0);
+        assert_eq!(w, 480.0);
+        assert!((h - 270.0).abs() < 0.01);
+        let (w, h) = active_preview_size(960.0);
+        assert_eq!(w, 288.0);
+        assert!((h - 162.0).abs() < 0.01);
+        let (w, _) = active_preview_size(320.0);
+        assert_eq!(w, crate::gui::metrics::PROFILE_ACTIVE_PREVIEW_MIN_W);
+    }
+
+    #[test]
+    fn active_workspace_stacks_below_breakpoint() {
+        assert!(active_workspace_stacked(960.0));
+        assert!(!active_workspace_stacked(1600.0));
+        assert!(!active_workspace_stacked(
+            crate::gui::metrics::INSPECTOR_BREAKPOINT_W
+        ));
     }
 }

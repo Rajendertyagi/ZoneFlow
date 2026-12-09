@@ -83,6 +83,7 @@ pub struct RootView {
     /// scroll is internal to the gpui-kit Settings component, F12.)
     modal_scroll: ScrollHandle,
     home_scroll: ScrollHandle,
+    home_active_scroll: ScrollHandle,
     hotkeys_scroll: ScrollHandle,
     profiles_scroll: ScrollHandle,
     last_connection: ConnectionState,
@@ -214,6 +215,7 @@ impl RootView {
             apply_scroll: ScrollHandle::new(),
             modal_scroll: ScrollHandle::new(),
             home_scroll: ScrollHandle::new(),
+            home_active_scroll: ScrollHandle::new(),
             hotkeys_scroll: ScrollHandle::new(),
             profiles_scroll: ScrollHandle::new(),
             last_connection: ConnectionState::Connecting,
@@ -787,7 +789,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match view {
-            View::Home => self.home_view(snapshot, cx),
+            View::Home => self.home_view(snapshot, f32::from(window.viewport_size().width), cx),
             View::Editor => self.editor_view(snapshot, window, cx),
             View::Hotkeys => self.hotkeys_view(snapshot, cx),
             View::Settings => self.settings_view(snapshot, appearance, cx),
@@ -6237,10 +6239,8 @@ mod tests {
             .debug_bounds("home-heading")
             .expect("home heading renders");
 
-        // F15b: the five stat cards form an even flex grid — equal
-        // widths and heights in one row at harness width (the Draft
-        // card's inline Save must not stretch the row).
-        let mut stat_sizes: Vec<(f32, f32)> = Vec::new();
+        // The five former stat cards are gone (they duplicated the
+        // StatusBar); their section selectors must not render.
         for title in [
             "Applied profile",
             "Selected profile",
@@ -6248,47 +6248,80 @@ mod tests {
             "Layout",
             "Draft",
         ] {
-            let bounds = window
-                .debug_bounds(format!("section-{title}").leak())
-                .unwrap_or_else(|| panic!("{title} stat card must render"));
-            stat_sizes.push((f32::from(bounds.size.width), f32::from(bounds.size.height)));
+            assert!(
+                window
+                    .debug_bounds(format!("section-{title}").leak())
+                    .is_none(),
+                "{title} stat card must not render on Home"
+            );
         }
-        let (w0, sh0) = stat_sizes[0];
+        // Header actions + New-profile button render (find panics
+        // when an id is missing).
+        window.update(|window, _app| {
+            let _ = window.find("home-apply");
+            let _ = window.find("home-preview");
+            let _ = window.find("home-launch");
+            let _ = window.find("home-new-profile");
+        });
+
+        // Notices: dirty strip renders while dirty; the hotkey
+        // strip stays hidden with no failures.
         assert!(
-            stat_sizes
-                .iter()
-                .all(|(w, h)| (w - w0).abs() < 1.0 && (h - sh0).abs() < 1.0),
-            "stat cards must share one width and height, got {stat_sizes:?}"
+            window.debug_bounds("home-notice-dirty").is_some(),
+            "dirty notice must render while the draft is dirty"
+        );
+        assert!(
+            window.debug_bounds("home-notice-hotkeys").is_none(),
+            "hotkey notice must stay hidden without failures"
         );
 
-        // F15b: Applied/Selected Tag pills render on the Home cards
-        // (Coding is applied + selected in the default config).
+        // Applied pill renders only on the applied card (Website
+        // in the default config); Home has no Selected pill.
         assert!(
             window.debug_bounds("profile-applied-badge").is_some(),
             "Applied pill must render on Home profile cards"
         );
         assert!(
-            window.debug_bounds("profile-selected-badge").is_some(),
-            "Selected pill must render on Home profile cards"
+            window.debug_bounds("profile-selected-badge").is_none(),
+            "Selected pill must not render on Home"
+        );
+        assert!(
+            window
+                .debug_bounds("home-profile-applied-Website")
+                .is_some(),
+            "Applied pill must mark the applied card"
+        );
+        assert!(
+            window.debug_bounds("home-profile-applied-Coding").is_none(),
+            "Applied pill must not mark non-applied cards"
+        );
+        assert!(
+            window
+                .debug_bounds("home-profile-applied-Trading")
+                .is_none(),
+            "Applied pill must not mark non-applied cards"
         );
 
-        // F7 + card preview: at narrow (960) and wide (1600) widths
-        // the cards in the wrap row share one height and width, their
-        // Apply buttons align on the same y, the monitor preview is
-        // 128x74 inside the card on the right, and the left info
-        // column never overlaps it.
-        for (vw, vh) in [(960.0, 900.0), (1600.0, 900.0)] {
+        // Card grid + Active Workspace panel: at wide (1600x900)
+        // and narrow (960x600) sizes the cards share one height,
+        // never overlap each other or the panel below them, the
+        // monitor preview is 148x86 inside each card, and the
+        // panel's preview/apps columns never overlap (side-by-side
+        // wide, stacked narrow).
+        for (vw, vh) in [(1600.0, 900.0), (960.0, 600.0)] {
             window.simulate_resize(gpui_kit::size(gpui_kit::px(vw), gpui_kit::px(vh)));
             window.run_until_parked();
             let mut card_heights: Vec<f32> = Vec::new();
             let mut card_widths: Vec<f32> = Vec::new();
             let mut apply_ys: Vec<f32> = Vec::new();
+            let mut card_bounds: Vec<gpui_kit::Bounds<gpui_kit::Pixels>> = Vec::new();
             for name in ["Coding", "Trading", "Website"] {
                 let card = window
                     .debug_bounds(format!("home-profile-{name}").leak())
                     .unwrap_or_else(|| panic!("{name} card must render at {vw}"));
                 card_heights.push(f32::from(card.size.height));
                 card_widths.push(f32::from(card.size.width));
+                card_bounds.push(card);
                 let apply = window.update(|window, _app| {
                     window
                         .find(gpui_kit::ElementId::Name(
@@ -6302,9 +6335,9 @@ mod tests {
                     .debug_bounds(format!("home-profile-preview-{name}").leak())
                     .unwrap_or_else(|| panic!("{name} card preview must render at {vw}"));
                 assert!(
-                    (f32::from(preview.size.width) - 128.0).abs() < 2.0
-                        && (f32::from(preview.size.height) - 74.0).abs() < 2.0,
-                    "{name} preview must be 128x74 at {vw}, got {preview:?}"
+                    (f32::from(preview.size.width) - 148.0).abs() < 2.0
+                        && (f32::from(preview.size.height) - 86.0).abs() < 2.0,
+                    "{name} preview must be 148x86 at {vw}, got {preview:?}"
                 );
                 assert!(
                     preview.origin.x >= card.origin.x
@@ -6345,18 +6378,116 @@ mod tests {
                 card_heights.iter().all(|h| (h - h0).abs() < 1.0),
                 "profile cards must share one height at {vw}, got {card_heights:?}"
             );
-            // F15b: profile cards share the row evenly (flex_1) instead
-            // of the old fixed width.
-            let cw0 = card_widths[0];
+            if vw > 1200.0 {
+                // One row: cards share the width evenly (flex_1)
+                // and their Apply buttons align on one y.
+                let cw0 = card_widths[0];
+                assert!(
+                    card_widths.iter().all(|w| (w - cw0).abs() < 1.0),
+                    "profile cards must share one width at {vw}, got {card_widths:?}"
+                );
+                // The row must actually fill the window - a shrink-to-fit
+                // column would also give equal (tiny) widths.
+                assert!(
+                    cw0 > 400.0,
+                    "profile cards must fill the wide row at {vw}, got {card_widths:?}"
+                );
+                let card_y0 = f32::from(card_bounds[0].origin.y);
+                assert!(
+                    card_bounds
+                        .iter()
+                        .all(|b| (f32::from(b.origin.y) - card_y0).abs() < 1.0),
+                    "all profile cards must sit on one row at {vw}"
+                );
+                let y0 = apply_ys[0];
+                assert!(
+                    apply_ys.iter().all(|y| (y - y0).abs() < 1.0),
+                    "Apply buttons must align on one y at {vw}, got {apply_ys:?}"
+                );
+            } else {
+                // 20rem floor wraps to 2+1: row one shares evenly,
+                // the lone card takes the full row width.
+                assert!(
+                    (card_widths[0] - card_widths[1]).abs() < 1.0,
+                    "first-row cards must share one width at {vw}, got {card_widths:?}"
+                );
+                assert!(
+                    card_widths[2] > card_widths[0] + 1.0,
+                    "lone second-row card must take the full row at {vw}, got {card_widths:?}"
+                );
+                assert!(
+                    (apply_ys[0] - apply_ys[1]).abs() < 1.0,
+                    "first-row Apply buttons must align at {vw}, got {apply_ys:?}"
+                );
+            }
+            // Cards never overlap each other.
+            for i in 0..card_bounds.len() {
+                for j in (i + 1)..card_bounds.len() {
+                    let (a, b) = (card_bounds[i], card_bounds[j]);
+                    let disjoint = a.origin.x + a.size.width <= b.origin.x + gpui_kit::px(1.0)
+                        || b.origin.x + b.size.width <= a.origin.x + gpui_kit::px(1.0)
+                        || a.origin.y + a.size.height <= b.origin.y + gpui_kit::px(1.0)
+                        || b.origin.y + b.size.height <= a.origin.y + gpui_kit::px(1.0);
+                    assert!(
+                        disjoint,
+                        "cards {i} and {j} must not overlap at {vw}: {a:?} vs {b:?}"
+                    );
+                }
+            }
+            // Active Workspace panel sits below the cards, inside
+            // the window width, with preview + apps inside it and
+            // never overlapping each other.
+            let panel = window
+                .debug_bounds("home-active-workspace")
+                .unwrap_or_else(|| panic!("Active Workspace panel must render at {vw}"));
+            for (i, card) in card_bounds.iter().enumerate() {
+                assert!(
+                    panel.origin.y >= card.origin.y + card.size.height - gpui_kit::px(1.0),
+                    "panel must sit below card {i} at {vw}: panel {panel:?} card {card:?}"
+                );
+            }
             assert!(
-                card_widths.iter().all(|w| (w - cw0).abs() < 1.0),
-                "profile cards must share one width at {vw}, got {card_widths:?}"
+                panel.origin.x >= gpui_kit::px(0.0)
+                    && panel.origin.x + panel.size.width <= gpui_kit::px(vw) + gpui_kit::px(1.0),
+                "panel must stay inside the window width at {vw}: {panel:?}"
             );
-            let y0 = apply_ys[0];
+            let active_preview = window
+                .debug_bounds("home-active-preview")
+                .unwrap_or_else(|| panic!("Active Workspace preview must render at {vw}"));
             assert!(
-                apply_ys.iter().all(|y| (y - y0).abs() < 1.0),
-                "Apply buttons must align on one y at {vw}, got {apply_ys:?}"
+                active_preview.origin.x >= panel.origin.x
+                    && active_preview.origin.y >= panel.origin.y
+                    && active_preview.origin.x + active_preview.size.width
+                        <= panel.origin.x + panel.size.width + gpui_kit::px(1.0)
+                    && active_preview.origin.y + active_preview.size.height
+                        <= panel.origin.y + panel.size.height + gpui_kit::px(1.0),
+                "active preview must lie inside the panel at {vw}: preview {active_preview:?} panel {panel:?}"
             );
+            let apps = window
+                .debug_bounds("home-active-apps")
+                .unwrap_or_else(|| panic!("assigned-apps column must render at {vw}"));
+            assert!(
+                apps.origin.x >= panel.origin.x
+                    && apps.origin.y >= panel.origin.y
+                    && apps.origin.x + apps.size.width
+                        <= panel.origin.x + panel.size.width + gpui_kit::px(1.0)
+                    && apps.origin.y + apps.size.height
+                        <= panel.origin.y + panel.size.height + gpui_kit::px(1.0),
+                "apps column must lie inside the panel at {vw}: apps {apps:?} panel {panel:?}"
+            );
+            if vw > 1200.0 {
+                assert!(
+                    active_preview.origin.x + active_preview.size.width
+                        <= apps.origin.x + gpui_kit::px(1.0),
+                    "side-by-side preview must not overlap apps at {vw}: preview {active_preview:?} apps {apps:?}"
+                );
+            } else {
+                assert!(
+                    active_preview.origin.y + active_preview.size.height
+                        <= apps.origin.y + gpui_kit::px(1.0),
+                    "stacked preview must sit above apps at {vw}: preview {active_preview:?} apps {apps:?}"
+                );
+            }
         }
         // Recapture the Coding card at the wide width for the
         // centre-click below (bounds moved during the resize loop).
@@ -6489,6 +6620,11 @@ mod tests {
             "clicking an unchecked layout switch must dispatch Enable, got: {payloads:?}"
         );
 
+        // Back to a wide window so the results panel (below the
+        // fold at 960x600) is clickable again.
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(1600.0), gpui_kit::px(900.0)));
+        window.run_until_parked();
+
         // F15b: Dismiss (small ghost button, right-aligned row) still
         // clears the results store and unmounts the panel.
         assert!(
@@ -6507,6 +6643,129 @@ mod tests {
         assert!(
             window.debug_bounds("apply-results-scroll").is_none(),
             "results panel must unmount after Dismiss"
+        );
+
+        // Hotkey-failure notice: appears only with failures (the
+        // dirty strip hides once clean), and its ghost button
+        // navigates to Hotkeys like the status-bar button.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                if let Some(snap) = s.snapshot.as_mut() {
+                    snap.dirty = false;
+                    snap.hotkey_failures = vec!["toggle_layout (Ctrl+Alt+T)".to_string()];
+                }
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("home-notice-dirty").is_none(),
+            "dirty notice must hide when the draft is clean"
+        );
+        assert!(
+            window.debug_bounds("home-notice-hotkeys").is_some(),
+            "hotkey notice must render with failures"
+        );
+        window.update(|window, app| {
+            window.click("home-fix-hotkeys", app);
+        });
+        window.run_until_parked();
+        let view_is_hotkeys = window.update(|_, app| {
+            app.global::<AppServices>().editor_store.read(app).view == View::Hotkeys
+        });
+        assert!(view_is_hotkeys, "Fix in Hotkeys must navigate to Hotkeys");
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().editor_store.clone();
+            store.update(app, |e, cx| {
+                e.view = View::Home;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let _ = drain(&mut cmd_requests_rx);
+
+        // Active Workspace follows snap.selected: Coding has two
+        // assigned apps, so the scrollable list renders and the
+        // empty-state button hides.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                if let Some(snap) = s.snapshot.as_mut() {
+                    snap.selected = "Coding".to_string();
+                }
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("home-active-apps-scroll").is_some(),
+            "assigned-apps list must render for Coding"
+        );
+        let open_editor_hidden =
+            window.update(|window, _app| window.try_find("home-active-open-editor").is_none());
+        assert!(
+            open_editor_hidden,
+            "empty-state button must hide when apps are assigned"
+        );
+
+        // Website is empty: the list hides and the clean empty
+        // state offers Open in Editor, which navigates there.
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().app_store.clone();
+            store.update(app, |s, cx| {
+                if let Some(snap) = s.snapshot.as_mut() {
+                    snap.selected = "Website".to_string();
+                }
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("home-active-apps-scroll").is_none(),
+            "assigned-apps list must hide for the empty profile"
+        );
+        assert!(
+            window.debug_bounds("home-active-apps").is_some(),
+            "apps column must still render its empty state"
+        );
+        window.update(|window, app| {
+            window.click("home-active-open-editor", app);
+        });
+        window.run_until_parked();
+        let view_is_editor = window.update(|_, app| {
+            app.global::<AppServices>().editor_store.read(app).view == View::Editor
+        });
+        assert!(view_is_editor, "Open in Editor must navigate to the Editor");
+        window.update(|_, app| {
+            let store = app.global::<AppServices>().editor_store.clone();
+            store.update(app, |e, cx| {
+                e.view = View::Home;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let _ = drain(&mut cmd_requests_rx);
+
+        // "+ New profile" opens the same prompt as the Editor
+        // rail; cancelling creates nothing.
+        window.update(|window, app| {
+            window.click("home-new-profile", app);
+        });
+        window.run_until_parked();
+        window.update(|window, _app| {
+            let _ = window.find("prompt-cancel");
+        });
+        window.update(|window, app| {
+            window.click("prompt-cancel", app);
+        });
+        window.run_until_parked();
+        let prompt_gone = window.update(|window, _app| window.try_find("prompt-cancel").is_none());
+        assert!(prompt_gone, "prompt cancel must close the dialog");
+        let payloads = drain(&mut cmd_requests_rx);
+        assert!(
+            !payloads.iter().any(|p| p.contains("ProfileCreate")),
+            "cancel must not create a profile, got: {payloads:?}"
         );
     }
 

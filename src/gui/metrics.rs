@@ -39,14 +39,25 @@ pub const WIZARD_PREVIEW_H: f32 = 180.0;
 pub const PROFILE_THUMB_W: f32 = 40.0;
 pub const PROFILE_THUMB_H: f32 = 26.0;
 
-// --- Home profile card previews (monitor-proportioned, 8rem x 4.625rem) ---
-pub const PROFILE_CARD_PREVIEW_W: f32 = 128.0;
-pub const PROFILE_CARD_PREVIEW_H: f32 = 74.0;
+// --- Home profile card previews (monitor-proportioned, ~148x86) ---
+pub const PROFILE_CARD_PREVIEW_W: f32 = 148.0;
+pub const PROFILE_CARD_PREVIEW_H: f32 = 86.0;
 /// Per-side visual inset for card-preview zone cells (logical px): the
 /// gap between neighbouring cells reads as half on each side.
 pub const PROFILE_CARD_PREVIEW_CELL_INSET: f32 = 1.5;
 /// Minimum cell height for a centred zone number in the card preview.
 pub const PROFILE_CARD_PREVIEW_LABEL_MIN_H: f32 = 14.0;
+/// Dense-layout threshold for preview zone numbers: profiles with more
+/// zones than this hide cell numbers entirely (digits would overlap).
+pub const PROFILE_PREVIEW_MAX_NUMBERED_ZONES: usize = 8;
+
+/// Active Workspace large preview width clamp (viewport-derived, 16:9).
+pub const PROFILE_ACTIVE_PREVIEW_MIN_W: f32 = 260.0;
+pub const PROFILE_ACTIVE_PREVIEW_MAX_W: f32 = 480.0;
+/// Per-side visual inset for Active Workspace preview zone cells.
+pub const PROFILE_ACTIVE_PREVIEW_CELL_INSET: f32 = 2.0;
+/// Height cap for the Active Workspace assigned-apps scroll list.
+pub const HOME_ACTIVE_APPS_MAX_H: f32 = 240.0;
 
 // --- canvas typography & geometry (logical px) ---
 pub const HAIRLINE: f32 = 1.0;
