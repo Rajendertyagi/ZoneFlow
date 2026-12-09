@@ -1,5 +1,6 @@
 use super::*;
-use crate::gui::widgets::section;
+use crate::gui::widgets::section_flex;
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Sizable, Size as UiSize};
 
@@ -18,7 +19,9 @@ impl RootView {
                 children.push(
                     div()
                         .h_flex()
-                        .gap_1()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
                         .child(
                             Button::new("home-apply")
                                 .label("Apply")
@@ -82,69 +85,105 @@ impl RootView {
                         )
                         .into_any_element(),
                 );
-                // Status cards (Task 6.1): Fill section cards in a
-                // wrapping row; Draft card carries Save while dirty.
+                // Status cards (Task 6.1, F15b): Fill section cards
+                // in an even flex grid — each card `flex_1` with an
+                // 8rem floor (see `section_flex`), wrapping only when
+                // genuinely narrow, all sharing the row height. Each
+                // value is a single row with a 1.5rem floor (the
+                // Small Save button's height) so the Draft card —
+                // label + inline Small Save while dirty — matches
+                // the label-only cards instead of stretching the row.
                 let applied_zones = snap
                     .profiles
                     .iter()
                     .find(|p| p.applied)
                     .map(|p| p.zone_count)
                     .unwrap_or(0);
-                let mut draft_rows: Vec<AnyElement> =
-                    vec![
-                        Label::new(if snap.dirty { "Unsaved draft" } else { "Saved" })
-                            .into_any_element(),
-                    ];
+                let value_row = |value: AnyElement| -> AnyElement {
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .items_center()
+                        .min_h(rems(1.5))
+                        .child(div().flex_1().min_w_0().child(value))
+                        .into_any_element()
+                };
+                let mut draft_row = div()
+                    .h_flex()
+                    .gap_2()
+                    .items_center()
+                    .min_h(rems(1.5))
+                    .child(div().flex_1().min_w_0().child(Label::new(if snap.dirty {
+                        "Unsaved draft"
+                    } else {
+                        "Saved"
+                    })));
                 if snap.dirty {
-                    draft_rows.push(
+                    draft_row = draft_row.child(
                         Button::new("home-save-draft")
+                            .small()
                             .label("Save")
                             .on_click(|_, _, cx| {
                                 crate::gui::commands::run_command(cx, CommandPayload::Save, "save");
-                            })
-                            .into_any_element(),
+                            }),
                     );
                 }
                 children.push(
                     div()
                         .h_flex()
                         .flex_wrap()
-                        .gap_4()
+                        .items_stretch()
+                        .gap_2()
                         .children(vec![
-                            section(
+                            section_flex(
                                 "Applied profile",
-                                vec![Label::new(format!(
-                                    "{} · {}",
-                                    snap.applied,
-                                    crate::gui::widgets::pluralize_zones(applied_zones)
-                                ))
-                                .into_any_element()],
+                                vec![value_row(
+                                    Label::new(format!(
+                                        "{} · {}",
+                                        snap.applied,
+                                        crate::gui::widgets::pluralize_zones(applied_zones)
+                                    ))
+                                    .into_any_element(),
+                                )],
                             ),
-                            section(
+                            section_flex(
                                 "Selected profile",
-                                vec![Label::new(snap.selected.clone()).into_any_element()],
+                                vec![value_row(
+                                    Label::new(snap.selected.clone()).into_any_element(),
+                                )],
                             ),
-                            section(
+                            section_flex(
                                 "Work area",
-                                vec![Label::new(format!(
-                                    "{}×{}",
-                                    snap.status.work_area.w, snap.status.work_area.h
-                                ))
-                                .into_any_element()],
+                                vec![value_row(
+                                    Label::new(format!(
+                                        "{}×{}",
+                                        snap.status.work_area.w, snap.status.work_area.h
+                                    ))
+                                    .into_any_element(),
+                                )],
                             ),
-                            section(
+                            section_flex(
                                 "Layout",
-                                vec![Label::new(if enabled { "Enabled" } else { "Disabled" })
-                                    .into_any_element()],
+                                vec![value_row(
+                                    Label::new(if enabled { "Enabled" } else { "Disabled" })
+                                        .into_any_element(),
+                                )],
                             ),
-                            section("Draft", draft_rows),
+                            section_flex("Draft", vec![draft_row.into_any_element()]),
                         ])
                         .into_any_element(),
                 );
 
-                // Profile cards (Task 6.1): whole-card click loads
-                // (same ProfileLoad path as Editor rows); Apply/Edit
-                // stop propagation. Edit also navigates to Editor.
+                // Profile cards (Task 6.1, F15b): gpui-kit GroupBox
+                // (fill) is the card surface inside a clickable
+                // wrapper — whole-card click loads (same ProfileLoad
+                // path as Editor rows); Apply/Edit stop propagation.
+                // Edit also navigates to Editor. Cards share the row
+                // evenly (`flex_1`, 13rem floor) instead of a fixed
+                // width leaving the rest of the row empty. The pills
+                // row reserves a Tag's height even when empty so
+                // every card's content height — and thus its Apply
+                // button y — matches its row neighbours (Task F7).
                 let mut profile_cards: Vec<AnyElement> = Vec::new();
                 for (name, profile) in &snap.draft.profiles {
                     let summary = snap.profiles.iter().find(|p| &p.name == name);
@@ -160,60 +199,71 @@ impl RootView {
                         div()
                             .id(ElementId::Name(format!("home-profile-{name}").into()))
                             .debug_selector(move || format!("home-profile-{sel_name}"))
-                            .w(rems(13.75))
-                            .v_flex()
-                            .gap_2()
-                            .p_3()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded_lg()
-                            .bg(cx.theme().tokens.group_box)
+                            .flex_1()
+                            .min_w(rems(13.0))
                             .cursor_pointer()
                             .on_click(move |_, _, cx| {
                                 crate::gui::profiles::load_profile(cx, &n_load);
                             })
-                            .child(crate::gui::widgets::profile_thumbnail(profile, cx))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Label::new(name.clone()).truncate()),
-                            )
-                            .child(
-                                Label::new(crate::gui::widgets::pluralize_zones(zone_count))
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .child(div().h_flex().gap_1().children(
-                                crate::gui::widgets::profile_state_pills(
-                                    name, applied, selected, cx,
-                                ),
-                            ))
-                            // Spacer pins the button row to the card bottom
-                            // so cards in a wrap row align (Task F7).
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .gap_2()
+                                GroupBox::new()
+                                    .fill()
+                                    .h_full()
+                                    .content_style(
+                                        StyleRefinement::default().p_3().gap_2().h_full().flex_1(),
+                                    )
+                                    .child(crate::gui::widgets::profile_thumbnail(profile, cx))
                                     .child(
-                                        Button::new(format!("home-apply-{name}"))
-                                            .label("Apply")
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                crate::gui::profiles::apply_profile(cx, &n_apply);
-                                            }),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Label::new(name.clone()).truncate()),
                                     )
                                     .child(
-                                        Button::new(format!("home-edit-{name}"))
-                                            .label("Edit")
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                crate::gui::profiles::load_profile(cx, &n_edit);
-                                                editor_store.update(cx, |e, cx| {
-                                                    e.view = View::Editor;
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        Label::new(crate::gui::widgets::pluralize_zones(
+                                            zone_count,
+                                        ))
+                                        .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(div().h_flex().gap_1().min_h(rems(1.625)).children(
+                                        crate::gui::widgets::profile_state_pills(
+                                            name, applied, selected, cx,
+                                        ),
+                                    ))
+                                    // Spacer pins the button row to the card bottom
+                                    // so cards in a wrap row align (Task F7).
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new(format!("home-apply-{name}"))
+                                                    .small()
+                                                    .label("Apply")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        crate::gui::profiles::apply_profile(
+                                                            cx, &n_apply,
+                                                        );
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new(format!("home-edit-{name}"))
+                                                    .small()
+                                                    .ghost()
+                                                    .label("Edit")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        crate::gui::profiles::load_profile(
+                                                            cx, &n_edit,
+                                                        );
+                                                        editor_store.update(cx, |e, cx| {
+                                                            e.view = View::Editor;
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            ),
                                     ),
                             )
                             .into_any_element(),
@@ -241,7 +291,7 @@ impl RootView {
             .child(
                 div()
                     .v_flex()
-                    .gap_2()
+                    .gap_3()
                     .p_4()
                     .h_full()
                     .id("home-scroll")

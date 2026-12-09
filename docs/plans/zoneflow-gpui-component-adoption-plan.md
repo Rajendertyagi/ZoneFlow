@@ -166,9 +166,7 @@ Each entry must name the missing contract; revisit if the library grows one.
   `Switch` at `XSmall`, labeled "Layout enabled", with a semantic colour
   (`color(...)`: success when enabled; verify the pinned `Switch::color` API).
   No segmented group, no `Toggle`.
-- **F15b Profile cards.** Use `GroupBox` for the card surface with the title
-  and footer slots; keep whole-card click + Apply/Edit stop-propagation.
-- Reuse F14b `Tag` pills.
+- **F15b Home polish (closed).** Stat cards became an even responsive grid (`section_flex`: flex_1 + min width + equal heights); profile cards moved to `GroupBox` with `Tag` pills and now share the row instead of a fixed 13.75rem; the results panel's Dismiss is a right-aligned ghost Small button (was a full-width bar); one vertical rhythm on Home. Whole-card click, Apply/Edit stop-propagation, ids, selectors and texts unchanged. iceman-free APPROVE WITH CHANGES gated on real-size screenshots - smoke ran after the user closed the app (1600x900 + 960x600) and passed.
 
 ### F16 - Evaluate (only if it replaces code)
 

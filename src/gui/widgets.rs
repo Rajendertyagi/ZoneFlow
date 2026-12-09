@@ -6,16 +6,21 @@
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 
 use crate::config::Profile;
 
-/// Compact state pills (theme token pairs, so contrast holds in
-/// both presets): Applied = success, Selected = secondary. The
-/// library Badge component is an absolute count/dot overlay, not
-/// an inline text pill, so these are plain token-styled divs.
-/// Shared by the Editor rail rows and the Home profile cards.
+/// Compact state pills: gpui-kit `Tag` at Small size — Applied =
+/// success, Selected = secondary (theme token pairs, so contrast
+/// holds in both presets). The wrapper div carries the stable id /
+/// debug selector / aria label (Tag itself renders a plain div with
+/// no selector hook); the Label inside keeps the explicit token
+/// foreground + 0.625rem size the hand-rolled pill used, matching
+/// the Tag's own Small text size. Shared by the Editor rail rows
+/// and the Home profile cards so both stay consistent.
 pub(crate) fn profile_state_pills(
     name: &str,
     applied: bool,
@@ -30,13 +35,12 @@ pub(crate) fn profile_state_pills(
                 .debug_selector(|| "profile-applied-badge".to_string())
                 .flex_none()
                 .aria_label("Applied")
-                .rounded_full()
-                .bg(cx.theme().success)
-                .px_1()
                 .child(
-                    Label::new("Applied")
-                        .text_color(cx.theme().success_foreground)
-                        .text_size(rems(0.625)),
+                    Tag::success().small().child(
+                        Label::new("Applied")
+                            .text_color(cx.theme().success_foreground)
+                            .text_size(rems(0.625)),
+                    ),
                 )
                 .into_any_element(),
         );
@@ -48,13 +52,12 @@ pub(crate) fn profile_state_pills(
                 .debug_selector(|| "profile-selected-badge".to_string())
                 .flex_none()
                 .aria_label("Selected")
-                .rounded_full()
-                .bg(cx.theme().secondary)
-                .px_1()
                 .child(
-                    Label::new("Selected")
-                        .text_color(cx.theme().secondary_foreground)
-                        .text_size(rems(0.625)),
+                    Tag::secondary().small().child(
+                        Label::new("Selected")
+                            .text_color(cx.theme().secondary_foreground)
+                            .text_size(rems(0.625)),
+                    ),
                 )
                 .into_any_element(),
         );
@@ -113,6 +116,30 @@ pub(crate) fn section(title: &'static str, rows: Vec<AnyElement>) -> AnyElement 
                 .fill()
                 .title(title)
                 .child(div().v_flex().gap_1().children(rows)),
+        )
+        .into_any_element()
+}
+
+/// Flex-grid variant of [`section`] for the Home stat cards: the
+/// wrapper takes an equal share of its wrapping row (`flex_1` with
+/// an 8rem floor, so cards only wrap when genuinely narrow) and
+/// the GroupBox surface stretches to the row height (`h_full` on
+/// both the box and its content surface; callers keep row heights
+/// equal with a `min_h` value row). Same `section-{title}` debug
+/// selector as [`section`], now on the flex wrapper so harness
+/// bounds measure the card itself.
+pub(crate) fn section_flex(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
+    div()
+        .debug_selector(move || format!("section-{title}"))
+        .flex_1()
+        .min_w(rems(8.0))
+        .child(
+            GroupBox::new()
+                .fill()
+                .title(title)
+                .h_full()
+                .content_style(StyleRefinement::default().p_3().gap_1().h_full().flex_1())
+                .child(div().v_flex().gap_1().flex_1().children(rows)),
         )
         .into_any_element()
 }

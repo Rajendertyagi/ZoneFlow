@@ -6024,15 +6024,52 @@ mod tests {
             .debug_bounds("home-heading")
             .expect("home heading renders");
 
+        // F15b: the five stat cards form an even flex grid — equal
+        // widths and heights in one row at harness width (the Draft
+        // card's inline Save must not stretch the row).
+        let mut stat_sizes: Vec<(f32, f32)> = Vec::new();
+        for title in [
+            "Applied profile",
+            "Selected profile",
+            "Work area",
+            "Layout",
+            "Draft",
+        ] {
+            let bounds = window
+                .debug_bounds(format!("section-{title}").leak())
+                .unwrap_or_else(|| panic!("{title} stat card must render"));
+            stat_sizes.push((f32::from(bounds.size.width), f32::from(bounds.size.height)));
+        }
+        let (w0, sh0) = stat_sizes[0];
+        assert!(
+            stat_sizes
+                .iter()
+                .all(|(w, h)| (w - w0).abs() < 1.0 && (h - sh0).abs() < 1.0),
+            "stat cards must share one width and height, got {stat_sizes:?}"
+        );
+
+        // F15b: Applied/Selected Tag pills render on the Home cards
+        // (Coding is applied + selected in the default config).
+        assert!(
+            window.debug_bounds("profile-applied-badge").is_some(),
+            "Applied pill must render on Home profile cards"
+        );
+        assert!(
+            window.debug_bounds("profile-selected-badge").is_some(),
+            "Selected pill must render on Home profile cards"
+        );
+
         // F7: cards in the wrap row share one height and their
         // Apply buttons align on the same y.
         let mut card_heights: Vec<f32> = Vec::new();
+        let mut card_widths: Vec<f32> = Vec::new();
         let mut apply_ys: Vec<f32> = Vec::new();
         for name in ["Coding", "Trading", "Website"] {
             let card = window
                 .debug_bounds(format!("home-profile-{name}").leak())
                 .unwrap_or_else(|| panic!("{name} card must render"));
             card_heights.push(f32::from(card.size.height));
+            card_widths.push(f32::from(card.size.width));
             let apply = window.update(|window, _app| {
                 window
                     .find(gpui_kit::ElementId::Name(
@@ -6046,6 +6083,13 @@ mod tests {
         assert!(
             card_heights.iter().all(|h| (h - h0).abs() < 1.0),
             "profile cards must share one height, got {card_heights:?}"
+        );
+        // F15b: profile cards share the row evenly (flex_1) instead
+        // of the old fixed 13.75rem width.
+        let cw0 = card_widths[0];
+        assert!(
+            card_widths.iter().all(|w| (w - cw0).abs() < 1.0),
+            "profile cards must share one width, got {card_widths:?}"
         );
         let y0 = apply_ys[0];
         assert!(
@@ -6176,6 +6220,26 @@ mod tests {
         assert!(
             payloads.iter().any(|p| p.contains("Enable")),
             "clicking an unchecked layout switch must dispatch Enable, got: {payloads:?}"
+        );
+
+        // F15b: Dismiss (small ghost button, right-aligned row) still
+        // clears the results store and unmounts the panel.
+        assert!(
+            window.debug_bounds("apply-results-scroll").is_some(),
+            "results panel must still render before Dismiss"
+        );
+        window.update(|window, app| {
+            window.click("dismiss-apply-results", app);
+        });
+        window.run_until_parked();
+        let cleared = window.update(|_, app| {
+            let results = app.global::<AppServices>().apply_results.read(app);
+            results.apply.is_none() && results.preview.is_none()
+        });
+        assert!(cleared, "Dismiss must clear apply + preview results");
+        assert!(
+            window.debug_bounds("apply-results-scroll").is_none(),
+            "results panel must unmount after Dismiss"
         );
     }
 

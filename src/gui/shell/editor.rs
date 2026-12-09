@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_kit::component::Sizable;
 
@@ -571,13 +572,13 @@ impl RootView {
                 header = header.child(
                     div()
                         .debug_selector(|| "preview-not-executed".to_string())
-                        .rounded_full()
-                        .bg(cx.theme().muted)
-                        .px_1()
+                        .flex_none()
                         .child(
-                            Label::new("not executed")
-                                .text_color(cx.theme().muted_foreground)
-                                .text_size(rems(0.625)),
+                            Tag::secondary().small().child(
+                                Label::new("not executed")
+                                    .text_color(cx.theme().secondary_foreground)
+                                    .text_size(rems(0.625)),
+                            ),
                         ),
                 );
             }
@@ -648,19 +649,30 @@ impl RootView {
         if rows.is_empty() {
             return div().into_any_element();
         }
-        let dismiss = Button::new("dismiss-apply-results")
-            .label("Dismiss")
-            .on_click(move |_, _, cx| {
-                if let Some(results) = cx
-                    .try_global::<AppServices>()
-                    .map(|s| s.apply_results.clone())
-                {
-                    results.update(cx, |s, cx| {
-                        s.dismiss();
-                        cx.notify();
-                    });
-                }
-            })
+        // Dismiss (F15b): a small ghost button aligned to the right
+        // of its own row — a secondary panel action, not a full-width
+        // bar competing with the results above it.
+        let dismiss = div()
+            .w_full()
+            .flex()
+            .justify_end()
+            .child(
+                Button::new("dismiss-apply-results")
+                    .ghost()
+                    .small()
+                    .label("Dismiss")
+                    .on_click(move |_, _, cx| {
+                        if let Some(results) = cx
+                            .try_global::<AppServices>()
+                            .map(|s| s.apply_results.clone())
+                        {
+                            results.update(cx, |s, cx| {
+                                s.dismiss();
+                                cx.notify();
+                            });
+                        }
+                    }),
+            )
             .into_any_element();
         // Bounded height (Task 4.8): long outcome lists scroll inside
         // the panel instead of squeezing the canvas stage; Dismiss
@@ -669,7 +681,8 @@ impl RootView {
         let mut panel = div()
             .v_flex()
             .gap_1()
-            .p_2()
+            .px_2()
+            .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
             .max_h(px(if preview_diagram.is_some() {
