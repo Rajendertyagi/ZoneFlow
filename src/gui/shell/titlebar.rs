@@ -1,23 +1,99 @@
 use super::*;
 
+/// Pure selection rule for the caption Restore target (Task P4):
+/// a window is the target iff it is ours (`pid == current_pid`),
+/// visible, and zoomed (maximized).
+///
+/// Scoping by our own process id (instead of the former global
+/// `FindWindowW` title lookup) means another process's window is
+/// never targeted, whatever its title. No title check is made: the
+/// window title is not load-bearing (a future title change must not
+/// silently disable Restore), and pid + visible + zoomed already
+/// identifies the main window — this process's helper windows (the
+/// native-loop overlay and the tray/hotkey windows) share our pid
+/// but are never zoomed. Pure and allocation-free so the
+/// `EnumWindows` callback can apply it directly.
+#[allow(dead_code)]
+fn is_restore_target(pid: u32, current_pid: u32, visible: bool, zoomed: bool) -> bool {
+    pid == current_pid && visible && zoomed
+}
+
 /// Restore from maximized (Task F11/D2): pinned GPUI's `zoom()` only
 /// ever calls `ShowWindowAsync(SW_MAXIMIZE)` — it never restores — so
 /// the caption Restore button needs an app-side `SW_RESTORE`; the OS
-/// returns the window to its pre-maximize rect automatically. The
-/// editor window title is fixed ("ZoneFlow Studio", see
-/// `window/options.rs`) and the single-instance mutex guarantees at
-/// most one such window, so `FindWindowW` by title is unambiguous.
+/// returns the window to its pre-maximize rect automatically.
+///
+/// Task P4: the target is found by enumerating top-level windows
+/// (`EnumWindows`) scoped to our own process id — not by a global
+/// `FindWindowW` title lookup, which could hit a different
+/// process's identically titled window. Matching happens inside the
+/// enumeration callback via the pure [`is_restore_target`] rule;
+/// the first match (topmost in enumeration order) wins and stops
+/// the enumeration. When nothing matches (or enumeration fails)
+/// this is a harmless no-op.
 #[cfg(windows)]
 fn restore_from_maximized() {
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_RESTORE};
-    let title: Vec<u16> = "ZoneFlow Studio\0".encode_utf16().collect();
-    let found = unsafe {
-        FindWindowW(
-            windows::core::PCWSTR::null(),
-            windows::core::PCWSTR(title.as_ptr()),
-        )
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, IsZoomed, ShowWindow, SW_RESTORE,
     };
-    if let Ok(hwnd) = found {
+
+    struct RestoreCtx {
+        current_pid: u32,
+        found: Option<HWND>,
+    }
+
+    // SAFETY: this callback is only ever handed to `EnumWindows` by
+    // `restore_from_maximized`, with `lparam` set to the address of a
+    // live `RestoreCtx`. `EnumWindows` is synchronous, so the pointer
+    // is valid for every invocation and the context is not dropped
+    // until it returns. The callback is allocation-free and
+    // panic-free (only stack locals and a `ctx.found` assignment —
+    // no `String`/`Vec`/`push`), so nothing can unwind across this
+    // `extern "system"` boundary. Matching is done here via the pure
+    // `is_restore_target` rule; the first match stops enumeration.
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut RestoreCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if is_restore_target(
+            pid,
+            ctx.current_pid,
+            IsWindowVisible(hwnd).as_bool(),
+            IsZoomed(hwnd).as_bool(),
+        ) {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    // SAFETY: `GetCurrentProcessId` takes no arguments and returns
+    // the calling process's id; it cannot fail or invalidate anything.
+    let current_pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = RestoreCtx {
+        current_pid,
+        found: None,
+    };
+    // SAFETY: `ctx` is a live stack local for the whole call; its
+    // address is passed as `LPARAM` and cast back by `enum_proc`
+    // while `EnumWindows` runs synchronously.
+    unsafe {
+        if let Err(e) = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)) {
+            // `EnumWindows` also returns failure when the callback
+            // stops enumeration early (BOOL(0) on a match), which the
+            // windows crate surfaces as `Err` — that is the success
+            // path here, so only warn (and give up) when no match was
+            // found. A found window must still reach `ShowWindow`.
+            if ctx.found.is_none() {
+                tracing::warn!(error = %e, "EnumWindows failed during caption Restore lookup");
+                return;
+            }
+        }
+    }
+    if let Some(hwnd) = ctx.found {
         if !hwnd.is_invalid() {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -245,5 +321,71 @@ impl RootView {
                 },
             ))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_restore_target;
+
+    const OUR_PID: u32 = 42;
+    const OTHER_PID: u32 = 999;
+
+    #[test]
+    fn foreign_process_is_not_picked_even_if_visible_and_zoomed() {
+        // A foreign process's window (e.g. one sharing the old
+        // "ZoneFlow Studio" title) is rejected on pid alone; the
+        // helper does not look at titles at all.
+        assert!(!is_restore_target(OTHER_PID, OUR_PID, true, true));
+    }
+
+    #[test]
+    fn own_window_that_is_not_zoomed_is_not_picked() {
+        // Our overlay/tray helpers share our pid but are never zoomed.
+        assert!(!is_restore_target(OUR_PID, OUR_PID, true, false));
+    }
+
+    #[test]
+    fn own_visible_zoomed_window_is_picked() {
+        assert!(is_restore_target(OUR_PID, OUR_PID, true, true));
+    }
+
+    #[test]
+    fn own_invisible_window_is_not_picked() {
+        assert!(!is_restore_target(OUR_PID, OUR_PID, false, true));
+        assert!(!is_restore_target(OUR_PID, OUR_PID, false, false));
+    }
+
+    #[test]
+    fn first_match_wins_when_scanning_candidates() {
+        // Mirrors the EnumWindows callback, which stops at the first
+        // match (BOOL(0)): scanning in enumeration (topmost-first)
+        // order, the first candidate satisfying the predicate wins.
+        let candidates = [
+            (OTHER_PID, true, true), // foreign maximized window
+            (OUR_PID, true, false),  // our overlay/helper: never zoomed
+            (OUR_PID, false, true),  // our invisible zoomed window
+            (OUR_PID, true, true),   // our main window, maximized: first match
+            (OUR_PID, true, true),   // a second match must not win
+        ];
+        let picked = candidates
+            .iter()
+            .position(|&(pid, visible, zoomed)| is_restore_target(pid, OUR_PID, visible, zoomed));
+        assert_eq!(picked, Some(3));
+    }
+
+    #[test]
+    fn no_matching_candidate_picks_nothing() {
+        let candidates = [(OTHER_PID, true, true), (OUR_PID, true, false)];
+        let picked = candidates
+            .iter()
+            .position(|&(pid, visible, zoomed)| is_restore_target(pid, OUR_PID, visible, zoomed));
+        assert_eq!(picked, None);
+
+        let empty: [(u32, bool, bool); 0] = [];
+        let picked = empty
+            .iter()
+            .position(|&(pid, visible, zoomed)| is_restore_target(pid, OUR_PID, visible, zoomed));
+        assert_eq!(picked, None);
     }
 }
