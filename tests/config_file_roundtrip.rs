@@ -92,6 +92,18 @@ fn assert_settings_eq(a: &Settings, b: &Settings) {
         "Settings.auto_launch_on_startup"
     );
     assert_eq!(
+        a.drag_snap_modifier, b.drag_snap_modifier,
+        "Settings.drag_snap_modifier"
+    );
+    assert_eq!(
+        a.drag_snap_right_click, b.drag_snap_right_click,
+        "Settings.drag_snap_right_click"
+    );
+    assert_eq!(
+        a.drag_snap_always, b.drag_snap_always,
+        "Settings.drag_snap_always"
+    );
+    assert_eq!(
         a.resolutions.len(),
         b.resolutions.len(),
         "Settings.resolutions length"
@@ -226,6 +238,9 @@ fn v1_config_round_trips_every_persisted_field() {
         min_window_px: 120,
         zone_tints: vec!["#123456".into(), "#ABCDEF".into()],
         auto_launch_on_startup: true,
+        drag_snap_modifier: screenlayout::config::DragSnapModifier::Alt,
+        drag_snap_right_click: true,
+        drag_snap_always: true,
         resolutions: vec![ResolutionPreset {
             label: "Custom".into(),
             width: 1234,

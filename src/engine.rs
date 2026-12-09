@@ -5,18 +5,21 @@ use std::os::windows::process::CommandExt;
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_WINDOW_CORNER_PREFERENCE,
 };
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, KEYEVENTF_UNICODE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, SET_WINDOW_POS_FLAGS,
-    SPI_GETWORKAREA, SW_MAXIMIZE, SW_RESTORE, WS_EX_TOOLWINDOW,
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, WindowFromPoint, GA_ROOT,
+    GWL_EXSTYLE, GW_OWNER, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SW_MAXIMIZE, SW_RESTORE,
+    WS_EX_TOOLWINDOW,
 };
 
 // Pure geometry lives in `engine_core`. Re-exporting keeps the exact `engine::*`
@@ -348,12 +351,29 @@ unsafe extern "system" fn enum_job_window_proc(hwnd: HWND, lparam: LPARAM) -> BO
     let class = String::from_utf16_lossy(&class_buf[..(n as usize).min(class_buf.len())]);
     let process_path = process_path(pid).unwrap_or_default();
 
+    // F3: capture the outer rect so zone-stack membership can be decided
+    // without a second enumeration. Failure leaves a zero rect (the
+    // centre test then uses the top-left point; the window still passed
+    // the real-window size filter above, so this is only a race guard).
+    let mut wr = RECT::default();
+    let rect = if GetWindowRect(hwnd, &mut wr).is_ok() {
+        Rect {
+            x: wr.left,
+            y: wr.top,
+            w: wr.right - wr.left,
+            h: wr.bottom - wr.top,
+        }
+    } else {
+        Rect::default()
+    };
+
     ctx.windows.push(CandidateWindow {
         hwnd: hwnd.0 as isize,
         pid,
         class,
         process_path,
         title: window_title(hwnd),
+        rect,
     });
     BOOL(1)
 }
@@ -1366,6 +1386,208 @@ pub fn cycle_zone_axis(cfg: &AppConfig, dx: i32, dy: i32) {
     }
 }
 
+/// Whether `hwnd` is DWM-cloaked (on another virtual desktop or in
+/// minimized/UWP-suspended state, F3). Any non-zero `DWMWA_CLOAKED`
+/// value counts as cloaked; a failed query is treated as not cloaked
+/// (the window passed the visible/size filters, so a query failure is
+/// most likely a dying handle that later filters will drop).
+pub fn is_cloaked(hwnd: HWND) -> bool {
+    // SAFETY: `hwnd` is valid for the call; `value` is a local i32 whose
+    // address/size match the DWORD DWM writes for DWMWA_CLOAKED.
+    unsafe {
+        let mut value: i32 = 0;
+        match DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut value as *mut _ as *mut _,
+            std::mem::size_of::<i32>() as u32,
+        ) {
+            Ok(()) => value != 0,
+            Err(e) => {
+                tracing::debug!(error = %e, hwnd = hwnd.0 as isize, "DwmGetWindowAttribute(CLOAKED) failed; treating as not cloaked");
+                false
+            }
+        }
+    }
+}
+
+/// Whether the process `pid` runs elevated. Access denied at any step
+/// is treated as elevated (conservative: an elevated target cannot be
+/// reliably focused/moved by a non-elevated ZoneFlow, §7 B6).
+fn pid_is_elevated(pid: u32) -> bool {
+    // SAFETY: every handle is checked and closed exactly once; `token`
+    // and `elevation` are locals that live for the whole call and whose
+    // addresses/sizes match the Win32 contracts. No pointer escapes.
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true;
+        };
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        let token_ok = OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok();
+        if let Err(e) = windows::Win32::Foundation::CloseHandle(process) {
+            tracing::debug!(error = %e, "CloseHandle failed after elevation probe");
+        }
+        if !token_ok {
+            return true;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned: u32 = 0;
+        let info_ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+        .is_ok();
+        if let Err(e) = windows::Win32::Foundation::CloseHandle(token) {
+            tracing::debug!(error = %e, "CloseHandle failed after elevation probe");
+        }
+        if !info_ok {
+            return true;
+        }
+        elevation.TokenIsElevated != 0
+    }
+}
+
+/// Our own elevation, probed once and cached (§7: per-candidate probes
+/// only; own state never changes during a run).
+fn own_is_elevated() -> bool {
+    static OWN_ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN_ELEVATED.get_or_init(|| pid_is_elevated(std::process::id()))
+}
+
+/// Whether `hwnd`'s owning process is elevated (F3 eligibility).
+pub fn is_elevated(hwnd: HWND) -> bool {
+    // SAFETY: `hwnd` is valid for the call; `pid` is a local out-param.
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return true; // unknown owner: treat conservatively as elevated
+        }
+        pid_is_elevated(pid)
+    }
+}
+
+/// Focus `hwnd` with the `AttachThreadInput` wrap (F3): temporarily
+/// attach to the foreground thread's input queue so
+/// `SetForegroundWindow` is not refused by foreground-lock. Best
+/// effort — failure is logged once, never retried in a loop.
+fn focus_window_attached(hwnd: HWND) {
+    // SAFETY: thread ids are plain u32s; `AttachThreadInput` is balanced
+    // (attach/detach) on this thread; `SetForegroundWindow` takes no
+    // caller pointers. Handles are used only synchronously here.
+    unsafe {
+        let current_tid = GetCurrentThreadId();
+        let foreground = GetForegroundWindow();
+        let foreground_tid = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        let attached = foreground_tid != 0
+            && foreground_tid != current_tid
+            && AttachThreadInput(current_tid, foreground_tid, true).as_bool();
+        let ok = SetForegroundWindow(hwnd).as_bool();
+        if attached {
+            let _ = AttachThreadInput(current_tid, foreground_tid, false);
+        }
+        if !ok {
+            tracing::warn!(
+                hwnd = hwnd.0 as isize,
+                "SetForegroundWindow refused during zone cycle (foreground lock)"
+            );
+        }
+    }
+}
+
+/// Cycle focus to the next (`delta > 0`) or previous (`delta < 0`)
+/// window stacked in the foreground window's zone (F3), wrapping at
+/// both ends. The foreground window's zone is found by centre test
+/// (mirroring [`cycle_zone_axis`]); candidates come from
+/// [`enumerate_real_windows`] filtered to visible, non-cloaked,
+/// non-iconic, ownerless, non-own, non-elevated windows, ordered by
+/// [`crate::engine_core::zone_stack_order`]. No-op when the foreground
+/// window is in no zone or fewer than two windows share its zone.
+pub fn cycle_window_in_zone(cfg: &AppConfig, delta: i32) {
+    // SAFETY: the foreground `HWND` is null-checked; `r` is a local,
+    // aligned `RECT` passed by address to `GetWindowRect` and read only
+    // after a successful call. All other Win32 use is documented at its
+    // own site. No pointer escapes this block.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() {
+            return;
+        }
+        let area = work_area();
+        let zones = compute_zones(cfg.active(), area, cfg.gap);
+        if zones.is_empty() {
+            return;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(foreground, &mut r).is_err() {
+            return;
+        }
+        let cx = (r.left + r.right) / 2;
+        let cy = (r.top + r.bottom) / 2;
+        let Some((_, zone_rect)) = zones
+            .iter()
+            .find(|(_, z)| cx >= z.x && cx < z.x + z.w && cy >= z.y && cy < z.y + z.h)
+        else {
+            return;
+        };
+        let zone_rect = *zone_rect;
+        let foreground_id = foreground.0 as isize;
+        let our_pid = std::process::id();
+        let min_px = cfg.settings.min_window_px;
+
+        let mut eligible: Vec<(isize, Rect)> = Vec::new();
+        for w in enumerate_real_windows(min_px) {
+            if w.pid == our_pid {
+                continue;
+            }
+            let hwnd = HWND(w.hwnd as *mut _);
+            if !is_real_window_min(hwnd, min_px) {
+                continue;
+            }
+            if is_cloaked(hwnd) {
+                continue;
+            }
+            if IsIconic(hwnd).as_bool() {
+                continue;
+            }
+            // No visible owner: owned popups/dialogs are not stack members.
+            match GetWindow(hwnd, GW_OWNER) {
+                Ok(owner) if !owner.0.is_null() && IsWindowVisible(owner).as_bool() => {
+                    continue;
+                }
+                _ => {}
+            }
+            if is_elevated(hwnd) && !own_is_elevated() {
+                tracing::warn!(
+                    hwnd = w.hwnd,
+                    pid = w.pid,
+                    "skipping elevated window during zone cycle"
+                );
+                continue;
+            }
+            eligible.push((w.hwnd, w.rect));
+        }
+
+        let order = crate::engine_core::zone_stack_order(&eligible, zone_rect);
+        if order.len() < 2 {
+            return;
+        }
+        let Some(pos) = order.iter().position(|h| *h == foreground_id) else {
+            return;
+        };
+        let len = order.len() as i32;
+        let next = (pos as i32 + delta).rem_euclid(len) as usize;
+        focus_window_attached(HWND(order[next] as *mut _));
+    }
+}
+
 pub fn window_at(x: i32, y: i32) -> Option<HWND> {
     // SAFETY: `WindowFromPoint` takes a `POINT` by value and returns an `HWND`;
     // `GetAncestor` walks that handle to its root with a valid flag. Neither
@@ -1709,6 +1931,7 @@ mod tests {
             class: format!("class-{hwnd}"),
             process_path: format!(r"C:\App\app{hwnd}.exe"),
             title: format!("App {hwnd}"),
+            rect: Rect::default(),
         }
     }
 

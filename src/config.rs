@@ -78,6 +78,39 @@ pub enum TabBehavior {
     Ignore,
 }
 
+/// Modifier key that arms drag-snap (F1). `Ctrl` reproduces the historical
+/// behaviour exactly; `Shift`/`Alt` are alternatives for users whose apps
+/// intercept Ctrl+drag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DragSnapModifier {
+    #[default]
+    Ctrl,
+    Shift,
+    Alt,
+}
+
+impl DragSnapModifier {
+    /// Wire name used by `SettingsDto` (snake_case, matching serde).
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl",
+            Self::Shift => "shift",
+            Self::Alt => "alt",
+        }
+    }
+
+    /// Parse a wire name; unknown values fall back to `Ctrl` (today's
+    /// behaviour) so a crafted DTO can never arm an unexpected key.
+    pub fn from_wire_name(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shift" => Self::Shift,
+            "alt" => Self::Alt,
+            _ => Self::Ctrl,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CloseAction {
@@ -221,6 +254,18 @@ pub struct Settings {
     /// Settings view no longer presents a toggle for it.
     #[serde(default)]
     pub auto_launch_on_startup: bool,
+    /// Modifier that arms drag-snap (F1). Defaults to Ctrl — the historical
+    /// behaviour — so old configs load unchanged.
+    #[serde(default)]
+    pub drag_snap_modifier: DragSnapModifier,
+    /// When true, pressing the right mouse button during a left-button drag
+    /// toggles snapping on/off (F1). Default false.
+    #[serde(default)]
+    pub drag_snap_right_click: bool,
+    /// When true, zones appear on every drag and holding the drag-snap
+    /// modifier disables snapping instead (F1). Default false.
+    #[serde(default)]
+    pub drag_snap_always: bool,
     /// Retained for config compatibility; currently unused (no resolution
     /// selector in the UI). Kept so older config files still load unchanged.
     #[serde(default = "default_resolutions")]
@@ -254,6 +299,9 @@ impl Default for Settings {
             dwm_snap_retries: 2,
             min_window_px: 150,
             auto_launch_on_startup: false,
+            drag_snap_modifier: DragSnapModifier::default(),
+            drag_snap_right_click: false,
+            drag_snap_always: false,
             resolutions: default_resolutions(),
             app_list_cap: default_app_list_cap(),
             running_apps_ttl_secs: default_running_apps_ttl_secs(),
@@ -718,6 +766,44 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(back.settings.auto_launch_on_startup);
+    }
+
+    #[test]
+    fn drag_snap_defaults_reproduce_ctrl_behaviour_from_old_json() {
+        // F1: old configs without the fields load as Ctrl / false / false —
+        // exactly today's behaviour.
+        let old: AppConfig =
+            serde_json::from_str(r#"{"profiles":{},"active_profile":"","settings":{}}"#).unwrap();
+        assert_eq!(old.settings.drag_snap_modifier, DragSnapModifier::Ctrl);
+        assert!(!old.settings.drag_snap_right_click);
+        assert!(!old.settings.drag_snap_always);
+        assert_eq!(
+            Settings::default().drag_snap_modifier,
+            DragSnapModifier::Ctrl
+        );
+
+        // Non-default values survive a round trip, wire names are snake_case.
+        let mut cfg = default_config();
+        cfg.settings.drag_snap_modifier = DragSnapModifier::Shift;
+        cfg.settings.drag_snap_right_click = true;
+        cfg.settings.drag_snap_always = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"drag_snap_modifier\":\"shift\""), "{json}");
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.settings.drag_snap_modifier, DragSnapModifier::Shift);
+        assert!(back.settings.drag_snap_right_click);
+        assert!(back.settings.drag_snap_always);
+
+        // Wire-name parsing is fail-soft to Ctrl.
+        assert_eq!(
+            DragSnapModifier::from_wire_name("alt"),
+            DragSnapModifier::Alt
+        );
+        assert_eq!(
+            DragSnapModifier::from_wire_name("bogus"),
+            DragSnapModifier::Ctrl
+        );
+        assert_eq!(DragSnapModifier::Alt.wire_name(), "alt");
     }
 
     /// Task 5.10 (#54): in-app shortcut defaults are exactly the

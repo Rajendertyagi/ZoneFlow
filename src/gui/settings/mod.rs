@@ -139,6 +139,13 @@ pub struct SettingsForm {
     signature_hotkey_bindings: String,
     auto_start: bool,
     close_action: CloseAction,
+    /// F1 drag-snap trigger draft values (Editor page).
+    drag_snap_modifier: crate::config::DragSnapModifier,
+    drag_snap_right_click: bool,
+    drag_snap_always: bool,
+    /// F2 startup auto-apply draft value (Startup & close page); mirrors
+    /// `Settings.auto_launch_on_startup`.
+    auto_launch_on_startup: bool,
     app_store: Entity<AppStore>,
     /// Two-pane Settings state (Task F12): selected page + search
     /// query for the gpui-kit `Settings` component. Owned here so the
@@ -193,6 +200,10 @@ impl SettingsForm {
             signature_hotkey_bindings: String::new(),
             auto_start: false,
             close_action: CloseAction::Ask,
+            drag_snap_modifier: crate::config::DragSnapModifier::Ctrl,
+            drag_snap_right_click: false,
+            drag_snap_always: false,
+            auto_launch_on_startup: false,
             app_store,
             settings_state,
         }
@@ -296,6 +307,13 @@ impl SettingsForm {
             // actually has; `draft.auto_start` is only the saved target.
             self.auto_start = snap.auto_start_registered;
             self.close_action = snap.draft.close_action;
+            // F1/F2 draft values seed from the snapshot settings (the
+            // signature above already includes them via `snap.settings`).
+            self.drag_snap_modifier =
+                crate::config::DragSnapModifier::from_wire_name(&snap.settings.drag_snap_modifier);
+            self.drag_snap_right_click = snap.settings.drag_snap_right_click;
+            self.drag_snap_always = snap.settings.drag_snap_always;
+            self.auto_launch_on_startup = snap.settings.auto_launch_on_startup;
 
             let s = &snap.settings;
             let values = [
@@ -628,6 +646,11 @@ impl SettingsForm {
         }
 
         let mut settings: SettingsDto = snapshot.settings.clone();
+        // F1/F2 draft controls (segmented/switches, no text parsing).
+        settings.drag_snap_modifier = self.drag_snap_modifier.wire_name().to_string();
+        settings.drag_snap_right_click = self.drag_snap_right_click;
+        settings.drag_snap_always = self.drag_snap_always;
+        settings.auto_launch_on_startup = self.auto_launch_on_startup;
         let mut errors: FieldErrors = BTreeMap::new();
 
         if let Some(v) = read_int(&self.fields.grid_cols, cx, "grid_cols", &mut errors) {
@@ -1451,6 +1474,123 @@ mod tests {
             set(&tints, "rgba(255,0,0,0.5)", window, app);
             let (settings, _options) = collect(&form, app).expect("valid rgba must pass");
             assert_eq!(settings.zone_tints, vec!["rgba(255,0,0,0.5)".to_string()]);
+        });
+    }
+
+    /// F1: Editor drag-snap controls (segmented modifier + switches) seed
+    /// from the snapshot, dirty the form, and collect into SettingsDto.
+    #[gpui_kit::test]
+    fn drag_snap_controls_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let snap = snapshot(false, false);
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+
+            // Seeded defaults: Ctrl / off / off, clean.
+            assert_eq!(
+                form.read(app).drag_snap_modifier,
+                crate::config::DragSnapModifier::Ctrl
+            );
+            assert!(!form.read(app).drag_snap_right_click);
+            assert!(!form.read(app).drag_snap_always);
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            // Segmented + switches (what the Editor page controls write).
+            form.update(app, |f, cx| {
+                f.drag_snap_modifier = crate::config::DragSnapModifier::Shift;
+                f.drag_snap_right_click = true;
+                f.drag_snap_always = true;
+                cx.notify();
+            });
+            assert!(
+                form.read(app).is_settings_dirty(app, &snap),
+                "drag-snap edits must dirty the form"
+            );
+            let (settings, _options) = form
+                .read(app)
+                .collect_settings(app, &snap)
+                .expect("drag-snap values must collect");
+            assert_eq!(settings.drag_snap_modifier, "shift");
+            assert!(settings.drag_snap_right_click);
+            assert!(settings.drag_snap_always);
+            let pending = form.read(app).pending_close_values(app).unwrap().unwrap();
+            let pending_settings = pending.settings.as_ref().unwrap().0.clone();
+            assert_eq!(pending_settings.drag_snap_modifier, "shift");
+            assert!(pending_settings.drag_snap_right_click);
+            assert!(pending_settings.drag_snap_always);
+
+            // Reverting to the baseline cleans the form again.
+            form.update(app, |f, cx| {
+                f.drag_snap_modifier = crate::config::DragSnapModifier::Ctrl;
+                f.drag_snap_right_click = false;
+                f.drag_snap_always = false;
+                cx.notify();
+            });
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            // A snapshot carrying non-defaults reseeds the controls.
+            let mut applied = snapshot(false, false);
+            applied.settings.drag_snap_modifier = "alt".into();
+            applied.settings.drag_snap_right_click = true;
+            applied.settings.drag_snap_always = true;
+            form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
+            assert_eq!(
+                form.read(app).drag_snap_modifier,
+                crate::config::DragSnapModifier::Alt
+            );
+            assert!(form.read(app).drag_snap_right_click);
+            assert!(form.read(app).drag_snap_always);
+            assert!(!form.read(app).is_settings_dirty(app, &applied));
+        });
+    }
+
+    /// F2: Startup & close "Apply active profile at startup" switch seeds
+    /// from the snapshot, dirties the form, and collects into SettingsDto.
+    #[gpui_kit::test]
+    fn startup_auto_launch_switch_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let snap = snapshot(false, false);
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+            assert!(!form.read(app).auto_launch_on_startup);
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            form.update(app, |f, cx| {
+                f.auto_launch_on_startup = true;
+                cx.notify();
+            });
+            assert!(
+                form.read(app).is_settings_dirty(app, &snap),
+                "startup auto-apply toggle must dirty the form"
+            );
+            let (settings, _options) = form
+                .read(app)
+                .collect_settings(app, &snap)
+                .expect("startup toggle must collect");
+            assert!(settings.auto_launch_on_startup);
+            let pending = form.read(app).pending_close_values(app).unwrap().unwrap();
+            assert!(pending.settings.as_ref().unwrap().0.auto_launch_on_startup);
+
+            form.update(app, |f, cx| {
+                f.auto_launch_on_startup = false;
+                cx.notify();
+            });
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            // Snapshot with the opt-in on reseeds the switch.
+            let mut applied = snapshot(false, false);
+            applied.settings.auto_launch_on_startup = true;
+            form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
+            assert!(form.read(app).auto_launch_on_startup);
+            assert!(!form.read(app).is_settings_dirty(app, &applied));
         });
     }
 }

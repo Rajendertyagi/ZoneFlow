@@ -177,6 +177,10 @@ pub struct SettingsDto {
     pub min_window_px: i32,
     pub zone_tints: Vec<String>,
     pub auto_launch_on_startup: bool,
+    /// Drag-snap modifier wire name ("ctrl" | "shift" | "alt", F1).
+    pub drag_snap_modifier: String,
+    pub drag_snap_right_click: bool,
+    pub drag_snap_always: bool,
     pub resolutions: Vec<crate::config::ResolutionPreset>,
     pub app_list_cap: usize,
     pub running_apps_ttl_secs: u64,
@@ -207,6 +211,9 @@ impl From<&Settings> for SettingsDto {
             min_window_px: s.min_window_px,
             zone_tints: s.zone_tints.clone(),
             auto_launch_on_startup: s.auto_launch_on_startup,
+            drag_snap_modifier: s.drag_snap_modifier.wire_name().to_string(),
+            drag_snap_right_click: s.drag_snap_right_click,
+            drag_snap_always: s.drag_snap_always,
             resolutions: s.resolutions.clone(),
             app_list_cap: s.app_list_cap,
             running_apps_ttl_secs: s.running_apps_ttl_secs,
@@ -233,6 +240,11 @@ impl From<SettingsDto> for Settings {
             min_window_px: d.min_window_px,
             zone_tints: d.zone_tints,
             auto_launch_on_startup: d.auto_launch_on_startup,
+            drag_snap_modifier: crate::config::DragSnapModifier::from_wire_name(
+                &d.drag_snap_modifier,
+            ),
+            drag_snap_right_click: d.drag_snap_right_click,
+            drag_snap_always: d.drag_snap_always,
             resolutions: d.resolutions,
             app_list_cap: d.app_list_cap,
             running_apps_ttl_secs: d.running_apps_ttl_secs,
@@ -644,14 +656,41 @@ mod tests {
             grid_cols: 9,
             overlay_active_alpha: 222,
             auto_launch_on_startup: true,
+            drag_snap_modifier: crate::config::DragSnapModifier::Alt,
+            drag_snap_right_click: true,
+            drag_snap_always: true,
             ..Default::default()
         };
         let dto = SettingsDto::from(&s);
+        assert_eq!(dto.drag_snap_modifier, "alt");
+        assert!(dto.drag_snap_right_click);
+        assert!(dto.drag_snap_always);
         let back = Settings::from(dto);
         assert_eq!(back.grid_cols, 9);
         assert_eq!(back.overlay_active_alpha, 222);
         assert!(back.auto_launch_on_startup);
+        assert_eq!(
+            back.drag_snap_modifier,
+            crate::config::DragSnapModifier::Alt
+        );
+        assert!(back.drag_snap_right_click);
+        assert!(back.drag_snap_always);
         assert_eq!(back.resolutions.len(), 3);
+
+        // Old DTO JSON without the F1 fields defaults to Ctrl/false/false.
+        let old: SettingsDto = serde_json::from_str(r#"{"grid_cols":9}"#).unwrap();
+        assert_eq!(old.drag_snap_modifier, "ctrl");
+        assert!(!old.drag_snap_right_click);
+        assert!(!old.drag_snap_always);
+        // Unknown modifier wire values fail soft to Ctrl.
+        let bogus = Settings::from(SettingsDto {
+            drag_snap_modifier: "hyper".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            bogus.drag_snap_modifier,
+            crate::config::DragSnapModifier::Ctrl
+        );
     }
 
     #[test]

@@ -502,6 +502,42 @@ pub struct CandidateWindow {
     pub class: String,
     pub process_path: String,
     pub title: String,
+    /// Outer window rectangle in screen pixels (F3), populated via
+    /// `GetWindowRect` at enumeration time. Additive: existing consumers
+    /// that ignore it are unaffected.
+    pub rect: Rect,
+}
+
+/// HWNDs (in enumeration/Z-order) whose window belongs to `zone` (F3):
+/// the window centre lies inside the zone, OR more than half of the
+/// window's area intersects the zone. The intersection ratio is only
+/// computed when the window area is positive (zero-area guard, §12);
+/// the centre test still applies to zero-area windows. Enumeration
+/// order is preserved so cycling follows Z-order.
+pub fn zone_stack_order(windows: &[(isize, Rect)], zone: Rect) -> Vec<isize> {
+    windows
+        .iter()
+        .filter(|(_, r)| {
+            let cx = r.x + r.w / 2;
+            let cy = r.y + r.h / 2;
+            if cx >= zone.x && cx < zone.x + zone.w && cy >= zone.y && cy < zone.y + zone.h {
+                return true;
+            }
+            let area = r.w as i64 * r.h as i64;
+            if area <= 0 {
+                return false;
+            }
+            let ix = (r.x + r.w).min(zone.x + zone.w) - r.x.max(zone.x);
+            let iy = (r.y + r.h).min(zone.y + zone.h) - r.y.max(zone.y);
+            if ix <= 0 || iy <= 0 {
+                return false;
+            }
+            let intersection = ix as i64 * iy as i64;
+            // Strictly more than half: 2 * intersection > area.
+            2 * intersection > area
+        })
+        .map(|(hwnd, _)| *hwnd)
+        .collect()
 }
 
 /// Filter enumerated windows down to the authoritative job process tree.
@@ -1006,6 +1042,7 @@ mod tests {
             class: class.into(),
             process_path: path.into(),
             title: format!("window-{hwnd}"),
+            rect: Rect::default(),
         }
     }
 
@@ -1168,6 +1205,58 @@ mod tests {
         let text = describe_windows(&[untitled]);
         assert!(text.contains("<untitled>"));
         assert!(text.contains("<unknown>"));
+    }
+
+    // --- F3: zone stack membership/order (pure) ---
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn zone_stack_order_centre_inside_and_order_preserved() {
+        let zone = rect(0, 0, 100, 100);
+        let windows = vec![
+            (30, rect(10, 10, 20, 20)),   // centre inside
+            (10, rect(200, 200, 20, 20)), // outside entirely
+            (20, rect(40, 40, 20, 20)),   // centre inside
+        ];
+        // Enumeration order preserved (not sorted by hwnd).
+        assert_eq!(zone_stack_order(&windows, zone), vec![30, 20]);
+        assert!(zone_stack_order(&[], zone).is_empty());
+    }
+
+    #[test]
+    fn zone_stack_order_majority_overlap_and_strict_threshold() {
+        let zone = rect(0, 0, 100, 100);
+        // Mostly inside the zone (90% of its area): member.
+        let windows = vec![(1, rect(10, 0, 100, 100))];
+        assert_eq!(zone_stack_order(&windows, zone), vec![1]);
+        // Exactly half inside (centre on the zone edge, excluded by the
+        // half-open centre test) is NOT > 50%: excluded.
+        let half = vec![(2, rect(50, 0, 100, 100))]; // 50x100 of 100x100 = 50%
+        assert!(zone_stack_order(&half, zone).is_empty());
+        // Less than half inside.
+        let less = vec![(3, rect(80, 0, 100, 100))]; // 20%
+        assert!(zone_stack_order(&less, zone).is_empty());
+        // Large overlap but centre outside the zone: the overlapping
+        // fraction is necessarily <= 50% (45% here), so excluded.
+        let wide = vec![(4, rect(10, 0, 200, 100))];
+        assert!(zone_stack_order(&wide, zone).is_empty());
+    }
+
+    #[test]
+    fn zone_stack_order_zero_area_guard() {
+        let zone = rect(0, 0, 100, 100);
+        // Zero-area window whose point (centre) is inside: included by centre.
+        let inside = vec![(1, rect(50, 50, 0, 0))];
+        assert_eq!(zone_stack_order(&inside, zone), vec![1]);
+        // Zero-area outside: no ratio computed, excluded (no div-by-zero).
+        let outside = vec![(2, rect(500, 500, 0, 0))];
+        assert!(zone_stack_order(&outside, zone).is_empty());
+        // Zero-width but tall window straddling: area 0 -> centre only.
+        let straddle = vec![(3, rect(50, -50, 0, 200))]; // centre (50,50) inside
+        assert_eq!(zone_stack_order(&straddle, zone), vec![3]);
     }
 
     #[test]

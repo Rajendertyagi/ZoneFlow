@@ -161,6 +161,28 @@ fn main() {
     // released deterministically from `on_app_quit` (see gui::mod).
     let bridge_cmd_tx = Arc::new(Mutex::new(Some(cmd_tx.clone())));
 
+    // F2: deferred one-shot startup auto-apply. A short-lived thread sleeps
+    // ~1s (shell/login settle) then asks the worker to Launch & Arrange the
+    // active profile; the worker no-ops unless the user opted in
+    // (`auto_launch_on_startup`) and the layout is enabled. Never blocks
+    // startup: the send is fire-and-forget on its own thread.
+    {
+        let startup_cmd_tx = cmd_tx.clone();
+        std::thread::Builder::new()
+            .name("zoneflow-startup-apply".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                let (reply, _rx) = tokio::sync::oneshot::channel();
+                let _ = startup_cmd_tx.send(api::worker::Command {
+                    payload: api::commands::CommandPayload::Action(
+                        screenlayout::system::Action::StartupAutoApply,
+                    ),
+                    reply,
+                });
+            })
+            .ok();
+    }
+
     // --- native thread (barrier: loop → wait for FinishAllowed → finish) ---
     let (finish_tx, finish_rx) = mpsc::channel::<()>();
     let native_cfg = cfg.clone();

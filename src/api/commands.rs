@@ -1339,6 +1339,7 @@ pub fn handle(
             // Reverse update: overlay tints/alpha are cached on the native
             // thread, so a Settings edit must refresh them (§3.3 step 4).
             ctx.notifier.sync_overlay_style(&inner.draft.settings);
+            ctx.notifier.sync_drag_snap_options(&inner.draft.settings);
             inner.log("info", "Settings updated");
             ok()
         }
@@ -1375,6 +1376,7 @@ pub fn handle(
             // because `commit_autostart` compares against registry truth.
             commit_autostart(auto_start_target)?;
             ctx.notifier.sync_overlay_style(&inner.draft.settings);
+            ctx.notifier.sync_drag_snap_options(&inner.draft.settings);
             inner.log("info", "Settings and application options updated");
             ok()
         }
@@ -1535,6 +1537,7 @@ fn handle_action(
             ctx.notifier.set_toggle_label(inner.layout_enabled);
             ctx.notifier.reregister_hotkeys(&inner.draft.hotkeys);
             ctx.notifier.sync_overlay_style(&inner.draft.settings);
+            ctx.notifier.sync_drag_snap_options(&inner.draft.settings);
             inner.log("info", "Reloaded config from disk");
             ok()
         }
@@ -1596,6 +1599,40 @@ fn handle_action(
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
             crate::engine::cycle_zone_axis(&cfg, dx, dy);
+            ok()
+        }
+        Action::StartupAutoApply => {
+            // F2: one-shot startup apply. Silent no-op unless the user
+            // opted in AND the layout is enabled; a dirty draft at startup
+            // (should not happen, but never error-noise on boot) logs info
+            // and skips. Otherwise the exact GUI LaunchArrange path.
+            if !inner.draft.settings.auto_launch_on_startup || !inner.layout_enabled {
+                return ok();
+            }
+            if inner.is_dirty() {
+                tracing::info!("startup auto-apply skipped: draft has unsaved changes");
+                inner.log("info", "Startup auto-apply skipped: unsaved changes");
+                return ok();
+            }
+            let name = inner.selected_profile.clone();
+            let result = match apply_profile(inner, &name, true) {
+                Ok(result) => result,
+                Err(e) => {
+                    inner.log("error", format!("startup auto-apply failed: {e}"));
+                    return Err(e);
+                }
+            };
+            ctx.notifier.rebuild_menu(inner);
+            Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
+        }
+        Action::CycleWindowInZone(delta) => {
+            // F3: mirrors Retile — inactive (ok) while disabled.
+            if !inner.layout_enabled {
+                return Ok(inactive_result(inner));
+            }
+            let mut cfg = inner.draft.clone();
+            cfg.active_profile = inner.selected_profile.clone();
+            crate::engine::cycle_window_in_zone(&cfg, delta);
             ok()
         }
         Action::Maximize => {
@@ -2031,6 +2068,97 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v["inactive"], true);
+    }
+
+    /// F2: StartupAutoApply is a silent no-op when the opt-in is off, when
+    /// the layout is disabled, or when the draft is dirty at startup; with
+    /// the opt-in on + enabled + clean it takes the LaunchArrange path.
+    #[test]
+    fn startup_auto_apply_gating() {
+        // Opt-in off (default): no-op ok, nothing applied.
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let v = handle(
+            CommandPayload::Action(Action::StartupAutoApply),
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(inner.last_apply.is_none(), "opt-in off must not apply");
+
+        // Opt-in on but layout disabled: no-op ok (not inactive_result).
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.draft.settings.auto_launch_on_startup = true;
+        inner.layout_enabled = false;
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let v = handle(
+            CommandPayload::Action(Action::StartupAutoApply),
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(
+            v.get("inactive").is_none(),
+            "disabled startup apply is a plain no-op"
+        );
+        assert!(inner.last_apply.is_none());
+
+        // Opt-in on + enabled but dirty draft: info log + no-op, draft kept.
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.draft.settings.auto_launch_on_startup = true;
+        inner.draft.gap = 99; // dirty
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let v = handle(
+            CommandPayload::Action(Action::StartupAutoApply),
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(inner.last_apply.is_none(), "dirty startup must not apply");
+        assert_eq!(inner.draft.gap, 99, "dirty draft must be left untouched");
+        assert!(inner.is_dirty());
+
+        // Opt-in on + enabled + clean: LaunchArrange path records an apply.
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.draft.settings.auto_launch_on_startup = true;
+        // Refresh the saved baseline so the opt-in itself is not "dirty".
+        inner.last_saved_json = serde_json::to_string(&inner.draft).unwrap();
+        assert!(!inner.is_dirty());
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let v = handle(
+            CommandPayload::Action(Action::StartupAutoApply),
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        let result: ApplyResultDto = serde_json::from_value(v).unwrap();
+        assert_eq!(result.intent, ApplyIntent::LaunchArrange);
+        assert!(
+            inner.last_apply.is_some(),
+            "startup apply must record last_apply"
+        );
+        assert_eq!(inner.applied_profile, inner.selected_profile);
+    }
+
+    /// F3: CycleWindowInZone mirrors Retile — inactive ok() while disabled.
+    #[test]
+    fn cycle_window_in_zone_disabled_is_inactive_noop() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.layout_enabled = false;
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        for delta in [1, -1] {
+            let v = handle(
+                CommandPayload::Action(Action::CycleWindowInZone(delta)),
+                &mut inner,
+                &mut ctx,
+            )
+            .unwrap();
+            assert_eq!(v["inactive"], true);
+            assert_eq!(v["reason"], "layout_disabled");
+        }
     }
 
     #[test]

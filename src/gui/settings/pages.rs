@@ -148,6 +148,97 @@ impl SettingsForm {
             .group(SettingGroup::new().items([mode_item, preset_item]));
 
         // --- Editor ---
+        // F1 drag-snap trigger: segmented modifier + two XSmall switches.
+        // Draft semantics unchanged (form fields -> collect_settings).
+        const DRAG_MODIFIERS: [crate::config::DragSnapModifier; 3] = [
+            crate::config::DragSnapModifier::Ctrl,
+            crate::config::DragSnapModifier::Shift,
+            crate::config::DragSnapModifier::Alt,
+        ];
+        let drag_form = this.clone();
+        let drag_modifier_item = SettingItem::new(
+            "Drag-snap trigger",
+            SettingField::render(move |_options, _window, cx| {
+                let form_inner = drag_form.clone();
+                let selected = DRAG_MODIFIERS
+                    .iter()
+                    .position(|m| *m == drag_form.read(cx).drag_snap_modifier)
+                    .unwrap_or(0);
+                TabBar::new("drag-snap-modifier")
+                    .segmented()
+                    .selected_index(selected)
+                    .on_click(move |ix, _window, cx| {
+                        let modifier = DRAG_MODIFIERS[*ix];
+                        form_inner.update(cx, |f, cx| {
+                            f.drag_snap_modifier = modifier;
+                            cx.notify();
+                        });
+                    })
+                    .children([
+                        Tab::new()
+                            .label("Ctrl")
+                            .debug_selector(|| "drag-snap-modifier-ctrl".to_string()),
+                        Tab::new()
+                            .label("Shift")
+                            .debug_selector(|| "drag-snap-modifier-shift".to_string()),
+                        Tab::new()
+                            .label("Alt")
+                            .debug_selector(|| "drag-snap-modifier-alt".to_string()),
+                    ])
+            }),
+        )
+        .description("Hold this key while dragging a window to show zones")
+        .keywords(["editor", "drag", "snap"])
+        .disabled(!self.synced);
+
+        let form_right = this.clone();
+        let drag_right_item = SettingItem::new(
+            "Right-click while dragging toggles snap",
+            SettingField::render(move |options, _window, cx| {
+                let form_inner = form_right.clone();
+                Switch::new("form-drag-snap-right-click")
+                    .with_size(UiSize::XSmall)
+                    .accessibility_label("Right-click while dragging toggles snap")
+                    .disabled(options.is_disabled())
+                    .checked(form_right.read(cx).drag_snap_right_click)
+                    .on_click(move |requested, _, cx| {
+                        let requested = *requested;
+                        form_inner.update(cx, |f, cx| {
+                            f.drag_snap_right_click = requested;
+                            cx.notify();
+                        });
+                    })
+            }),
+        )
+        .description("Press the right mouse button during a drag to toggle snapping on or off")
+        .keywords(["editor", "drag", "snap", "right-click"])
+        .disabled(!self.synced);
+
+        let form_always = this.clone();
+        let drag_always_item = SettingItem::new(
+            "Always snap while dragging (hold modifier to disable)",
+            SettingField::render(move |options, _window, cx| {
+                let form_inner = form_always.clone();
+                Switch::new("form-drag-snap-always")
+                    .with_size(UiSize::XSmall)
+                    .accessibility_label("Always snap while dragging (hold modifier to disable)")
+                    .disabled(options.is_disabled())
+                    .checked(form_always.read(cx).drag_snap_always)
+                    .on_click(move |requested, _, cx| {
+                        let requested = *requested;
+                        form_inner.update(cx, |f, cx| {
+                            f.drag_snap_always = requested;
+                            cx.notify();
+                        });
+                    })
+            }),
+        )
+        .description(
+            "Zones appear on every drag; hold the drag-snap modifier to drag without snapping",
+        )
+        .keywords(["editor", "drag", "snap", "always"])
+        .disabled(!self.synced);
+
         let editor_page =
             SettingPage::new("Editor")
                 .resettable(false)
@@ -208,6 +299,9 @@ impl SettingsForm {
                         self.fields.gap.clone(),
                         true,
                     ),
+                    drag_modifier_item,
+                    drag_right_item,
+                    drag_always_item,
                 ]));
 
         // --- Startup & close (draft) ---
@@ -234,6 +328,31 @@ impl SettingsForm {
             }),
         )
         .description("Launch ZoneFlow when you sign in")
+        .disabled(!self.synced);
+
+        // F2: apply the active profile once at startup (distinct from
+        // "Start with Windows" above — this launches assigned apps).
+        let form_launch = this.clone();
+        let auto_launch_item = SettingItem::new(
+            "Apply active profile at startup",
+            SettingField::render(move |options, _window, cx| {
+                let form_inner = form_launch.clone();
+                Switch::new("form-auto-launch-startup")
+                    .with_size(UiSize::XSmall)
+                    .accessibility_label("Apply active profile at startup")
+                    .disabled(options.is_disabled())
+                    .checked(form_launch.read(cx).auto_launch_on_startup)
+                    .on_click(move |requested, _, cx| {
+                        let requested = *requested;
+                        form_inner.update(cx, |f, cx| {
+                            f.auto_launch_on_startup = requested;
+                            cx.notify();
+                        });
+                    })
+            }),
+        )
+        .description("Launches assigned apps and arranges them once when ZoneFlow starts")
+        .keywords(["startup & close", "startup", "apply", "launch"])
         .disabled(!self.synced);
 
         // Vertical choice with per-option descriptions (Task F12
@@ -339,7 +458,7 @@ impl SettingsForm {
         let close_item = close_item.keywords(["startup & close", "startup"]);
         let startup_page = SettingPage::new("Startup & close")
             .resettable(false)
-            .group(SettingGroup::new().items([autostart_item, close_item]));
+            .group(SettingGroup::new().items([autostart_item, auto_launch_item, close_item]));
 
         // --- Overlay ---
         let overlay_page =

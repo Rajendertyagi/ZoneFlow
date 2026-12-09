@@ -40,6 +40,13 @@ pub enum Action {
     ToggleEnabled,
     /// Tray profile click (D6): apply when enabled, select-only when disabled.
     ProfileApply(String),
+    /// One-shot startup auto-apply (F2): sent once by the binary ~1s after
+    /// spawn when `Settings.auto_launch_on_startup` may be on. Never
+    /// bindable (not in `FIXED_HOTKEY_ACTIONS`, no tray entry).
+    StartupAutoApply,
+    /// Cycle focus to the next/previous window stacked in the foreground
+    /// window's zone (F3): `+1` next, `-1` previous (wraps).
+    CycleWindowInZone(i32),
 }
 
 pub struct System {
@@ -453,6 +460,20 @@ const FIXED_HOTKEY_ACTIONS: &[(&str, &str, Option<&str>, Action)] = &[
         None,
         Action::ToggleEnabled,
     ),
+    // F3: cycle windows stacked in one zone (Ctrl+Alt+PgUp/PgDn, matching
+    // the existing Ctrl+Alt+arrow family).
+    (
+        "next_in_zone",
+        "Next window in zone",
+        Some("Ctrl+Alt+PageDown"),
+        Action::CycleWindowInZone(1),
+    ),
+    (
+        "prev_in_zone",
+        "Previous window in zone",
+        Some("Ctrl+Alt+PageUp"),
+        Action::CycleWindowInZone(-1),
+    ),
 ];
 
 /// All bindable actions for a profile count (Task 5.9): dynamic
@@ -654,6 +675,9 @@ mod tests {
         expected.insert("maximize".into(), "Win+Up".into());
         expected.insert("restore".into(), "Win+Down".into());
         expected.insert("reload".into(), "Ctrl+Alt+R".into());
+        // F3: zone-cycle defaults join the map (additive).
+        expected.insert("next_in_zone".into(), "Ctrl+Alt+PageDown".into());
+        expected.insert("prev_in_zone".into(), "Ctrl+Alt+PageUp".into());
         assert_eq!(default_hotkeys(), expected);
 
         for def in hotkey_defs(9) {
@@ -713,6 +737,36 @@ mod tests {
             .expect("profile_10 def");
         assert!(p10.default_binding.is_none());
         assert!(defs.iter().any(|d| d.name == "exit"));
+    }
+
+    /// F2/F3: `StartupAutoApply` is never bindable (no registry entry, no
+    /// name mapping), while the zone-cycle actions classify and carry
+    /// their fixed defaults.
+    #[test]
+    fn startup_auto_apply_is_never_bindable_and_zone_cycle_classifies() {
+        assert!(action_for_name("startup_auto_apply").is_none());
+        assert!(hotkey_defs(9)
+            .iter()
+            .all(|d| !matches!(d.action, Action::StartupAutoApply)));
+        assert!(matches!(
+            classify_binding("next_in_zone", "Ctrl+Alt+PageDown"),
+            BindingClass::Register(Action::CycleWindowInZone(1), _)
+        ));
+        assert!(matches!(
+            classify_binding("prev_in_zone", "Ctrl+Alt+PageUp"),
+            BindingClass::Register(Action::CycleWindowInZone(-1), _)
+        ));
+        let defs = hotkey_defs(9);
+        let next = defs
+            .iter()
+            .find(|d| d.name == "next_in_zone")
+            .expect("next def");
+        assert_eq!(next.default_binding.as_deref(), Some("Ctrl+Alt+PageDown"));
+        let prev = defs
+            .iter()
+            .find(|d| d.name == "prev_in_zone")
+            .expect("prev def");
+        assert_eq!(prev.default_binding.as_deref(), Some("Ctrl+Alt+PageUp"));
     }
 
     #[test]

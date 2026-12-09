@@ -53,8 +53,57 @@ const IDLE_MS: u32 = 150;
 const ACTIVE_MS: u32 = 16;
 const QUEUE_CAP: usize = 256;
 const VK_CONTROL: i32 = 0x11;
+const VK_SHIFT: i32 = 0x10;
+const VK_MENU: i32 = 0x12;
 const VK_LBUTTON: i32 = 0x01;
+const VK_RBUTTON: i32 = 0x02;
 const VK_ESCAPE: i32 = 0x1B;
+
+/// Drag-snap trigger options (F1), mirrored from `Settings` by the worker
+/// via `NativeMessage::SetDragSnapOptions`. The default reproduces the
+/// historical Ctrl+drag behaviour exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragSnapOptions {
+    pub modifier_vk: i32,
+    pub right_click: bool,
+    pub always: bool,
+}
+
+impl Default for DragSnapOptions {
+    fn default() -> Self {
+        Self {
+            modifier_vk: VK_CONTROL,
+            right_click: false,
+            always: false,
+        }
+    }
+}
+
+impl DragSnapOptions {
+    /// Derive from authoritative Settings (Ctrl=VK_CONTROL, Shift=VK_SHIFT,
+    /// Alt=VK_MENU).
+    pub fn from_settings(settings: &crate::config::Settings) -> Self {
+        let modifier_vk = match settings.drag_snap_modifier {
+            crate::config::DragSnapModifier::Ctrl => VK_CONTROL,
+            crate::config::DragSnapModifier::Shift => VK_SHIFT,
+            crate::config::DragSnapModifier::Alt => VK_MENU,
+        };
+        Self {
+            modifier_vk,
+            right_click: settings.drag_snap_right_click,
+            always: settings.drag_snap_always,
+        }
+    }
+}
+
+/// One poll of the physical inputs the gesture machine consumes (F1).
+/// `modifier_down` is whichever key `DragSnapOptions::modifier_vk` names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GestureInputs {
+    pub modifier_down: bool,
+    pub right_down: bool,
+    pub left_down: bool,
+}
 
 /// Native-only overlay zone payload: geometry plus a short display label.
 ///
@@ -103,6 +152,13 @@ pub enum NativeMessage {
         inactive_alpha: u8,
         active_alpha: u8,
     },
+    /// Full-state refresh of the drag-snap trigger options (F1; idempotent,
+    /// kind-coalesced — latest wins).
+    SetDragSnapOptions {
+        modifier_vk: i32,
+        right_click: bool,
+        always: bool,
+    },
     ShowOverlay,
     HideOverlay,
     /// Must-not-drop: latches shutdown on the native thread.
@@ -120,6 +176,7 @@ impl NativeMessage {
             Self::SetOverlayStyle { .. } => 4,
             Self::ShowOverlay => 5,
             Self::HideOverlay => 6,
+            Self::SetDragSnapOptions { .. } => 7,
             Self::Shutdown => 255,
         }
     }
@@ -321,6 +378,17 @@ impl NativeNotifier {
             tints,
             inactive_alpha,
             active_alpha,
+        });
+    }
+
+    /// Derive and push the drag-snap trigger options from the authoritative
+    /// Settings (F1). Full-state and kind-coalesced like the overlay style.
+    pub fn sync_drag_snap_options(&self, settings: &crate::config::Settings) {
+        let opts = DragSnapOptions::from_settings(settings);
+        self.send(NativeMessage::SetDragSnapOptions {
+            modifier_vk: opts.modifier_vk,
+            right_click: opts.right_click,
+            always: opts.always,
         });
     }
 
@@ -703,6 +771,9 @@ pub struct NativeLoop {
     /// false, Ctrl+drag must never show the overlay (the worker would reject
     /// the drop as inactive), so the gesture is ignored entirely.
     enabled: bool,
+    /// F1 drag-snap trigger options, seeded from Settings at startup and
+    /// refreshed by `SetDragSnapOptions` thereafter.
+    drag_snap: DragSnapOptions,
 }
 
 impl NativeLoop {
@@ -880,6 +951,7 @@ impl NativeLoop {
             inactive_alpha: cfg.settings.overlay_inactive_alpha,
             active_alpha: cfg.settings.overlay_active_alpha,
             enabled: true,
+            drag_snap: DragSnapOptions::from_settings(&cfg.settings),
         })
     }
 
@@ -893,6 +965,12 @@ impl NativeLoop {
     /// worker after every state change.
     pub fn set_zones(&mut self, zones: Vec<OverlayZone>) {
         self.zones = zones;
+    }
+
+    /// Refresh the drag-snap trigger options from a Settings change (F1) so
+    /// the next drag uses the new modifier/toggles without a restart.
+    pub fn set_drag_snap_options(&mut self, opts: DragSnapOptions) {
+        self.drag_snap = opts;
     }
 
     /// Refresh cached overlay colours/alpha from a Settings change so the next
@@ -1107,9 +1185,9 @@ impl NativeLoop {
             // takes priority over a drop on the same iteration (WP5 / AC10).
             // While the layout is disabled (D4) the overlay is never shown, so
             // a Ctrl+drag cannot highlight zones whose drop would be ignored.
-            let down = gesture_down();
+            let inputs = gesture_inputs(&self.drag_snap);
             let escape = escape_down();
-            let (next, step) = gesture_step(self.enabled, down, escape, gesture);
+            let (next, step) = gesture_step(self.enabled, inputs, escape, self.drag_snap, gesture);
             gesture = next;
             match step {
                 GestureStep::Begin => {
@@ -1176,6 +1254,15 @@ impl NativeLoop {
                     inactive_alpha,
                     active_alpha,
                 } => self.set_overlay_style(tints, inactive_alpha, active_alpha),
+                NativeMessage::SetDragSnapOptions {
+                    modifier_vk,
+                    right_click,
+                    always,
+                } => self.set_drag_snap_options(DragSnapOptions {
+                    modifier_vk,
+                    right_click,
+                    always,
+                }),
                 NativeMessage::ShowOverlay => self.show_overlay(),
                 NativeMessage::HideOverlay => self.hide_overlay(),
                 NativeMessage::Shutdown => shutdown.trigger(),
@@ -1393,6 +1480,15 @@ impl NativeLoop {
                     inactive_alpha,
                     active_alpha,
                 } => self.set_overlay_style(tints, inactive_alpha, active_alpha),
+                NativeMessage::SetDragSnapOptions {
+                    modifier_vk,
+                    right_click,
+                    always,
+                } => self.set_drag_snap_options(DragSnapOptions {
+                    modifier_vk,
+                    right_click,
+                    always,
+                }),
                 NativeMessage::ShowOverlay => self.show_overlay(),
                 NativeMessage::HideOverlay => self.hide_overlay(),
                 NativeMessage::Shutdown => {}
@@ -1443,14 +1539,21 @@ impl NativeLoop {
 /// Pure gesture state owned by the native main thread (WP5 / AC10).
 ///
 /// `cancelled_until_release` is a general "cancelled until release" latch: once
-/// Escape cancels an active gesture OR the layout is disabled while Ctrl and
-/// LeftButton are held, no new gesture may start until Ctrl or LeftButton is
-/// released. This prevents the next loop iteration (or a mid-hold re-enable)
-/// from restarting the same held gesture.
+/// Escape cancels an active gesture OR the layout is disabled while the snap
+/// condition and LeftButton are held, no new gesture may start until the
+/// LeftButton is released. This prevents the next loop iteration (or a
+/// mid-hold re-enable) from restarting the same held gesture.
+///
+/// F1 additions: `right_toggle` is the right-click toggle latch (XORed into
+/// the snap condition while `right_click` is enabled; reset when the
+/// LeftButton is released) and `prev_right_down` tracks the previous poll's
+/// right-button state so only a fresh RMB *edge* while LMB is held flips it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct GestureState {
     active: bool,
     cancelled_until_release: bool,
+    right_toggle: bool,
+    prev_right_down: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1472,35 +1575,72 @@ enum GestureStep {
 
 /// Decide the next gesture state and overlay action without any Win32 calls.
 ///
+/// The snap condition (F1) is `always ? !modifier_held : modifier_held`,
+/// XORed with the right-click toggle latch when that option is enabled
+/// (an RMB edge while LMB is held flips the latch). A gesture is "down"
+/// when the snap condition holds and LMB is held.
+///
 /// Priority order (WP5 / AC10, preserving D3/D4):
 /// 1. Escape while active -> latch cancel, hide, clear, NO drop.
-/// 2. Ctrl/LButton released -> clear latch; end a normal drag with a drop, but
-///    a drag ended while disabled is still cancelled without a drop (D4).
-/// 3. Disabled layout while held -> never show; cancel in-flight without a
-///    drop. ALWAYS set the latch so a mid-hold re-enable cannot restart the
-///    gesture; it still needs a release edge to clear.
-/// 4. Latched + still held -> suppressed (no overlay show/update, no drop).
-/// 5. Normal begin/track edges.
+/// 2. LeftButton released -> clear latch + toggle; end a normal drag with a
+///    drop, but a drag ended while disabled is still cancelled (D4).
+/// 3. Snap condition off while LMB held (modifier released, always-mode
+///    modifier pressed, or RMB toggled off) -> cancel in-flight WITHOUT a
+///    drop and latch until LMB release, so re-enabling snap mid-hold cannot
+///    restart (or drop) the same drag. Never-active drags just stay Idle.
+/// 4. Disabled layout while snap held -> never show; cancel in-flight
+///    without a drop. ALWAYS set the latch so a mid-hold re-enable cannot
+///    restart the gesture; it still needs an LMB release edge to clear.
+/// 5. Latched + still held -> suppressed (no overlay show/update, no drop).
+/// 6. Normal begin/track edges.
 fn gesture_step(
     enabled: bool,
-    down: bool,
+    inputs: GestureInputs,
     escape: bool,
+    opts: DragSnapOptions,
     state: GestureState,
 ) -> (GestureState, GestureStep) {
+    // F1: RMB edge (fresh press while LMB held, option enabled) flips the
+    // toggle latch for this and subsequent polls of the same drag.
+    let rmb_edge =
+        opts.right_click && inputs.right_down && !state.prev_right_down && inputs.left_down;
+    let right_toggle = if rmb_edge {
+        !state.right_toggle
+    } else {
+        state.right_toggle
+    };
+    let base_snap = if opts.always {
+        !inputs.modifier_down
+    } else {
+        inputs.modifier_down
+    };
+    let snap = base_snap ^ (opts.right_click && right_toggle);
+
+    // State carried through the non-release branches: toggle/edge tracking
+    // always advance so a held RMB cannot produce a stale edge later.
+    let held = GestureState {
+        active: state.active,
+        cancelled_until_release: state.cancelled_until_release,
+        right_toggle,
+        prev_right_down: inputs.right_down,
+    };
+
     // 1) Escape takes priority over normal gesture-end handling.
     if escape && state.active {
         return (
             GestureState {
                 active: false,
                 cancelled_until_release: true,
+                ..held
             },
             GestureStep::EscapeCancel,
         );
     }
 
-    // 2) `down` is ctrl && lbtn, so releasing EITHER key makes it false. Clear
-    //    the latch; only a normal active drag while enabled may drop.
-    if !down {
+    // 2) LeftButton released: the only edge that clears the cancel latch
+    //    and the right-click toggle. Only a normal active drag while
+    //    enabled may drop.
+    if !inputs.left_down {
         let step = if state.active {
             if enabled {
                 GestureStep::End
@@ -1510,10 +1650,39 @@ fn gesture_step(
         } else {
             GestureStep::Idle
         };
-        return (GestureState::default(), step);
+        return (
+            GestureState {
+                prev_right_down: inputs.right_down,
+                ..GestureState::default()
+            },
+            step,
+        );
     }
 
-    // 3) Disabled layout while held: never show; cancel in-flight without a
+    // 3) Snap condition off while LMB is still held: hide without a drop.
+    //    Latching here means toggling snap back on mid-hold (releasing the
+    //    always-mode modifier, pressing RMB again) cannot restart the drag.
+    if !snap {
+        if state.active {
+            return (
+                GestureState {
+                    active: false,
+                    cancelled_until_release: true,
+                    ..held
+                },
+                GestureStep::Cancel,
+            );
+        }
+        return (
+            GestureState {
+                active: false,
+                ..held
+            },
+            GestureStep::Idle,
+        );
+    }
+
+    // 4) Disabled layout while held: never show; cancel in-flight without a
     //    drop (D3/D4). ALWAYS latch cancellation so re-enabling mid-hold cannot
     //    restart the gesture, whether it began disabled or was disabled mid-drag.
     if !enabled {
@@ -1521,6 +1690,7 @@ fn gesture_step(
             GestureState {
                 active: false,
                 cancelled_until_release: true,
+                ..held
             },
             if state.active {
                 GestureStep::Cancel
@@ -1530,38 +1700,42 @@ fn gesture_step(
         );
     }
 
-    // 4) Keys still held after Escape: stay suppressed until a release edge.
+    // 5) Keys still held after a cancel: stay suppressed until LMB release.
     if state.cancelled_until_release {
-        return (state, GestureStep::Idle);
+        return (held, GestureStep::Idle);
     }
 
-    // 5) Normal edges.
+    // 6) Normal edges.
     if state.active {
-        (state, GestureStep::Track)
+        (held, GestureStep::Track)
     } else {
         (
             GestureState {
                 active: true,
-                cancelled_until_release: false,
+                ..held
             },
             GestureStep::Begin,
         )
     }
 }
 
-/// Global Ctrl+LeftButton state (§3.7). `GetAsyncKeyState` reads physical key
-/// state at call time, is focus-independent, and tests the 0x8000 high bit.
-fn gesture_down() -> bool {
+/// Global modifier/right/left-button state (§3.7, F1). `GetAsyncKeyState`
+/// reads physical key state at call time, is focus-independent, and tests
+/// the 0x8000 high bit. The modifier VK comes from the live options, so a
+/// Settings change takes effect on the next poll.
+fn gesture_inputs(opts: &DragSnapOptions) -> GestureInputs {
     // SAFETY: GetAsyncKeyState takes an i32 virtual-key code by value, reads no
     // caller memory, and has no preconditions beyond a valid VK constant.
     unsafe {
-        let ctrl = (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
-        let lbtn = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
-        ctrl && lbtn
+        GestureInputs {
+            modifier_down: (GetAsyncKeyState(opts.modifier_vk) as u16 & 0x8000) != 0,
+            right_down: (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000) != 0,
+            left_down: (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0,
+        }
     }
 }
 
-/// Escape key state (WP5). Focus-independent, like `gesture_down`.
+/// Escape key state (WP5). Focus-independent, like `gesture_inputs`.
 fn escape_down() -> bool {
     // SAFETY: GetAsyncKeyState takes an i32 virtual-key code by value, reads no
     // caller memory, and has no preconditions beyond a valid VK constant.
@@ -1732,6 +1906,29 @@ fn parse_tint(s: &str) -> (u8, u8, u8) {
 mod tests {
     use super::*;
 
+    /// Legacy-signature adapter for the pre-F1 gesture tests below: `down`
+    /// maps to modifier+LMB held with default (Ctrl) options — exactly the
+    /// old `gesture_down()` semantics. New F1 tests call
+    /// `super::gesture_step` directly with explicit inputs/options.
+    fn gesture_step(
+        enabled: bool,
+        down: bool,
+        escape: bool,
+        state: GestureState,
+    ) -> (GestureState, GestureStep) {
+        super::gesture_step(
+            enabled,
+            GestureInputs {
+                modifier_down: down,
+                right_down: false,
+                left_down: down,
+            },
+            escape,
+            DragSnapOptions::default(),
+            state,
+        )
+    }
+
     #[test]
     fn queue_coalesces_same_kind_keeping_newest() {
         let q = NativeQueue::new();
@@ -1804,14 +2001,14 @@ mod tests {
     fn active_state() -> GestureState {
         GestureState {
             active: true,
-            cancelled_until_release: false,
+            ..GestureState::default()
         }
     }
 
     fn cancelled_state() -> GestureState {
         GestureState {
-            active: false,
             cancelled_until_release: true,
+            ..GestureState::default()
         }
     }
 
@@ -2177,6 +2374,299 @@ mod tests {
         );
     }
 
+    /* --------------------------- F1: drag-snap options ------------------ */
+
+    fn inputs(modifier: bool, right: bool, left: bool) -> GestureInputs {
+        GestureInputs {
+            modifier_down: modifier,
+            right_down: right,
+            left_down: left,
+        }
+    }
+
+    fn opts(right_click: bool, always: bool) -> DragSnapOptions {
+        DragSnapOptions {
+            right_click,
+            always,
+            ..DragSnapOptions::default()
+        }
+    }
+
+    #[test]
+    fn f1_modifier_matrix_normal_and_always() {
+        // Normal mode: modifier held + LMB begins; no modifier stays idle.
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(true, false, true),
+            false,
+            opts(false, false),
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Begin);
+        assert!(s.active);
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(false, false, true),
+            false,
+            opts(false, false),
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Idle);
+        assert!(!s.active && !s.cancelled_until_release);
+
+        // Always mode: no modifier begins; holding the modifier disables.
+        let (_, step) = super::gesture_step(
+            true,
+            inputs(false, false, true),
+            false,
+            opts(false, true),
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Begin);
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(true, false, true),
+            false,
+            opts(false, true),
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Idle);
+        assert!(!s.active);
+    }
+
+    #[test]
+    fn f1_snap_off_mid_drag_cancels_without_drop_and_latches() {
+        // Always mode: drag begins without modifier; pressing the modifier
+        // mid-drag turns snap off -> Cancel (never End/drop), latched.
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(false, false, true),
+            false,
+            opts(false, true),
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Begin);
+        let (s, step) =
+            super::gesture_step(true, inputs(true, false, true), false, opts(false, true), s);
+        assert_eq!(step, GestureStep::Cancel);
+        assert_ne!(step, GestureStep::End, "snap-off must not drop");
+        assert!(s.cancelled_until_release && !s.active);
+        // Releasing the modifier while LMB still held must NOT restart.
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(false, false, true),
+            false,
+            opts(false, true),
+            s,
+        );
+        assert_eq!(step, GestureStep::Idle);
+        assert!(!s.active);
+        // LMB release clears the latch with no drop; a fresh drag begins.
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(false, false, false),
+            false,
+            opts(false, true),
+            s,
+        );
+        assert_eq!(step, GestureStep::Idle);
+        assert_eq!(s, GestureState::default());
+        let (_, step) = super::gesture_step(
+            true,
+            inputs(false, false, true),
+            false,
+            opts(false, true),
+            s,
+        );
+        assert_eq!(step, GestureStep::Begin);
+
+        // Normal mode: releasing the modifier mid-drag (LMB held) also
+        // cancels without a drop; only LMB release ends a drag with End.
+        let (s, _) = super::gesture_step(
+            true,
+            inputs(true, false, true),
+            false,
+            opts(false, false),
+            GestureState::default(),
+        );
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(false, false, true),
+            false,
+            opts(false, false),
+            s,
+        );
+        assert_eq!(step, GestureStep::Cancel);
+        assert_ne!(step, GestureStep::End);
+        let (_, step) = super::gesture_step(
+            true,
+            inputs(false, false, false),
+            false,
+            opts(false, false),
+            s,
+        );
+        assert_eq!(
+            step,
+            GestureStep::Idle,
+            "release after cancel must not drop"
+        );
+    }
+
+    #[test]
+    fn f1_right_click_toggle_edges_and_latch_release() {
+        let o = opts(true, false);
+        // LMB held, no modifier: idle. RMB edge flips toggle -> Begin.
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(false, false, true),
+            false,
+            o,
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Idle);
+        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        assert_eq!(step, GestureStep::Begin);
+        assert!(s.right_toggle && s.active);
+        // RMB held (no new edge): still tracking, toggle unchanged.
+        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        assert_eq!(step, GestureStep::Track);
+        assert!(s.right_toggle);
+        // RMB released: no edge, still tracking.
+        let (s, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
+        assert_eq!(step, GestureStep::Track);
+        // Second RMB edge toggles snap off: Cancel, never End/drop.
+        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        assert_eq!(step, GestureStep::Cancel);
+        assert_ne!(step, GestureStep::End, "toggle-off must not drop");
+        assert!(!s.right_toggle && s.cancelled_until_release);
+        // LMB release clears latch + toggle; fresh plain drag stays idle.
+        let (s, step) = super::gesture_step(true, inputs(false, false, false), false, o, s);
+        assert_eq!(step, GestureStep::Idle);
+        assert_eq!(s, GestureState::default());
+        let (_, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
+        assert_eq!(
+            step,
+            GestureStep::Idle,
+            "toggle must not persist across drags"
+        );
+    }
+
+    #[test]
+    fn f1_right_click_disabled_and_edge_requires_lmb() {
+        // Option off: RMB edges never flip anything.
+        let o = opts(false, false);
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(false, true, true),
+            false,
+            o,
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Idle);
+        assert!(!s.right_toggle);
+
+        // Option on but RMB pressed BEFORE LMB: no edge while LMB held
+        // (prev_right_down already true), so no toggle.
+        let o = opts(true, false);
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(false, true, false),
+            false,
+            o,
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Idle);
+        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        assert_eq!(step, GestureStep::Idle);
+        assert!(!s.right_toggle);
+        // Release + fresh RMB edge while LMB held toggles on.
+        let (s, _) = super::gesture_step(true, inputs(false, false, true), false, o, s);
+        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        assert_eq!(step, GestureStep::Begin);
+        assert!(s.right_toggle);
+    }
+
+    #[test]
+    fn f1_escape_wins_over_toggle_and_disabled_mid_gesture() {
+        let o = opts(true, false);
+        // Active via toggle; Escape + simultaneous RMB edge -> EscapeCancel.
+        let (s, _) = super::gesture_step(
+            true,
+            inputs(false, true, true),
+            false,
+            o,
+            GestureState::default(),
+        );
+        let (s, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
+        assert_eq!(step, GestureStep::Track);
+        let (s, step) = super::gesture_step(true, inputs(false, true, true), true, o, s);
+        assert_eq!(step, GestureStep::EscapeCancel);
+        assert_ne!(step, GestureStep::End);
+        assert!(s.cancelled_until_release && !s.active);
+
+        // Disabled mid-gesture (always mode): Cancel + latch; re-enable
+        // while held stays suppressed; LMB release clears without drop.
+        let oa = opts(false, true);
+        let (s, _) = super::gesture_step(
+            true,
+            inputs(false, false, true),
+            false,
+            oa,
+            GestureState::default(),
+        );
+        let (s, step) = super::gesture_step(false, inputs(false, false, true), false, oa, s);
+        assert_eq!(step, GestureStep::Cancel);
+        assert!(s.cancelled_until_release);
+        let (s, step) = super::gesture_step(true, inputs(false, false, true), false, oa, s);
+        assert_eq!(step, GestureStep::Idle);
+        assert_ne!(step, GestureStep::Begin);
+        let (s, step) = super::gesture_step(true, inputs(false, false, false), false, oa, s);
+        assert_eq!(step, GestureStep::Idle);
+        assert_eq!(s, GestureState::default());
+    }
+
+    #[test]
+    fn f1_notifier_sync_drag_snap_options_maps_modifier_vk() {
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
+        let mut settings = crate::config::default_config().settings;
+        settings.drag_snap_modifier = crate::config::DragSnapModifier::Alt;
+        settings.drag_snap_right_click = true;
+        settings.drag_snap_always = true;
+        notifier.sync_drag_snap_options(&settings);
+        let drained = queue.drain();
+        assert_eq!(drained.len(), 1);
+        match &drained[0] {
+            NativeMessage::SetDragSnapOptions {
+                modifier_vk,
+                right_click,
+                always,
+            } => {
+                assert_eq!(*modifier_vk, VK_MENU);
+                assert!(*right_click);
+                assert!(*always);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+        // Defaults map to Ctrl/false/false.
+        let queue2 = Arc::new(NativeQueue::new());
+        let notifier2 = NativeNotifier::new(queue2.clone(), Arc::new(OnceLock::new()));
+        notifier2.sync_drag_snap_options(&crate::config::Settings::default());
+        let drained = queue2.drain();
+        match &drained[0] {
+            NativeMessage::SetDragSnapOptions {
+                modifier_vk,
+                right_click,
+                always,
+            } => {
+                assert_eq!(*modifier_vk, VK_CONTROL);
+                assert!(!*right_click);
+                assert!(!*always);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
     /* ------------------------ WP5: overlay labels ----------------------- */
 
     #[test]
@@ -2236,13 +2726,19 @@ mod tests {
             .kind(),
             NativeMessage::ShowOverlay.kind(),
             NativeMessage::HideOverlay.kind(),
+            NativeMessage::SetDragSnapOptions {
+                modifier_vk: VK_CONTROL,
+                right_click: false,
+                always: false,
+            }
+            .kind(),
             NativeMessage::Shutdown.kind(),
         ];
         let mut unique = kinds.to_vec();
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), kinds.len());
-        assert_eq!(unique.len(), 8);
+        assert_eq!(unique.len(), 9);
     }
 
     /* ------------------------- reverse updates ------------------------- */
