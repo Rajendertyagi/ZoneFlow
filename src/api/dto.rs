@@ -181,6 +181,9 @@ pub struct SettingsDto {
     pub drag_snap_modifier: String,
     pub drag_snap_right_click: bool,
     pub drag_snap_always: bool,
+    /// Restore pre-snap window size on unsnap (F4). Default true.
+    #[serde(default = "crate::config::default_true")]
+    pub restore_unsnap_size: bool,
     pub resolutions: Vec<crate::config::ResolutionPreset>,
     pub app_list_cap: usize,
     pub running_apps_ttl_secs: u64,
@@ -214,6 +217,7 @@ impl From<&Settings> for SettingsDto {
             drag_snap_modifier: s.drag_snap_modifier.wire_name().to_string(),
             drag_snap_right_click: s.drag_snap_right_click,
             drag_snap_always: s.drag_snap_always,
+            restore_unsnap_size: s.restore_unsnap_size,
             resolutions: s.resolutions.clone(),
             app_list_cap: s.app_list_cap,
             running_apps_ttl_secs: s.running_apps_ttl_secs,
@@ -245,6 +249,7 @@ impl From<SettingsDto> for Settings {
             ),
             drag_snap_right_click: d.drag_snap_right_click,
             drag_snap_always: d.drag_snap_always,
+            restore_unsnap_size: d.restore_unsnap_size,
             resolutions: d.resolutions,
             app_list_cap: d.app_list_cap,
             running_apps_ttl_secs: d.running_apps_ttl_secs,
@@ -659,12 +664,14 @@ mod tests {
             drag_snap_modifier: crate::config::DragSnapModifier::Alt,
             drag_snap_right_click: true,
             drag_snap_always: true,
+            restore_unsnap_size: false,
             ..Default::default()
         };
         let dto = SettingsDto::from(&s);
         assert_eq!(dto.drag_snap_modifier, "alt");
         assert!(dto.drag_snap_right_click);
         assert!(dto.drag_snap_always);
+        assert!(!dto.restore_unsnap_size);
         let back = Settings::from(dto);
         assert_eq!(back.grid_cols, 9);
         assert_eq!(back.overlay_active_alpha, 222);
@@ -675,6 +682,7 @@ mod tests {
         );
         assert!(back.drag_snap_right_click);
         assert!(back.drag_snap_always);
+        assert!(!back.restore_unsnap_size);
         assert_eq!(back.resolutions.len(), 3);
 
         // Old DTO JSON without the F1 fields defaults to Ctrl/false/false.
@@ -682,6 +690,8 @@ mod tests {
         assert_eq!(old.drag_snap_modifier, "ctrl");
         assert!(!old.drag_snap_right_click);
         assert!(!old.drag_snap_always);
+        // F4: old DTO JSON without the field defaults to true (restore on).
+        assert!(old.restore_unsnap_size);
         // Unknown modifier wire values fail soft to Ctrl.
         let bogus = Settings::from(SettingsDto {
             drag_snap_modifier: "hyper".into(),

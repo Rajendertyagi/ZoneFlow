@@ -27,6 +27,8 @@ mod form;
 mod hotkeys;
 mod pages;
 
+use hotkeys::profile_error_key;
+
 pub(crate) use crate::gui::widgets::section;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +70,9 @@ struct PendingHotkeySave {
 pub(crate) struct PendingCloseValues {
     pub settings: Option<(SettingsDto, AppOptionsDto)>,
     pub hotkeys: Option<BTreeMap<String, String>>,
+    /// Changed per-profile switch hotkeys (F5): (profile name, binding),
+    /// empty binding = clear.
+    pub profile_hotkeys: Vec<(String, String)>,
 }
 
 /// Per-field validation errors from the last Apply attempt, keyed by
@@ -98,6 +103,8 @@ const FIELD_ORDER: [&str; 14] = [
 pub(crate) enum CaptureTarget {
     Global(String),
     App(String),
+    /// Per-profile switch hotkey row (F5), keyed by profile name.
+    Profile(String),
 }
 
 pub struct SettingsForm {
@@ -109,6 +116,11 @@ pub struct SettingsForm {
     field_errors: FieldErrors,
     /// Hotkey rows (name, input), rebuilt when the snapshot's set changes.
     hotkey_rows: Vec<(String, Entity<InputState>)>,
+    /// Per-profile switch hotkey rows (profile name, input) (F5), synced
+    /// from the snapshot draft's profile hotkeys like the global rows.
+    profile_hotkey_rows: Vec<(String, Entity<InputState>)>,
+    /// Snapshot signature the profile rows were seeded from.
+    signature_profile_hotkeys: String,
     /// Row currently capturing a key combo (Task 5.6/5.10), if any.
     capturing: Option<CaptureTarget>,
     /// Input text before capture started, restored on Esc/cancel.
@@ -146,6 +158,9 @@ pub struct SettingsForm {
     /// F2 startup auto-apply draft value (Startup & close page); mirrors
     /// `Settings.auto_launch_on_startup`.
     auto_launch_on_startup: bool,
+    /// F4 unsnap-restore draft value (Editor page); mirrors
+    /// `Settings.restore_unsnap_size`.
+    restore_unsnap_size: bool,
     app_store: Entity<AppStore>,
     /// Two-pane Settings state (Task F12): selected page + search
     /// query for the gpui-kit `Settings` component. Owned here so the
@@ -188,6 +203,8 @@ impl SettingsForm {
             synced: false,
             field_errors: BTreeMap::new(),
             hotkey_rows: Vec::new(),
+            profile_hotkey_rows: Vec::new(),
+            signature_profile_hotkeys: String::new(),
             capturing: None,
             capture_prev: None,
             capture_focus: cx.focus_handle(),
@@ -204,6 +221,7 @@ impl SettingsForm {
             drag_snap_right_click: false,
             drag_snap_always: false,
             auto_launch_on_startup: false,
+            restore_unsnap_size: true,
             app_store,
             settings_state,
         }
@@ -292,10 +310,20 @@ impl SettingsForm {
             .join("|");
         let hotkeys_signature = format!("{}|profiles={}", bindings_signature, snap.profiles.len());
         let bindings_changed = bindings_signature != self.signature_hotkey_bindings;
+        // F5: profile switch hotkeys signature (draft profiles carry the
+        // bindings; ProfileSummary intentionally does not).
+        let profile_hotkeys_signature = snap
+            .draft
+            .profiles
+            .iter()
+            .map(|(name, p)| format!("{name}={}", p.hotkey))
+            .collect::<Vec<_>>()
+            .join("|");
 
         let settings_changed = settings_signature != self.signature_settings;
         let hotkeys_changed = hotkeys_signature != self.signature_hotkeys;
-        if !settings_changed && !hotkeys_changed {
+        let profile_hotkeys_changed = profile_hotkeys_signature != self.signature_profile_hotkeys;
+        if !settings_changed && !hotkeys_changed && !profile_hotkeys_changed {
             return;
         }
 
@@ -314,6 +342,7 @@ impl SettingsForm {
             self.drag_snap_right_click = snap.settings.drag_snap_right_click;
             self.drag_snap_always = snap.settings.drag_snap_always;
             self.auto_launch_on_startup = snap.settings.auto_launch_on_startup;
+            self.restore_unsnap_size = snap.settings.restore_unsnap_size;
 
             let s = &snap.settings;
             let values = [
@@ -400,6 +429,7 @@ impl SettingsForm {
                 if let Some(target) = self.capturing.clone() {
                     let survives = match &target {
                         CaptureTarget::Global(name) => desired.contains(name),
+                        CaptureTarget::Profile(name) => snap.draft.profiles.contains_key(name),
                         CaptureTarget::App(name) => {
                             crate::gui::APP_SHORTCUT_DEFS
                                 .iter()
@@ -443,6 +473,61 @@ impl SettingsForm {
                 }
                 self.hotkey_rows = new_rows;
             }
+        }
+
+        // Per-profile hotkey rows (F5): reseed when the snapshot's
+        // profile hotkeys change; rebuild the row set when profile
+        // names differ (rename/delete/create), preserving surviving
+        // row entities. A capture on a vanished profile is cancelled
+        // (with resume); a surviving capture keeps its pre-capture text.
+        if profile_hotkeys_changed {
+            self.signature_profile_hotkeys = profile_hotkeys_signature;
+            let desired: Vec<String> = snap.draft.profiles.keys().cloned().collect();
+            let current: Vec<String> = self
+                .profile_hotkey_rows
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect();
+            if current != desired {
+                if let Some(CaptureTarget::Profile(name)) = self.capturing.clone() {
+                    if desired.contains(&name) {
+                        if let (Some(prev), Some(input)) = (
+                            self.capture_prev.clone(),
+                            self.capture_input(&CaptureTarget::Profile(name.clone()))
+                                .cloned(),
+                        ) {
+                            input.update(cx, |i, cx| i.set_value(prev, window, cx));
+                        }
+                    }
+                    self.capturing = None;
+                    self.capture_prev = None;
+                    self.set_hotkeys_suspended(cx, false);
+                }
+                for name in &current {
+                    if !desired.contains(name) {
+                        self.hotkey_errors.remove(&profile_error_key(name));
+                    }
+                }
+            }
+            let mut new_rows: Vec<(String, Entity<InputState>)> = Vec::new();
+            for name in &desired {
+                let binding = snap
+                    .draft
+                    .profiles
+                    .get(name)
+                    .map(|p| p.hotkey.clone())
+                    .unwrap_or_default();
+                if let Some((_, input)) = self.profile_hotkey_rows.iter().find(|(n, _)| n == name) {
+                    let input = input.clone();
+                    input.update(cx, |i, cx| i.set_value(binding, window, cx));
+                    new_rows.push((name.clone(), input));
+                } else {
+                    let input = make_input(window, cx, "Not bound");
+                    input.update(cx, |i, cx| i.set_value(binding, window, cx));
+                    new_rows.push((name.clone(), input));
+                }
+            }
+            self.profile_hotkey_rows = new_rows;
         }
 
         // In-app shortcut rows (Task 5.10): reseed when the snapshot
@@ -535,6 +620,7 @@ impl SettingsForm {
         self.signature_settings.clear();
         self.signature_hotkeys.clear();
         self.signature_hotkey_bindings.clear();
+        self.signature_profile_hotkeys.clear();
         self.field_errors.clear();
         crate::gui::commands::refresh_state(cx);
     }
@@ -651,6 +737,7 @@ impl SettingsForm {
         settings.drag_snap_right_click = self.drag_snap_right_click;
         settings.drag_snap_always = self.drag_snap_always;
         settings.auto_launch_on_startup = self.auto_launch_on_startup;
+        settings.restore_unsnap_size = self.restore_unsnap_size;
         let mut errors: FieldErrors = BTreeMap::new();
 
         if let Some(v) = read_int(&self.fields.grid_cols, cx, "grid_cols", &mut errors) {
@@ -808,7 +895,29 @@ impl SettingsForm {
             .iter()
             .map(|h| (h.name.clone(), h.binding.clone()))
             .collect();
-        self.hotkey_map(cx) != baseline
+        self.hotkey_map(cx) != baseline || !self.changed_profile_hotkeys(cx, snapshot).is_empty()
+    }
+
+    /// Per-profile hotkey rows whose text differs from the snapshot draft
+    /// (F5): (profile name, binding) pairs, empty binding = clear.
+    pub(crate) fn changed_profile_hotkeys(
+        &self,
+        cx: &App,
+        snapshot: &StateSnapshot,
+    ) -> Vec<(String, String)> {
+        self.profile_hotkey_rows
+            .iter()
+            .filter_map(|(name, input)| {
+                let text = input.read(cx).value().trim().to_string();
+                let baseline = snapshot
+                    .draft
+                    .profiles
+                    .get(name)
+                    .map(|p| p.hotkey.trim().to_string())
+                    .unwrap_or_default();
+                (text != baseline).then(|| (name.clone(), text))
+            })
+            .collect()
     }
 
     /// Live form values that differ from the last synced snapshot, for the
@@ -831,7 +940,15 @@ impl SettingsForm {
         } else {
             None
         };
-        let hotkeys = if self.are_hotkeys_dirty(cx, &snapshot) {
+        let global_dirty = {
+            let baseline: BTreeMap<String, String> = snapshot
+                .hotkeys
+                .iter()
+                .map(|h| (h.name.clone(), h.binding.clone()))
+                .collect();
+            self.hotkey_map(cx) != baseline
+        };
+        let hotkeys = if global_dirty {
             let map = self.hotkey_map(cx);
             if map.is_empty() {
                 None
@@ -841,10 +958,15 @@ impl SettingsForm {
         } else {
             None
         };
-        if settings.is_none() && hotkeys.is_none() {
+        let profile_hotkeys = self.changed_profile_hotkeys(cx, &snapshot);
+        if settings.is_none() && hotkeys.is_none() && profile_hotkeys.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(PendingCloseValues { settings, hotkeys }))
+            Ok(Some(PendingCloseValues {
+                settings,
+                hotkeys,
+                profile_hotkeys,
+            }))
         }
     }
 
@@ -985,6 +1107,100 @@ impl SettingsForm {
                 // clear the scroll viewport bottom at max scroll.
                 rows.push(div().h_4().into_any_element());
                 children.push(section("Global hotkeys", rows));
+
+                // Per-profile switch hotkeys (F5): same row shape as the
+                // global rows; Capture reuses the F11 suspend/resume flow
+                // (resume re-registers the combined map worker-side).
+                let mut profile_rows_el: Vec<AnyElement> = Vec::new();
+                if self.synced && self.profile_hotkey_rows.is_empty() {
+                    profile_rows_el.push(Label::new("No profiles configured.").into_any_element());
+                }
+                for (name, input) in &self.profile_hotkey_rows {
+                    let capturing_this =
+                        self.capturing == Some(CaptureTarget::Profile(name.clone()));
+                    let error = self
+                        .hotkey_errors
+                        .get(&profile_error_key(name))
+                        .cloned()
+                        .or_else(|| {
+                            failures
+                                .get(&format!("profile_switch:{name}"))
+                                .map(|_| "Failed to register".to_string())
+                        });
+                    let mut name_label = Label::new(name.clone()).truncate();
+                    if error.is_some() {
+                        name_label = name_label.text_color(cx.theme().danger);
+                    }
+                    let this_capture = this.clone();
+                    let capture_name = name.clone();
+                    let this_clear = this.clone();
+                    let clear_name = name.clone();
+                    let mut col: Vec<AnyElement> = vec![div()
+                        .id(ElementId::Name(format!("profile-hk-row-{name}").into()))
+                        .track_focus(&self.capture_focus)
+                        .h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(crate::gui::metrics::HOTKEY_NAME_W))
+                                .child(name_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(input).disabled(!self.synced || capturing_this)),
+                        )
+                        .child(
+                            Button::new(format!("profile-hk-capture-{name}"))
+                                .label(if capturing_this { "Cancel" } else { "Capture" })
+                                .disabled(!self.synced)
+                                .on_click(move |_, window, cx| {
+                                    this_capture.update(cx, |f, cx| {
+                                        f.start_capture(
+                                            CaptureTarget::Profile(capture_name.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(format!("profile-hk-clear-{name}"))
+                                .label("Clear")
+                                .disabled(!self.synced)
+                                .on_click(move |_, window, cx| {
+                                    this_clear.update(cx, |f, cx| {
+                                        if f.capturing
+                                            == Some(CaptureTarget::Profile(clear_name.clone()))
+                                        {
+                                            f.cancel_capture(window, cx);
+                                        }
+                                        f.hotkey_errors.remove(&profile_error_key(&clear_name));
+                                        if let Some(input) =
+                                            f.profile_hotkey_input(&clear_name).cloned()
+                                        {
+                                            input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .into_any_element()];
+                    if let Some(message) = error {
+                        col.push(
+                            div()
+                                .debug_selector(move || format!("profile-hk-error-{name}"))
+                                .child(Label::new(message).text_color(cx.theme().danger))
+                                .into_any_element(),
+                        );
+                    }
+                    profile_rows_el.push(div().v_flex().gap_1().children(col).into_any_element());
+                }
+                profile_rows_el.push(div().h_4().into_any_element());
+                children.push(section("Profile hotkeys", profile_rows_el));
 
                 // In-app shortcuts (Task 5.10): same row shape, GPUI
                 // keystroke grammar, comma-separated list per action.
@@ -1590,6 +1806,54 @@ mod tests {
             applied.settings.auto_launch_on_startup = true;
             form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
             assert!(form.read(app).auto_launch_on_startup);
+            assert!(!form.read(app).is_settings_dirty(app, &applied));
+        });
+    }
+
+    /// F4: Editor "Restore window size when unsnapping" switch seeds from
+    /// the snapshot (default on), dirties the form, and collects into
+    /// SettingsDto.
+    #[gpui_kit::test]
+    fn restore_unsnap_switch_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let snap = snapshot(false, false);
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+            // Default on, clean.
+            assert!(form.read(app).restore_unsnap_size);
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            form.update(app, |f, cx| {
+                f.restore_unsnap_size = false;
+                cx.notify();
+            });
+            assert!(
+                form.read(app).is_settings_dirty(app, &snap),
+                "restore-unsnap toggle must dirty the form"
+            );
+            let (settings, _options) = form
+                .read(app)
+                .collect_settings(app, &snap)
+                .expect("restore-unsnap value must collect");
+            assert!(!settings.restore_unsnap_size);
+            let pending = form.read(app).pending_close_values(app).unwrap().unwrap();
+            assert!(!pending.settings.as_ref().unwrap().0.restore_unsnap_size);
+
+            form.update(app, |f, cx| {
+                f.restore_unsnap_size = true;
+                cx.notify();
+            });
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            // Snapshot with the opt-out on reseeds the switch.
+            let mut applied = snapshot(false, false);
+            applied.settings.restore_unsnap_size = false;
+            form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
+            assert!(!form.read(app).restore_unsnap_size);
             assert!(!form.read(app).is_settings_dirty(app, &applied));
         });
     }

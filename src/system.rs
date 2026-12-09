@@ -176,7 +176,7 @@ impl System {
     /// with `tracing::warn!` and recorded in [`System::failures`]; processing
     /// continues so one bad binding never prevents the others from registering.
     pub fn register_from_config(&mut self, cfg: &AppConfig) -> Result<(), String> {
-        self.register_bindings(&cfg.hotkeys)
+        self.register_bindings(&combined_bindings(cfg))
     }
 
     /// Re-register global hotkeys from a binding map supplied by the worker
@@ -360,12 +360,12 @@ fn profile_label(name: &str, applied: &str, selected: &str) -> String {
 /// `"{name} ({binding})"` string the status bar / Hotkeys tab display).
 /// Pure so every failure branch — unknown action name included — is
 /// testable without a native hotkey manager (Task 4.3-B).
-enum BindingClass {
+pub(crate) enum BindingClass {
     Register(Action, HotKey),
     Failure(String),
 }
 
-fn classify_binding(name: &str, binding: &str) -> BindingClass {
+pub(crate) fn classify_binding(name: &str, binding: &str) -> BindingClass {
     let Some(action) = action_for_name(name) else {
         tracing::warn!("Unknown hotkey action '{}' in config; skipping", name);
         return BindingClass::Failure(format!("{name} ({binding})"));
@@ -507,6 +507,15 @@ pub fn hotkey_defs(profile_count: usize) -> Vec<HotkeyDef> {
 /// [`Action`] via the registry. `profile_N` maps to `LaunchApp(N-1)`
 /// for any N≥1 (worker bounds-checks at press time).
 pub(crate) fn action_for_name(name: &str) -> Option<Action> {
+    // F5: per-profile switch bindings (`profile_switch:{name}`) apply the
+    // named profile. Checked before `profile_N` so a profile literally
+    // named e.g. "1" can never be mistaken for a launch slot.
+    if let Some(profile_name) = name.strip_prefix("profile_switch:") {
+        if !profile_name.is_empty() {
+            return Some(Action::ProfileApply(profile_name.to_string()));
+        }
+        return None;
+    }
     if let Some(def) = FIXED_HOTKEY_ACTIONS.iter().find(|(n, _, _, _)| *n == name) {
         return Some(def.3.clone());
     }
@@ -518,6 +527,22 @@ pub(crate) fn action_for_name(name: &str) -> Option<Action> {
         }
     }
     None
+}
+
+/// The full live binding map (F5): the global `cfg.hotkeys` plus one
+/// `profile_switch:{name}` entry per profile with a non-empty hotkey.
+/// This is the single builder every registration site uses (startup,
+/// `HotkeysSet`, `HotkeysResume`, `SetProfileHotkey`, profile
+/// rename/delete, reload) so profile hotkeys can never be dropped by a
+/// global-only re-registration. Pure so the merge is unit-testable.
+pub fn combined_bindings(cfg: &AppConfig) -> BTreeMap<String, String> {
+    let mut map = cfg.hotkeys.clone();
+    for (name, profile) in &cfg.profiles {
+        if !profile.hotkey.trim().is_empty() {
+            map.insert(format!("profile_switch:{name}"), profile.hotkey.clone());
+        }
+    }
+    map
 }
 
 /// Normalise an AHK-style binding for `global-hotkey`'s parser.
@@ -767,6 +792,63 @@ mod tests {
             .find(|d| d.name == "prev_in_zone")
             .expect("prev def");
         assert_eq!(prev.default_binding.as_deref(), Some("Ctrl+Alt+PageUp"));
+    }
+
+    #[test]
+    fn combined_bindings_includes_profile_hotkeys_and_skips_empty() {
+        let mut cfg = crate::config::default_config();
+        // No profile hotkeys yet: combined map is exactly the global map.
+        assert_eq!(combined_bindings(&cfg), cfg.hotkeys);
+        cfg.profiles.get_mut("Coding").unwrap().hotkey = "Ctrl+Alt+F9".into();
+        cfg.profiles.get_mut("Trading").unwrap().hotkey = "  ".into();
+        let combined = combined_bindings(&cfg);
+        assert_eq!(
+            combined.get("profile_switch:Coding").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        assert!(
+            !combined.contains_key("profile_switch:Trading"),
+            "whitespace-only hotkey must be skipped"
+        );
+        assert!(
+            !combined.contains_key("profile_switch:Website"),
+            "empty hotkey must be skipped"
+        );
+        // Global entries are untouched, and profile_N launch slots are
+        // not profile-switch entries.
+        assert_eq!(
+            combined.get("profile_1").map(String::as_str),
+            cfg.hotkeys.get("profile_1").map(String::as_str)
+        );
+        assert!(!combined.contains_key("profile_switch:1"));
+    }
+
+    #[test]
+    fn profile_switch_prefix_classifies_as_profile_apply() {
+        assert!(matches!(
+            action_for_name("profile_switch:Coding"),
+            Some(Action::ProfileApply(ref n)) if n == "Coding"
+        ));
+        assert!(matches!(
+            classify_binding("profile_switch:Coding", "Ctrl+Alt+F9"),
+            BindingClass::Register(Action::ProfileApply(ref n), _) if n == "Coding"
+        ));
+        // Invalid grammar still fails soft with the published entry shape.
+        assert!(matches!(
+            classify_binding("profile_switch:Coding", "Ctr+F9"),
+            BindingClass::Failure(ref e) if e == "profile_switch:Coding (Ctr+F9)"
+        ));
+        // Empty profile name is not a valid action.
+        assert!(action_for_name("profile_switch:").is_none());
+        assert!(matches!(
+            classify_binding("profile_switch:", "Ctrl+F9"),
+            BindingClass::Failure(_)
+        ));
+        // profile_N launch slots are unaffected by the new prefix.
+        assert!(matches!(
+            action_for_name("profile_2"),
+            Some(Action::LaunchApp(1))
+        ));
     }
 
     #[test]

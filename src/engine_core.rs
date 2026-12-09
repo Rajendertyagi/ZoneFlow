@@ -86,6 +86,22 @@ pub fn zone_at(zones: &[(i32, Rect)], x: i32, y: i32) -> Option<i32> {
         .map(|(id, _)| *id)
 }
 
+/// Bounding-box union of two rectangles (F6 multi-zone spanning): the
+/// smallest axis-aligned rect containing both. Gaps between disjoint zones
+/// are included in the union (accepted per plan §8).
+pub fn zones_span_union(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x + a.w).max(b.x + b.w);
+    let bottom = (a.y + a.h).max(b.y + b.h);
+    Rect {
+        x,
+        y,
+        w: right - x,
+        h: bottom - y,
+    }
+}
+
 /// Index of the zone one step away from `from_idx` along `(dx, dy)`.
 ///
 /// `zones` are percent rectangles (see [`Zone`]). The current zone's centre is
@@ -791,6 +807,72 @@ mod tests {
         // The shared edge belongs to the right-hand zone (half-open intervals).
         assert_eq!(zone_at(&zones, 100, 50), Some(2));
         assert_eq!(zone_at(&zones, 500, 500), None);
+    }
+
+    #[test]
+    fn zones_span_union_is_bounding_box() {
+        let a = Rect {
+            x: 0,
+            y: 10,
+            w: 100,
+            h: 50,
+        };
+        let b = Rect {
+            x: 100,
+            y: 0,
+            w: 80,
+            h: 120,
+        };
+        // Adjacent zones: union spans both, order-independent.
+        let expected = Rect {
+            x: 0,
+            y: 0,
+            w: 180,
+            h: 120,
+        };
+        assert_eq!(zones_span_union(a, b), expected);
+        assert_eq!(zones_span_union(b, a), expected);
+        // Disjoint zones: the gap is included in the bounding box.
+        let c = Rect {
+            x: 300,
+            y: 200,
+            w: 50,
+            h: 50,
+        };
+        assert_eq!(
+            zones_span_union(a, c),
+            Rect {
+                x: 0,
+                y: 10,
+                w: 350,
+                h: 240
+            }
+        );
+        // Nested and identical rects collapse to the outer rect.
+        let inner = Rect {
+            x: 10,
+            y: 20,
+            w: 10,
+            h: 10,
+        };
+        assert_eq!(zones_span_union(a, inner), a);
+        assert_eq!(zones_span_union(a, a), a);
+        // Negative origins (secondary monitor) work.
+        let neg = Rect {
+            x: -200,
+            y: -50,
+            w: 100,
+            h: 100,
+        };
+        assert_eq!(
+            zones_span_union(neg, a),
+            Rect {
+                x: -200,
+                y: -50,
+                w: 300,
+                h: 110
+            }
+        );
     }
 
     #[test]

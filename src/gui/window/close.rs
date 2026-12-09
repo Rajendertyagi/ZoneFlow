@@ -313,6 +313,10 @@ fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAct
         }
     };
     let pending_settings = pending.as_ref().and_then(|p| p.settings.clone());
+    let pending_profile_hotkeys: Vec<(String, String)> = pending
+        .as_ref()
+        .map(|p| p.profile_hotkeys.clone())
+        .unwrap_or_default();
     let pending_hotkeys = pending.and_then(|p| p.hotkeys);
     // The persist step below writes auto_start/gap from the snapshot; when
     // the form's pending values are being applied first, persist must carry
@@ -340,6 +344,18 @@ fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAct
                 if let Some(hotkeys) = pending_hotkeys {
                     aborted =
                         close_step(&cmd_requests_tx, CommandPayload::HotkeysSet { hotkeys }).await;
+                }
+            }
+            if !aborted {
+                for (name, binding) in pending_profile_hotkeys {
+                    aborted = close_step(
+                        &cmd_requests_tx,
+                        CommandPayload::SetProfileHotkey { name, binding },
+                    )
+                    .await;
+                    if aborted {
+                        break;
+                    }
                 }
             }
             if !aborted {

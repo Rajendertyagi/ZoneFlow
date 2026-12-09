@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, TabBehavior, Zone};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
@@ -16,10 +17,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, KEYEVENTF_UNICODE};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, WindowFromPoint, GA_ROOT,
-    GWL_EXSTYLE, GW_OWNER, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SW_MAXIMIZE, SW_RESTORE,
-    WS_EX_TOOLWINDOW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowPlacement, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER,
+    SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMINIMIZED,
+    WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW,
 };
 
 // Pure geometry lives in `engine_core`. Re-exporting keeps the exact `engine::*`
@@ -164,6 +166,246 @@ pub fn move_window_with_retries(hwnd: HWND, zone: Rect, retries: u32) {
                 tracing::warn!(error = %e, "SetWindowPos failed while snapping window");
             }
         }
+    }
+}
+
+/// Maximum number of remembered pre-snap window rects (F4). Oldest entries
+/// are evicted first; dead windows are pruned on every insert.
+const UNSNAP_CACHE_CAP: usize = 64;
+
+/// Serializes tests that create real windows and move/focus them (F4/F6):
+/// foreground focus is process-global, so parallel window tests would race
+/// each other's `restore_active` foreground reads.
+#[cfg(test)]
+pub(crate) static REAL_WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// First-seen pre-snap rects per window (F4 unsnap restore).
+///
+/// The first time ZoneFlow is about to move a window, its current outer rect
+/// is remembered; later snaps of the same window never overwrite it, so
+/// unsnapping restores the size the window had before ZoneFlow first touched
+/// it. Held by the worker `Inner` and threaded through every engine snap
+/// entry point, which records *before* each move.
+#[derive(Clone, Debug, Default)]
+pub struct UnsnapCache {
+    pub map: BTreeMap<isize, RECT>,
+    pub order: VecDeque<isize>,
+}
+
+impl UnsnapCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remember `hwnd`'s current rect if it is not already remembered.
+    /// Maximized/minimized windows are never recorded: their current rect is
+    /// not an "original" size worth restoring to. Dead entries are pruned
+    /// first, then the cap evicts the oldest entries.
+    pub fn record(&mut self, hwnd: isize) {
+        self.prune_dead();
+        if self.map.contains_key(&hwnd) {
+            return;
+        }
+        let h = HWND(hwnd as *mut _);
+        // SAFETY: `h` is a caller-supplied handle used only for these
+        // synchronous calls; `r` is a local aligned RECT that lives for the
+        // whole call. No pointer escapes.
+        unsafe {
+            if h.0.is_null() || IsZoomed(h).as_bool() || IsIconic(h).as_bool() {
+                return;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_err() {
+                return;
+            }
+            if r.right <= r.left || r.bottom <= r.top {
+                return;
+            }
+            self.insert_first_seen(hwnd, r);
+        }
+    }
+
+    /// Remove and return the remembered rect for `hwnd`, if any.
+    pub fn take(&mut self, hwnd: isize) -> Option<RECT> {
+        let rect = self.map.remove(&hwnd)?;
+        self.order.retain(|h| *h != hwnd);
+        Some(rect)
+    }
+
+    /// Borrow the remembered rect without removing it. Restore paths peek
+    /// first and only `remove` after a successful restore, so a failed
+    /// placement keeps the entry for a later retry (audit Pass 2 fix 1).
+    pub fn peek(&self, hwnd: isize) -> Option<RECT> {
+        self.map.get(&hwnd).copied()
+    }
+
+    /// Drop the remembered rect for `hwnd`, if any.
+    pub fn remove(&mut self, hwnd: isize) {
+        self.map.remove(&hwnd);
+        self.order.retain(|h| *h != hwnd);
+    }
+
+    pub fn contains(&self, hwnd: isize) -> bool {
+        self.map.contains_key(&hwnd)
+    }
+
+    /// Insert only when absent (first-seen wins), then evict oldest entries
+    /// beyond the cap. Pure (no Win32) so the policy is unit-testable.
+    fn insert_first_seen(&mut self, hwnd: isize, rect: RECT) {
+        if self.map.contains_key(&hwnd) {
+            return;
+        }
+        self.map.insert(hwnd, rect);
+        self.order.push_back(hwnd);
+        while self.map.len() > UNSNAP_CACHE_CAP {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.map.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Drop entries whose windows no longer exist.
+    fn prune_dead(&mut self) {
+        self.prune_dead_with(|h| {
+            // SAFETY: `h` is a remembered handle value; IsWindow takes it by
+            // value and reads no caller memory.
+            unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() }
+        });
+    }
+
+    fn prune_dead_with(&mut self, alive: impl Fn(isize) -> bool) {
+        self.map.retain(|h, _| alive(*h));
+        self.order.retain(|h| self.map.contains_key(h));
+    }
+}
+
+/// Outcome of [`restore_active`] (F4 Win+Down matrix): a maximized window
+/// goes back to its zone (`SnappedToZone`), a snapped non-maximized window
+/// with a cached rect unsnaps to its original size (`UnsnapRestored`), an
+/// elevation-blocked unsnap attempt falls through to the historical
+/// behaviour but reports `UnsnapBlockedElevated` so the worker can log it
+/// user-visibly, and everything else keeps the historical behaviour
+/// (`Restored`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    SnappedToZone,
+    UnsnapRestored,
+    UnsnapBlockedElevated,
+    Restored,
+}
+
+/// The `rcNormalPosition` that makes a window's outer rect `cached_w` x
+/// `cached_h` at `current_outer`'s top-left, adjusted by the invisible DWM
+/// frame margins (`borders` = left/top/right/bottom from
+/// [`invisible_borders`]).
+///
+/// The cache stores outer (`GetWindowRect`) sizes. The visible DWM frame
+/// size is the outer size minus both margins; `rcNormalPosition` is in
+/// outer-window coordinates, so the placement size is the visible size
+/// plus the margins back — i.e. the cached outer size at the current
+/// outer top-left. (Verified empirically against real windows: subtracting
+/// the margins without adding them back shrinks the restored window by
+/// exactly the margin total.) Pure so the arithmetic is unit-testable.
+fn placement_rect_for_cached(
+    current_outer: RECT,
+    cached: RECT,
+    borders: (i32, i32, i32, i32),
+) -> RECT {
+    let (l, t, r, b) = borders;
+    let visible_w = (cached.right - cached.left - l - r).max(1);
+    let visible_h = (cached.bottom - cached.top - t - b).max(1);
+    let w = visible_w + l + r;
+    let h = visible_h + t + b;
+    RECT {
+        left: current_outer.left,
+        top: current_outer.top,
+        right: current_outer.left + w,
+        bottom: current_outer.top + h,
+    }
+}
+
+/// Restore `hwnd` to the size in `cached` (a `GetWindowRect` outer rect),
+/// keeping its current top-left corner (F4). Uses `GetWindowPlacement` /
+/// `SetWindowPlacement` with `WPF_ASYNCWINDOWPLACEMENT`, applied twice
+/// (FancyZones scaling fix), waiting at most 500 ms for a minimized window
+/// to leave `SW_SHOWMINIMIZED`. Returns whether a placement was applied.
+pub fn restore_window_size_keep_top_left(hwnd: HWND, cached: RECT) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let cached_w = cached.right - cached.left;
+    let cached_h = cached.bottom - cached.top;
+    if cached_w <= 0 || cached_h <= 0 {
+        return false;
+    }
+    // SAFETY: `hwnd` is valid for the call; `placement`/`current` are local
+    // aligned structs passed by address and read only after success. No
+    // pointer escapes this block.
+    unsafe {
+        // Wait (bounded) for a minimized window to become restorable.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            match GetWindowPlacement(hwnd, &mut placement) {
+                Ok(()) => {
+                    if placement.showCmd != SW_SHOWMINIMIZED.0 as u32 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "GetWindowPlacement failed during unsnap restore");
+                    return false;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                // Still minimized after the bounded wait: applying a
+                // placement now could use a stale/minimized rect, so
+                // bail without touching the window (audit Pass 2 fix 3).
+                tracing::warn!(
+                    hwnd = hwnd.0 as isize,
+                    "window still minimized after wait; skipping unsnap restore"
+                );
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if let Err(e) = GetWindowPlacement(hwnd, &mut placement) {
+            tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "GetWindowPlacement failed during unsnap restore");
+            return false;
+        }
+        let mut current = RECT::default();
+        if GetWindowRect(hwnd, &mut current).is_err() {
+            tracing::warn!(
+                hwnd = hwnd.0 as isize,
+                "GetWindowRect failed during unsnap restore"
+            );
+            return false;
+        }
+        let borders = invisible_borders(hwnd);
+        placement.rcNormalPosition = placement_rect_for_cached(current, cached, borders);
+        placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
+        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        let mut applied = false;
+        for _ in 0..2 {
+            match SetWindowPlacement(hwnd, &placement) {
+                Ok(()) => applied = true,
+                Err(e) => {
+                    tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "SetWindowPlacement failed during unsnap restore");
+                }
+            }
+        }
+        applied
     }
 }
 
@@ -628,7 +870,7 @@ pub fn focus_window(hwnd: HWND) {
 ///
 /// Public compatibility wrapper; UI callers use [`execute_zone_with_config`].
 #[allow(dead_code)]
-pub fn execute_zone(zone: &Zone, rect: Rect) -> ZoneExecution {
+pub fn execute_zone(zone: &Zone, rect: Rect, cache: &mut UnsnapCache) -> ZoneExecution {
     let mut running = crate::apps::running_process_image_paths();
     execute_zone_inner(
         zone,
@@ -637,6 +879,7 @@ pub fn execute_zone(zone: &Zone, rect: Rect) -> ZoneExecution {
         DEFAULT_MIN_WINDOW_PX,
         true,
         &mut running,
+        cache,
     )
 }
 
@@ -648,9 +891,10 @@ pub fn execute_zone_with_config(
     rect: Rect,
     cfg: &AppConfig,
     launch: bool,
+    cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     let running = crate::apps::running_process_image_paths();
-    execute_zone_with_context(zone, rect, cfg, launch, &running)
+    execute_zone_with_context(zone, rect, cfg, launch, &running, cache)
 }
 
 /// Variant that accepts a pre-enumerated running-process path snapshot. The
@@ -663,9 +907,10 @@ pub fn execute_zone_with_context(
     cfg: &AppConfig,
     launch: bool,
     running_paths: &[String],
+    cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     let mut snapshot = running_paths.to_vec();
-    execute_zone_with_mutable_context(zone, rect, cfg, launch, &mut snapshot)
+    execute_zone_with_mutable_context(zone, rect, cfg, launch, &mut snapshot, cache)
 }
 
 /// Variant used by `apply_profile`: the running-path snapshot is mutable and
@@ -678,6 +923,7 @@ pub fn execute_zone_with_mutable_context(
     cfg: &AppConfig,
     launch: bool,
     running_paths: &mut Vec<String>,
+    cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     execute_zone_inner(
         zone,
@@ -686,6 +932,7 @@ pub fn execute_zone_with_mutable_context(
         cfg.settings.min_window_px,
         launch,
         running_paths,
+        cache,
     )
 }
 
@@ -786,6 +1033,7 @@ fn execute_launcher_zone(
     retries: u32,
     min_px: i32,
     launch: bool,
+    cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     let launcher = zone.launcher_path.trim();
     let display_name = launcher.rsplit(['\\', '/']).next().unwrap_or(launcher);
@@ -906,7 +1154,7 @@ fn execute_launcher_zone(
         }
     };
 
-    arrange_and_apply(zone, hwnd, rect, retries, launched, display_name)
+    arrange_and_apply(zone, hwnd, rect, retries, launched, display_name, cache)
 }
 
 fn execute_zone_inner(
@@ -916,13 +1164,14 @@ fn execute_zone_inner(
     min_px: i32,
     launch: bool,
     running_paths: &mut Vec<String>,
+    cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     // Launch precedence: a configured launcher script is ALWAYS the thing we
     // execute. `Zone.exe` / `Zone.path` are never substituted for it — `path`
     // is used only as a strict window-identification override. Zones without a
     // launcher keep the legacy EXE behavior below, unchanged.
     if matches!(launch_spec(zone), LaunchSpec::Script(_)) {
-        return execute_launcher_zone(zone, rect, retries, min_px, launch);
+        return execute_launcher_zone(zone, rect, retries, min_px, launch, cache);
     }
 
     let mut resolution = resolve_zone_paths(zone, running_paths);
@@ -1059,7 +1308,7 @@ fn execute_zone_inner(
         return no_window_execution(failure, message, launched);
     };
 
-    arrange_and_apply(zone, h, rect, retries, launched, &zone.exe)
+    arrange_and_apply(zone, h, rect, retries, launched, &zone.exe, cache)
 }
 
 /// Move `hwnd` into `rect`, focus it, then apply the zone's URL/tab and macro
@@ -1074,8 +1323,11 @@ fn arrange_and_apply(
     retries: u32,
     launched: bool,
     display_name: &str,
+    cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     std::thread::sleep(std::time::Duration::from_millis(200));
+    // F4: remember the pre-snap rect (first-seen only) before moving.
+    cache.record(hwnd.0 as isize);
     move_window_with_retries(hwnd, rect, retries);
     focus_window(hwnd);
 
@@ -1214,7 +1466,7 @@ fn chord(mod_vk: u16, key_vk: u16) {
     }
 }
 
-pub fn retile(cfg: &AppConfig) {
+pub fn retile(cfg: &AppConfig, cache: &mut UnsnapCache) {
     let area = work_area();
     let zones = compute_zones(cfg.active(), area, cfg.gap);
     let retries = cfg.settings.dwm_snap_retries;
@@ -1234,6 +1486,7 @@ pub fn retile(cfg: &AppConfig) {
             ZoneResolution::Resolved { candidates, .. } => {
                 if let Some(r) = zone_by_id(&zones, z.id) {
                     if let Some(h) = find_window_by_paths_min(&candidates, min_px) {
+                        cache.record(h.0 as isize);
                         move_window_with_retries(h, r, retries);
                     }
                 }
@@ -1264,17 +1517,61 @@ pub fn maximize_active() {
     }
 }
 
-pub fn restore_active(cfg: &AppConfig) {
+pub fn restore_active(cfg: &AppConfig, cache: &mut UnsnapCache) -> RestoreOutcome {
     // SAFETY: the foreground `HWND` is null-checked before use; `work_area` and
     // `compute_zones` are safe Rust; `ShowWindow` takes no borrowed pointers.
     // All Win32 calls are synchronous and self-contained.
     unsafe {
         let h = GetForegroundWindow();
         if h.0.is_null() {
-            return;
+            return RestoreOutcome::Restored;
         }
         let area = work_area();
         let zones = compute_zones(cfg.active(), area, cfg.gap);
+        // F4 Win+Down matrix: a maximized window keeps the historical
+        // behaviour below (back into its zone); a snapped, non-maximized
+        // window with a cached pre-snap rect unsnaps to its original size
+        // (keeping its current top-left) when its centre is inside a zone.
+        // With the setting off the cache is never consulted. An elevated
+        // target (when we are not elevated) skips the unsnap restore, logs,
+        // and keeps its cache entry for a later attempt.
+        let mut elevation_blocked = false;
+        if cfg.settings.restore_unsnap_size && !IsZoomed(h).as_bool() {
+            let hwnd_id = h.0 as isize;
+            if cache.contains(hwnd_id) {
+                if elevation_blocks(h) {
+                    elevation_blocked = true;
+                    tracing::warn!(
+                        hwnd = hwnd_id,
+                        "skipping unsnap restore for elevated window; cached size kept"
+                    );
+                } else {
+                    let mut r = RECT::default();
+                    if GetWindowRect(h, &mut r).is_ok() {
+                        let cx = (r.left + r.right) / 2;
+                        let cy = (r.top + r.bottom) / 2;
+                        let inside_zone = zones.iter().any(|(_, z)| {
+                            cx >= z.x && cx < z.x + z.w && cy >= z.y && cy < z.y + z.h
+                        });
+                        if inside_zone {
+                            // Peek first: only consume the entry after a
+                            // successful restore, so a failed placement
+                            // keeps it for a later retry (audit Pass 2 fix 1).
+                            if let Some(cached) = cache.peek(hwnd_id) {
+                                if restore_window_size_keep_top_left(h, cached) {
+                                    cache.remove(hwnd_id);
+                                    return RestoreOutcome::UnsnapRestored;
+                                }
+                                tracing::warn!(
+                                    hwnd = hwnd_id,
+                                    "unsnap restore placement failed; cached size kept, falling back to zone restore"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let running = crate::apps::running_process_image_paths();
         for z in cfg.active().zones.iter() {
             match resolve_zone_paths(z, &running) {
@@ -1282,8 +1579,13 @@ pub fn restore_active(cfg: &AppConfig) {
                     if find_window_by_paths_min(&candidates, cfg.settings.min_window_px) == Some(h)
                     {
                         if let Some(r) = zone_by_id(&zones, z.id) {
+                            cache.record(h.0 as isize);
                             move_window_with_retries(h, r, cfg.settings.dwm_snap_retries);
-                            return;
+                            return if elevation_blocked {
+                                RestoreOutcome::UnsnapBlockedElevated
+                            } else {
+                                RestoreOutcome::SnappedToZone
+                            };
                         }
                     }
                 }
@@ -1303,10 +1605,15 @@ pub fn restore_active(cfg: &AppConfig) {
         if !ShowWindow(h, SW_RESTORE).as_bool() {
             tracing::debug!("ShowWindow(SW_RESTORE) reported the window was previously hidden");
         }
+        if elevation_blocked {
+            RestoreOutcome::UnsnapBlockedElevated
+        } else {
+            RestoreOutcome::Restored
+        }
     }
 }
 
-pub fn cycle_zone(cfg: &AppConfig, forward: bool) {
+pub fn cycle_zone(cfg: &AppConfig, forward: bool, cache: &mut UnsnapCache) {
     // SAFETY: the foreground `HWND` is null-checked; `r` is a local, aligned `RECT`
     // passed by address to `GetWindowRect` and read only after a successful call.
     // `move_window`'s Win32 use is documented at its own site. No pointer escapes.
@@ -1335,6 +1642,7 @@ pub fn cycle_zone(cfg: &AppConfig, forward: bool) {
             Some(i) => i - 1,
             None => 0,
         };
+        cache.record(h.0 as isize);
         move_window_with_retries(h, zones[next].1, cfg.settings.dwm_snap_retries);
     }
 }
@@ -1347,7 +1655,7 @@ pub fn cycle_zone(cfg: &AppConfig, forward: bool) {
 /// direction, so Up/Down change rows and Left/Right change columns. The
 /// foreground window must currently sit inside one of the computed zones;
 /// otherwise the request is ignored.
-pub fn cycle_zone_axis(cfg: &AppConfig, dx: i32, dy: i32) {
+pub fn cycle_zone_axis(cfg: &AppConfig, dx: i32, dy: i32, cache: &mut UnsnapCache) {
     // SAFETY: the foreground `HWND` is null-checked; `r` is a local, aligned
     // `RECT` passed by address to `GetWindowRect` and read only after a
     // successful call. `move_window`'s Win32 use is documented at its own site.
@@ -1380,6 +1688,7 @@ pub fn cycle_zone_axis(cfg: &AppConfig, dx: i32, dy: i32) {
             crate::engine_core::nearest_zone_in_direction(profile_zones, current_idx, dx, dy)
         {
             if let Some(rect) = zones.get(next_idx).map(|(_, rect)| *rect) {
+                cache.record(h.0 as isize);
                 move_window_with_retries(h, rect, cfg.settings.dwm_snap_retries);
             }
         }
@@ -1470,11 +1779,19 @@ pub fn is_elevated(hwnd: HWND) -> bool {
     }
 }
 
+/// Whether an unsnap restore must be skipped for `hwnd` because its process
+/// is elevated while we are not (F4, §7 B6): a non-elevated ZoneFlow cannot
+/// reliably resize an elevated window. Shared by `restore_active` and the
+/// worker's `RestoreUnsnap` handler.
+pub fn elevation_blocks(hwnd: HWND) -> bool {
+    is_elevated(hwnd) && !own_is_elevated()
+}
+
 /// Focus `hwnd` with the `AttachThreadInput` wrap (F3): temporarily
 /// attach to the foreground thread's input queue so
 /// `SetForegroundWindow` is not refused by foreground-lock. Best
 /// effort — failure is logged once, never retried in a loop.
-fn focus_window_attached(hwnd: HWND) {
+pub(crate) fn focus_window_attached(hwnd: HWND) {
     // SAFETY: thread ids are plain u32s; `AttachThreadInput` is balanced
     // (attach/detach) on this thread; `SetForegroundWindow` takes no
     // caller pointers. Handles are used only synchronously here.
@@ -1742,6 +2059,7 @@ mod tests {
             &cfg,
             true, // Launch & Arrange verb
             &[],  // no running processes
+            &mut UnsnapCache::default(),
         );
         assert_eq!(
             execution,
@@ -1902,6 +2220,7 @@ mod tests {
             &cfg,
             true, // Launch & Arrange — still must not pick an arbitrary install
             &[a.clone(), b.clone()],
+            &mut UnsnapCache::default(),
         );
         assert_eq!(
             execution,
@@ -2086,6 +2405,7 @@ mod tests {
             &cfg,
             true, // Launch & Arrange — would launch if the EXE were substituted
             &[],
+            &mut UnsnapCache::default(),
         );
         assert_eq!(
             execution,
@@ -2115,6 +2435,7 @@ mod tests {
             &cfg,
             true,
             &[],
+            &mut UnsnapCache::default(),
         );
         assert_eq!(
             execution.failure_for_test(),
@@ -2143,6 +2464,7 @@ mod tests {
             &cfg,
             false, // Apply
             &[],
+            &mut UnsnapCache::default(),
         );
         assert_eq!(
             execution.failure_for_test(),
@@ -2169,6 +2491,7 @@ mod tests {
             &cfg,
             true, // Launch & Arrange, but Attach mode forbids launching
             &[],
+            &mut UnsnapCache::default(),
         );
         assert_eq!(
             execution.failure_for_test(),
@@ -2192,5 +2515,332 @@ mod tests {
                 source: ResolutionSource::ExactConfig,
             }
         );
+    }
+
+    /* ---------------- F4: UnsnapCache policy ---------------- */
+
+    fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
+    }
+
+    #[test]
+    fn unsnap_cache_first_seen_wins_and_take_removes() {
+        let mut cache = UnsnapCache::default();
+        cache.insert_first_seen(10, rect(0, 0, 400, 300));
+        // Second insert for the same hwnd must not overwrite the original.
+        cache.insert_first_seen(10, rect(50, 50, 900, 700));
+        assert!(cache.contains(10));
+        assert_eq!(cache.map.len(), 1);
+        assert_eq!(cache.take(10), Some(rect(0, 0, 400, 300)));
+        assert!(!cache.contains(10));
+        assert_eq!(cache.take(10), None);
+        assert!(cache.order.is_empty());
+    }
+
+    #[test]
+    fn unsnap_cache_prunes_dead_windows() {
+        let mut cache = UnsnapCache::default();
+        for h in [1, 2, 3] {
+            cache.insert_first_seen(h, rect(0, 0, 100, 100));
+        }
+        cache.prune_dead_with(|h| h != 2);
+        assert!(cache.contains(1) && cache.contains(3));
+        assert!(!cache.contains(2));
+        assert_eq!(cache.order.iter().copied().collect::<Vec<_>>(), vec![1, 3]);
+    }
+
+    #[test]
+    fn unsnap_cache_caps_at_64_evicting_oldest() {
+        let mut cache = UnsnapCache::default();
+        for h in 0..(UNSNAP_CACHE_CAP as isize + 6) {
+            cache.insert_first_seen(h, rect(0, 0, 100, 100));
+        }
+        assert_eq!(cache.map.len(), UNSNAP_CACHE_CAP);
+        // The six oldest hwnds were evicted; the newest survive.
+        for h in 0..6 {
+            assert!(!cache.contains(h), "oldest {h} must be evicted");
+        }
+        assert!(cache.contains(6));
+        assert!(cache.contains(UNSNAP_CACHE_CAP as isize + 5));
+        assert_eq!(cache.order.len(), UNSNAP_CACHE_CAP);
+        assert_eq!(cache.order.front(), Some(&6));
+    }
+
+    #[test]
+    fn placement_rect_for_cached_insets_by_frame_margins() {
+        let current = rect(100, 100, 900, 700);
+        let cached = rect(0, 0, 400, 300);
+        // rcNormalPosition is outer-coordinate based: the cached outer
+        // size at the current outer top-left, with the DWM margins
+        // subtracted (visible size) and added back (placement size).
+        assert_eq!(
+            placement_rect_for_cached(current, cached, (8, 8, 8, 8)),
+            rect(100, 100, 500, 400)
+        );
+        // No borders: placement is the cached size at the current top-left.
+        assert_eq!(
+            placement_rect_for_cached(current, cached, (0, 0, 0, 0)),
+            rect(100, 100, 500, 400)
+        );
+    }
+
+    /* ---------------- F4: real-window restore ---------------- */
+
+    unsafe extern "system" fn test_window_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wp: windows::Win32::Foundation::WPARAM,
+        lp: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        // SAFETY: all arguments are the ones Windows passed to this callback.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    /// Create a small visible top-level window for restore tests. The class
+    /// is registered once per process (tolerating re-registration).
+    fn create_test_window(x: i32, y: i32, w: i32, h: i32) -> HWND {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, RegisterClassW, ShowWindow, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        static CLASS_ONCE: std::sync::Once = std::sync::Once::new();
+        CLASS_ONCE.call_once(|| unsafe {
+            let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                .expect("module handle");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_window_wndproc),
+                hInstance: hinstance.into(),
+                lpszClassName: windows::core::w!("ZoneFlow.TestWindow.7f3a9b7c"),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+        // SAFETY: class registered above; all args by value; handle checked.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("ZoneFlow.TestWindow.7f3a9b7c"),
+                windows::core::w!("ZoneFlow Test Window"),
+                WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0),
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("test window creation failed");
+        // SAFETY: `hwnd` is the window just created on this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        pump_test_messages();
+        hwnd
+    }
+
+    fn pump_test_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+        for _ in 0..20 {
+            // SAFETY: `msg` is a local aligned MSG valid for the call.
+            unsafe {
+                let mut msg = MSG::default();
+                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn test_window_rect(hwnd: HWND) -> RECT {
+        let mut r = RECT::default();
+        // SAFETY: `hwnd` is a live test window; `r` is a local out-param.
+        unsafe {
+            GetWindowRect(hwnd, &mut r).expect("GetWindowRect on test window");
+        }
+        r
+    }
+
+    fn destroy_test_window(hwnd: HWND) {
+        // SAFETY: `hwnd` was created by this test on this thread.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+        pump_test_messages();
+    }
+
+    /// Config whose single zone covers the whole work area and whose exact
+    /// path is this test binary, so `restore_active`'s zone matching finds
+    /// the test window by process path.
+    fn restore_test_cfg() -> crate::config::AppConfig {
+        let mut cfg = crate::config::default_config();
+        let exe = std::env::current_exe().expect("current exe");
+        let mut zone = Zone::new(1, "Test", "test.exe", 0.0, 0.0, 100.0, 100.0);
+        zone.path = exe.to_string_lossy().into_owned();
+        cfg.active_mut().zones = vec![zone];
+        cfg
+    }
+
+    #[test]
+    fn restore_active_snapped_window_unsnaps_to_cached_size() {
+        let _guard = REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hwnd = create_test_window(200, 200, 420, 320);
+        let original = test_window_rect(hwnd);
+        let cfg = restore_test_cfg();
+        let area = work_area();
+        let zone_rect = compute_zones(cfg.active(), area, cfg.gap)[0].1;
+        // Snap into the zone, remembering the original rect first (F4).
+        let mut cache = UnsnapCache::default();
+        cache.record(hwnd.0 as isize);
+        assert_eq!(cache.map.get(&(hwnd.0 as isize)), Some(&original));
+        move_window_with_retries(hwnd, zone_rect, 2);
+        pump_test_messages();
+        let snapped = test_window_rect(hwnd);
+        assert_ne!(
+            (snapped.right - snapped.left, snapped.bottom - snapped.top),
+            (
+                original.right - original.left,
+                original.bottom - original.top
+            ),
+            "snap must change the window size for this test to mean anything"
+        );
+        focus_window_attached(hwnd);
+        pump_test_messages();
+        assert_eq!(
+            // SAFETY: GetForegroundWindow takes no arguments and reads no
+            // caller memory.
+            unsafe { GetForegroundWindow() },
+            hwnd,
+            "test window must be foreground for restore_active"
+        );
+        let outcome = restore_active(&cfg, &mut cache);
+        assert_eq!(outcome, RestoreOutcome::UnsnapRestored);
+        assert!(
+            !cache.contains(hwnd.0 as isize),
+            "entry consumed by restore"
+        );
+        let restored = test_window_rect(hwnd);
+        let (ow, oh) = (
+            original.right - original.left,
+            original.bottom - original.top,
+        );
+        let (rw, rh) = (
+            restored.right - restored.left,
+            restored.bottom - restored.top,
+        );
+        assert!(
+            (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4,
+            "restored size {rw}x{rh} must match original {ow}x{oh}"
+        );
+        // Top-left is kept from the snapped position.
+        assert!(
+            (restored.left - snapped.left).abs() <= 4 && (restored.top - snapped.top).abs() <= 4,
+            "top-left must be kept: snapped {snapped:?}, restored {restored:?}"
+        );
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn restore_active_maximized_window_snaps_to_zone_not_unsnap() {
+        let _guard = REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hwnd = create_test_window(200, 200, 420, 320);
+        let original = test_window_rect(hwnd);
+        let cfg = restore_test_cfg();
+        let area = work_area();
+        let zone_rect = compute_zones(cfg.active(), area, cfg.gap)[0].1;
+        let mut cache = UnsnapCache::default();
+        cache.insert_first_seen(hwnd.0 as isize, original);
+        // SAFETY: `hwnd` is a live test window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+        pump_test_messages();
+        assert!(
+            unsafe { IsZoomed(hwnd) }.as_bool(),
+            "window must be maximized"
+        );
+        focus_window_attached(hwnd);
+        pump_test_messages();
+        let outcome = restore_active(&cfg, &mut cache);
+        assert_eq!(
+            outcome,
+            RestoreOutcome::SnappedToZone,
+            "maximized Win+Down must keep the historical zone behaviour"
+        );
+        assert!(
+            cache.contains(hwnd.0 as isize),
+            "maximized restore must not consume the cached size"
+        );
+        assert!(
+            !unsafe { IsZoomed(hwnd) }.as_bool(),
+            "zone snap must un-maximize the window"
+        );
+        let after = test_window_rect(hwnd);
+        assert!(
+            (after.right - after.left - zone_rect.w).abs() <= 24
+                && (after.bottom - after.top - zone_rect.h).abs() <= 24,
+            "window must land on the zone rect: after {after:?}, zone {zone_rect:?}"
+        );
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn restore_active_without_cache_keeps_existing_zone_behaviour() {
+        let _guard = REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hwnd = create_test_window(200, 200, 420, 320);
+        let cfg = restore_test_cfg();
+        let area = work_area();
+        let zone_rect = compute_zones(cfg.active(), area, cfg.gap)[0].1;
+        move_window_with_retries(hwnd, zone_rect, 2);
+        pump_test_messages();
+        focus_window_attached(hwnd);
+        pump_test_messages();
+        let mut cache = UnsnapCache::default();
+        let outcome = restore_active(&cfg, &mut cache);
+        assert_eq!(outcome, RestoreOutcome::SnappedToZone);
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn restore_active_setting_off_never_consults_cache() {
+        let _guard = REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hwnd = create_test_window(200, 200, 420, 320);
+        let original = test_window_rect(hwnd);
+        let mut cfg = restore_test_cfg();
+        cfg.settings.restore_unsnap_size = false;
+        let area = work_area();
+        let zone_rect = compute_zones(cfg.active(), area, cfg.gap)[0].1;
+        let mut cache = UnsnapCache::default();
+        cache.insert_first_seen(hwnd.0 as isize, original);
+        move_window_with_retries(hwnd, zone_rect, 2);
+        pump_test_messages();
+        focus_window_attached(hwnd);
+        pump_test_messages();
+        let outcome = restore_active(&cfg, &mut cache);
+        assert_eq!(outcome, RestoreOutcome::SnappedToZone);
+        assert!(
+            cache.contains(hwnd.0 as isize),
+            "setting off must leave the cache entry untouched"
+        );
+        destroy_test_window(hwnd);
     }
 }

@@ -97,6 +97,10 @@ pub struct Inner {
     pub last_apply: Option<crate::api::dto::ApplyResultDto>,
     pub last_apply_inactive: bool,
     pub last_apply_seq: u64,
+    /// First-seen pre-snap window rects for unsnap restore (F4). Runtime
+    /// only (never persisted, not part of snapshots); threaded through
+    /// every engine snap entry point by the worker handlers.
+    pub unsnap_cache: crate::engine::UnsnapCache,
 }
 
 impl Inner {
@@ -129,6 +133,7 @@ impl Inner {
             last_apply: None,
             last_apply_inactive: false,
             last_apply_seq: 0,
+            unsnap_cache: crate::engine::UnsnapCache::default(),
         }
     }
 

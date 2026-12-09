@@ -239,6 +239,33 @@ impl SettingsForm {
         .keywords(["editor", "drag", "snap", "always"])
         .disabled(!self.synced);
 
+        // F4: restore the pre-snap window size when unsnapping (drop
+        // outside a zone, or Win+Down on a snapped window).
+        let form_restore = this.clone();
+        let restore_unsnap_item = SettingItem::new(
+            "Restore window size when unsnapping",
+            SettingField::render(move |options, _window, cx| {
+                let form_inner = form_restore.clone();
+                Switch::new("form-restore-unsnap-size")
+                    .with_size(UiSize::XSmall)
+                    .accessibility_label("Restore window size when unsnapping")
+                    .disabled(options.is_disabled())
+                    .checked(form_restore.read(cx).restore_unsnap_size)
+                    .on_click(move |requested, _, cx| {
+                        let requested = *requested;
+                        form_inner.update(cx, |f, cx| {
+                            f.restore_unsnap_size = requested;
+                            cx.notify();
+                        });
+                    })
+            }),
+        )
+        .description(
+            "Dropping a snapped window outside the zones (or pressing Win+Down) restores its size from before it was snapped",
+        )
+        .keywords(["editor", "drag", "snap", "unsnap", "restore", "size"])
+        .disabled(!self.synced);
+
         let editor_page =
             SettingPage::new("Editor")
                 .resettable(false)
@@ -302,6 +329,7 @@ impl SettingsForm {
                     drag_modifier_item,
                     drag_right_item,
                     drag_always_item,
+                    restore_unsnap_item,
                 ]));
 
         // --- Startup & close (draft) ---

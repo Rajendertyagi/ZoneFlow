@@ -35,9 +35,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, KillTimer,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetTimer, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_MESSAGE, MSG,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorInfo, GetCursorPos,
+    KillTimer, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    CURSORINFO, HCURSOR, HWND_MESSAGE, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG,
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, ULW_ALPHA,
     UPDATE_LAYERED_WINDOW_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_QUIT,
     WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -46,9 +47,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const CLASS: PCWSTR = w!("ZoneFlow.MsgHost.7f3a9b7c");
 const OVERLAY_CLASS: PCWSTR = w!("ZoneFlow.Overlay.7f3a9b7c");
+const HUD_CLASS: PCWSTR = w!("ZoneFlow.Hud.7f3a9b7c");
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_STOP: u32 = WM_APP + 2;
 const TIMER_SAFETY_DRAIN: usize = 1;
+const TIMER_PROFILE_HUD: usize = 2;
+/// Profile HUD size (F5): small layered preview at the bottom-centre of
+/// the work area, auto-hidden after 1500 ms.
+const HUD_W: i32 = 220;
+const HUD_H: i32 = 110;
+const HUD_HIDE_MS: u32 = 1500;
 const IDLE_MS: u32 = 150;
 const ACTIVE_MS: u32 = 16;
 const QUEUE_CAP: usize = 256;
@@ -57,6 +65,7 @@ const VK_SHIFT: i32 = 0x10;
 const VK_MENU: i32 = 0x12;
 const VK_LBUTTON: i32 = 0x01;
 const VK_RBUTTON: i32 = 0x02;
+const VK_MBUTTON: i32 = 0x04;
 const VK_ESCAPE: i32 = 0x1B;
 
 /// Drag-snap trigger options (F1), mirrored from `Settings` by the worker
@@ -103,6 +112,23 @@ pub struct GestureInputs {
     pub modifier_down: bool,
     pub right_down: bool,
     pub left_down: bool,
+    /// Secondary modifier for span mode (F6): Shift when the trigger is
+    /// Ctrl, Ctrl when the trigger is Shift or Alt.
+    pub secondary_down: bool,
+    /// Middle mouse button (F6 span latch toggle edge).
+    pub middle_down: bool,
+    /// The current cursor is a system resize cursor (F6 guard): a resize
+    /// drag must never snap.
+    pub resize_cursor: bool,
+}
+
+/// Secondary (span) modifier VK for a trigger modifier VK (F6): Ctrl ->
+/// Shift, Shift -> Ctrl, Alt -> Ctrl. Pure so the mapping is unit-testable.
+fn secondary_vk(modifier_vk: i32) -> i32 {
+    match modifier_vk {
+        VK_CONTROL => VK_SHIFT,
+        _ => VK_CONTROL,
+    }
 }
 
 /// Native-only overlay zone payload: geometry plus a short display label.
@@ -159,6 +185,12 @@ pub enum NativeMessage {
         right_click: bool,
         always: bool,
     },
+    /// Show the profile HUD (F5): profile name + mini zone preview
+    /// (percent rects). Full-state, kind-coalesced — latest wins.
+    ShowProfileHud {
+        name: String,
+        zones: Vec<crate::ui_core::geometry::RectPct>,
+    },
     ShowOverlay,
     HideOverlay,
     /// Must-not-drop: latches shutdown on the native thread.
@@ -177,6 +209,7 @@ impl NativeMessage {
             Self::ShowOverlay => 5,
             Self::HideOverlay => 6,
             Self::SetDragSnapOptions { .. } => 7,
+            Self::ShowProfileHud { .. } => 8,
             Self::Shutdown => 255,
         }
     }
@@ -392,6 +425,15 @@ impl NativeNotifier {
         });
     }
 
+    /// Show the profile HUD (F5) with the profile name and its zone
+    /// preview (percent rects). Full-state and kind-coalesced.
+    pub fn show_profile_hud(&self, name: &str, zones: Vec<crate::ui_core::geometry::RectPct>) {
+        self.send(NativeMessage::ShowProfileHud {
+            name: name.to_string(),
+            zones,
+        });
+    }
+
     /// Derive and push the overlay style from the authoritative Settings.
     pub fn sync_overlay_style(&self, settings: &crate::config::Settings) {
         let tints = settings.zone_tints.iter().map(|s| parse_tint(s)).collect();
@@ -532,6 +574,7 @@ fn handle_tray_apply_reply(
 fn poll_pending_confirm(
     pending: &mut Option<(String, oneshot::Receiver<crate::host::DirtyOutcome>)>,
     cmd_tx: &mpsc::Sender<Command>,
+    pending_applies: &mut Vec<(String, oneshot::Receiver<Result<Value, ApiError>>)>,
 ) {
     let state = match pending.as_mut() {
         None => return,
@@ -540,15 +583,19 @@ fn poll_pending_confirm(
     match state {
         Ok(crate::host::DirtyOutcome::Save | crate::host::DirtyOutcome::Discard) => {
             if let Some((name, _)) = pending.take() {
-                let (reply, _) = oneshot::channel();
+                // Keep the reply receiver (instead of dropping it) so the
+                // F5 HUD can show on this discard-and-apply success too.
+                let (reply, rx) = oneshot::channel();
                 if let Err(e) = cmd_tx.send(Command {
                     payload: CommandPayload::ProfileApply {
-                        name,
+                        name: name.clone(),
                         discard_dirty: true,
                     },
                     reply,
                 }) {
                     tracing::warn!(error = %e, "failed to send discard-and-apply command");
+                } else {
+                    pending_applies.push((name, rx));
                 }
             }
         }
@@ -746,6 +793,24 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+/// Profile HUD callback (F5): the auto-hide timer lives on the HUD window
+/// itself, so `WM_TIMER` with `TIMER_PROFILE_HUD` hides it (and kills the
+/// timer) without any shared state. Everything else is default handling;
+/// the HUD is click-through/no-activate and never receives input.
+unsafe extern "system" fn hud_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_TIMER && wp.0 == TIMER_PROFILE_HUD {
+        // SAFETY: `hwnd` is the HUD window being timed; both calls take no
+        // caller pointers and tolerate an already-hidden window.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_PROFILE_HUD);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        return LRESULT(0);
+    }
+    // SAFETY: all arguments are the ones Windows passed to this callback.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
 /* ============================== native loop ============================== */
 
 /// Owns every Win32 object created on the main thread. Dropped on main so
@@ -753,6 +818,9 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
 pub struct NativeLoop {
     hidden: HWND,
     overlay: HWND,
+    /// Profile HUD window (F5), created lazily on first show; invalid
+    /// until then.
+    hud: HWND,
     event: HANDLE,
     /// Second-instance "show window" signal (Task 4.4): waited on
     /// alongside `event` (index 1); invalid when creation failed at
@@ -774,6 +842,12 @@ pub struct NativeLoop {
     /// F1 drag-snap trigger options, seeded from Settings at startup and
     /// refreshed by `SetDragSnapOptions` thereafter.
     drag_snap: DragSnapOptions,
+    /// F6 span anchor: the first hovered zone id when span mode engaged
+    /// during the current drag; `None` outside a span drag.
+    span_anchor: Option<i32>,
+    /// F6 span union rect (bounding box of anchor + hovered zones) for the
+    /// current drag frame; `None` for a single-zone drag.
+    span_union: Option<Rect>,
 }
 
 impl NativeLoop {
@@ -824,6 +898,22 @@ impl NativeLoop {
             let err = unsafe { windows::Win32::Foundation::GetLastError() };
             if err.0 != 1410 {
                 return Err(format!("overlay RegisterClassW failed: {err:?}"));
+            }
+        }
+
+        let hc = WNDCLASSW {
+            lpfnWndProc: Some(hud_wndproc),
+            hInstance: hinstance.into(),
+            lpszClassName: HUD_CLASS,
+            ..Default::default()
+        };
+        // SAFETY: same contract as the hidden class registration above.
+        let hatom = unsafe { RegisterClassW(&hc) };
+        if hatom == 0 {
+            // SAFETY: GetLastError takes no arguments.
+            let err = unsafe { windows::Win32::Foundation::GetLastError() };
+            if err.0 != 1410 {
+                return Err(format!("hud RegisterClassW failed: {err:?}"));
             }
         }
 
@@ -941,6 +1031,7 @@ impl NativeLoop {
         Ok(Self {
             hidden,
             overlay,
+            hud: HWND::default(),
             event,
             show_event,
             system,
@@ -952,6 +1043,8 @@ impl NativeLoop {
             active_alpha: cfg.settings.overlay_active_alpha,
             enabled: true,
             drag_snap: DragSnapOptions::from_settings(&cfg.settings),
+            span_anchor: None,
+            span_union: None,
         })
     }
 
@@ -1147,7 +1240,7 @@ impl NativeLoop {
             // legacy presenter already replied synchronously (its modal ran
             // inside `confirm_dirty`); the GUI presenter replies when its
             // dialog closes.
-            poll_pending_confirm(&mut pending_confirm, &cmd_tx);
+            poll_pending_confirm(&mut pending_confirm, &cmd_tx, &mut pending_applies);
             poll_pending_exit(
                 &mut pending_exit_probe,
                 &mut pending_exit,
@@ -1168,6 +1261,16 @@ impl NativeLoop {
                 match pending_applies[i].1.try_recv() {
                     Ok(result) => {
                         let (name, _) = pending_applies.remove(i);
+                        // F5 HUD (tray/hotkey path): show on a successful
+                        // apply reply. The worker sends its SetZones
+                        // refresh right after the reply and both wake
+                        // paths (WM_WAKE / safety timer) apply pending
+                        // messages before this poll, so the cached zones
+                        // already describe the applied profile.
+                        if result.is_ok() {
+                            let pct_zones = self.cached_zones_pct();
+                            self.show_profile_hud(&name, &pct_zones);
+                        }
                         if let Some(pair) = handle_tray_apply_reply(result, &name, to_ui) {
                             pending_confirm = Some(pair);
                         }
@@ -1191,19 +1294,25 @@ impl NativeLoop {
             gesture = next;
             match step {
                 GestureStep::Begin => {
+                    self.clear_span();
                     self.show_overlay();
-                    self.update_overlay();
+                    self.update_overlay(gesture.span_active);
                 }
-                GestureStep::Track => self.update_overlay(),
+                GestureStep::Track => self.update_overlay(gesture.span_active),
                 GestureStep::End => {
                     self.hide_overlay();
                     self.on_drag_release(&cmd_tx);
+                    self.clear_span();
                 }
-                GestureStep::Cancel => self.hide_overlay(),
+                GestureStep::Cancel => {
+                    self.hide_overlay();
+                    self.clear_span();
+                }
                 GestureStep::EscapeCancel => {
                     // Latched cancel: hide, clear hover, and NEVER send a drop.
                     self.hide_overlay();
                     self.hover_zone = -1;
+                    self.clear_span();
                 }
                 GestureStep::Idle => {}
             }
@@ -1263,6 +1372,9 @@ impl NativeLoop {
                     right_click,
                     always,
                 }),
+                NativeMessage::ShowProfileHud { name, zones } => {
+                    self.show_profile_hud(&name, &zones)
+                }
                 NativeMessage::ShowOverlay => self.show_overlay(),
                 NativeMessage::HideOverlay => self.hide_overlay(),
                 NativeMessage::Shutdown => shutdown.trigger(),
@@ -1284,27 +1396,347 @@ impl NativeLoop {
         }
     }
 
-    fn update_overlay(&mut self) {
+    /// Create the HUD window on first use (F5). Native-thread owned,
+    /// layered/click-through/no-activate/topmost/tool, hidden until shown.
+    fn ensure_hud_window(&mut self) -> bool {
+        if !self.hud.is_invalid() {
+            return true;
+        }
+        // SAFETY: GetModuleHandleW(None) returns the current module's
+        // HINSTANCE or an error; no caller pointers are involved.
+        let hinstance = match unsafe { GetModuleHandleW(None) } {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(error = %e, "HUD: GetModuleHandleW failed");
+                return false;
+            }
+        };
+        let (hx, hy) = hud_window_pos(self.work, HUD_W, HUD_H);
+        // SAFETY: HUD_CLASS is registered in `new`; all coordinates are by
+        // value. The window starts hidden (no SW_SHOW) and is painted via
+        // UpdateLayeredWindow before it is shown.
+        match unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE,
+                HUD_CLASS,
+                w!(""),
+                WS_POPUP,
+                hx,
+                hy,
+                HUD_W,
+                HUD_H,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+        } {
+            Ok(h) => {
+                self.hud = h;
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "HUD window creation failed");
+                false
+            }
+        }
+    }
+
+    /// Show the profile HUD (F5): paint once, show, and (re)start the
+    /// 1500 ms auto-hide timer. Re-show kills the previous timer first so
+    /// rapid profile switches reset the hide deadline.
+    fn show_profile_hud(&mut self, name: &str, zones: &[crate::ui_core::geometry::RectPct]) {
+        tracing::info!(profile = %name, zones = zones.len(), "showing profile HUD");
+        if !self.ensure_hud_window() {
+            return;
+        }
+        self.paint_hud(name, zones);
+        // SAFETY: `self.hud` is a valid window created on this thread.
+        unsafe {
+            let _ = KillTimer(Some(self.hud), TIMER_PROFILE_HUD);
+            let _ = ShowWindow(self.hud, SW_SHOW);
+            let _ = SetTimer(Some(self.hud), TIMER_PROFILE_HUD, HUD_HIDE_MS, None);
+        }
+    }
+
+    fn hide_hud(&self) {
+        if self.hud.is_invalid() {
+            return;
+        }
+        // SAFETY: `self.hud` is a valid window created on this thread.
+        unsafe {
+            let _ = KillTimer(Some(self.hud), TIMER_PROFILE_HUD);
+            let _ = ShowWindow(self.hud, SW_HIDE);
+        }
+    }
+
+    /// Paint the HUD once per show (F5): dark card, profile name, and a
+    /// mini zone preview scaled into the card. Same DIB/GDI pattern as the
+    /// overlay; handles are local and released before returning.
+    fn paint_hud(&self, name: &str, zones: &[crate::ui_core::geometry::RectPct]) {
+        if self.hud.is_invalid() {
+            return;
+        }
+        // SAFETY: all GDI handles below are local, checked, and released
+        // exactly once before returning. The DIB bits pointer is used only
+        // while the bitmap is selected into the DC.
+        unsafe {
+            let screen_dc = windows::Win32::Graphics::Gdi::GetDC(None);
+            if screen_dc.is_invalid() {
+                return;
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
+                return;
+            }
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: HUD_W,
+                biHeight: -HUD_H, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bitmap =
+                match CreateDIBSection(Some(mem_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "HUD CreateDIBSection failed");
+                        let _ = DeleteDC(mem_dc);
+                        let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
+                        return;
+                    }
+                };
+            if bits.is_null() {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(mem_dc);
+                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
+                return;
+            }
+            let old = SelectObject(mem_dc, bitmap.into());
+            let pixels = std::slice::from_raw_parts_mut(
+                bits as *mut u8,
+                (HUD_W as usize) * (HUD_H as usize) * 4,
+            );
+            pixels.fill(0);
+            let stride = HUD_W as usize;
+            // Card background.
+            blit_rect(
+                pixels,
+                stride,
+                (0, 0, HUD_W as usize, HUD_H as usize),
+                (24, 28, 38, 235),
+            );
+            // Mini zone preview.
+            let preview = (10i32, 34i32, 200i32, 66i32);
+            let rects = hud_preview_rects(zones, preview);
+            for (idx, (x0, y0, x1, y1)) in rects.iter().enumerate() {
+                let (r, g, b) = if self.tints.is_empty() {
+                    (110, 168, 254)
+                } else {
+                    self.tints[idx % self.tints.len()]
+                };
+                blit_rect(
+                    pixels,
+                    stride,
+                    (*x0 as usize, *y0 as usize, *x1 as usize, *y1 as usize),
+                    (r, g, b, 210),
+                );
+                let edge = (r, g, b, 255u8);
+                blit_rect(
+                    pixels,
+                    stride,
+                    (*x0 as usize, *y0 as usize, *x1 as usize, (*y0 + 1) as usize),
+                    edge,
+                );
+                blit_rect(
+                    pixels,
+                    stride,
+                    (*x0 as usize, (*y1 - 1) as usize, *x1 as usize, *y1 as usize),
+                    edge,
+                );
+                blit_rect(
+                    pixels,
+                    stride,
+                    (*x0 as usize, *y0 as usize, (*x0 + 1) as usize, *y1 as usize),
+                    edge,
+                );
+                blit_rect(
+                    pixels,
+                    stride,
+                    ((*x1 - 1) as usize, *y0 as usize, *x1 as usize, *y1 as usize),
+                    edge,
+                );
+            }
+            // Profile name (best-effort GDI text, like the overlay labels).
+            let font = GetStockObject(DEFAULT_GUI_FONT);
+            if !font.is_invalid() {
+                let old_font = SelectObject(mem_dc, font);
+                let _ = SetBkMode(mem_dc, TRANSPARENT);
+                let _ = SetTextColor(mem_dc, COLORREF(0x00FFFFFF));
+                let text: Vec<u16> = truncate_label(name, 28).encode_utf16().collect();
+                let _ = TextOutW(mem_dc, 10, 8, &text);
+                if !old_font.is_invalid() {
+                    let _ = SelectObject(mem_dc, old_font);
+                }
+                // GDI may leave glyph alpha at 0; make drawn pixels opaque.
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    if px[3] == 0 && (px[0] != 0 || px[1] != 0 || px[2] != 0) {
+                        px[3] = 255;
+                    }
+                }
+            }
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let (hx, hy) = hud_window_pos(self.work, HUD_W, HUD_H);
+            let pt_src = POINT::default();
+            let size = SIZE {
+                cx: HUD_W,
+                cy: HUD_H,
+            };
+            let pt_dst = POINT { x: hx, y: hy };
+            if let Err(e) = UpdateLayeredWindow(
+                self.hud,
+                None,
+                Some(&pt_dst),
+                Some(&size),
+                Some(mem_dc),
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                UPDATE_LAYERED_WINDOW_FLAGS(ULW_ALPHA.0),
+            ) {
+                tracing::warn!(error = %e, "HUD UpdateLayeredWindow failed");
+            }
+            if !old.is_invalid() {
+                let _ = SelectObject(mem_dc, old);
+            }
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
+        }
+    }
+
+    fn update_overlay(&mut self, span_active: bool) {
         let (x, y) = cursor_pos();
-        self.hover_zone = overlay_zone_at(&self.zones, x, y).unwrap_or(-1);
+        let hover = overlay_zone_at(&self.zones, x, y);
+        self.hover_zone = hover.unwrap_or(-1);
+        // F6 span tracking: the anchor is the first hovered zone while span
+        // mode is engaged; with no hover yet there is no anchor and the
+        // drag stays on the single-zone path.
+        self.span_anchor = next_span_anchor(self.span_anchor, hover, span_active);
+        self.span_union = span_union_for(
+            self.span_anchor.and_then(|id| self.zone_rect(id)),
+            hover.and_then(|id| self.zone_rect(id)),
+        );
         self.paint_overlay();
+    }
+
+    fn zone_rect(&self, id: i32) -> Option<Rect> {
+        self.zones.iter().find(|z| z.id == id).map(|z| z.rect)
+    }
+
+    fn clear_span(&mut self) {
+        self.span_anchor = None;
+        self.span_union = None;
+    }
+
+    /// Cached overlay zones converted to percent rects of the work area
+    /// (F5 tray HUD preview source).
+    fn cached_zones_pct(&self) -> Vec<crate::ui_core::geometry::RectPct> {
+        self.zones
+            .iter()
+            .map(|z| crate::ui_core::geometry::RectPct {
+                x: if self.work.w > 0 {
+                    (z.rect.x - self.work.x) as f32 / self.work.w as f32 * 100.0
+                } else {
+                    0.0
+                },
+                y: if self.work.h > 0 {
+                    (z.rect.y - self.work.y) as f32 / self.work.h as f32 * 100.0
+                } else {
+                    0.0
+                },
+                w: if self.work.w > 0 {
+                    z.rect.w as f32 / self.work.w as f32 * 100.0
+                } else {
+                    0.0
+                },
+                h: if self.work.h > 0 {
+                    z.rect.h as f32 / self.work.h as f32 * 100.0
+                } else {
+                    0.0
+                },
+            })
+            .collect()
     }
 
     fn on_drag_release(&self, cmd_tx: &mpsc::Sender<Command>) {
         let (x, y) = cursor_pos();
-        let Some(zone_id) = overlay_zone_at(&self.zones, x, y) else {
-            return;
-        };
+        let hover = overlay_zone_at(&self.zones, x, y);
         // `window_at` wraps its own Win32 calls with documented SAFETY notes;
         // the overlay is click-through so the underlying app is returned.
         let hwnd = crate::engine::window_at(x, y).map(|h| h.0 as isize);
-        if let Some(hwnd) = hwnd {
-            let (reply, _) = oneshot::channel();
-            if let Err(e) = cmd_tx.send(Command {
-                payload: CommandPayload::MoveWindow { hwnd, zone_id },
-                reply,
-            }) {
-                tracing::warn!(error = %e, "failed to forward drag release to worker");
+        let Some(hwnd) = hwnd else {
+            return;
+        };
+        // F6 span end: a union spanning two different zones goes to the
+        // worker as MoveWindowUnion (validated there against the
+        // authoritative zones).
+        if let (Some(union), Some(anchor)) = (self.span_union, self.span_anchor) {
+            if hover.is_some() && hover != Some(anchor) {
+                let (reply, _) = oneshot::channel();
+                if let Err(e) = cmd_tx.send(Command {
+                    payload: CommandPayload::MoveWindowUnion {
+                        hwnd,
+                        rect: crate::api::dto::RectDto {
+                            x: union.x,
+                            y: union.y,
+                            w: union.w,
+                            h: union.h,
+                        },
+                    },
+                    reply,
+                }) {
+                    tracing::warn!(error = %e, "failed to forward span release to worker");
+                }
+                return;
+            }
+        }
+        match hover {
+            Some(zone_id) => {
+                let (reply, _) = oneshot::channel();
+                if let Err(e) = cmd_tx.send(Command {
+                    payload: CommandPayload::MoveWindow { hwnd, zone_id },
+                    reply,
+                }) {
+                    tracing::warn!(error = %e, "failed to forward drag release to worker");
+                }
+            }
+            None => {
+                // F4 drop-outside: no zone hovered, so the worker restores
+                // the cached pre-snap size (no-op when the setting is off
+                // or no entry exists). EscapeCancel/Cancel never reach
+                // here — they send nothing.
+                let (reply, _) = oneshot::channel();
+                if let Err(e) = cmd_tx.send(Command {
+                    payload: CommandPayload::RestoreUnsnap { hwnd },
+                    reply,
+                }) {
+                    tracing::warn!(error = %e, "failed to forward unsnap restore to worker");
+                }
             }
         }
     }
@@ -1410,6 +1842,58 @@ impl NativeLoop {
                 );
             }
 
+            // F6 span: fill the bounding-box union at the active alpha
+            // with a bright outline, over the per-zone inactive paint.
+            if let Some(union) = self.span_union {
+                let (r, g, b) = self
+                    .span_anchor
+                    .and_then(|id| {
+                        self.zones
+                            .iter()
+                            .position(|z| z.id == id)
+                            .map(|idx| self.tints[idx % self.tints.len()])
+                    })
+                    .unwrap_or(self.tints[0]);
+                let ux0 = (union.x - self.work.x).max(0) as usize;
+                let uy0 = (union.y - self.work.y).max(0) as usize;
+                let ux1 = ((union.x - self.work.x + union.w) as usize).min(self.work.w as usize);
+                let uy1 = ((union.y - self.work.y + union.h) as usize).min(self.work.h as usize);
+                if ux1 > ux0 && uy1 > uy0 {
+                    blit_rect(
+                        pixels,
+                        stride,
+                        (ux0, uy0, ux1, uy1),
+                        (r, g, b, self.active_alpha),
+                    );
+                    let border = 3usize;
+                    let edge = (r, g, b, 255u8);
+                    blit_rect(
+                        pixels,
+                        stride,
+                        (ux0, uy0, ux1, (uy0 + border).min(uy1)),
+                        edge,
+                    );
+                    blit_rect(
+                        pixels,
+                        stride,
+                        (ux0, uy1.saturating_sub(border).max(uy0), ux1, uy1),
+                        edge,
+                    );
+                    blit_rect(
+                        pixels,
+                        stride,
+                        (ux0, uy0, (ux0 + border).min(ux1), uy1),
+                        edge,
+                    );
+                    blit_rect(
+                        pixels,
+                        stride,
+                        (ux1.saturating_sub(border).max(ux0), uy0, ux1, uy1),
+                        edge,
+                    );
+                }
+            }
+
             // Draw index badges and short labels last so they sit above the
             // zone fills. Best-effort: text failure never blocks the overlay.
             draw_zone_labels(mem_dc, pixels, stride, &self.zones, self.work);
@@ -1489,6 +1973,8 @@ impl NativeLoop {
                     right_click,
                     always,
                 }),
+                // Shutdown drain: never show the HUD while finishing.
+                NativeMessage::ShowProfileHud { .. } => {}
                 NativeMessage::ShowOverlay => self.show_overlay(),
                 NativeMessage::HideOverlay => self.hide_overlay(),
                 NativeMessage::Shutdown => {}
@@ -1507,6 +1993,12 @@ impl NativeLoop {
         // SAFETY: both handles are valid windows created on this thread and no
         // producer can post to them any more.
         unsafe {
+            self.hide_hud();
+            if !self.hud.is_invalid() {
+                if let Err(e) = DestroyWindow(self.hud) {
+                    tracing::warn!(error = %e, "DestroyWindow(hud) failed");
+                }
+            }
             if let Err(e) = DestroyWindow(self.overlay) {
                 tracing::warn!(error = %e, "DestroyWindow(overlay) failed");
             }
@@ -1554,6 +2046,13 @@ struct GestureState {
     cancelled_until_release: bool,
     right_toggle: bool,
     prev_right_down: bool,
+    /// F6 span latch: toggled by a middle-click edge while LMB is held;
+    /// reset when LMB is released.
+    span_latch: bool,
+    prev_middle_down: bool,
+    /// F6 span mode for the current poll: secondary modifier held OR the
+    /// span latch is on.
+    span_active: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1616,13 +2115,26 @@ fn gesture_step(
     };
     let snap = base_snap ^ (opts.right_click && right_toggle);
 
+    // F6: a middle-click edge while LMB is held toggles the span latch.
+    // Span mode is the secondary modifier held OR the latch on.
+    let middle_edge = inputs.middle_down && !state.prev_middle_down && inputs.left_down;
+    let span_latch = if middle_edge {
+        !state.span_latch
+    } else {
+        state.span_latch
+    };
+    let span_active = inputs.secondary_down || span_latch;
+
     // State carried through the non-release branches: toggle/edge tracking
-    // always advance so a held RMB cannot produce a stale edge later.
+    // always advance so a held RMB/MMB cannot produce a stale edge later.
     let held = GestureState {
         active: state.active,
         cancelled_until_release: state.cancelled_until_release,
         right_toggle,
         prev_right_down: inputs.right_down,
+        span_latch,
+        prev_middle_down: inputs.middle_down,
+        span_active,
     };
 
     // 1) Escape takes priority over normal gesture-end handling.
@@ -1653,9 +2165,30 @@ fn gesture_step(
         return (
             GestureState {
                 prev_right_down: inputs.right_down,
+                prev_middle_down: inputs.middle_down,
                 ..GestureState::default()
             },
             step,
+        );
+    }
+
+    // 2b) Resize-cursor guard (F6): while LMB is down over a resize cursor
+    //     the user is resizing, not moving — suppress snapping entirely
+    //     (no overlay) and latch until LMB release, exactly like the
+    //     disabled-layout branch, so the same held drag cannot start
+    //     snapping when the cursor later changes shape.
+    if inputs.resize_cursor {
+        return (
+            GestureState {
+                active: false,
+                cancelled_until_release: true,
+                ..held
+            },
+            if state.active {
+                GestureStep::Cancel
+            } else {
+                GestureStep::Idle
+            },
         );
     }
 
@@ -1727,12 +2260,100 @@ fn gesture_inputs(opts: &DragSnapOptions) -> GestureInputs {
     // SAFETY: GetAsyncKeyState takes an i32 virtual-key code by value, reads no
     // caller memory, and has no preconditions beyond a valid VK constant.
     unsafe {
+        let left_down = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
         GestureInputs {
             modifier_down: (GetAsyncKeyState(opts.modifier_vk) as u16 & 0x8000) != 0,
             right_down: (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000) != 0,
-            left_down: (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0,
+            left_down,
+            secondary_down: (GetAsyncKeyState(secondary_vk(opts.modifier_vk)) as u16 & 0x8000) != 0,
+            middle_down: (GetAsyncKeyState(VK_MBUTTON) as u16 & 0x8000) != 0,
+            // F6 resize guard is only consulted while LMB is down.
+            resize_cursor: left_down && is_resize_cursor(),
         }
     }
+}
+
+/// Whether the current cursor is one of the system resize cursors
+/// (IDC_SIZENS/WE/NESW/NWSE), loaded once and cached (F6). Custom cursors
+/// never match and simply proceed (documented limitation, plan §8).
+fn is_resize_cursor() -> bool {
+    static RESIZE_CURSORS: OnceLock<Vec<usize>> = OnceLock::new();
+    let cursors = RESIZE_CURSORS.get_or_init(|| {
+        // SAFETY: LoadCursorW with a system cursor name (None instance)
+        // returns a shared system cursor handle or an error; handles are
+        // compared by value only and never destroyed.
+        unsafe {
+            [IDC_SIZENS, IDC_SIZEWE, IDC_SIZENESW, IDC_SIZENWSE]
+                .iter()
+                .filter_map(|name| LoadCursorW(None, *name).ok())
+                .map(|h: HCURSOR| h.0 as usize)
+                .collect()
+        }
+    });
+    // SAFETY: `info` is a local aligned CURSORINFO; cbSize must be set
+    // before the call. GetCursorInfo writes only to it.
+    unsafe {
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut info).is_err() {
+            return false;
+        }
+        cursors.contains(&(info.hCursor.0 as usize))
+    }
+}
+
+/// Next span anchor (F6): while span mode is engaged the anchor is the
+/// first hovered zone; disengaging clears it. Pure so the anchor fallback
+/// (span engaged with no hover -> no anchor -> single-zone path) is
+/// unit-testable.
+fn next_span_anchor(current: Option<i32>, hover: Option<i32>, span_active: bool) -> Option<i32> {
+    if !span_active {
+        return None;
+    }
+    current.or(hover)
+}
+
+/// Span union rect for the current frame (F6): bounding box of anchor and
+/// hovered zones; `None` (single-zone path) when either is missing.
+fn span_union_for(anchor: Option<Rect>, hover: Option<Rect>) -> Option<Rect> {
+    match (anchor, hover) {
+        (Some(a), Some(h)) => Some(crate::engine_core::zones_span_union(a, h)),
+        _ => None,
+    }
+}
+
+/// HUD window position (F5): bottom-centre of the work area with a small
+/// bottom margin. Pure so the placement is unit-testable.
+fn hud_window_pos(work: Rect, hud_w: i32, hud_h: i32) -> (i32, i32) {
+    let x = work.x + ((work.w - hud_w) / 2).max(0);
+    let y = work.y + (work.h - hud_h - 16).max(0);
+    (x, y)
+}
+
+/// Scale percent zone rects into HUD preview pixel rects (F5). Pure so the
+/// preview math is unit-testable. `preview` is (x, y, w, h) in HUD pixels.
+fn hud_preview_rects(
+    zones: &[crate::ui_core::geometry::RectPct],
+    preview: (i32, i32, i32, i32),
+) -> Vec<(i32, i32, i32, i32)> {
+    let (px, py, pw, ph) = preview;
+    zones
+        .iter()
+        .map(|z| {
+            let x0 = px + (z.x / 100.0 * pw as f32).round() as i32;
+            let y0 = py + (z.y / 100.0 * ph as f32).round() as i32;
+            let x1 = px + ((z.x + z.w) / 100.0 * pw as f32).round() as i32;
+            let y1 = py + ((z.y + z.h) / 100.0 * ph as f32).round() as i32;
+            (
+                x0,
+                y0,
+                x1.max(x0 + 1).min(px + pw),
+                y1.max(y0 + 1).min(py + ph),
+            )
+        })
+        .collect()
 }
 
 /// Escape key state (WP5). Focus-independent, like `gesture_inputs`.
@@ -1922,6 +2543,7 @@ mod tests {
                 modifier_down: down,
                 right_down: false,
                 left_down: down,
+                ..GestureInputs::default()
             },
             escape,
             DragSnapOptions::default(),
@@ -2381,6 +3003,7 @@ mod tests {
             modifier_down: modifier,
             right_down: right,
             left_down: left,
+            ..GestureInputs::default()
         }
     }
 
@@ -2667,6 +3290,308 @@ mod tests {
         }
     }
 
+    /* --------------------------- F6: span ------------------------------- */
+
+    fn span_inputs(modifier: bool, secondary: bool, middle: bool, left: bool) -> GestureInputs {
+        GestureInputs {
+            modifier_down: modifier,
+            secondary_down: secondary,
+            middle_down: middle,
+            left_down: left,
+            ..GestureInputs::default()
+        }
+    }
+
+    #[test]
+    fn f6_secondary_modifier_mapping_per_trigger() {
+        // Ctrl trigger -> Shift secondary; Shift/Alt triggers -> Ctrl.
+        assert_eq!(secondary_vk(VK_CONTROL), VK_SHIFT);
+        assert_eq!(secondary_vk(VK_SHIFT), VK_CONTROL);
+        assert_eq!(secondary_vk(VK_MENU), VK_CONTROL);
+    }
+
+    #[test]
+    fn f6_secondary_modifier_engages_span_and_release_disengages() {
+        let o = opts(false, false);
+        // Begin with trigger held, no secondary: single-zone.
+        let (s, step) = super::gesture_step(
+            true,
+            span_inputs(true, false, false, true),
+            false,
+            o,
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Begin);
+        assert!(!s.span_active && !s.span_latch);
+        // Pressing the secondary modifier mid-drag engages span.
+        let (s, step) =
+            super::gesture_step(true, span_inputs(true, true, false, true), false, o, s);
+        assert_eq!(step, GestureStep::Track);
+        assert!(s.span_active, "secondary held must engage span");
+        // Releasing it disengages (drag continues single-zone).
+        let (s, step) =
+            super::gesture_step(true, span_inputs(true, false, false, true), false, o, s);
+        assert_eq!(step, GestureStep::Track);
+        assert!(!s.span_active);
+        // LMB release ends the drag and resets span state.
+        let (s, step) =
+            super::gesture_step(true, span_inputs(true, false, false, false), false, o, s);
+        assert_eq!(step, GestureStep::End);
+        assert_eq!(s, GestureState::default());
+    }
+
+    #[test]
+    fn f6_middle_click_edge_toggles_span_latch() {
+        let o = opts(false, false);
+        let (s, step) = super::gesture_step(
+            true,
+            span_inputs(true, false, false, true),
+            false,
+            o,
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Begin);
+        // Middle-click edge while LMB held: latch on, span active even
+        // without the secondary modifier.
+        let (s, step) =
+            super::gesture_step(true, span_inputs(true, false, true, true), false, o, s);
+        assert_eq!(step, GestureStep::Track);
+        assert!(s.span_latch && s.span_active);
+        // Holding middle: no new edge, latch stays on.
+        let (s, _) = super::gesture_step(true, span_inputs(true, false, true, true), false, o, s);
+        assert!(s.span_latch);
+        // Release middle, press again: second edge toggles latch off.
+        let (s, _) = super::gesture_step(true, span_inputs(true, false, false, true), false, o, s);
+        assert!(s.span_latch, "latch persists while LMB held");
+        let (s, _) = super::gesture_step(true, span_inputs(true, false, true, true), false, o, s);
+        assert!(!s.span_latch && !s.span_active, "second edge toggles off");
+        // LMB release (middle released too) resets the latch for the
+        // next drag.
+        let (s, step) =
+            super::gesture_step(true, span_inputs(true, false, false, false), false, o, s);
+        assert_eq!(step, GestureStep::End);
+        assert_eq!(s, GestureState::default());
+    }
+
+    #[test]
+    fn f6_middle_edge_without_lmb_does_not_toggle() {
+        let o = opts(false, false);
+        // Middle pressed before LMB: prev_middle_down already true when
+        // LMB goes down, so no edge fires during the drag.
+        let (s, step) = super::gesture_step(
+            true,
+            span_inputs(true, false, true, false),
+            false,
+            o,
+            GestureState::default(),
+        );
+        assert_eq!(step, GestureStep::Idle);
+        assert!(!s.span_latch);
+        let (s, step) =
+            super::gesture_step(true, span_inputs(true, false, true, true), false, o, s);
+        assert_eq!(step, GestureStep::Begin);
+        assert!(!s.span_latch, "stale middle press must not toggle");
+    }
+
+    #[test]
+    fn f6_anchor_fallback_and_union_helpers() {
+        // Span engaged with no hover: no anchor, no union (single-zone).
+        assert_eq!(next_span_anchor(None, None, true), None);
+        assert_eq!(
+            span_union_for(
+                None,
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    w: 10,
+                    h: 10
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            span_union_for(
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    w: 10,
+                    h: 10
+                }),
+                None
+            ),
+            None
+        );
+        // First hover becomes the anchor and sticks while span is active.
+        assert_eq!(next_span_anchor(None, Some(3), true), Some(3));
+        assert_eq!(next_span_anchor(Some(3), Some(5), true), Some(3));
+        // Disengaging clears the anchor.
+        assert_eq!(next_span_anchor(Some(3), Some(5), false), None);
+        // Union is the bounding box of anchor + hover.
+        let a = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let b = Rect {
+            x: 100,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        assert_eq!(
+            span_union_for(Some(a), Some(b)),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                w: 200,
+                h: 100
+            })
+        );
+    }
+
+    #[test]
+    fn f6_resize_cursor_suppresses_snap_entirely() {
+        let o = opts(false, false);
+        let resize = GestureInputs {
+            resize_cursor: true,
+            ..span_inputs(true, false, false, true)
+        };
+        // Resize drag from the start: never Begin, latched until release.
+        let (s, step) = super::gesture_step(true, resize, false, o, GestureState::default());
+        assert_eq!(step, GestureStep::Idle);
+        assert!(!s.active && s.cancelled_until_release);
+        // Cursor changes shape mid-hold: still suppressed (latched).
+        let (s, step) =
+            super::gesture_step(true, span_inputs(true, false, false, true), false, o, s);
+        assert_eq!(step, GestureStep::Idle);
+        assert!(!s.active);
+        // Release clears; a fresh non-resize drag begins normally.
+        let (s, step) =
+            super::gesture_step(true, span_inputs(true, false, false, false), false, o, s);
+        assert_eq!(step, GestureStep::Idle);
+        assert_eq!(s, GestureState::default());
+        let (_, step) =
+            super::gesture_step(true, span_inputs(true, false, false, true), false, o, s);
+        assert_eq!(step, GestureStep::Begin);
+
+        // Resize cursor appearing mid-drag cancels without a drop.
+        let (s, _) = super::gesture_step(
+            true,
+            span_inputs(true, false, false, true),
+            false,
+            o,
+            GestureState::default(),
+        );
+        assert!(s.active);
+        let (s, step) = super::gesture_step(true, resize, false, o, s);
+        assert_eq!(step, GestureStep::Cancel);
+        assert_ne!(step, GestureStep::End, "resize cancel must not drop");
+        assert!(s.cancelled_until_release && !s.active);
+    }
+
+    #[test]
+    fn f6_escape_still_cancels_span_drag_without_drop() {
+        let o = opts(false, false);
+        let (s, _) = super::gesture_step(
+            true,
+            span_inputs(true, true, false, true),
+            false,
+            o,
+            GestureState::default(),
+        );
+        assert!(s.active && s.span_active);
+        let (s, step) = super::gesture_step(true, span_inputs(true, true, false, true), true, o, s);
+        assert_eq!(step, GestureStep::EscapeCancel);
+        assert_ne!(step, GestureStep::End);
+        assert!(s.cancelled_until_release && !s.active);
+    }
+
+    /* --------------------------- F5: HUD -------------------------------- */
+
+    #[test]
+    fn hud_window_pos_is_bottom_centre() {
+        let work = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        assert_eq!(hud_window_pos(work, 220, 110), (850, 914));
+        // Offset work area (secondary monitor origin) shifts accordingly.
+        let work2 = Rect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        assert_eq!(hud_window_pos(work2, 220, 110), (-1070, 914));
+    }
+
+    #[test]
+    fn hud_preview_rects_scale_percent_zones() {
+        use crate::ui_core::geometry::RectPct;
+        let zones = vec![
+            RectPct {
+                x: 0.0,
+                y: 0.0,
+                w: 50.0,
+                h: 100.0,
+            },
+            RectPct {
+                x: 50.0,
+                y: 0.0,
+                w: 50.0,
+                h: 100.0,
+            },
+            RectPct {
+                x: 25.0,
+                y: 25.0,
+                w: 50.0,
+                h: 50.0,
+            },
+        ];
+        let rects = hud_preview_rects(&zones, (10, 34, 200, 66));
+        assert_eq!(rects[0], (10, 34, 110, 100));
+        assert_eq!(rects[1], (110, 34, 210, 100));
+        assert_eq!(rects[2], (60, 51, 160, 84));
+        assert!(hud_preview_rects(&[], (10, 34, 200, 66)).is_empty());
+    }
+
+    #[test]
+    fn f5_notifier_show_profile_hud_pushes_message() {
+        use crate::ui_core::geometry::RectPct;
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
+        notifier.show_profile_hud(
+            "Coding",
+            vec![RectPct {
+                x: 0.0,
+                y: 0.0,
+                w: 50.0,
+                h: 100.0,
+            }],
+        );
+        let drained = queue.drain();
+        assert_eq!(drained.len(), 1);
+        match &drained[0] {
+            NativeMessage::ShowProfileHud { name, zones } => {
+                assert_eq!(name, "Coding");
+                assert_eq!(zones.len(), 1);
+                assert_eq!(zones[0].w, 50.0);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+        // Kind-coalesced: a second show replaces the first.
+        notifier.show_profile_hud("Trading", vec![]);
+        let drained = queue.drain();
+        assert_eq!(drained.len(), 1);
+        match &drained[0] {
+            NativeMessage::ShowProfileHud { name, .. } => assert_eq!(name, "Trading"),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
     /* ------------------------ WP5: overlay labels ----------------------- */
 
     #[test]
@@ -2732,13 +3657,18 @@ mod tests {
                 always: false,
             }
             .kind(),
+            NativeMessage::ShowProfileHud {
+                name: "Coding".into(),
+                zones: Vec::new(),
+            }
+            .kind(),
             NativeMessage::Shutdown.kind(),
         ];
         let mut unique = kinds.to_vec();
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), kinds.len());
-        assert_eq!(unique.len(), 9);
+        assert_eq!(unique.len(), 10);
     }
 
     /* ------------------------- reverse updates ------------------------- */
@@ -2842,7 +3772,13 @@ mod tests {
             answer_confirm(&mut ui_rx, true),
             "the dialog must be shown once"
         );
-        poll_pending_confirm(&mut pending, &tx);
+        let mut pending_applies = Vec::new();
+        poll_pending_confirm(&mut pending, &tx, &mut pending_applies);
+        assert_eq!(
+            pending_applies.len(),
+            1,
+            "discard re-send must keep its reply for the HUD path"
+        );
         let cmd = rx.try_recv().expect("Discard must re-send the command");
         match cmd.payload {
             CommandPayload::ProfileApply {
@@ -2862,7 +3798,9 @@ mod tests {
         let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
         let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
         assert!(answer_confirm(&mut ui_rx, false));
-        poll_pending_confirm(&mut pending, &tx);
+        let mut pending_applies = Vec::new();
+        poll_pending_confirm(&mut pending, &tx, &mut pending_applies);
+        assert!(pending_applies.is_empty(), "Cancel must not queue an apply");
         assert!(rx.try_recv().is_err(), "Cancel must not send a command");
     }
 

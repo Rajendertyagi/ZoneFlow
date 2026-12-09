@@ -19,6 +19,26 @@ impl SettingsForm {
             .map(|(_, input)| input)
     }
 
+    pub(crate) fn profile_hotkey_input(&self, name: &str) -> Option<&Entity<InputState>> {
+        self.profile_hotkey_rows
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, input)| input)
+    }
+
+    /// Current per-profile hotkey texts (F5): profile name -> binding,
+    /// empty rows excluded (empty = unbound/clear).
+    #[allow(dead_code)] // exercised by tests; changed-row detection iterates rows directly
+    pub(crate) fn profile_hotkey_map(&self, cx: &App) -> BTreeMap<String, String> {
+        self.profile_hotkey_rows
+            .iter()
+            .filter_map(|(name, input)| {
+                let binding = input.read(cx).value().trim().to_string();
+                (!binding.is_empty()).then(|| (name.clone(), binding))
+            })
+            .collect()
+    }
+
     /// Per-row validation before dispatch (Task 5.6): syntax via the
     /// worker's own parser (`system::validate_binding`, no grammar
     /// duplication), at least one of Ctrl/Alt/Win (stricter than the
@@ -27,21 +47,27 @@ impl SettingsForm {
     /// rows are valid-unbound. Returns errors keyed by row name.
     pub(crate) fn validate_hotkey_rows(&self, cx: &App) -> BTreeMap<String, String> {
         let mut errors: BTreeMap<String, String> = BTreeMap::new();
-        let mut seen: BTreeMap<String, String> = BTreeMap::new();
-        for (name, input) in &self.hotkey_rows {
-            let text = input.read(cx).value().trim().to_string();
+        // normalized combo -> (error key, display name) of the first row
+        // using it, across global AND profile rows (F5).
+        let mut seen: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let check = |error_key: &str,
+                     display: &str,
+                     text: &str,
+                     known_action: bool,
+                     errors: &mut BTreeMap<String, String>,
+                     seen: &mut BTreeMap<String, (String, String)>| {
             if text.is_empty() {
-                continue;
+                return;
             }
-            if crate::system::action_for_name(name).is_none() {
-                errors.insert(name.clone(), "Unknown action".to_string());
-                continue;
+            if !known_action {
+                errors.insert(error_key.to_string(), "Unknown action".to_string());
+                return;
             }
-            if crate::system::validate_binding(&text).is_err() {
-                errors.insert(name.clone(), "Invalid binding syntax".to_string());
-                continue;
+            if crate::system::validate_binding(text).is_err() {
+                errors.insert(error_key.to_string(), "Invalid binding syntax".to_string());
+                return;
             }
-            let normalized = crate::system::normalize_binding(&text);
+            let normalized = crate::system::normalize_binding(text);
             let has_modifier = normalized.split('+').any(|part| {
                 matches!(
                     part.trim().to_ascii_lowercase().as_str(),
@@ -50,18 +76,40 @@ impl SettingsForm {
             });
             if !has_modifier {
                 errors.insert(
-                    name.clone(),
+                    error_key.to_string(),
                     "Needs at least one of Ctrl, Alt or Win".to_string(),
                 );
-                continue;
+                return;
             }
             let key = normalized.to_ascii_lowercase();
-            if let Some(other) = seen.get(&key) {
-                errors.insert(name.clone(), format!("Duplicate of {other}"));
-                errors.insert(other.clone(), format!("Duplicate of {name}"));
+            if let Some((other_key, other_display)) = seen.get(&key) {
+                errors.insert(
+                    error_key.to_string(),
+                    format!("Duplicate of {other_display}"),
+                );
+                errors.insert(other_key.clone(), format!("Duplicate of {display}"));
             } else {
-                seen.insert(key, name.clone());
+                seen.insert(key, (error_key.to_string(), display.to_string()));
             }
+        };
+        for (name, input) in &self.hotkey_rows {
+            let text = input.read(cx).value().trim().to_string();
+            let known = crate::system::action_for_name(name).is_some();
+            check(name, name, &text, known, &mut errors, &mut seen);
+        }
+        // F5: profile rows share the duplicate space with global rows
+        // (and each other); errors are keyed by profile_error_key.
+        for (name, input) in &self.profile_hotkey_rows {
+            let text = input.read(cx).value().trim().to_string();
+            let known = crate::system::action_for_name(&format!("profile_switch:{name}")).is_some();
+            check(
+                &profile_error_key(name),
+                name,
+                &text,
+                known,
+                &mut errors,
+                &mut seen,
+            );
         }
         errors
     }
@@ -70,6 +118,7 @@ impl SettingsForm {
         match target {
             CaptureTarget::Global(name) => self.hotkey_input(name),
             CaptureTarget::App(name) => self.app_input(name),
+            CaptureTarget::Profile(name) => self.profile_hotkey_input(name),
         }
     }
 
@@ -198,7 +247,7 @@ impl SettingsForm {
         {
             if let Some(input) = self.capture_input(&target).cloned() {
                 let text = match &target {
-                    CaptureTarget::Global(_) => combo,
+                    CaptureTarget::Global(_) | CaptureTarget::Profile(_) => combo,
                     CaptureTarget::App(_) => {
                         let gpui_combo = to_gpui_keystroke(&combo);
                         let current = self.capture_prev.clone().unwrap_or_default();
@@ -254,6 +303,13 @@ impl SettingsForm {
                 (def.name.clone(), input)
             })
             .collect();
+        // F5: profile switch hotkeys have no registry defaults — reset
+        // clears every profile row (dirty until Save).
+        for (name, input) in &self.profile_hotkey_rows {
+            self.hotkey_errors.remove(&profile_error_key(name));
+            let input = input.clone();
+            input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        }
         // In-app rows reset to config defaults too (Task 5.10).
         let app_defaults = crate::config::default_app_shortcuts();
         for def in crate::gui::APP_SHORTCUT_DEFS {
@@ -293,10 +349,16 @@ impl SettingsForm {
                 .hotkey_rows
                 .iter()
                 .find(|(name, _)| errors.contains_key(name))
-                .map(|(name, input)| (name.clone(), input.clone()));
+                .map(|(_, input)| input.clone())
+                .or_else(|| {
+                    self.profile_hotkey_rows
+                        .iter()
+                        .find(|(name, _)| errors.contains_key(&profile_error_key(name)))
+                        .map(|(_, input)| input.clone())
+                });
             self.hotkey_errors = errors;
             push_error(cx, &format!("{count} hotkey row(s) need attention"));
-            if let Some((_, input)) = first {
+            if let Some(input) = first {
                 let handle = input.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
             }
@@ -304,6 +366,23 @@ impl SettingsForm {
             return;
         }
         self.hotkey_errors.clear();
+        // F5: persist changed per-profile hotkeys (one SetProfileHotkey
+        // per changed row; the worker validates, saves, and re-registers
+        // the combined map). Dispatched before HotkeysSet; the worker
+        // serializes both saves over the whole draft.
+        if let Some(snapshot) = self.app_store.read(cx).snapshot.clone() {
+            for (name, binding) in self.changed_profile_hotkeys(cx, &snapshot) {
+                crate::gui::commands::run_command_capture(
+                    cx,
+                    CommandPayload::SetProfileHotkey { name, binding },
+                    move |app, result| {
+                        if let Err(e) = result {
+                            push_error(app, &format!("save profile hotkey failed: {e}"));
+                        }
+                    },
+                );
+            }
+        }
         // In-app shortcuts persist through the same Save (Task 5.10):
         // validate, then dispatch SettingsApply with the snapshot's
         // settings unchanged and the form's options + parsed map.
@@ -376,6 +455,13 @@ impl SettingsForm {
             },
         );
     }
+}
+
+/// Error-map key for a per-profile hotkey row (F5): namespaced so a
+/// profile named like a global action can never collide in the shared
+/// `hotkey_errors` map.
+pub(crate) fn profile_error_key(name: &str) -> String {
+    format!("profile:{name}")
 }
 
 /// Format a captured keystroke as a binding string in the stored
@@ -916,6 +1002,193 @@ mod tests {
                 .count(),
             2,
             "each capture end resumes once: {recorded:?}"
+        );
+    }
+
+    /// F5: profile hotkey rows sync from the snapshot draft, capture into
+    /// AHK grammar, validate duplicates across global+profile rows, and
+    /// dispatch SetProfileHotkey on Save for changed rows.
+    #[gpui_kit::test]
+    fn profile_hotkey_rows_sync_capture_validate_and_save(cx: &mut gpui_kit::TestAppContext) {
+        use super::profile_error_key;
+        let window = cx.add_empty_window();
+        let (recorded, form, snap) = window.update(|window, app| {
+            gpui_kit::init(app);
+            let mut inner = Inner::new(default_config());
+            inner.draft.profiles.get_mut("Coding").unwrap().hotkey = "Ctrl+Alt+F9".into();
+            let snap = inner.state_snapshot(
+                RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1,
+                    h: 1,
+                },
+                &HotkeyFailures::default(),
+                false,
+            );
+
+            let (cmd_requests_tx, mut cmd_requests_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded_pump = recorded.clone();
+            app.spawn(async move |_cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_pump
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store.clone()));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+
+            let dialog_service = app.new(|_| crate::gui::state::DialogService::new());
+            let editor_store = app.new(|_| crate::gui::state::EditorStore::new());
+            let canvas_store = app.new(|cx| crate::gui::state::CanvasStore::new(cx));
+            let apply_results = app.new(|_| crate::gui::state::ApplyResultsStore::default());
+            let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+            app.set_global(crate::gui::services::AppServices {
+                app_store: store,
+                editor_store,
+                dialog_service,
+                canvas_store,
+                apply_results,
+                resizable_state,
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: Some(form.clone()),
+            });
+
+            (recorded, form, snap)
+        });
+        window.run_until_parked();
+
+        let row_text = |form: &gpui_kit::Entity<SettingsForm>,
+                        app: &gpui_kit::App,
+                        name: &str|
+         -> Option<String> {
+            form.read(app)
+                .profile_hotkey_input(name)
+                .map(|i| i.read(app).value().to_string())
+        };
+
+        window.update(|window, app| {
+            // Synced from the snapshot draft profile hotkeys.
+            assert_eq!(
+                row_text(&form, app, "Coding").as_deref(),
+                Some("Ctrl+Alt+F9")
+            );
+            assert_eq!(row_text(&form, app, "Trading").as_deref(), Some(""));
+            assert!(
+                !form.read(app).are_hotkeys_dirty(app, &snap),
+                "freshly synced profile rows must be clean"
+            );
+
+            // Edit: dirty + changed list carries the new binding.
+            let coding = form
+                .read(app)
+                .profile_hotkey_input("Coding")
+                .unwrap()
+                .clone();
+            coding.update(app, |i, cx| {
+                i.set_value("Ctrl+Alt+F8".to_string(), window, cx)
+            });
+            assert!(form.read(app).are_hotkeys_dirty(app, &snap));
+            assert_eq!(
+                form.read(app).changed_profile_hotkeys(app, &snap),
+                vec![("Coding".to_string(), "Ctrl+Alt+F8".to_string())]
+            );
+
+            // Duplicate across global+profile: Trading set to profile_1's
+            // default combo flags BOTH rows.
+            let trading = form
+                .read(app)
+                .profile_hotkey_input("Trading")
+                .unwrap()
+                .clone();
+            trading.update(app, |i, cx| {
+                i.set_value("Ctrl+Shift+1".to_string(), window, cx)
+            });
+            let errors = form.read(app).validate_hotkey_rows(app);
+            assert!(
+                errors.contains_key(&profile_error_key("Trading")),
+                "profile duplicate must be flagged: {errors:?}"
+            );
+            assert!(
+                errors.contains_key("profile_1"),
+                "global duplicate counterpart must be flagged: {errors:?}"
+            );
+            trading.update(app, |i, cx| i.set_value(String::new(), window, cx));
+
+            // Invalid grammar on a profile row is flagged too.
+            trading.update(app, |i, cx| {
+                i.set_value("Ctr+Alt+F9".to_string(), window, cx)
+            });
+            let errors = form.read(app).validate_hotkey_rows(app);
+            assert!(
+                errors.contains_key(&profile_error_key("Trading")),
+                "invalid profile binding must be flagged: {errors:?}"
+            );
+            trading.update(app, |i, cx| i.set_value(String::new(), window, cx));
+
+            // Capture into the profile row (F11 flow): Ctrl+Alt+F10.
+            form.update(app, |f, cx| {
+                f.start_capture(CaptureTarget::Profile("Coding".to_string()), window, cx)
+            });
+            assert!(form.read(app).is_capturing());
+            let event = gpui_kit::KeyDownEvent {
+                keystroke: gpui_kit::Keystroke::parse("ctrl-alt-f10").expect("keystroke parses"),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            let consumed = form.update(app, |f, cx| f.handle_capture_key(&event, window, cx));
+            assert!(consumed);
+            assert!(!form.read(app).is_capturing());
+            assert_eq!(
+                row_text(&form, app, "Coding").as_deref(),
+                Some("Ctrl+Alt+F10")
+            );
+
+            // Save dispatches SetProfileHotkey for the changed row.
+            form.update(app, |f, cx| f.apply_hotkeys(window, cx));
+        });
+        window.run_until_parked();
+        let recorded = recorded.lock().unwrap();
+        assert!(
+            recorded.iter().any(|p| p.contains("SetProfileHotkey")
+                && p.contains("Coding")
+                && p.contains("Ctrl+Alt+F10")),
+            "save must dispatch SetProfileHotkey for the changed row: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|p| p.contains("HotkeysSet")),
+            "save must still dispatch the global HotkeysSet: {recorded:?}"
         );
     }
 }

@@ -707,6 +707,9 @@ pub(crate) fn exit_save_steps(
         if let Some(hotkeys) = pending.hotkeys {
             steps.push_back(CommandPayload::HotkeysSet { hotkeys });
         }
+        for (name, binding) in pending.profile_hotkeys {
+            steps.push_back(CommandPayload::SetProfileHotkey { name, binding });
+        }
     }
     steps.push_back(CommandPayload::Save);
     steps

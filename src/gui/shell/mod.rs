@@ -997,6 +997,7 @@ mod tests {
                 "clear_layout".to_string(),
                 "Ctrl+Alt+F9".to_string(),
             )])),
+            profile_hotkeys: Vec::new(),
         }
     }
 

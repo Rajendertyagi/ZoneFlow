@@ -59,6 +59,12 @@ pub(crate) fn default_launcher_show_console() -> bool {
     true
 }
 
+/// Unsnap size restore is on by default (F4): old configs without the field
+/// get `true` via serde's default attribute.
+pub(crate) fn default_true() -> bool {
+    true
+}
+
 /* ============================ Enums ============================ */
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +272,11 @@ pub struct Settings {
     /// modifier disables snapping instead (F1). Default false.
     #[serde(default)]
     pub drag_snap_always: bool,
+    /// When true, dropping a snapped window outside every zone (or pressing
+    /// Win+Down on a snapped, non-maximized window) restores the window size
+    /// it had before it was first snapped (F4). Default true.
+    #[serde(default = "default_true")]
+    pub restore_unsnap_size: bool,
     /// Retained for config compatibility; currently unused (no resolution
     /// selector in the UI). Kept so older config files still load unchanged.
     #[serde(default = "default_resolutions")]
@@ -302,6 +313,7 @@ impl Default for Settings {
             drag_snap_modifier: DragSnapModifier::default(),
             drag_snap_right_click: false,
             drag_snap_always: false,
+            restore_unsnap_size: true,
             resolutions: default_resolutions(),
             app_list_cap: default_app_list_cap(),
             running_apps_ttl_secs: default_running_apps_ttl_secs(),
@@ -804,6 +816,22 @@ mod tests {
             DragSnapModifier::Ctrl
         );
         assert_eq!(DragSnapModifier::Alt.wire_name(), "alt");
+    }
+
+    #[test]
+    fn restore_unsnap_size_defaults_true_from_old_json_and_round_trips() {
+        // F4: old configs without the field default to true (restore on).
+        let old: AppConfig =
+            serde_json::from_str(r#"{"profiles":{},"active_profile":"","settings":{}}"#).unwrap();
+        assert!(old.settings.restore_unsnap_size);
+        assert!(Settings::default().restore_unsnap_size);
+        // An explicit opt-out survives a round trip.
+        let mut cfg = default_config();
+        cfg.settings.restore_unsnap_size = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"restore_unsnap_size\":false"), "{json}");
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!back.settings.restore_unsnap_size);
     }
 
     /// Task 5.10 (#54): in-app shortcut defaults are exactly the

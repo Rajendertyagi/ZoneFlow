@@ -167,6 +167,13 @@ pub enum CommandPayload {
     /// Re-register global hotkeys from the current draft bindings
     /// after a capture-time suspend (Task F11/D1).
     HotkeysResume,
+    /// Set (or clear, with an empty binding) one profile's switch hotkey
+    /// (F5). Validated against the binding grammar; unknown profiles are
+    /// `not_found`. Persists and re-registers the combined map.
+    SetProfileHotkey {
+        name: String,
+        binding: String,
+    },
     LogsGet {
         since: u64,
     },
@@ -176,6 +183,20 @@ pub enum CommandPayload {
     MoveWindow {
         hwnd: isize,
         zone_id: i32,
+    },
+    /// Drop-outside unsnap restore (F4): restore the cached pre-snap size
+    /// keeping the current top-left, when the setting is on and an entry
+    /// exists. Fire-and-forget from the native drag release; no state
+    /// change is emitted.
+    RestoreUnsnap {
+        hwnd: isize,
+    },
+    /// Multi-zone span drop (F6): move `hwnd` to the bounding-box union
+    /// `rect`. The worker validates the rect against the active profile's
+    /// zones before moving.
+    MoveWindowUnion {
+        hwnd: isize,
+        rect: RectDto,
     },
     /// Fire-and-forget acknowledgement sent by the native thread once it has
     /// finished processing a `ReregisterHotkeys` message (U-03). It carries no
@@ -210,6 +231,8 @@ impl CommandPayload {
             // Finished ack (emits=true) publishes the resulting state.
             | CommandPayload::HotkeysSuspend
             | CommandPayload::HotkeysResume
+            // Drop-outside unsnap restore changes no authoritative state.
+            | CommandPayload::RestoreUnsnap { .. }
             | CommandPayload::LogsGet { .. } => false,
 
             // --- mutations / actions ---
@@ -247,6 +270,8 @@ impl CommandPayload {
             | CommandPayload::CustomAppRemove { .. }
             | CommandPayload::Action(_)
             | CommandPayload::MoveWindow { .. }
+            | CommandPayload::MoveWindowUnion { .. }
+            | CommandPayload::SetProfileHotkey { .. }
             | CommandPayload::HotkeyRegistrationFinished => true,
         }
     }
@@ -499,6 +524,7 @@ fn apply_profile(inner: &mut Inner, name: &str, launch: bool) -> Result<ApplyRes
             &cfg,
             launch,
             &mut running_paths,
+            &mut inner.unsnap_cache,
         );
         let status = match &execution {
             crate::engine::ZoneExecution::Snapped { launched, .. } => {
@@ -535,6 +561,36 @@ fn apply_profile(inner: &mut Inner, name: &str, launch: bool) -> Result<ApplyRes
     let result = ApplyResultDto::new(name.to_string(), intent, outcomes);
     inner.record_apply(result.clone());
     Ok(result)
+}
+
+/// Whether `target` equals (within ±2 px per edge) the bounding-box union
+/// of the zones intersecting it (F6 span validation). Pure so the accept /
+/// reject decision is testable without moving a real window.
+fn union_rect_matches_zones(
+    target: crate::engine_core::Rect,
+    zones: &[crate::native_loop::OverlayZone],
+) -> bool {
+    let mut bbox: Option<crate::engine_core::Rect> = None;
+    for zone in zones {
+        let z = zone.rect;
+        let intersects = target.x < z.x + z.w
+            && z.x < target.x + target.w
+            && target.y < z.y + z.h
+            && z.y < target.y + target.h;
+        if intersects {
+            bbox = Some(match bbox {
+                None => z,
+                Some(b) => crate::engine_core::zones_span_union(b, z),
+            });
+        }
+    }
+    let Some(bbox) = bbox else {
+        return false;
+    };
+    (target.x - bbox.x).abs() <= 2
+        && (target.y - bbox.y).abs() <= 2
+        && ((target.x + target.w) - (bbox.x + bbox.w)).abs() <= 2
+        && ((target.y + target.h) - (bbox.y + bbox.h)).abs() <= 2
 }
 
 fn inactive_result(inner: &Inner) -> Value {
@@ -688,6 +744,10 @@ pub fn handle(
             }
             inner.push_history();
             ctx.notifier.rebuild_menu(inner);
+            // F5: the profile_switch key embeds the profile name, so a
+            // rename must re-register the combined map.
+            ctx.notifier
+                .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
             inner.log("info", format!("Renamed profile {name} to {new_name}"));
             ok()
         }
@@ -718,6 +778,10 @@ pub fn handle(
             inner.draft.validate();
             inner.push_history();
             ctx.notifier.rebuild_menu(inner);
+            // F5: the deleted profile's switch binding must leave the
+            // combined map.
+            ctx.notifier
+                .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
             inner.log("info", format!("Deleted profile {name}"));
             ok()
         }
@@ -736,9 +800,15 @@ pub fn handle(
                 return Err(bad_request("profile already exists"));
             }
             profile.name = new_name.clone();
+            // F5: the copy must not inherit the source's switch hotkey —
+            // two profiles sharing one binding would fail registration
+            // for the second. The user binds the copy explicitly.
+            profile.hotkey = String::new();
             inner.draft.profiles.insert(new_name.clone(), profile);
             inner.push_history();
             ctx.notifier.rebuild_menu(inner);
+            ctx.notifier
+                .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
             inner.log("info", format!("Duplicated profile {name} as {new_name}"));
             ok()
         }
@@ -1359,6 +1429,7 @@ pub fn handle(
             // `save()` → `save_config`/`save_to`.)
             validate_app_shortcuts(&options.app_shortcuts)?;
             let auto_start_target = options.auto_start;
+            let hotkeys_before = inner.draft.hotkeys.clone();
             apply_options_fields(inner, options);
             apply_settings_dto(inner, settings);
             // Refresh the loaded snapshot eagerly (mirrors `SettingsSet`):
@@ -1377,6 +1448,13 @@ pub fn handle(
             commit_autostart(auto_start_target)?;
             ctx.notifier.sync_overlay_style(&inner.draft.settings);
             ctx.notifier.sync_drag_snap_options(&inner.draft.settings);
+            // F5: re-register only when the hotkey map actually changed
+            // (SettingsApply carries no hotkeys today, so this is inert
+            // until a caller can change them here).
+            if inner.draft.hotkeys != hotkeys_before {
+                ctx.notifier
+                    .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+            }
             inner.log("info", "Settings and application options updated");
             ok()
         }
@@ -1414,7 +1492,9 @@ pub fn handle(
             // the command errors and the previously registered bindings stay
             // live, so live state never diverges from what is on disk.
             inner.save().map_err(ApiError::Internal)?;
-            ctx.notifier.reregister_hotkeys(&hotkeys);
+            // F5: register the combined global + profile-switch map.
+            ctx.notifier
+                .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
             inner.log("info", "Hotkeys updated");
             ok()
         }
@@ -1428,8 +1508,44 @@ pub fn handle(
             ok()
         }
         CommandPayload::HotkeysResume => {
+            // STRICT (F5): resume re-registers the combined global +
+            // profile-switch map, never the global map alone — a capture
+            // suspend must not silently drop profile hotkeys.
             ctx.notifier
-                .reregister_hotkeys(&inner.draft.hotkeys.clone());
+                .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+            ok()
+        }
+        CommandPayload::SetProfileHotkey { name, binding } => {
+            // F5: one profile's switch hotkey. Unknown profile →
+            // not_found; invalid grammar → bad_request (validated via
+            // the same classifier registration uses); empty = clear.
+            if !inner.draft.profiles.contains_key(&name) {
+                return Err(not_found("profile"));
+            }
+            let binding = binding.trim().to_string();
+            if !binding.is_empty() {
+                let key = format!("profile_switch:{name}");
+                match crate::system::classify_binding(&key, &binding) {
+                    crate::system::BindingClass::Register(..) => {}
+                    crate::system::BindingClass::Failure(entry) => {
+                        return Err(bad_request(format!("invalid profile hotkey: {entry}")));
+                    }
+                }
+            }
+            if let Some(profile) = inner.draft.profiles.get_mut(&name) {
+                profile.hotkey = binding.clone();
+            }
+            inner.push_history();
+            // Persist before re-registering live, mirroring HotkeysSet:
+            // a failed write errors and live bindings stay unchanged.
+            inner.save().map_err(ApiError::Internal)?;
+            ctx.notifier
+                .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+            if binding.is_empty() {
+                inner.log("info", format!("Cleared hotkey for profile {name}"));
+            } else {
+                inner.log("info", format!("Set hotkey {binding} for profile {name}"));
+            }
             ok()
         }
         CommandPayload::LogsGet { since } => {
@@ -1464,10 +1580,78 @@ pub fn handle(
             // the selected zone_id crosses the native → worker boundary.
             let zones = inner.drag_zones();
             if let Some(zone) = zones.iter().find(|z| z.id == zone_id) {
+                // F4: remember the pre-snap rect (first-seen only) before
+                // the move so a later unsnap can restore this size.
+                inner.unsnap_cache.record(hwnd);
                 crate::engine::move_window_raw(hwnd, zone.rect);
             } else {
                 tracing::warn!(zone_id, "drag release referenced an unknown zone");
             }
+            ok()
+        }
+        CommandPayload::RestoreUnsnap { hwnd } => {
+            // F4 drop-outside restore: setting on + cache entry + not
+            // elevation-blocked → restore the cached size keeping the
+            // current top-left and consume the entry. Every other case
+            // is a no-op (entry retained).
+            if inner.draft.settings.restore_unsnap_size && inner.unsnap_cache.contains(hwnd) {
+                let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+                if crate::engine::elevation_blocks(h) {
+                    tracing::warn!(
+                        hwnd,
+                        "skipping unsnap restore for elevated window; cached size kept"
+                    );
+                    inner.log(
+                        "warn",
+                        format!("Skipped unsnap restore for elevated window {hwnd}"),
+                    );
+                } else if let Some(cached) = inner.unsnap_cache.peek(hwnd) {
+                    // Peek first: only consume the entry after a successful
+                    // restore, so a failed placement keeps it for a retry.
+                    if crate::engine::restore_window_size_keep_top_left(h, cached) {
+                        inner.unsnap_cache.remove(hwnd);
+                        inner.log("info", format!("Restored unsnapped window {hwnd} size"));
+                    } else {
+                        inner.log(
+                            "warn",
+                            format!("Unsnapped window {hwnd} restore failed; cached size kept"),
+                        );
+                    }
+                }
+            }
+            ok()
+        }
+        CommandPayload::MoveWindowUnion { hwnd, rect } => {
+            if !inner.layout_enabled {
+                return Ok(inactive_result(inner));
+            }
+            // F6: validate against the same authoritative geometry the
+            // overlay displayed (selected profile via drag_zones).
+            let target = crate::engine_core::Rect {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+            };
+            let zones = inner.drag_zones();
+            if !union_rect_matches_zones(target, &zones) {
+                tracing::warn!(
+                    hwnd,
+                    rect = ?target,
+                    "span drop rejected: rect is not the bounding box of intersecting zones"
+                );
+                inner.log(
+                    "warn",
+                    "Span drop rejected: target does not match zone bounding box",
+                );
+                return ok();
+            }
+            inner.unsnap_cache.record(hwnd);
+            crate::engine::move_window_with_retries(
+                windows::Win32::Foundation::HWND(hwnd as *mut _),
+                target,
+                inner.draft.settings.dwm_snap_retries,
+            );
             ok()
         }
     }
@@ -1526,6 +1710,28 @@ fn handle_action(
                     return Err(e);
                 }
             };
+            // F5 HUD: show the profile name + mini zone preview after a
+            // successful apply on this direct-Action path. (The native
+            // loop routes tray clicks and profile hotkeys through the
+            // guarded ProfileApply command and shows the HUD itself on
+            // the Ok reply; GUI Apply never shows it.)
+            let hud_zones: Vec<crate::ui_core::geometry::RectPct> = inner
+                .draft
+                .profiles
+                .get(&name)
+                .map(|p| {
+                    p.zones
+                        .iter()
+                        .map(|z| crate::ui_core::geometry::RectPct {
+                            x: z.x,
+                            y: z.y,
+                            w: z.w,
+                            h: z.h,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ctx.notifier.show_profile_hud(&name, hud_zones);
             ctx.notifier.rebuild_menu(inner);
             Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
@@ -1535,7 +1741,8 @@ fn handle_action(
             // every full-state refresh the native side caches (§3.3 step 4).
             ctx.notifier.rebuild_menu(inner);
             ctx.notifier.set_toggle_label(inner.layout_enabled);
-            ctx.notifier.reregister_hotkeys(&inner.draft.hotkeys);
+            ctx.notifier
+                .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
             ctx.notifier.sync_overlay_style(&inner.draft.settings);
             ctx.notifier.sync_drag_snap_options(&inner.draft.settings);
             inner.log("info", "Reloaded config from disk");
@@ -1550,7 +1757,13 @@ fn handle_action(
             if let Some(z) = cfg.active().zones.get(i).cloned() {
                 let area = crate::engine::work_area();
                 let rect = crate::engine_core::zone_pixels(&z, area, cfg.gap);
-                let execution = crate::engine::execute_zone_with_config(&z, rect, &cfg, true);
+                let execution = crate::engine::execute_zone_with_config(
+                    &z,
+                    rect,
+                    &cfg,
+                    true,
+                    &mut inner.unsnap_cache,
+                );
                 if execution.is_success() {
                     inner.log("info", execution.message().to_string());
                 } else {
@@ -1571,7 +1784,7 @@ fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            crate::engine::retile(&cfg);
+            crate::engine::retile(&cfg, &mut inner.unsnap_cache);
             ok()
         }
         Action::CycleNext => {
@@ -1580,7 +1793,7 @@ fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            crate::engine::cycle_zone(&cfg, true);
+            crate::engine::cycle_zone(&cfg, true, &mut inner.unsnap_cache);
             ok()
         }
         Action::CyclePrev => {
@@ -1589,7 +1802,7 @@ fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            crate::engine::cycle_zone(&cfg, false);
+            crate::engine::cycle_zone(&cfg, false, &mut inner.unsnap_cache);
             ok()
         }
         Action::CycleAxis(dx, dy) => {
@@ -1598,7 +1811,7 @@ fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            crate::engine::cycle_zone_axis(&cfg, dx, dy);
+            crate::engine::cycle_zone_axis(&cfg, dx, dy, &mut inner.unsnap_cache);
             ok()
         }
         Action::StartupAutoApply => {
@@ -1645,7 +1858,12 @@ fn handle_action(
             if inner.layout_enabled {
                 let mut cfg = inner.draft.clone();
                 cfg.active_profile = inner.selected_profile.clone();
-                crate::engine::restore_active(&cfg);
+                let outcome = crate::engine::restore_active(&cfg, &mut inner.unsnap_cache);
+                if outcome == crate::engine::RestoreOutcome::UnsnapRestored {
+                    inner.log("info", "Restored window to pre-snap size");
+                } else if outcome == crate::engine::RestoreOutcome::UnsnapBlockedElevated {
+                    inner.log("warn", "Skipped unsnap restore for elevated window");
+                }
             }
             ok()
         }
@@ -1731,6 +1949,7 @@ mod tests {
             CommandPayload::Preview,
             CommandPayload::SettingsGet,
             CommandPayload::HotkeysGet,
+            CommandPayload::RestoreUnsnap { hwnd: 1 },
             CommandPayload::LogsGet { since: 0 },
         ];
         let mutating: Vec<CommandPayload> = vec![
@@ -1824,6 +2043,19 @@ mod tests {
                 hwnd: 1,
                 zone_id: 1,
             },
+            CommandPayload::MoveWindowUnion {
+                hwnd: 1,
+                rect: RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+            },
+            CommandPayload::SetProfileHotkey {
+                name: "X".into(),
+                binding: "Ctrl+Alt+F9".into(),
+            },
             CommandPayload::HotkeyRegistrationFinished,
         ];
 
@@ -1839,10 +2071,10 @@ mod tests {
                 "mutation must emit state-changed: {payload:?}"
             );
         }
-        // 9 read-only + 32 mutations = all 41 variants listed here. Guards
+        // 10 read-only + 34 mutations = all 44 variants listed here. Guards
         // against a new variant being added to the match but forgotten in
         // this test.
-        assert_eq!(read_only.len() + mutating.len(), 41);
+        assert_eq!(read_only.len() + mutating.len(), 44);
     }
 
     /// The native completion ack must be classified as emitting so the worker
@@ -4528,5 +4760,641 @@ mod tests {
             value.get("launched").is_none(),
             "the old top-level intent field must stay removed"
         );
+    }
+
+    /* ---------------- F5: per-profile hotkeys ---------------- */
+
+    fn reregistered_maps(queue: &Arc<NativeQueue>) -> Vec<BTreeMap<String, String>> {
+        queue
+            .drain()
+            .iter()
+            .filter_map(|m| match m {
+                NativeMessage::ReregisterHotkeys { hotkeys } => Some(hotkeys.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn set_profile_hotkey_sets_clears_and_reregisters_combined() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let path = inner.save_path.clone().unwrap();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+
+        handle(
+            CommandPayload::SetProfileHotkey {
+                name: "Coding".into(),
+                binding: "Ctrl+Alt+F9".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.profiles["Coding"].hotkey, "Ctrl+Alt+F9");
+        assert!(
+            !inner.is_dirty(),
+            "persisted profile hotkey is the baseline"
+        );
+        let written: crate::config::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.profiles["Coding"].hotkey, "Ctrl+Alt+F9");
+        let maps = reregistered_maps(&queue);
+        assert!(
+            maps.iter().any(|m| m
+                .get("profile_switch:Coding")
+                .is_some_and(|b| b == "Ctrl+Alt+F9")),
+            "combined map must carry the profile switch: {maps:?}"
+        );
+        assert!(
+            maps.iter().all(|m| m.contains_key("clear_layout")),
+            "combined map must keep global bindings: {maps:?}"
+        );
+
+        // Empty binding clears.
+        handle(
+            CommandPayload::SetProfileHotkey {
+                name: "Coding".into(),
+                binding: String::new(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.profiles["Coding"].hotkey, "");
+        let maps = reregistered_maps(&queue);
+        assert!(
+            maps.iter()
+                .all(|m| !m.contains_key("profile_switch:Coding")),
+            "cleared profile must leave the combined map: {maps:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_profile_hotkey_rejects_unknown_profile_and_invalid_binding() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+
+        let err = handle(
+            CommandPayload::SetProfileHotkey {
+                name: "NoSuchProfile".into(),
+                binding: "Ctrl+Alt+F9".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ApiError::NotFound(_)), "got {err:?}");
+
+        let err = handle(
+            CommandPayload::SetProfileHotkey {
+                name: "Coding".into(),
+                binding: "Ctr+Alt+F9".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap_err();
+        match err {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("invalid profile hotkey"), "{message}");
+                assert!(message.contains("profile_switch:Coding"), "{message}");
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+        assert_eq!(
+            inner.draft.profiles["Coding"].hotkey, "",
+            "rejected binding must not mutate the draft"
+        );
+        assert!(
+            reregistered_maps(&queue).is_empty(),
+            "rejected bindings must not re-register"
+        );
+    }
+
+    #[test]
+    fn hotkeys_resume_reregisters_combined_map_regression() {
+        // STRICT F5 regression: after a capture suspend, resume must
+        // re-register global + profile-switch bindings, not global only.
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.draft.profiles.get_mut("Coding").unwrap().hotkey = "Ctrl+Alt+F9".into();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(CommandPayload::HotkeysSuspend, &mut inner, &mut ctx).unwrap();
+        assert!(
+            reregistered_maps(&queue).iter().any(|m| m.is_empty()),
+            "suspend stays the empty map"
+        );
+        handle(CommandPayload::HotkeysResume, &mut inner, &mut ctx).unwrap();
+        let maps = reregistered_maps(&queue);
+        let expected = crate::system::combined_bindings(&inner.draft);
+        assert!(
+            maps.iter().any(|m| *m == expected),
+            "resume must re-register the combined map: {maps:?} vs {expected:?}"
+        );
+        assert!(expected.contains_key("profile_switch:Coding"));
+    }
+
+    #[test]
+    fn hotkeys_set_and_profile_rename_delete_reregister_combined() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        inner.draft.profiles.get_mut("Coding").unwrap().hotkey = "Ctrl+Alt+F9".into();
+
+        // HotkeysSet registers combined (global + profile switch).
+        let mut hotkeys = inner.draft.hotkeys.clone();
+        hotkeys.insert("clear_layout".into(), "Ctrl+Alt+F8".into());
+        handle(CommandPayload::HotkeysSet { hotkeys }, &mut inner, &mut ctx).unwrap();
+        let maps = reregistered_maps(&queue);
+        assert!(
+            maps.iter().any(|m| m
+                .get("profile_switch:Coding")
+                .is_some_and(|b| b == "Ctrl+Alt+F9")),
+            "HotkeysSet must register combined: {maps:?}"
+        );
+
+        // Rename moves the switch key to the new name.
+        handle(
+            CommandPayload::ProfileRename {
+                name: "Coding".into(),
+                new_name: "Dev".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        let maps = reregistered_maps(&queue);
+        assert!(
+            maps.iter().any(|m| m.contains_key("profile_switch:Dev")
+                && !m.contains_key("profile_switch:Coding")),
+            "rename must re-register under the new name: {maps:?}"
+        );
+
+        // Delete removes the switch key.
+        handle(
+            CommandPayload::ProfileDelete { name: "Dev".into() },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        let maps = reregistered_maps(&queue);
+        assert!(
+            maps.iter().any(|m| !m.contains_key("profile_switch:Dev")),
+            "delete must drop the switch binding: {maps:?}"
+        );
+    }
+
+    #[test]
+    fn profile_apply_hotkey_path_shows_hud_but_gui_apply_does_not() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_zone(&mut inner, "zoneflow-no-such-app-xyz.exe", "", true);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+
+        // GUI-style ProfileApply command: no HUD.
+        handle(
+            CommandPayload::ProfileApply {
+                name: "Website".into(),
+                discard_dirty: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(
+            !queue
+                .drain()
+                .iter()
+                .any(|m| matches!(m, NativeMessage::ShowProfileHud { .. })),
+            "GUI Apply must not show the HUD"
+        );
+
+        // Hotkey path (Action::ProfileApply): HUD after successful apply.
+        handle(
+            CommandPayload::Action(Action::ProfileApply("Website".into())),
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        let drained = queue.drain();
+        assert!(
+            drained.iter().any(|m| matches!(
+                m,
+                NativeMessage::ShowProfileHud { name, .. } if name == "Website"
+            )),
+            "hotkey profile apply must show the HUD: {drained:?}"
+        );
+    }
+
+    /* ---------------- F4/F6: real-window move tests ---------------- */
+
+    unsafe extern "system" fn worker_test_wndproc(
+        hwnd: windows::Win32::Foundation::HWND,
+        msg: u32,
+        wp: windows::Win32::Foundation::WPARAM,
+        lp: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        // SAFETY: all arguments are the ones Windows passed to this callback.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    fn create_worker_test_window(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> windows::Win32::Foundation::HWND {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, RegisterClassW, ShowWindow, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        static CLASS_ONCE: std::sync::Once = std::sync::Once::new();
+        CLASS_ONCE.call_once(|| unsafe {
+            let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                .expect("module handle");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(worker_test_wndproc),
+                hInstance: hinstance.into(),
+                lpszClassName: windows::core::w!("ZoneFlow.WorkerTestWindow.7f3a9b7c"),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+        // SAFETY: class registered above; all args by value; handle checked.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("ZoneFlow.WorkerTestWindow.7f3a9b7c"),
+                windows::core::w!("ZoneFlow Worker Test Window"),
+                WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0),
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("worker test window creation failed");
+        // SAFETY: `hwnd` is the window just created on this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        pump_worker_test_messages();
+        hwnd
+    }
+
+    fn pump_worker_test_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+        for _ in 0..20 {
+            // SAFETY: `msg` is a local aligned MSG valid for the call.
+            unsafe {
+                let mut msg = MSG::default();
+                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn worker_window_rect(hwnd: windows::Win32::Foundation::HWND) -> (i32, i32, i32, i32) {
+        let mut r = windows::Win32::Foundation::RECT::default();
+        // SAFETY: `hwnd` is a live test window; `r` is a local out-param.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r)
+                .expect("GetWindowRect on test window");
+        }
+        (r.left, r.top, r.right - r.left, r.bottom - r.top)
+    }
+
+    fn destroy_worker_test_window(hwnd: windows::Win32::Foundation::HWND) {
+        // SAFETY: `hwnd` was created by this test on this thread.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+        pump_worker_test_messages();
+    }
+
+    #[test]
+    fn move_window_records_original_rect_once_and_restore_unsnap_restores_it() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_two_zones(&mut inner);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        let (ox, oy, ow, oh) = worker_window_rect(hwnd_h);
+
+        // Snap to zone A, then zone B: the cache must keep the ORIGINAL
+        // rect (first-seen only), not the zone-A rect.
+        handle(
+            CommandPayload::MoveWindow { hwnd, zone_id: 1 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        assert!(inner.unsnap_cache.contains(hwnd));
+        handle(
+            CommandPayload::MoveWindow { hwnd, zone_id: 2 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        let cached = inner.unsnap_cache.map[&hwnd];
+        assert_eq!(
+            (
+                cached.left,
+                cached.top,
+                cached.right - cached.left,
+                cached.bottom - cached.top
+            ),
+            (ox, oy, ow, oh),
+            "second snap must not overwrite the original rect"
+        );
+        let (_, _, bw, bh) = worker_window_rect(hwnd_h);
+        assert!(
+            (bw - ow).abs() > 40 || (bh - oh).abs() > 40,
+            "window must actually be snapped away from its original size"
+        );
+
+        // Drop-outside restore: size back to the original, entry cleared,
+        // top-left kept from the snapped position.
+        let (bx, by, _, _) = worker_window_rect(hwnd_h);
+        handle(CommandPayload::RestoreUnsnap { hwnd }, &mut inner, &mut ctx).unwrap();
+        pump_worker_test_messages();
+        assert!(!inner.unsnap_cache.contains(hwnd), "entry consumed");
+        let (rx, ry, rw, rh) = worker_window_rect(hwnd_h);
+        assert!(
+            (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4,
+            "restored size {rw}x{rh} must match original {ow}x{oh}"
+        );
+        assert!(
+            (rx - bx).abs() <= 4 && (ry - by).abs() <= 4,
+            "top-left must be kept: snapped ({bx},{by}), restored ({rx},{ry})"
+        );
+
+        // Second restore with no entry: no-op, window unchanged.
+        handle(CommandPayload::RestoreUnsnap { hwnd }, &mut inner, &mut ctx).unwrap();
+        pump_worker_test_messages();
+        assert_eq!(worker_window_rect(hwnd_h), (rx, ry, rw, rh));
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn restore_unsnap_setting_off_is_noop_and_keeps_entry() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_two_zones(&mut inner);
+        inner.draft.settings.restore_unsnap_size = false;
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        handle(
+            CommandPayload::MoveWindow { hwnd, zone_id: 1 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        let before = worker_window_rect(hwnd_h);
+        handle(CommandPayload::RestoreUnsnap { hwnd }, &mut inner, &mut ctx).unwrap();
+        pump_worker_test_messages();
+        assert_eq!(
+            worker_window_rect(hwnd_h),
+            before,
+            "setting off must not move the window"
+        );
+        assert!(
+            inner.unsnap_cache.contains(hwnd),
+            "setting off must not consult/consume the entry"
+        );
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn worker_restore_action_unsnaps_snapped_window() {
+        // Win+Down on a snapped, non-maximized window with a cache entry
+        // restores the pre-snap size (worker-level F4 matrix row).
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_two_zones(&mut inner);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        let (_, _, ow, oh) = worker_window_rect(hwnd_h);
+        handle(
+            CommandPayload::MoveWindow { hwnd, zone_id: 1 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        crate::engine::focus_window_attached(hwnd_h);
+        pump_worker_test_messages();
+        assert_eq!(
+            // SAFETY: GetForegroundWindow takes no arguments and reads no
+            // caller memory.
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
+            hwnd_h,
+            "test window must be foreground for Action::Restore"
+        );
+        handle(
+            CommandPayload::Action(Action::Restore),
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        assert!(!inner.unsnap_cache.contains(hwnd), "entry consumed");
+        let (_, _, rw, rh) = worker_window_rect(hwnd_h);
+        assert!(
+            (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4,
+            "Win+Down must restore original size {ow}x{oh}, got {rw}x{rh}"
+        );
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn union_rect_matches_zones_accepts_bbox_and_rejects_others() {
+        use crate::engine_core::Rect;
+        use crate::native_loop::OverlayZone;
+        let zones = vec![
+            OverlayZone {
+                id: 1,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+                label: "A".into(),
+            },
+            OverlayZone {
+                id: 2,
+                rect: Rect {
+                    x: 100,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+                label: "B".into(),
+            },
+            OverlayZone {
+                id: 3,
+                rect: Rect {
+                    x: 0,
+                    y: 100,
+                    w: 200,
+                    h: 100,
+                },
+                label: "C".into(),
+            },
+        ];
+        // Exact bbox of A+B.
+        assert!(union_rect_matches_zones(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 200,
+                h: 100
+            },
+            &zones
+        ));
+        // Within ±2px tolerance per edge (right/bottom edges exact here so
+        // the rect does not spill into zone C below).
+        assert!(union_rect_matches_zones(
+            Rect {
+                x: 1,
+                y: -1,
+                w: 199,
+                h: 101
+            },
+            &zones
+        ));
+        // Single zone is its own bbox.
+        assert!(union_rect_matches_zones(
+            Rect {
+                x: 100,
+                y: 0,
+                w: 100,
+                h: 100
+            },
+            &zones
+        ));
+        // Half a zone, shifted bbox, and empty space all reject.
+        assert!(!union_rect_matches_zones(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 150,
+                h: 100
+            },
+            &zones
+        ));
+        assert!(!union_rect_matches_zones(
+            Rect {
+                x: 10,
+                y: 0,
+                w: 200,
+                h: 100
+            },
+            &zones
+        ));
+        assert!(!union_rect_matches_zones(
+            Rect {
+                x: 500,
+                y: 500,
+                w: 50,
+                h: 50
+            },
+            &zones
+        ));
+    }
+
+    #[test]
+    fn move_window_union_accepts_bbox_and_rejects_bogus_rect() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_two_zones(&mut inner);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        let original = worker_window_rect(hwnd_h);
+
+        let zones = inner.drag_zones();
+        let union = crate::engine_core::zones_span_union(zones[0].rect, zones[1].rect);
+
+        // Reject: a rect that is not the zones' bounding box (shifted).
+        let bogus = RectDto {
+            x: union.x + 120,
+            y: union.y,
+            w: union.w,
+            h: union.h,
+        };
+        handle(
+            CommandPayload::MoveWindowUnion { hwnd, rect: bogus },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        assert_eq!(
+            worker_window_rect(hwnd_h),
+            original,
+            "rejected span must not move the window"
+        );
+        assert!(
+            !inner.unsnap_cache.contains(hwnd),
+            "rejected span must not record an unsnap rect"
+        );
+
+        // Accept: the exact bounding box moves the window onto the union
+        // and records the original rect.
+        handle(
+            CommandPayload::MoveWindowUnion {
+                hwnd,
+                rect: RectDto {
+                    x: union.x,
+                    y: union.y,
+                    w: union.w,
+                    h: union.h,
+                },
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        assert!(inner.unsnap_cache.contains(hwnd));
+        let (x, y, w, h) = worker_window_rect(hwnd_h);
+        assert!(
+            (w - union.w).abs() <= 24 && (h - union.h).abs() <= 24,
+            "window must land on the union: got {w}x{h} at ({x},{y}), union {union:?}"
+        );
+        assert!(
+            (x - union.x).abs() <= 24 && (y - union.y).abs() <= 24,
+            "window origin must match the union: got ({x},{y}), union {union:?}"
+        );
+        destroy_worker_test_window(hwnd_h);
     }
 }
