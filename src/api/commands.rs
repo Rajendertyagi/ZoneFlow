@@ -1189,7 +1189,9 @@ pub fn handle(
             inner.draft.custom_apps.push(entry);
             // Persist immediately (explicit user action); roll back on
             // save failure so memory never diverges from disk silently.
-            if let Err(e) = inner.save() {
+            // Only `custom_apps` is written — any other unsaved draft edits
+            // must stay unsaved/dirty (Task P1).
+            if let Err(e) = inner.save_custom_apps_only() {
                 inner.draft.custom_apps.pop();
                 return Err(ApiError::Internal(e.to_string()));
             }
@@ -1207,7 +1209,9 @@ pub fn handle(
                 return Err(bad_request(format!("'{path}' is not in your library")));
             };
             let removed = inner.draft.custom_apps.remove(ix);
-            if let Err(e) = inner.save() {
+            // Only `custom_apps` is written — any other unsaved draft edits
+            // must stay unsaved/dirty (Task P1).
+            if let Err(e) = inner.save_custom_apps_only() {
                 inner.draft.custom_apps.insert(ix, removed);
                 return Err(ApiError::Internal(e.to_string()));
             }
@@ -2365,6 +2369,266 @@ mod tests {
             &mut ctx,
         )
         .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_app_add_with_unsaved_gap_does_not_persist_gap() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let dir =
+            std::env::temp_dir().join(format!("zoneflow-custom-add-dirty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_path = dir.join("DirtyAdd.exe");
+        std::fs::write(&exe_path, b"").unwrap();
+        let exe_str = exe_path.to_string_lossy().to_string();
+        let save_path = inner.save_path.clone().unwrap();
+
+        // Unsaved edit: gap 8 (saved) -> 15 (draft only).
+        inner.draft.gap = 15;
+        assert!(inner.is_dirty());
+
+        handle(
+            CommandPayload::CustomAppAdd {
+                name: "DirtyAdd".into(),
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+
+        assert_eq!(inner.draft.gap, 15, "draft keeps the edited gap");
+        assert_eq!(inner.draft.custom_apps.len(), 1);
+        assert!(
+            inner.is_dirty(),
+            "draft must remain dirty after a custom-app add"
+        );
+        let written: crate::config::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&save_path).unwrap()).unwrap();
+        assert_eq!(written.gap, 8, "on-disk config must keep the OLD gap");
+        assert_eq!(written.custom_apps.len(), 1);
+        assert_eq!(written.custom_apps[0].name, "DirtyAdd");
+        assert_eq!(written.custom_apps[0].path, exe_str);
+        let baseline: crate::config::AppConfig =
+            serde_json::from_str(&inner.last_saved_json).unwrap();
+        assert_eq!(
+            baseline.gap, 8,
+            "baseline reflects only the custom_apps change"
+        );
+        assert_eq!(baseline.custom_apps.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&save_path);
+    }
+
+    #[test]
+    fn custom_app_remove_with_unsaved_gap_does_not_persist_gap() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let dir = std::env::temp_dir().join(format!(
+            "zoneflow-custom-remove-dirty-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_path = dir.join("DirtyRemove.exe");
+        std::fs::write(&exe_path, b"").unwrap();
+        let exe_str = exe_path.to_string_lossy().to_string();
+        let save_path = inner.save_path.clone().unwrap();
+
+        // Add on a clean draft so disk + baseline both contain the entry.
+        handle(
+            CommandPayload::CustomAppAdd {
+                name: "DirtyRemove".into(),
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(!inner.is_dirty());
+
+        // Unsaved edit, then remove the custom app.
+        inner.draft.gap = 15;
+        assert!(inner.is_dirty());
+        handle(
+            CommandPayload::CustomAppRemove {
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+
+        assert_eq!(inner.draft.gap, 15, "draft keeps the edited gap");
+        assert!(inner.draft.custom_apps.is_empty());
+        assert!(
+            inner.is_dirty(),
+            "draft must remain dirty after a custom-app remove"
+        );
+        let written: crate::config::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&save_path).unwrap()).unwrap();
+        assert_eq!(written.gap, 8, "on-disk config must keep the OLD gap");
+        assert!(
+            written.custom_apps.is_empty(),
+            "on-disk config must reflect the removal"
+        );
+        let baseline: crate::config::AppConfig =
+            serde_json::from_str(&inner.last_saved_json).unwrap();
+        assert_eq!(
+            baseline.gap, 8,
+            "baseline reflects only the custom_apps change"
+        );
+        assert!(baseline.custom_apps.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&save_path);
+    }
+
+    #[test]
+    fn custom_app_add_remove_on_clean_draft_stays_clean() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let dir =
+            std::env::temp_dir().join(format!("zoneflow-custom-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_path = dir.join("CleanApp.exe");
+        std::fs::write(&exe_path, b"").unwrap();
+        let exe_str = exe_path.to_string_lossy().to_string();
+        let save_path = inner.save_path.clone().unwrap();
+        assert!(!inner.is_dirty());
+
+        handle(
+            CommandPayload::CustomAppAdd {
+                name: "CleanApp".into(),
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(!inner.is_dirty(), "add on a clean draft stays clean");
+
+        handle(
+            CommandPayload::CustomAppRemove {
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(!inner.is_dirty(), "remove on a clean draft stays clean");
+        let written: crate::config::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&save_path).unwrap()).unwrap();
+        assert!(written.custom_apps.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&save_path);
+    }
+
+    #[test]
+    fn custom_app_add_save_failure_rolls_back() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.save_path = Some(failing_save_path());
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let dir =
+            std::env::temp_dir().join(format!("zoneflow-custom-add-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_path = dir.join("FailAdd.exe");
+        std::fs::write(&exe_path, b"").unwrap();
+        let exe_str = exe_path.to_string_lossy().to_string();
+
+        inner.draft.gap = 15;
+        let baseline_before = inner.last_saved_json.clone();
+        let err = handle(
+            CommandPayload::CustomAppAdd {
+                name: "FailAdd".into(),
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ApiError::Internal(_)),
+            "expected Internal, got {err:?}"
+        );
+        assert!(
+            inner.draft.custom_apps.is_empty(),
+            "failed add must roll the in-memory list back"
+        );
+        assert_eq!(inner.draft.gap, 15, "other draft edits are retained");
+        assert_eq!(
+            inner.last_saved_json, baseline_before,
+            "baseline must not change on failure"
+        );
+        assert!(inner.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_app_remove_save_failure_rolls_back() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let dir = std::env::temp_dir().join(format!(
+            "zoneflow-custom-remove-fail-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_path = dir.join("FailRemove.exe");
+        std::fs::write(&exe_path, b"").unwrap();
+        let exe_str = exe_path.to_string_lossy().to_string();
+
+        handle(
+            CommandPayload::CustomAppAdd {
+                name: "FailRemove".into(),
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.custom_apps.len(), 1);
+
+        inner.draft.gap = 15;
+        let baseline_before = inner.last_saved_json.clone();
+        inner.save_path = Some(failing_save_path());
+        let err = handle(
+            CommandPayload::CustomAppRemove {
+                path: exe_str.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ApiError::Internal(_)),
+            "expected Internal, got {err:?}"
+        );
+        assert_eq!(
+            inner.draft.custom_apps.len(),
+            1,
+            "failed remove must roll the in-memory list back"
+        );
+        assert_eq!(inner.draft.custom_apps[0].path, exe_str);
+        assert_eq!(inner.draft.gap, 15);
+        assert_eq!(
+            inner.last_saved_json, baseline_before,
+            "baseline must not change on failure"
+        );
+        assert!(inner.is_dirty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

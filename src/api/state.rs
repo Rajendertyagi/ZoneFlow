@@ -383,6 +383,51 @@ impl Inner {
         Ok(())
     }
 
+    /// Persist ONLY the draft's `custom_apps`, leaving every other unsaved
+    /// draft edit unsaved (Task P1).
+    ///
+    /// The saved config is reconstructed from the dirty baseline
+    /// (`last_saved_json`); if that is empty/unparsable the config file is
+    /// read instead. If neither yields a config, this returns an error and
+    /// changes nothing — it never falls back to saving the full draft.
+    /// On success the baseline becomes the patched saved config, so dirty
+    /// state is exactly what it was before the custom-app change: other
+    /// unsaved edits stay dirty and a clean draft stays clean. Settings did
+    /// not change, so `refresh_loaded_settings` is intentionally not called.
+    pub fn save_custom_apps_only(&mut self) -> Result<(), String> {
+        let mut saved: AppConfig = match serde_json::from_str::<AppConfig>(&self.last_saved_json) {
+            Ok(cfg) => cfg,
+            Err(baseline_err) => {
+                let path = self
+                    .save_path
+                    .clone()
+                    .unwrap_or_else(crate::config::config_path);
+                let text = std::fs::read_to_string(&path).map_err(|e| {
+                    format!(
+                        "saved baseline is invalid ({baseline_err}) and config file {} could not be read: {e}",
+                        path.display()
+                    )
+                })?;
+                serde_json::from_str::<AppConfig>(&text).map_err(|e| {
+                    format!(
+                        "saved baseline is invalid ({baseline_err}) and config file {} could not be parsed: {e}",
+                        path.display()
+                    )
+                })?
+            }
+        };
+        saved.custom_apps = self.draft.custom_apps.clone();
+        match self.save_path.clone() {
+            Some(path) => {
+                crate::config::save_config_to(&path, &saved).map_err(|e| e.to_string())?
+            }
+            None => crate::config::save_config_to(&crate::config::config_path(), &saved)
+                .map_err(|e| e.to_string())?,
+        }
+        self.last_saved_json = serde_json::to_string(&saved).unwrap_or_default();
+        Ok(())
+    }
+
     /// Build the full `GET /api/state` snapshot. `work_area`, the shared
     /// `hotkey_failures` slot and the registry-derived `auto_start_registered`
     /// flag are supplied by the caller (the worker reads the area from
@@ -470,7 +515,7 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{default_config, Profile, Zone};
+    use crate::config::{default_config, CustomApp, Profile, Zone};
     use std::sync::{Arc, Mutex};
 
     fn cfg() -> AppConfig {
@@ -580,6 +625,148 @@ mod tests {
             s.draft.gap, 12,
             "the draft edit itself is retained for retry"
         );
+    }
+
+    #[test]
+    fn save_custom_apps_only_persists_only_custom_apps_and_keeps_other_edits_dirty() {
+        let path = temp_save_path("custom_only_dirty");
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(path.clone());
+        // Unsaved edit that must NOT be persisted by the custom-apps save.
+        s.draft.gap = 15;
+        s.draft.custom_apps.push(CustomApp {
+            name: "Portable".into(),
+            path: r"C:\Portable\app.exe".into(),
+        });
+        assert!(s.is_dirty());
+
+        s.save_custom_apps_only().unwrap();
+
+        assert_eq!(s.draft.gap, 15, "draft edit is retained in memory");
+        assert!(s.is_dirty(), "other unsaved edits stay dirty");
+        let written: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.gap, 8, "on-disk gap must be the OLD saved value");
+        assert_eq!(written.custom_apps.len(), 1);
+        assert_eq!(written.custom_apps[0].name, "Portable");
+        let baseline: AppConfig = serde_json::from_str(&s.last_saved_json).unwrap();
+        assert_eq!(
+            baseline.gap, 8,
+            "baseline reflects only the custom_apps change"
+        );
+        assert_eq!(baseline.custom_apps.len(), 1);
+        assert_eq!(baseline.custom_apps[0].path, r"C:\Portable\app.exe");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_custom_apps_only_on_clean_draft_stays_clean() {
+        let path = temp_save_path("custom_only_clean");
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(path.clone());
+        assert!(!s.is_dirty());
+        s.draft.custom_apps.push(CustomApp {
+            name: "Portable".into(),
+            path: r"C:\Portable\app.exe".into(),
+        });
+
+        s.save_custom_apps_only().unwrap();
+
+        assert!(!s.is_dirty(), "a clean draft stays clean after the patch");
+        let written: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.custom_apps.len(), 1);
+        assert_eq!(written.gap, 8);
+
+        // Removal on a clean draft also stays clean.
+        s.draft.custom_apps.clear();
+        s.save_custom_apps_only().unwrap();
+        assert!(!s.is_dirty());
+        let written: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(written.custom_apps.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_custom_apps_only_failure_keeps_baseline_unchanged() {
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(failing_save_path());
+        s.draft.gap = 15;
+        s.draft.custom_apps.push(CustomApp {
+            name: "Portable".into(),
+            path: r"C:\Portable\app.exe".into(),
+        });
+        let baseline_before = s.last_saved_json.clone();
+        assert!(s.is_dirty());
+
+        assert!(s.save_custom_apps_only().is_err(), "the write must fail");
+        assert_eq!(
+            s.last_saved_json, baseline_before,
+            "a failed patch must not move the baseline"
+        );
+        assert!(s.is_dirty());
+        assert_eq!(s.draft.gap, 15);
+        assert_eq!(s.draft.custom_apps.len(), 1);
+    }
+
+    #[test]
+    fn save_custom_apps_only_falls_back_to_config_file_when_baseline_invalid() {
+        let path = temp_save_path("custom_only_fallback");
+        // On-disk saved config: old gap, no custom apps.
+        let mut on_disk = cfg();
+        on_disk.gap = 8;
+        crate::config::save_config_to(&path, &on_disk).unwrap();
+
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(path.clone());
+        s.last_saved_json = "not valid json".into();
+        s.draft.gap = 15;
+        s.draft.custom_apps.push(CustomApp {
+            name: "Portable".into(),
+            path: r"C:\Portable\app.exe".into(),
+        });
+
+        s.save_custom_apps_only().unwrap();
+
+        let written: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.gap, 8, "fallback must patch the file's old gap");
+        assert_eq!(written.custom_apps.len(), 1);
+        assert_eq!(s.draft.gap, 15);
+        assert!(s.is_dirty(), "the unsaved gap edit stays dirty");
+        let baseline: AppConfig = serde_json::from_str(&s.last_saved_json).unwrap();
+        assert_eq!(baseline.gap, 8);
+        assert_eq!(baseline.custom_apps.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_custom_apps_only_errors_when_baseline_and_file_both_invalid() {
+        let path = temp_save_path("custom_only_both_invalid");
+        std::fs::write(&path, "{ not json").unwrap();
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(path.clone());
+        s.last_saved_json = String::new();
+        s.draft.gap = 15;
+        s.draft.custom_apps.push(CustomApp {
+            name: "Portable".into(),
+            path: r"C:\Portable\app.exe".into(),
+        });
+        let baseline_before = s.last_saved_json.clone();
+
+        assert!(
+            s.save_custom_apps_only().is_err(),
+            "must never fall back to saving the full draft"
+        );
+        assert_eq!(s.last_saved_json, baseline_before);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ not json",
+            "the config file must be unchanged on failure"
+        );
+        assert_eq!(s.draft.gap, 15);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
