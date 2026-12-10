@@ -81,7 +81,9 @@ impl SettingsForm {
                 );
                 return;
             }
-            let key = normalized.to_ascii_lowercase();
+            // N10: canonical key sorts modifiers (Ctrl, Alt, Shift,
+            // Win/Meta) so `Shift+Ctrl+1` duplicates `Ctrl+Shift+1`.
+            let key = crate::system::canonical_binding_key(text);
             if let Some((other_key, other_display)) = seen.get(&key) {
                 errors.insert(
                     error_key.to_string(),
@@ -650,8 +652,9 @@ mod tests {
             };
 
             // Duplicate normalized combo on two rows: both flagged.
+            // N10: reversed modifier order is still the same combo.
             set_row(0, "Ctrl+Shift+9", app);
-            set_row(1, "ctrl+shift+9", app);
+            set_row(1, "Shift+Ctrl+9", app);
             let errors = form.read(app).validate_hotkey_rows(app);
             assert!(
                 errors.contains_key(&rows[0].0),

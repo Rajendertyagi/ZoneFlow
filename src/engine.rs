@@ -184,14 +184,25 @@ pub fn window_has_sizebox(hwnd: HWND) -> bool {
     }
 }
 
+/// Top-left for a move-only (`SWP_NOSIZE`) placement so the *visible*
+/// frame lands at (`x`, `y`): shift by the invisible DWM borders, the
+/// same compensation the resize path applies via `compensate_rect`
+/// (N7 — without it the visible frame lands ~8px off). Pure so the
+/// arithmetic is unit-testable.
+fn move_only_target(x: i32, y: i32, borders: (i32, i32, i32, i32)) -> (i32, i32) {
+    (x - borders.0, y - borders.1)
+}
+
 /// Move `hwnd` to (`x`, `y`) keeping its current size (`SWP_NOSIZE`), for
 /// non-resizable windows auto-snapped into a zone (F7).
 pub fn move_window_keep_size(hwnd: HWND, x: i32, y: i32) {
     use windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+    let (l, t, r, b) = invisible_borders(hwnd);
+    let (tx, ty) = move_only_target(x, y, (l, t, r, b));
     // SAFETY: `hwnd` is valid for the duration of the call; SetWindowPos
     // receives no borrowed pointers and is synchronous.
     unsafe {
-        if let Err(e) = SetWindowPos(hwnd, None, x, y, 0, 0, SET_WINDOW_POS_FLAGS(SWP_NOSIZE.0)) {
+        if let Err(e) = SetWindowPos(hwnd, None, tx, ty, 0, 0, SET_WINDOW_POS_FLAGS(SWP_NOSIZE.0)) {
             tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "SetWindowPos(SWP_NOSIZE) failed during auto-snap move-only");
         }
     }
@@ -268,6 +279,12 @@ pub(crate) static REAL_WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex
 pub struct UnsnapCache {
     pub map: BTreeMap<isize, RECT>,
     pub order: VecDeque<isize>,
+    /// N4: set on every mutation (`record` insert, `remove`, `take`,
+    /// prune/evict); cleared by the worker once it has synced the mirror
+    /// to the native thread. The worker pushes `UnsnapMirror` only when
+    /// this is set (plus the startup sync), instead of after every
+    /// successful command including read-only ones.
+    pub dirty: bool,
 }
 
 impl UnsnapCache {
@@ -307,8 +324,14 @@ impl UnsnapCache {
     #[cfg(test)]
     pub fn take(&mut self, hwnd: isize) -> Option<RECT> {
         let rect = self.map.remove(&hwnd)?;
+        self.dirty = true;
         self.order.retain(|h| *h != hwnd);
         Some(rect)
+    }
+
+    /// Clear the dirty flag after the worker has synced the mirror (N4).
+    pub fn mark_synced(&mut self) {
+        self.dirty = false;
     }
 
     /// Borrow the remembered rect without removing it. Restore paths peek
@@ -320,7 +343,9 @@ impl UnsnapCache {
 
     /// Drop the remembered rect for `hwnd`, if any.
     pub fn remove(&mut self, hwnd: isize) {
-        self.map.remove(&hwnd);
+        if self.map.remove(&hwnd).is_some() {
+            self.dirty = true;
+        }
         self.order.retain(|h| *h != hwnd);
     }
 
@@ -334,6 +359,7 @@ impl UnsnapCache {
         if self.map.contains_key(&hwnd) {
             return;
         }
+        self.dirty = true;
         self.map.insert(hwnd, rect);
         self.order.push_back(hwnd);
         while self.map.len() > UNSNAP_CACHE_CAP {
@@ -356,7 +382,11 @@ impl UnsnapCache {
     }
 
     fn prune_dead_with(&mut self, alive: impl Fn(isize) -> bool) {
+        let before = self.map.len();
         self.map.retain(|h, _| alive(*h));
+        if self.map.len() != before {
+            self.dirty = true;
+        }
         self.order.retain(|h| self.map.contains_key(h));
     }
 }
@@ -376,28 +406,18 @@ pub enum RestoreOutcome {
     Restored,
 }
 
-/// The `rcNormalPosition` that makes a window's outer rect `cached_w` x
-/// `cached_h` at `current_outer`'s top-left, adjusted by the invisible DWM
-/// frame margins (`borders` = left/top/right/bottom from
-/// [`invisible_borders`]).
+/// The `rcNormalPosition` that makes a window's outer rect the cached
+/// size at `current_outer`'s top-left.
 ///
-/// The cache stores outer (`GetWindowRect`) sizes. The visible DWM frame
-/// size is the outer size minus both margins; `rcNormalPosition` is in
-/// outer-window coordinates, so the placement size is the visible size
-/// plus the margins back — i.e. the cached outer size at the current
-/// outer top-left. (Verified empirically against real windows: subtracting
-/// the margins without adding them back shrinks the restored window by
-/// exactly the margin total.) Pure so the arithmetic is unit-testable.
-fn placement_rect_for_cached(
-    current_outer: RECT,
-    cached: RECT,
-    borders: (i32, i32, i32, i32),
-) -> RECT {
-    let (l, t, r, b) = borders;
-    let visible_w = (cached.right - cached.left - l - r).max(1);
-    let visible_h = (cached.bottom - cached.top - t - b).max(1);
-    let w = visible_w + l + r;
-    let h = visible_h + t + b;
+/// The cache stores outer (`GetWindowRect`) sizes and `rcNormalPosition`
+/// is in outer-window coordinates, so the placement is simply the cached
+/// outer size at the current outer top-left. (The previous margin
+/// arithmetic subtracted the invisible DWM margins and added them back
+/// — algebraically a no-op, N8 — so it is dropped; behaviour is
+/// identical.) Pure so the arithmetic is unit-testable.
+fn placement_rect_for_cached(current_outer: RECT, cached: RECT) -> RECT {
+    let w = (cached.right - cached.left).max(1);
+    let h = (cached.bottom - cached.top).max(1);
     RECT {
         left: current_outer.left,
         top: current_outer.top,
@@ -471,8 +491,7 @@ pub fn restore_window_size_keep_top_left(hwnd: HWND, cached: RECT) -> bool {
             );
             return false;
         }
-        let borders = invisible_borders(hwnd);
-        placement.rcNormalPosition = placement_rect_for_cached(current, cached, borders);
+        placement.rcNormalPosition = placement_rect_for_cached(current, cached);
         placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
         placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
         let mut applied = false;
@@ -1610,7 +1629,11 @@ pub fn restore_active(cfg: &AppConfig, cache: &mut UnsnapCache) -> RestoreOutcom
         // F4 Win+Down matrix: a maximized window keeps the historical
         // behaviour below (back into its zone); a snapped, non-maximized
         // window with a cached pre-snap rect unsnaps to its original size
-        // (keeping its current top-left) when its centre is inside a zone.
+        // (keeping its current top-left) when it still matches a zone
+        // (N9: size + centre via `window_matches_zone`, not centre alone
+        // — a manually resized window whose centre happens to sit in a
+        // zone must not be unsnapped over the user's resize; the entry
+        // is retained and the historical behaviour below runs).
         // With the setting off the cache is never consulted. An elevated
         // target (when we are not elevated) skips the unsnap restore, logs,
         // and keeps its cache entry for a later attempt.
@@ -1625,27 +1648,23 @@ pub fn restore_active(cfg: &AppConfig, cache: &mut UnsnapCache) -> RestoreOutcom
                         "skipping unsnap restore for elevated window; cached size kept"
                     );
                 } else {
-                    let mut r = RECT::default();
-                    if GetWindowRect(h, &mut r).is_ok() {
-                        let cx = (r.left + r.right) / 2;
-                        let cy = (r.top + r.bottom) / 2;
-                        let inside_zone = zones.iter().any(|(_, z)| {
-                            cx >= z.x && cx < z.x + z.w && cy >= z.y && cy < z.y + z.h
-                        });
-                        if inside_zone {
-                            // Peek first: only consume the entry after a
-                            // successful restore, so a failed placement
-                            // keeps it for a later retry (audit Pass 2 fix 1).
-                            if let Some(cached) = cache.peek(hwnd_id) {
-                                if restore_window_size_keep_top_left(h, cached) {
-                                    cache.remove(hwnd_id);
-                                    return RestoreOutcome::UnsnapRestored;
-                                }
-                                tracing::warn!(
-                                    hwnd = hwnd_id,
-                                    "unsnap restore placement failed; cached size kept, falling back to zone restore"
-                                );
+                    // Zone rects are visible-frame rects, so the snapped
+                    // check uses the DWM frame rect (N9), not the outer
+                    // rect whose invisible borders would skew the size.
+                    let current = window_frame_rect(h);
+                    if crate::engine_core::window_matches_zone(current, &zones) {
+                        // Peek first: only consume the entry after a
+                        // successful restore, so a failed placement
+                        // keeps it for a later retry (audit Pass 2 fix 1).
+                        if let Some(cached) = cache.peek(hwnd_id) {
+                            if restore_window_size_keep_top_left(h, cached) {
+                                cache.remove(hwnd_id);
+                                return RestoreOutcome::UnsnapRestored;
                             }
+                            tracing::warn!(
+                                hwnd = hwnd_id,
+                                "unsnap restore placement failed; cached size kept, falling back to zone restore"
+                            );
                         }
                     }
                 }
@@ -2651,21 +2670,57 @@ mod tests {
     }
 
     #[test]
-    fn placement_rect_for_cached_insets_by_frame_margins() {
+    fn placement_rect_for_cached_uses_cached_size_at_current_top_left() {
         let current = rect(100, 100, 900, 700);
         let cached = rect(0, 0, 400, 300);
         // rcNormalPosition is outer-coordinate based: the cached outer
-        // size at the current outer top-left, with the DWM margins
-        // subtracted (visible size) and added back (placement size).
+        // size at the current outer top-left (N8: the old margin
+        // subtract/add-back was algebraically a no-op — identical
+        // results for margins vs zero borders was the tell).
         assert_eq!(
-            placement_rect_for_cached(current, cached, (8, 8, 8, 8)),
+            placement_rect_for_cached(current, cached),
             rect(100, 100, 500, 400)
         );
-        // No borders: placement is the cached size at the current top-left.
-        assert_eq!(
-            placement_rect_for_cached(current, cached, (0, 0, 0, 0)),
-            rect(100, 100, 500, 400)
-        );
+    }
+
+    #[test]
+    fn move_only_target_compensates_invisible_borders() {
+        // N7: the visible frame must land at (x, y), so the outer
+        // top-left shifts by the left/top invisible borders.
+        assert_eq!(move_only_target(200, 150, (8, 8, 8, 8)), (192, 142));
+        assert_eq!(move_only_target(200, 150, (4, 3, 4, 3)), (196, 147));
+        // No borders: unchanged.
+        assert_eq!(move_only_target(200, 150, (0, 0, 0, 0)), (200, 150));
+    }
+
+    #[test]
+    fn unsnap_cache_dirty_flag_tracks_mutations_and_sync() {
+        // N4: dirty set on insert/remove/take/prune, cleared on sync.
+        let mut cache = UnsnapCache::default();
+        assert!(!cache.dirty, "fresh cache is clean");
+        cache.insert_first_seen(10, rect(0, 0, 400, 300));
+        assert!(cache.dirty, "insert must dirty the cache");
+        cache.mark_synced();
+        assert!(!cache.dirty, "sync clears the flag");
+        // Re-insert of an already-present hwnd is not a mutation.
+        cache.insert_first_seen(10, rect(50, 50, 900, 700));
+        assert!(!cache.dirty, "first-seen-wins no-op must stay clean");
+        // Remove of a present entry dirties; of an absent one does not.
+        cache.remove(99);
+        assert!(!cache.dirty, "removing an absent entry is not a mutation");
+        cache.remove(10);
+        assert!(cache.dirty, "remove must dirty the cache");
+        cache.mark_synced();
+        cache.insert_first_seen(11, rect(0, 0, 100, 100));
+        cache.mark_synced();
+        assert_eq!(cache.take(11), Some(rect(0, 0, 100, 100)));
+        assert!(cache.dirty, "take must dirty the cache");
+        cache.mark_synced();
+        cache.insert_first_seen(12, rect(0, 0, 100, 100));
+        cache.mark_synced();
+        cache.prune_dead_with(|_| false);
+        assert!(cache.dirty, "pruning a dead entry must dirty the cache");
+        assert!(cache.map.is_empty());
     }
 
     /* ---------------- F4: real-window restore ---------------- */

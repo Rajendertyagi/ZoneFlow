@@ -695,6 +695,19 @@ fn inactive_result(inner: &Inner) -> Value {
     })
 }
 
+/// Push every full-state native refresh after a whole-draft restore
+/// (N2): the exact sync set the Reload arm sends, so Undo/Redo/Revert
+/// cannot leave the tray, hotkeys, overlay style, drag-snap options or
+/// auto-snap toggle describing the pre-restore draft.
+fn sync_native_after_draft_restore(inner: &Inner, notifier: &NativeNotifier) {
+    notifier.rebuild_menu(inner);
+    notifier.set_toggle_label(inner.layout_enabled);
+    notifier.reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+    notifier.sync_overlay_style(&inner.draft.settings);
+    notifier.sync_drag_snap_options(&inner.draft.settings);
+    notifier.sync_auto_snap(&inner.draft.settings);
+}
+
 /// Shared enable path for the UI Enable command and the tray toggle (D4/F6).
 /// Re-applies the selected profile with normal Apply behavior when the draft is
 /// clean, but never applies a dirty draft (D2). Both surfaces must behave
@@ -1282,6 +1295,8 @@ pub fn handle(
             // Undo restores a whole draft (settings included) without a
             // save; keep the free-function snapshot mirroring the draft.
             crate::config::refresh_loaded_settings(&inner.draft.settings);
+            // N2: re-sync native state exactly like Reload.
+            sync_native_after_draft_restore(inner, &ctx.notifier);
             inner.log("info", "Undo");
             ok()
         }
@@ -1290,6 +1305,7 @@ pub fn handle(
                 return Err(bad_request("nothing to redo"));
             }
             crate::config::refresh_loaded_settings(&inner.draft.settings);
+            sync_native_after_draft_restore(inner, &ctx.notifier);
             inner.log("info", "Redo");
             ok()
         }
@@ -1467,6 +1483,8 @@ pub fn handle(
         CommandPayload::Revert => {
             inner.revert_draft();
             crate::config::refresh_loaded_settings(&inner.draft.settings);
+            // N2: re-sync native state exactly like Reload.
+            sync_native_after_draft_restore(inner, &ctx.notifier);
             inner.log("info", "Reverted draft to saved state");
             ok()
         }
@@ -1857,13 +1875,7 @@ fn handle_action(
             inner.reload_from_disk();
             // A disk reload can change profiles, hotkeys and settings, so push
             // every full-state refresh the native side caches (§3.3 step 4).
-            ctx.notifier.rebuild_menu(inner);
-            ctx.notifier.set_toggle_label(inner.layout_enabled);
-            ctx.notifier
-                .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
-            ctx.notifier.sync_overlay_style(&inner.draft.settings);
-            ctx.notifier.sync_drag_snap_options(&inner.draft.settings);
-            ctx.notifier.sync_auto_snap(&inner.draft.settings);
+            sync_native_after_draft_restore(inner, &ctx.notifier);
             inner.log("info", "Reloaded config from disk");
             ok()
         }
@@ -3129,6 +3141,63 @@ mod tests {
         );
         assert!(inner.is_dirty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_redo_revert_resync_native_state_like_reload() {
+        // N2: Undo/Redo/Revert restore a whole draft, so they must push
+        // the same full-state native syncs as Reload (menu, toggle
+        // label, combined hotkeys, overlay style, drag-snap options,
+        // auto-snap) — not just refresh the loaded-settings snapshot.
+        fn assert_full_sync(queue: &Arc<NativeQueue>, what: &str) {
+            let drained = queue.drain();
+            let has = |pred: &dyn Fn(&NativeMessage) -> bool| drained.iter().any(pred);
+            assert!(
+                has(&|m| matches!(m, NativeMessage::RebuildMenu { .. })),
+                "{what} must rebuild the menu: {drained:?}"
+            );
+            assert!(
+                has(&|m| matches!(m, NativeMessage::SetToggleLabel { .. })),
+                "{what} must set the toggle label: {drained:?}"
+            );
+            assert!(
+                has(&|m| matches!(m, NativeMessage::ReregisterHotkeys { .. })),
+                "{what} must re-register combined bindings: {drained:?}"
+            );
+            assert!(
+                has(&|m| matches!(m, NativeMessage::SetOverlayStyle { .. })),
+                "{what} must sync overlay style: {drained:?}"
+            );
+            assert!(
+                has(&|m| matches!(m, NativeMessage::SetDragSnapOptions { .. })),
+                "{what} must sync drag-snap options: {drained:?}"
+            );
+            assert!(
+                has(&|m| matches!(m, NativeMessage::SetAutoSnap { .. })),
+                "{what} must sync auto-snap: {drained:?}"
+            );
+        }
+
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        inner.draft.gap = 10;
+        inner.push_history();
+        inner.draft.gap = 20;
+        inner.push_history();
+        queue.drain();
+
+        handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
+        assert_eq!(inner.draft.gap, 10);
+        assert_full_sync(&queue, "Undo");
+
+        handle(CommandPayload::Redo, &mut inner, &mut ctx).unwrap();
+        assert_eq!(inner.draft.gap, 20);
+        assert_full_sync(&queue, "Redo");
+
+        // Revert: dirty edit discarded back to the saved baseline (gap 8).
+        handle(CommandPayload::Revert, &mut inner, &mut ctx).unwrap();
+        assert_eq!(inner.draft.gap, 8);
+        assert_full_sync(&queue, "Revert");
     }
 
     #[test]

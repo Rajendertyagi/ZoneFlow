@@ -38,12 +38,13 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorInfo,
-    GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, CURSORINFO, EVENT_OBJECT_SHOW, EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, HCURSOR, HWND_MESSAGE, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, ULW_ALPHA,
+    GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetTimer, ShowWindow, TranslateMessage, UpdateLayeredWindow, CURSORINFO, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HCURSOR, HWND_MESSAGE,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW,
+    PM_REMOVE, QS_ALLINPUT, SM_CXDRAG, SM_CYDRAG, SW_HIDE, SW_SHOW, ULW_ALPHA,
     UPDATE_LAYERED_WINDOW_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY, WM_QUIT, WM_TIMER, WNDCLASSW, WS_CHILD,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -218,11 +219,15 @@ pub enum NativeMessage {
         snapped: bool,
     },
     /// Full-state unsnap-cache mirror (F4 Pass 3, approved simplification):
-    /// the worker sends its ENTIRE cache after every successful command
-    /// (kind-coalesced, latest wins); the native loop replaces its mirror
+    /// the worker sends its ENTIRE cache when it changes (N4 dirty-gated,
+    /// kind-coalesced, latest wins); the native loop replaces its mirror
     /// wholesale. Used only for the drag-start size restore decision.
+    /// `applied_zones` (N1) carries the APPLIED profile's zone rects —
+    /// the geometry windows were snapped into — so drag-start validation
+    /// still passes after a Home select changed the selected profile.
     UnsnapMirror {
         entries: Vec<(isize, crate::api::dto::RectDto)>,
+        applied_zones: Vec<crate::api::dto::RectDto>,
     },
     ShowOverlay,
     HideOverlay,
@@ -491,8 +496,14 @@ impl NativeNotifier {
 
     /// Push the worker's ENTIRE unsnap cache as the native mirror (F4
     /// Pass 3): full-state, kind-coalesced, latest wins. The native loop
-    /// replaces its mirror wholesale on receipt.
-    pub fn sync_unsnap_mirror(&self, cache: &crate::engine::UnsnapCache) {
+    /// replaces its mirror wholesale on receipt. `applied_zones` (N1)
+    /// rides along so drag-start validation can match windows snapped
+    /// into the applied profile after a Home select.
+    pub fn sync_unsnap_mirror(
+        &self,
+        cache: &crate::engine::UnsnapCache,
+        applied_zones: Vec<crate::api::dto::RectDto>,
+    ) {
         let entries: Vec<(isize, crate::api::dto::RectDto)> = cache
             .map
             .iter()
@@ -508,7 +519,10 @@ impl NativeNotifier {
                 )
             })
             .collect();
-        self.send(NativeMessage::UnsnapMirror { entries });
+        self.send(NativeMessage::UnsnapMirror {
+            entries,
+            applied_zones,
+        });
     }
 
     /// Show the profile HUD (F5) with the profile name and its zone
@@ -1062,51 +1076,6 @@ fn apply_auto_snap_result(
     }
 }
 
-/// Whether `rect` currently matches a snapped placement: a single zone
-/// (size within 2px AND centre inside that zone), or a multi-zone span
-/// union (rect equals the bounding box of the zones whose centres fall
-/// inside it, within 2px — F6 span snaps cover several zones, so no
-/// single-zone match exists for them). Pure (no Win32) so the snapped
-/// check is unit-testable.
-fn window_matches_zone(rect: Rect, zones: &[(isize, Rect)]) -> bool {
-    if rect.w <= 0 || rect.h <= 0 {
-        return false;
-    }
-    let cx = rect.x + rect.w / 2;
-    let cy = rect.y + rect.h / 2;
-    if zones.iter().any(|(_, z)| {
-        (rect.w - z.w).abs() <= 2
-            && (rect.h - z.h).abs() <= 2
-            && cx >= z.x
-            && cx < z.x + z.w
-            && cy >= z.y
-            && cy < z.y + z.h
-    }) {
-        return true;
-    }
-    // Span-union fallback: bbox of zones centred inside `rect`.
-    let mut bbox: Option<(i32, i32, i32, i32)> = None;
-    for (_, z) in zones {
-        let (zcx, zcy) = (z.x + z.w / 2, z.y + z.h / 2);
-        if zcx >= rect.x && zcx < rect.x + rect.w && zcy >= rect.y && zcy < rect.y + rect.h {
-            let (zr, zb) = (z.x + z.w, z.y + z.h);
-            bbox = Some(match bbox {
-                None => (z.x, z.y, zr, zb),
-                Some((l, t, r, b)) => (l.min(z.x), t.min(z.y), r.max(zr), b.max(zb)),
-            });
-        }
-    }
-    match bbox {
-        Some((l, t, r, b)) => {
-            (rect.x - l).abs() <= 2
-                && (rect.y - t).abs() <= 2
-                && (rect.w - (r - l)).abs() <= 2
-                && (rect.h - (b - t)).abs() <= 2
-        }
-        None => false,
-    }
-}
-
 /// Drag-start decision (F4): what to do with the mirrored unsnap entry
 /// for `hwnd` at MOVESIZESTART.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1132,13 +1101,19 @@ enum DragStartAction {
 /// is removed exactly when the decision is `Restore` or `Stale`, so a
 /// second MOVESIZESTART for the same drag cannot act twice. Pure (no
 /// Win32) so the gate matrix is testable.
+///
+/// N1: `applied_zones` are the APPLIED profile's rects (windows were
+/// snapped into those); validation passes when the window matches
+/// either the selected zones or the applied zones, so a Home select
+/// without Apply cannot misclassify a still-snapped window as stale.
 fn drag_start_action(
     mirror: &mut HashMap<isize, windows::Win32::Foundation::RECT>,
     hwnd: isize,
     setting_enabled: bool,
     resize_cursor: bool,
     current: Rect,
-    zones: &[(isize, Rect)],
+    zones: &[(i32, Rect)],
+    applied_zones: &[(i32, Rect)],
 ) -> DragStartAction {
     if !setting_enabled || resize_cursor {
         return DragStartAction::None;
@@ -1146,7 +1121,9 @@ fn drag_start_action(
     let Some(rect) = mirror.remove(&hwnd) else {
         return DragStartAction::None;
     };
-    if window_matches_zone(current, zones) {
+    if crate::engine_core::window_matches_zone(current, zones)
+        || crate::engine_core::window_matches_zone(current, applied_zones)
+    {
         DragStartAction::Restore(rect)
     } else {
         DragStartAction::Stale
@@ -1285,6 +1262,11 @@ pub struct NativeLoop {
     /// F4 Pass 3 unsnap mirror: wholesale replacement from `UnsnapMirror`
     /// messages; consulted only for the drag-start restore decision.
     unsnap_mirror: HashMap<isize, windows::Win32::Foundation::RECT>,
+    /// N1: applied-profile zone rects from the latest `UnsnapMirror`
+    /// payload (ids are positional — `window_matches_zone` ignores them).
+    /// Drag-start validation accepts a match against these as well as
+    /// the selected-profile zones in `self.zones`.
+    applied_zones: Vec<(i32, Rect)>,
 }
 
 impl NativeLoop {
@@ -1493,6 +1475,7 @@ impl NativeLoop {
             attempted: HashMap::new(),
             snapped: HashSet::new(),
             unsnap_mirror: HashMap::new(),
+            applied_zones: Vec::new(),
         };
         // F7: install the WinEvent hooks now when the setting is on (the
         // queued SetAutoSnap message re-asserts the same state idempotently).
@@ -1625,9 +1608,29 @@ impl NativeLoop {
     }
 
     /// Replace the unsnap mirror wholesale (F4 Pass 3): the worker's
-    /// latest full cache state wins.
-    fn set_unsnap_mirror(&mut self, entries: Vec<(isize, crate::api::dto::RectDto)>) {
+    /// latest full cache state wins. The applied zones (N1) ride along
+    /// in the same payload and replace wholesale too.
+    fn set_unsnap_mirror(
+        &mut self,
+        entries: Vec<(isize, crate::api::dto::RectDto)>,
+        applied_zones: Vec<crate::api::dto::RectDto>,
+    ) {
         self.unsnap_mirror = mirror_from_entries(entries);
+        self.applied_zones = applied_zones
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                (
+                    i as i32,
+                    Rect {
+                        x: r.x,
+                        y: r.y,
+                        w: r.w,
+                        h: r.h,
+                    },
+                )
+            })
+            .collect();
     }
 
     /// Drain WinEvent callback stores and do all hook-driven work on the
@@ -1713,6 +1716,12 @@ impl NativeLoop {
     ///   would resurrect the stale entry and a later drag-start would
     ///   restore the old pre-snap size over a manual resize.
     fn on_move_size_start(&mut self, hwnd: isize, cmd_tx: &mpsc::Sender<Command>) {
+        // N5: MOVESIZESTART fires system-wide for every window move;
+        // bail before any frame-rect read, zone-vec allocation or
+        // cursor check when the mirror holds nothing for this hwnd.
+        if !self.unsnap_mirror.contains_key(&hwnd) {
+            return;
+        }
         // Current window frame rect for the snapped check. Zone rects are
         // visible-frame rects, so this must use DWM extended frame bounds
         // (via the engine helper), not `GetWindowRect`, whose invisible
@@ -1721,8 +1730,7 @@ impl NativeLoop {
         // yields a zero rect, which matches no zone (→ Stale for a dead
         // window).
         let current = crate::engine::window_frame_rect(HWND(hwnd as *mut _));
-        let zones: Vec<(isize, Rect)> =
-            self.zones.iter().map(|z| (z.id as isize, z.rect)).collect();
+        let zones: Vec<(i32, Rect)> = self.zones.iter().map(|z| (z.id, z.rect)).collect();
         match drag_start_action(
             &mut self.unsnap_mirror,
             hwnd,
@@ -1730,6 +1738,7 @@ impl NativeLoop {
             is_resize_cursor(),
             current,
             &zones,
+            &self.applied_zones,
         ) {
             DragStartAction::None => {}
             DragStartAction::Restore(rect) => {
@@ -1981,7 +1990,15 @@ impl NativeLoop {
             // a Ctrl+drag cannot highlight zones whose drop would be ignored.
             let inputs = gesture_inputs(&self.drag_snap);
             let escape = escape_down();
-            let (next, step) = gesture_step(self.enabled, inputs, escape, self.drag_snap, gesture);
+            let (next, step) = gesture_step(
+                self.enabled,
+                inputs,
+                escape,
+                self.drag_snap,
+                gesture,
+                cursor_pos(),
+                drag_threshold(),
+            );
             gesture = next;
             match step {
                 GestureStep::Begin => {
@@ -2072,7 +2089,10 @@ impl NativeLoop {
                 NativeMessage::AutoSnapResult { hwnd, snapped } => {
                     apply_auto_snap_result(&mut self.attempted, &mut self.snapped, hwnd, snapped)
                 }
-                NativeMessage::UnsnapMirror { entries } => self.set_unsnap_mirror(entries),
+                NativeMessage::UnsnapMirror {
+                    entries,
+                    applied_zones,
+                } => self.set_unsnap_mirror(entries, applied_zones),
                 NativeMessage::ShowOverlay => self.show_overlay(),
                 NativeMessage::HideOverlay => self.hide_overlay(),
                 NativeMessage::Shutdown => shutdown.trigger(),
@@ -2157,7 +2177,13 @@ impl NativeLoop {
         unsafe {
             let _ = KillTimer(Some(self.hud), TIMER_PROFILE_HUD);
             let _ = ShowWindow(self.hud, SW_SHOW);
-            let _ = SetTimer(Some(self.hud), TIMER_PROFILE_HUD, HUD_HIDE_MS, None);
+            let timer_id = SetTimer(Some(self.hud), TIMER_PROFILE_HUD, HUD_HIDE_MS, None);
+            if timer_id == 0 {
+                // N6: without the auto-hide timer the HUD would stick
+                // forever — hide it immediately instead.
+                tracing::warn!("HUD SetTimer failed; hiding HUD immediately");
+                let _ = ShowWindow(self.hud, SW_HIDE);
+            }
         }
     }
 
@@ -2390,6 +2416,15 @@ impl NativeLoop {
         let Some(hwnd) = hwnd else {
             return;
         };
+        // B1: never snap/restore ZoneFlow's own window — a drag ending
+        // over our own editor/tray-host window is not a drop target.
+        // Covers MoveWindow, MoveWindowUnion and RestoreUnsnap alike.
+        let window_pid =
+            crate::engine::window_pid(windows::Win32::Foundation::HWND(hwnd as *mut _));
+        if is_own_pid(window_pid, std::process::id()) {
+            tracing::debug!(hwnd, "drag release over own window ignored");
+            return;
+        }
         // F6 span end: a union spanning two different zones goes to the
         // worker as MoveWindowUnion (validated there against the
         // authoritative zones).
@@ -2677,7 +2712,10 @@ impl NativeLoop {
                 NativeMessage::AutoSnapResult { hwnd, snapped } => {
                     apply_auto_snap_result(&mut self.attempted, &mut self.snapped, hwnd, snapped)
                 }
-                NativeMessage::UnsnapMirror { entries } => self.set_unsnap_mirror(entries),
+                NativeMessage::UnsnapMirror {
+                    entries,
+                    applied_zones,
+                } => self.set_unsnap_mirror(entries, applied_zones),
                 // Shutdown drain: never show the HUD while finishing.
                 NativeMessage::ShowProfileHud { .. } => {}
                 NativeMessage::ShowOverlay => self.show_overlay(),
@@ -2767,6 +2805,11 @@ struct GestureState {
     cancelled_until_release: bool,
     right_toggle: bool,
     prev_right_down: bool,
+    /// B1: cursor position recorded on the LMB-down edge. A gesture may
+    /// only Begin once the cursor has moved beyond the drag threshold
+    /// from this point, so a plain click (always-snap mode included)
+    /// never becomes a drag. Cleared on LMB release.
+    down_pos: Option<(i32, i32)>,
     /// F6 span latch: toggled by a middle-click edge while LMB is held;
     /// reset when LMB is released.
     span_latch: bool,
@@ -2816,13 +2859,23 @@ enum GestureStep {
 ///    without a drop. ALWAYS set the latch so a mid-hold re-enable cannot
 ///    restart the gesture; it still needs an LMB release edge to clear.
 /// 5. Latched + still held -> suppressed (no overlay show/update, no drop).
-/// 6. Normal begin/track edges.
+/// 6. Normal begin/track edges — gated by the B1 movement threshold:
+///    `down_pos` is recorded on the LMB-down edge (the first poll that
+///    sees LMB held with no recorded position, carried through every
+///    held branch so snap-off/disabled polls still anchor it), and a
+///    new gesture Begins only once the cursor has moved more than
+///    `threshold` px from `down_pos` on either axis. A plain click
+///    therefore never Begins (and never drops) in any mode, always-snap
+///    included. Once active, the gesture stays active until release or
+///    snap-off (existing semantics) regardless of further movement.
 fn gesture_step(
     enabled: bool,
     inputs: GestureInputs,
     escape: bool,
     opts: DragSnapOptions,
     state: GestureState,
+    cursor_pos: (i32, i32),
+    threshold: i32,
 ) -> (GestureState, GestureStep) {
     // F1: RMB edge (fresh press while LMB held, option enabled) flips the
     // toggle latch for this and subsequent polls of the same drag.
@@ -2850,6 +2903,17 @@ fn gesture_step(
     };
     let span_active = inputs.secondary_down || span_latch;
 
+    // B1: anchor `down_pos` on the LMB-down edge — the first held poll
+    // with no recorded position. Carried through every held branch
+    // below (snap-off, disabled, latched, resize) so the threshold is
+    // always measured from where the button went down, not from where
+    // snap happened to engage.
+    // (An existing anchor is preserved even on an escape+release tick;
+    // the release branch below resets it to `None` on the next poll.)
+    let down_pos = state
+        .down_pos
+        .or_else(|| inputs.left_down.then_some(cursor_pos));
+
     // State carried through the non-release branches: toggle/edge tracking
     // always advance so a held RMB/MMB cannot produce a stale edge later.
     let held = GestureState {
@@ -2857,6 +2921,7 @@ fn gesture_step(
         cancelled_until_release: state.cancelled_until_release,
         right_toggle,
         prev_right_down: inputs.right_down,
+        down_pos,
         span_latch,
         prev_middle_down: inputs.middle_down,
         span_active,
@@ -2967,18 +3032,58 @@ fn gesture_step(
         return (held, GestureStep::Idle);
     }
 
-    // 6) Normal edges.
+    // 6) Normal edges. An already-active gesture tracks regardless of
+    //    movement; a new one must first cross the B1 threshold from
+    //    `down_pos` (either axis, strictly greater). On the poll that
+    //    records `down_pos`, cursor == down_pos, so it cannot Begin —
+    //    a click without movement stays Idle and releases as Idle.
     if state.active {
         (held, GestureStep::Track)
     } else {
-        (
-            GestureState {
-                active: true,
-                ..held
-            },
-            GestureStep::Begin,
-        )
+        let moved = match held.down_pos {
+            Some((dx, dy)) => {
+                (cursor_pos.0 - dx).abs() > threshold || (cursor_pos.1 - dy).abs() > threshold
+            }
+            None => false,
+        };
+        if moved {
+            (
+                GestureState {
+                    active: true,
+                    ..held
+                },
+                GestureStep::Begin,
+            )
+        } else {
+            (held, GestureStep::Idle)
+        }
     }
+}
+
+/// B1 drag threshold in pixels: `SM_CXDRAG`/`SM_CYDRAG` (the system
+/// drag-distance metrics), cached once, falling back to 4px when the
+/// metrics are unavailable/non-positive.
+fn drag_threshold() -> i32 {
+    static THRESHOLD: OnceLock<i32> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        // SAFETY: GetSystemMetrics takes a metric constant by value and
+        // reads no caller memory.
+        unsafe {
+            let t = GetSystemMetrics(SM_CXDRAG).max(GetSystemMetrics(SM_CYDRAG));
+            if t <= 0 {
+                4
+            } else {
+                t
+            }
+        }
+    })
+}
+
+/// B1 own-window guard (pure): a drag release over ZoneFlow's own
+/// window must never snap/restore it. `window_pid == 0` (query failed)
+/// never equals a real own pid, so it does not skip.
+fn is_own_pid(window_pid: u32, own_pid: u32) -> bool {
+    window_pid != 0 && window_pid == own_pid
 }
 
 /// Global modifier/right/left-button state (§3.7, F1). `GetAsyncKeyState`
@@ -3264,15 +3369,20 @@ mod tests {
 
     /// Legacy-signature adapter for the pre-F1 gesture tests below: `down`
     /// maps to modifier+LMB held with default (Ctrl) options — exactly the
-    /// old `gesture_down()` semantics. New F1 tests call
-    /// `super::gesture_step` directly with explicit inputs/options.
+    /// old `gesture_down()` semantics. Since B1, a held poll must also
+    /// cross the movement threshold to Begin, so this adapter simulates
+    /// a real drag: the LMB-down edge is anchored at (0, 0) and the
+    /// cursor is then reported at (100, 100) — beyond the 4px test
+    /// threshold — within the same adapter call. Tests that need the
+    /// click-without-move behaviour call `super::gesture_step` directly
+    /// with explicit cursor positions (see the B1 threshold tests).
     fn gesture_step(
         enabled: bool,
         down: bool,
         escape: bool,
         state: GestureState,
     ) -> (GestureState, GestureStep) {
-        super::gesture_step(
+        step_moved(
             enabled,
             GestureInputs {
                 modifier_down: down,
@@ -3284,6 +3394,33 @@ mod tests {
             DragSnapOptions::default(),
             state,
         )
+    }
+
+    /// Drive `super::gesture_step` as a moved drag (B1): when LMB is
+    /// held and no `down_pos` is anchored yet, first poll at (0, 0) to
+    /// record the anchor, then poll at (100, 100) so the threshold
+    /// (4px in tests) is crossed. Already-anchored/active states poll
+    /// once at (100, 100) (offset from any anchor). This preserves the
+    /// pre-B1 test expectations (Begin on the first held poll) while
+    /// still exercising the real threshold gate.
+    fn step_moved(
+        enabled: bool,
+        inputs: GestureInputs,
+        escape: bool,
+        opts: DragSnapOptions,
+        state: GestureState,
+    ) -> (GestureState, GestureStep) {
+        if inputs.left_down && state.down_pos.is_none() && !state.active {
+            let (anchored, _) =
+                super::gesture_step(enabled, inputs, escape, opts, state, (0, 0), 4);
+            super::gesture_step(enabled, inputs, escape, opts, anchored, (100, 100), 4)
+        } else {
+            let pos = state
+                .down_pos
+                .map(|(x, y)| (x + 100, y + 100))
+                .unwrap_or((100, 100));
+            super::gesture_step(enabled, inputs, escape, opts, state, pos, 4)
+        }
     }
 
     #[test]
@@ -3404,7 +3541,10 @@ mod tests {
         let q = NativeQueue::new();
         q.push(NativeMessage::SetAutoSnap { enabled: true });
         q.push(NativeMessage::SetAutoSnap { enabled: false });
-        q.push(NativeMessage::UnsnapMirror { entries: vec![] });
+        q.push(NativeMessage::UnsnapMirror {
+            entries: vec![],
+            applied_zones: vec![],
+        });
         q.push(NativeMessage::UnsnapMirror {
             entries: vec![(
                 7,
@@ -3415,11 +3555,15 @@ mod tests {
                     h: 4,
                 },
             )],
+            applied_zones: vec![],
         });
         let drained = q.drain();
         assert_eq!(drained.len(), 2, "full-state kinds collapse to latest");
         match (&drained[0], &drained[1]) {
-            (NativeMessage::SetAutoSnap { enabled }, NativeMessage::UnsnapMirror { entries }) => {
+            (
+                NativeMessage::SetAutoSnap { enabled },
+                NativeMessage::UnsnapMirror { entries, .. },
+            ) => {
                 assert!(!enabled);
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].0, 7);
@@ -3586,7 +3730,7 @@ mod tests {
             bottom: 406,
         };
         // Zone the window is snapped to, and a current rect matching it.
-        let zones: Vec<(isize, Rect)> = vec![(
+        let zones: Vec<(i32, Rect)> = vec![(
             1,
             Rect {
                 x: 0,
@@ -3595,6 +3739,7 @@ mod tests {
                 h: 1040,
             },
         )];
+        let no_applied: Vec<(i32, Rect)> = Vec::new();
         let snapped = Rect {
             x: 8,
             y: 8,
@@ -3612,178 +3757,79 @@ mod tests {
         mirror.insert(42, rect);
         // Setting off: no action, entry kept.
         assert_eq!(
-            drag_start_action(&mut mirror, 42, false, false, snapped, &zones),
+            drag_start_action(&mut mirror, 42, false, false, snapped, &zones, &no_applied),
             DragStartAction::None
         );
         assert!(mirror.contains_key(&42));
         // Resize cursor: no action, entry kept.
         assert_eq!(
-            drag_start_action(&mut mirror, 42, true, true, snapped, &zones),
+            drag_start_action(&mut mirror, 42, true, true, snapped, &zones, &no_applied),
             DragStartAction::None
         );
         assert!(mirror.contains_key(&42));
         // Unknown hwnd: no action.
         assert_eq!(
-            drag_start_action(&mut mirror, 7, true, false, snapped, &zones),
+            drag_start_action(&mut mirror, 7, true, false, snapped, &zones, &no_applied),
             DragStartAction::None
         );
         // Still snapped: Restore with the mirrored rect, entry consumed
         // (no double-restore on a second MOVESIZESTART).
         assert_eq!(
-            drag_start_action(&mut mirror, 42, true, false, snapped, &zones),
+            drag_start_action(&mut mirror, 42, true, false, snapped, &zones, &no_applied),
             DragStartAction::Restore(rect)
         );
         assert!(!mirror.contains_key(&42));
         assert_eq!(
-            drag_start_action(&mut mirror, 42, true, false, snapped, &zones),
+            drag_start_action(&mut mirror, 42, true, false, snapped, &zones, &no_applied),
             DragStartAction::None
         );
         // No longer snapped: Stale, entry consumed locally (the caller
         // forwards UnsnapConsumed so the worker drops its entry too).
         mirror.insert(42, rect);
         assert_eq!(
-            drag_start_action(&mut mirror, 42, true, false, unsnapped, &zones),
+            drag_start_action(&mut mirror, 42, true, false, unsnapped, &zones, &no_applied),
             DragStartAction::Stale
         );
         assert!(!mirror.contains_key(&42));
         assert_eq!(
-            drag_start_action(&mut mirror, 42, true, false, unsnapped, &zones),
+            drag_start_action(&mut mirror, 42, true, false, unsnapped, &zones, &no_applied),
             DragStartAction::None
         );
-    }
-
-    #[test]
-    fn window_matches_zone_size_and_centre_matrix() {
-        use super::window_matches_zone;
-        let zones: Vec<(isize, Rect)> = vec![
-            (
-                1,
-                Rect {
-                    x: 0,
-                    y: 0,
-                    w: 960,
-                    h: 1040,
-                },
+        // N1: window snapped into the APPLIED profile's zone but not the
+        // selected profile's (Home-select without Apply): still Restore,
+        // never Stale. Selected zones here are the 960-wide left half;
+        // the applied zone is a different 500x400 rect at (100,100) --
+        // exactly the manually-resized-looking `unsnapped` rect above.
+        let applied_zones: Vec<(i32, Rect)> = vec![(9, unsnapped)];
+        mirror.insert(42, rect);
+        assert_eq!(
+            drag_start_action(
+                &mut mirror,
+                42,
+                true,
+                false,
+                unsnapped,
+                &zones,
+                &applied_zones
             ),
-            (
-                2,
-                Rect {
-                    x: 960,
-                    y: 0,
-                    w: 960,
-                    h: 1040,
-                },
+            DragStartAction::Restore(rect),
+            "applied-profile match must restore, not drop as stale (N1)"
+        );
+        assert!(!mirror.contains_key(&42));
+        // And a window matching NEITHER selected nor applied is still Stale.
+        mirror.insert(42, rect);
+        assert_eq!(
+            drag_start_action(
+                &mut mirror,
+                42,
+                true,
+                false,
+                snapped,
+                &no_applied,
+                &applied_zones
             ),
-        ];
-        // Exact zone size, centre inside the zone.
-        assert!(window_matches_zone(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 960,
-                h: 1040
-            },
-            &zones
-        ));
-        // Within 2px on both axes still matches.
-        assert!(window_matches_zone(
-            Rect {
-                x: 1,
-                y: 2,
-                w: 958,
-                h: 1042
-            },
-            &zones
-        ));
-        assert!(window_matches_zone(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 962,
-                h: 1038
-            },
-            &zones
-        ));
-        // 3px off on either axis does not match.
-        assert!(!window_matches_zone(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 957,
-                h: 1040
-            },
-            &zones
-        ));
-        assert!(!window_matches_zone(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 960,
-                h: 1043
-            },
-            &zones
-        ));
-        // Zone-sized but centre outside every zone (e.g. dragged off to
-        // a second monitor): not snapped.
-        assert!(!window_matches_zone(
-            Rect {
-                x: 2000,
-                y: 0,
-                w: 960,
-                h: 1040
-            },
-            &zones
-        ));
-        // Centre inside the second zone with that zone's size matches.
-        assert!(window_matches_zone(
-            Rect {
-                x: 968,
-                y: 8,
-                w: 960,
-                h: 1040
-            },
-            &zones
-        ));
-        // Span-union snap: rect equals the bbox of both zones (F6).
-        assert!(window_matches_zone(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 1920,
-                h: 1040
-            },
-            &zones
-        ));
-        // Near-miss union (20px narrower / shifted) does not match.
-        assert!(!window_matches_zone(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 1900,
-                h: 1040
-            },
-            &zones
-        ));
-        assert!(!window_matches_zone(
-            Rect {
-                x: 10,
-                y: 0,
-                w: 1920,
-                h: 1040
-            },
-            &zones
-        ));
-        // Degenerate rects and empty zone lists never match.
-        assert!(!window_matches_zone(Rect::default(), &zones));
-        assert!(!window_matches_zone(
-            Rect {
-                x: 0,
-                y: 0,
-                w: 960,
-                h: 1040
-            },
-            &[]
-        ));
+            DragStartAction::Stale
+        );
     }
 
     #[test]
@@ -3821,10 +3867,32 @@ mod tests {
                 bottom: 202,
             },
         );
-        notifier.sync_unsnap_mirror(&cache);
+        notifier.sync_unsnap_mirror(
+            &cache,
+            vec![crate::api::dto::RectDto {
+                x: 10,
+                y: 20,
+                w: 960,
+                h: 1040,
+            }],
+        );
         let drained = queue.drain();
         match &drained[0] {
-            NativeMessage::UnsnapMirror { entries } => {
+            NativeMessage::UnsnapMirror {
+                entries,
+                applied_zones,
+            } => {
+                // N1: applied zones ride along in the same payload.
+                assert_eq!(applied_zones.len(), 1);
+                assert_eq!(
+                    (
+                        applied_zones[0].x,
+                        applied_zones[0].y,
+                        applied_zones[0].w,
+                        applied_zones[0].h
+                    ),
+                    (10, 20, 960, 1040)
+                );
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].0, 77);
                 assert_eq!(
@@ -3853,6 +3921,8 @@ mod tests {
     fn active_state() -> GestureState {
         GestureState {
             active: true,
+            // B1: the test adapters anchor the LMB-down edge at (0, 0).
+            down_pos: Some((0, 0)),
             ..GestureState::default()
         }
     }
@@ -3860,6 +3930,7 @@ mod tests {
     fn cancelled_state() -> GestureState {
         GestureState {
             cancelled_until_release: true,
+            down_pos: Some((0, 0)),
             ..GestureState::default()
         }
     }
@@ -4248,7 +4319,7 @@ mod tests {
     #[test]
     fn f1_modifier_matrix_normal_and_always() {
         // Normal mode: modifier held + LMB begins; no modifier stays idle.
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(true, false, true),
             false,
@@ -4257,7 +4328,7 @@ mod tests {
         );
         assert_eq!(step, GestureStep::Begin);
         assert!(s.active);
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(false, false, true),
             false,
@@ -4268,7 +4339,7 @@ mod tests {
         assert!(!s.active && !s.cancelled_until_release);
 
         // Always mode: no modifier begins; holding the modifier disables.
-        let (_, step) = super::gesture_step(
+        let (_, step) = step_moved(
             true,
             inputs(false, false, true),
             false,
@@ -4276,7 +4347,7 @@ mod tests {
             GestureState::default(),
         );
         assert_eq!(step, GestureStep::Begin);
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(true, false, true),
             false,
@@ -4293,7 +4364,7 @@ mod tests {
         // mid-drag turns snap off -> Cancel step (hide overlay, never
         // End/drop) but NO latch, so releasing the modifier in the same
         // drag Begins again.
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(false, false, true),
             false,
@@ -4301,8 +4372,7 @@ mod tests {
             GestureState::default(),
         );
         assert_eq!(step, GestureStep::Begin);
-        let (s, step) =
-            super::gesture_step(true, inputs(true, false, true), false, opts(false, true), s);
+        let (s, step) = step_moved(true, inputs(true, false, true), false, opts(false, true), s);
         assert_eq!(step, GestureStep::Cancel);
         assert_ne!(step, GestureStep::End, "snap-off must not drop");
         assert!(
@@ -4310,12 +4380,11 @@ mod tests {
             "snap-off must not latch"
         );
         // Still held with snap off: suppressed Idle, no latch set.
-        let (s, step) =
-            super::gesture_step(true, inputs(true, false, true), false, opts(false, true), s);
+        let (s, step) = step_moved(true, inputs(true, false, true), false, opts(false, true), s);
         assert_eq!(step, GestureStep::Idle);
         assert!(!s.active && !s.cancelled_until_release);
         // Releasing the modifier while LMB still held re-Begins same drag.
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(false, false, true),
             false,
@@ -4325,7 +4394,7 @@ mod tests {
         assert_eq!(step, GestureStep::Begin, "snap back on must re-Begin");
         assert!(s.active);
         // LMB release now ends the re-begun drag with a drop.
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(false, false, false),
             false,
@@ -4337,14 +4406,14 @@ mod tests {
 
         // Normal mode: releasing the modifier mid-drag (LMB held) also
         // suppresses without a drop or latch; re-pressing re-Begins.
-        let (s, _) = super::gesture_step(
+        let (s, _) = step_moved(
             true,
             inputs(true, false, true),
             false,
             opts(false, false),
             GestureState::default(),
         );
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(false, false, true),
             false,
@@ -4354,7 +4423,7 @@ mod tests {
         assert_eq!(step, GestureStep::Cancel);
         assert_ne!(step, GestureStep::End);
         assert!(!s.cancelled_until_release && !s.active);
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(true, false, true),
             false,
@@ -4369,14 +4438,14 @@ mod tests {
     fn f1_lmb_release_while_snap_suppressed_is_idle_no_drop() {
         // Snap-off suppressed (active=false, no latch): LMB release must
         // be Idle (never End/drop) and reset to default.
-        let (s, _) = super::gesture_step(
+        let (s, _) = step_moved(
             true,
             inputs(true, false, true),
             false,
             opts(false, false),
             GestureState::default(),
         );
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(false, false, true),
             false,
@@ -4385,7 +4454,7 @@ mod tests {
         );
         assert_eq!(step, GestureStep::Cancel);
         assert!(!s.active && !s.cancelled_until_release);
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(false, false, false),
             false,
@@ -4402,7 +4471,7 @@ mod tests {
         // same drag: snap-off must not clear a pre-existing latch, so
         // re-enabling snap mid-hold still cannot restart after Escape.
         let o = opts(false, false);
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(true, false, true),
             false,
@@ -4410,20 +4479,20 @@ mod tests {
             GestureState::default(),
         );
         assert_eq!(step, GestureStep::Begin);
-        let (s, step) = super::gesture_step(true, inputs(true, false, true), true, o, s);
+        let (s, step) = step_moved(true, inputs(true, false, true), true, o, s);
         assert_eq!(step, GestureStep::EscapeCancel);
         assert!(s.cancelled_until_release && !s.active);
         // Snap off (modifier released, LMB held): Idle, latch preserved.
-        let (s, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, false, true), false, o, s);
         assert_eq!(step, GestureStep::Idle);
         assert!(s.cancelled_until_release && !s.active);
         // Snap back on: still latched, never Begin.
-        let (s, step) = super::gesture_step(true, inputs(true, false, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(true, false, true), false, o, s);
         assert_eq!(step, GestureStep::Idle);
         assert_ne!(step, GestureStep::Begin);
         assert!(s.cancelled_until_release && !s.active);
         // LMB release clears with no drop.
-        let (s, step) = super::gesture_step(true, inputs(true, false, false), false, o, s);
+        let (s, step) = step_moved(true, inputs(true, false, false), false, o, s);
         assert_eq!(step, GestureStep::Idle);
         assert_eq!(s, GestureState::default());
     }
@@ -4432,7 +4501,7 @@ mod tests {
     fn f1_right_click_toggle_edges_rebegin_and_release() {
         let o = opts(true, false);
         // LMB held, no modifier: idle. RMB edge flips toggle -> Begin.
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(false, false, true),
             false,
@@ -4440,34 +4509,34 @@ mod tests {
             GestureState::default(),
         );
         assert_eq!(step, GestureStep::Idle);
-        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, true, true), false, o, s);
         assert_eq!(step, GestureStep::Begin);
         assert!(s.right_toggle && s.active);
         // RMB held (no new edge): still tracking, toggle unchanged.
-        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, true, true), false, o, s);
         assert_eq!(step, GestureStep::Track);
         assert!(s.right_toggle);
         // RMB released: no edge, still tracking.
-        let (s, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, false, true), false, o, s);
         assert_eq!(step, GestureStep::Track);
         // Second RMB edge toggles snap off: Cancel (hide), never End/drop,
         // and NO latch — a third RMB edge in the same drag re-Begins.
-        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, true, true), false, o, s);
         assert_eq!(step, GestureStep::Cancel);
         assert_ne!(step, GestureStep::End, "toggle-off must not drop");
         assert!(!s.right_toggle && !s.cancelled_until_release && !s.active);
         // RMB released (still suppressed), then a fresh edge toggles on.
-        let (s, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, false, true), false, o, s);
         assert_eq!(step, GestureStep::Idle);
-        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, true, true), false, o, s);
         assert_eq!(step, GestureStep::Begin, "toggle back on must re-Begin");
         assert!(s.right_toggle && s.active);
         // LMB release ends the re-begun drag (End/drop) and clears toggle;
         // fresh plain drag stays idle.
-        let (s, step) = super::gesture_step(true, inputs(false, false, false), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, false, false), false, o, s);
         assert_eq!(step, GestureStep::End);
         assert_eq!(s, GestureState::default());
-        let (_, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
+        let (_, step) = step_moved(true, inputs(false, false, true), false, o, s);
         assert_eq!(
             step,
             GestureStep::Idle,
@@ -4479,7 +4548,7 @@ mod tests {
     fn f1_right_click_disabled_and_edge_requires_lmb() {
         // Option off: RMB edges never flip anything.
         let o = opts(false, false);
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(false, true, true),
             false,
@@ -4492,7 +4561,7 @@ mod tests {
         // Option on but RMB pressed BEFORE LMB: no edge while LMB held
         // (prev_right_down already true), so no toggle.
         let o = opts(true, false);
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             inputs(false, true, false),
             false,
@@ -4500,12 +4569,12 @@ mod tests {
             GestureState::default(),
         );
         assert_eq!(step, GestureStep::Idle);
-        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, true, true), false, o, s);
         assert_eq!(step, GestureStep::Idle);
         assert!(!s.right_toggle);
         // Release + fresh RMB edge while LMB held toggles on.
-        let (s, _) = super::gesture_step(true, inputs(false, false, true), false, o, s);
-        let (s, step) = super::gesture_step(true, inputs(false, true, true), false, o, s);
+        let (s, _) = step_moved(true, inputs(false, false, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, true, true), false, o, s);
         assert_eq!(step, GestureStep::Begin);
         assert!(s.right_toggle);
     }
@@ -4514,16 +4583,16 @@ mod tests {
     fn f1_escape_wins_over_toggle_and_disabled_mid_gesture() {
         let o = opts(true, false);
         // Active via toggle; Escape + simultaneous RMB edge -> EscapeCancel.
-        let (s, _) = super::gesture_step(
+        let (s, _) = step_moved(
             true,
             inputs(false, true, true),
             false,
             o,
             GestureState::default(),
         );
-        let (s, step) = super::gesture_step(true, inputs(false, false, true), false, o, s);
+        let (s, step) = step_moved(true, inputs(false, false, true), false, o, s);
         assert_eq!(step, GestureStep::Track);
-        let (s, step) = super::gesture_step(true, inputs(false, true, true), true, o, s);
+        let (s, step) = step_moved(true, inputs(false, true, true), true, o, s);
         assert_eq!(step, GestureStep::EscapeCancel);
         assert_ne!(step, GestureStep::End);
         assert!(s.cancelled_until_release && !s.active);
@@ -4531,20 +4600,20 @@ mod tests {
         // Disabled mid-gesture (always mode): Cancel + latch; re-enable
         // while held stays suppressed; LMB release clears without drop.
         let oa = opts(false, true);
-        let (s, _) = super::gesture_step(
+        let (s, _) = step_moved(
             true,
             inputs(false, false, true),
             false,
             oa,
             GestureState::default(),
         );
-        let (s, step) = super::gesture_step(false, inputs(false, false, true), false, oa, s);
+        let (s, step) = step_moved(false, inputs(false, false, true), false, oa, s);
         assert_eq!(step, GestureStep::Cancel);
         assert!(s.cancelled_until_release);
-        let (s, step) = super::gesture_step(true, inputs(false, false, true), false, oa, s);
+        let (s, step) = step_moved(true, inputs(false, false, true), false, oa, s);
         assert_eq!(step, GestureStep::Idle);
         assert_ne!(step, GestureStep::Begin);
-        let (s, step) = super::gesture_step(true, inputs(false, false, false), false, oa, s);
+        let (s, step) = step_moved(true, inputs(false, false, false), false, oa, s);
         assert_eq!(step, GestureStep::Idle);
         assert_eq!(s, GestureState::default());
     }
@@ -4619,7 +4688,7 @@ mod tests {
     fn f6_secondary_modifier_engages_span_and_release_disengages() {
         let o = opts(false, false);
         // Begin with trigger held, no secondary: single-zone.
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             span_inputs(true, false, false, true),
             false,
@@ -4629,18 +4698,15 @@ mod tests {
         assert_eq!(step, GestureStep::Begin);
         assert!(!s.span_active && !s.span_latch);
         // Pressing the secondary modifier mid-drag engages span.
-        let (s, step) =
-            super::gesture_step(true, span_inputs(true, true, false, true), false, o, s);
+        let (s, step) = step_moved(true, span_inputs(true, true, false, true), false, o, s);
         assert_eq!(step, GestureStep::Track);
         assert!(s.span_active, "secondary held must engage span");
         // Releasing it disengages (drag continues single-zone).
-        let (s, step) =
-            super::gesture_step(true, span_inputs(true, false, false, true), false, o, s);
+        let (s, step) = step_moved(true, span_inputs(true, false, false, true), false, o, s);
         assert_eq!(step, GestureStep::Track);
         assert!(!s.span_active);
         // LMB release ends the drag and resets span state.
-        let (s, step) =
-            super::gesture_step(true, span_inputs(true, false, false, false), false, o, s);
+        let (s, step) = step_moved(true, span_inputs(true, false, false, false), false, o, s);
         assert_eq!(step, GestureStep::End);
         assert_eq!(s, GestureState::default());
     }
@@ -4648,7 +4714,7 @@ mod tests {
     #[test]
     fn f6_middle_click_edge_toggles_span_latch() {
         let o = opts(false, false);
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             span_inputs(true, false, false, true),
             false,
@@ -4658,22 +4724,20 @@ mod tests {
         assert_eq!(step, GestureStep::Begin);
         // Middle-click edge while LMB held: latch on, span active even
         // without the secondary modifier.
-        let (s, step) =
-            super::gesture_step(true, span_inputs(true, false, true, true), false, o, s);
+        let (s, step) = step_moved(true, span_inputs(true, false, true, true), false, o, s);
         assert_eq!(step, GestureStep::Track);
         assert!(s.span_latch && s.span_active);
         // Holding middle: no new edge, latch stays on.
-        let (s, _) = super::gesture_step(true, span_inputs(true, false, true, true), false, o, s);
+        let (s, _) = step_moved(true, span_inputs(true, false, true, true), false, o, s);
         assert!(s.span_latch);
         // Release middle, press again: second edge toggles latch off.
-        let (s, _) = super::gesture_step(true, span_inputs(true, false, false, true), false, o, s);
+        let (s, _) = step_moved(true, span_inputs(true, false, false, true), false, o, s);
         assert!(s.span_latch, "latch persists while LMB held");
-        let (s, _) = super::gesture_step(true, span_inputs(true, false, true, true), false, o, s);
+        let (s, _) = step_moved(true, span_inputs(true, false, true, true), false, o, s);
         assert!(!s.span_latch && !s.span_active, "second edge toggles off");
         // LMB release (middle released too) resets the latch for the
         // next drag.
-        let (s, step) =
-            super::gesture_step(true, span_inputs(true, false, false, false), false, o, s);
+        let (s, step) = step_moved(true, span_inputs(true, false, false, false), false, o, s);
         assert_eq!(step, GestureStep::End);
         assert_eq!(s, GestureState::default());
     }
@@ -4683,7 +4747,7 @@ mod tests {
         let o = opts(false, false);
         // Middle pressed before LMB: prev_middle_down already true when
         // LMB goes down, so no edge fires during the drag.
-        let (s, step) = super::gesture_step(
+        let (s, step) = step_moved(
             true,
             span_inputs(true, false, true, false),
             false,
@@ -4692,8 +4756,7 @@ mod tests {
         );
         assert_eq!(step, GestureStep::Idle);
         assert!(!s.span_latch);
-        let (s, step) =
-            super::gesture_step(true, span_inputs(true, false, true, true), false, o, s);
+        let (s, step) = step_moved(true, span_inputs(true, false, true, true), false, o, s);
         assert_eq!(step, GestureStep::Begin);
         assert!(!s.span_latch, "stale middle press must not toggle");
     }
@@ -4763,25 +4826,22 @@ mod tests {
             ..span_inputs(true, false, false, true)
         };
         // Resize drag from the start: never Begin, latched until release.
-        let (s, step) = super::gesture_step(true, resize, false, o, GestureState::default());
+        let (s, step) = step_moved(true, resize, false, o, GestureState::default());
         assert_eq!(step, GestureStep::Idle);
         assert!(!s.active && s.cancelled_until_release);
         // Cursor changes shape mid-hold: still suppressed (latched).
-        let (s, step) =
-            super::gesture_step(true, span_inputs(true, false, false, true), false, o, s);
+        let (s, step) = step_moved(true, span_inputs(true, false, false, true), false, o, s);
         assert_eq!(step, GestureStep::Idle);
         assert!(!s.active);
         // Release clears; a fresh non-resize drag begins normally.
-        let (s, step) =
-            super::gesture_step(true, span_inputs(true, false, false, false), false, o, s);
+        let (s, step) = step_moved(true, span_inputs(true, false, false, false), false, o, s);
         assert_eq!(step, GestureStep::Idle);
         assert_eq!(s, GestureState::default());
-        let (_, step) =
-            super::gesture_step(true, span_inputs(true, false, false, true), false, o, s);
+        let (_, step) = step_moved(true, span_inputs(true, false, false, true), false, o, s);
         assert_eq!(step, GestureStep::Begin);
 
         // Resize cursor appearing mid-drag cancels without a drop.
-        let (s, _) = super::gesture_step(
+        let (s, _) = step_moved(
             true,
             span_inputs(true, false, false, true),
             false,
@@ -4789,7 +4849,7 @@ mod tests {
             GestureState::default(),
         );
         assert!(s.active);
-        let (s, step) = super::gesture_step(true, resize, false, o, s);
+        let (s, step) = step_moved(true, resize, false, o, s);
         assert_eq!(step, GestureStep::Cancel);
         assert_ne!(step, GestureStep::End, "resize cancel must not drop");
         assert!(s.cancelled_until_release && !s.active);
@@ -4798,7 +4858,7 @@ mod tests {
     #[test]
     fn f6_escape_still_cancels_span_drag_without_drop() {
         let o = opts(false, false);
-        let (s, _) = super::gesture_step(
+        let (s, _) = step_moved(
             true,
             span_inputs(true, true, false, true),
             false,
@@ -4806,10 +4866,135 @@ mod tests {
             GestureState::default(),
         );
         assert!(s.active && s.span_active);
-        let (s, step) = super::gesture_step(true, span_inputs(true, true, false, true), true, o, s);
+        let (s, step) = step_moved(true, span_inputs(true, true, false, true), true, o, s);
         assert_eq!(step, GestureStep::EscapeCancel);
         assert_ne!(step, GestureStep::End);
         assert!(s.cancelled_until_release && !s.active);
+    }
+
+    /* --------------------- B1: movement threshold --------------------- */
+
+    #[test]
+    fn b1_click_without_move_never_begins_or_drops_in_any_mode() {
+        // Direct super::gesture_step calls with explicit cursor/threshold:
+        // a plain click (LMB down, no movement, release) must stay Idle
+        // in normal, always and right-click modes — never Begin, never End.
+        for (name, o) in [
+            ("normal", opts(false, false)),
+            ("always", opts(false, true)),
+            ("right-click", opts(true, false)),
+        ] {
+            // Normal/always: LMB held at the anchor, then released.
+            // Right-click mode needs the RMB toggle edge to engage snap;
+            // that is covered separately below — here the plain click
+            // (no RMB) is idle in every mode.
+            let held = if name == "always" {
+                inputs(false, false, true)
+            } else {
+                inputs(true, false, true)
+            };
+            let (s, step) =
+                super::gesture_step(true, held, false, o, GestureState::default(), (500, 500), 4);
+            assert_eq!(step, GestureStep::Idle, "{name}: click must not Begin");
+            assert!(!s.active, "{name}: click must not activate");
+            assert_eq!(s.down_pos, Some((500, 500)), "{name}: anchor recorded");
+            // Still held, still no movement: still Idle.
+            let (s, step) = super::gesture_step(true, held, false, o, s, (500, 500), 4);
+            assert_eq!(step, GestureStep::Idle, "{name}: held click stays Idle");
+            // Release: Idle, never End (no drop), state reset.
+            let released = GestureInputs {
+                left_down: false,
+                ..held
+            };
+            let (s, step) = super::gesture_step(true, released, false, o, s, (500, 500), 4);
+            assert_eq!(
+                step,
+                GestureStep::Idle,
+                "{name}: click release must not drop"
+            );
+            assert_ne!(step, GestureStep::End);
+            assert_eq!(s, GestureState::default());
+        }
+    }
+
+    #[test]
+    fn b1_movement_beyond_threshold_begins_on_either_axis() {
+        let o = opts(false, true); // always mode: the B1 regression mode
+        let held = inputs(false, false, true);
+        // Anchor at (500,500).
+        let (s, step) =
+            super::gesture_step(true, held, false, o, GestureState::default(), (500, 500), 4);
+        assert_eq!(step, GestureStep::Idle);
+        // Exactly at threshold (4px) on x: not > threshold, no Begin.
+        let (s, step) = super::gesture_step(true, held, false, o, s, (504, 500), 4);
+        assert_eq!(step, GestureStep::Idle, "4px == threshold must not Begin");
+        assert!(!s.active);
+        // Beyond threshold on x: Begin.
+        let (s, step) = super::gesture_step(true, held, false, o, s, (505, 500), 4);
+        assert_eq!(step, GestureStep::Begin, "5px on x must Begin");
+        assert!(s.active);
+        // Once active, moving back to the anchor still Tracks (stays
+        // active until release/snap-off), and release Ends with a drop.
+        let (s, step) = super::gesture_step(true, held, false, o, s, (500, 500), 4);
+        assert_eq!(step, GestureStep::Track, "active gesture must stay active");
+        let released = GestureInputs {
+            left_down: false,
+            ..held
+        };
+        let (s, step) = super::gesture_step(true, released, false, o, s, (500, 500), 4);
+        assert_eq!(step, GestureStep::End);
+        assert_eq!(s, GestureState::default());
+
+        // Y axis alone beyond threshold also Begins (normal mode).
+        let o = opts(false, false);
+        let held = inputs(true, false, true);
+        let (s, _) =
+            super::gesture_step(true, held, false, o, GestureState::default(), (500, 500), 4);
+        let (s, step) = super::gesture_step(true, held, false, o, s, (500, 506), 4);
+        assert_eq!(step, GestureStep::Begin, "6px on y must Begin");
+        assert!(s.active);
+        // Negative direction beyond threshold also Begins.
+        let (s, _) =
+            super::gesture_step(true, held, false, o, GestureState::default(), (500, 500), 4);
+        let (_, step) = super::gesture_step(true, held, false, o, s, (494, 500), 4);
+        assert_eq!(step, GestureStep::Begin, "-6px on x must Begin");
+    }
+
+    #[test]
+    fn b1_threshold_applies_after_snap_engages_mid_drag() {
+        // LMB goes down (snap off in normal mode), cursor moves a lot,
+        // then the modifier engages snap: down_pos was anchored at the
+        // LMB-down edge, so the already-moved cursor Begins immediately.
+        let o = opts(false, false);
+        let (s, step) = super::gesture_step(
+            true,
+            inputs(false, false, true),
+            false,
+            o,
+            GestureState::default(),
+            (100, 100),
+            4,
+        );
+        assert_eq!(step, GestureStep::Idle);
+        assert_eq!(s.down_pos, Some((100, 100)));
+        let (s, step) =
+            super::gesture_step(true, inputs(false, false, true), false, o, s, (300, 100), 4);
+        assert_eq!(step, GestureStep::Idle, "snap still off: no Begin");
+        let (s, step) =
+            super::gesture_step(true, inputs(true, false, true), false, o, s, (300, 100), 4);
+        assert_eq!(step, GestureStep::Begin, "already moved past threshold");
+        assert!(s.active);
+    }
+
+    #[test]
+    fn b1_own_pid_guard_skips_only_own_windows() {
+        assert!(is_own_pid(4242, 4242), "own window must be skipped");
+        assert!(!is_own_pid(4243, 4242), "other windows must not be skipped");
+        assert!(!is_own_pid(0, 4242), "failed pid query must not skip");
+        assert!(
+            !is_own_pid(4242, 0),
+            "zero own pid never matches a real window"
+        );
     }
 
     /* --------------------------- F5: HUD -------------------------------- */
@@ -4976,6 +5161,7 @@ mod tests {
             .kind(),
             NativeMessage::UnsnapMirror {
                 entries: Vec::new(),
+                applied_zones: Vec::new(),
             }
             .kind(),
             NativeMessage::Shutdown.kind(),

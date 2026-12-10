@@ -567,6 +567,56 @@ pub fn combined_bindings(cfg: &AppConfig) -> BTreeMap<String, String> {
 /// `global-hotkey` accepts `Ctrl`, `Alt`, `Shift`, `Meta`/`Cmd`/`Super` and
 /// key names such as `1`, `Left`, `Up`, `R`, but not `Win`. Map `Win`/`Windows`
 /// to `Meta` so the config defaults (`"Win+Up"`, `"Win+Down"`) parse correctly.
+/// Canonical comparison key for duplicate-hotkey detection (N10):
+/// modifiers sorted into Ctrl, Alt, Shift, Win/Meta order, everything
+/// lowercased, `Win`/`Windows` folded to `meta` (via
+/// [`normalize_binding`]). So `Shift+Ctrl+1` and `Ctrl+Shift+1` — and
+/// `Win+Up` vs `Meta+Up` — produce the same key, while different keys
+/// or modifier sets still differ. Pure so the duplicate matrix is
+/// unit-testable without the GUI.
+#[allow(dead_code)] // used by the GUI hotkeys validation (feature `gui`)
+pub(crate) fn canonical_binding_key(binding: &str) -> String {
+    fn modifier_rank(part: &str) -> Option<usize> {
+        match part {
+            "ctrl" | "control" => Some(0),
+            "alt" => Some(1),
+            "shift" => Some(2),
+            "meta" | "win" | "windows" | "cmd" | "command" | "super" => Some(3),
+            _ => None,
+        }
+    }
+    fn canonical_modifier(part: &str) -> &'static str {
+        match part {
+            "ctrl" | "control" => "ctrl",
+            "alt" => "alt",
+            "shift" => "shift",
+            _ => "meta",
+        }
+    }
+    let normalized = normalize_binding(binding);
+    let mut modifiers: Vec<(usize, &'static str)> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    for token in normalized.split('+') {
+        let part = token.trim().to_ascii_lowercase();
+        if part.is_empty() {
+            continue;
+        }
+        match modifier_rank(&part) {
+            Some(rank) => {
+                let canon = canonical_modifier(&part);
+                if !modifiers.iter().any(|(_, m)| *m == canon) {
+                    modifiers.push((rank, canon));
+                }
+            }
+            None => others.push(part),
+        }
+    }
+    modifiers.sort_by_key(|(rank, _)| *rank);
+    let mut parts: Vec<String> = modifiers.into_iter().map(|(_, m)| m.to_string()).collect();
+    parts.extend(others);
+    parts.join("+")
+}
+
 pub(crate) fn normalize_binding(binding: &str) -> String {
     let mut out = String::with_capacity(binding.len());
     for token in binding.split('+') {
@@ -644,6 +694,38 @@ mod tests {
     fn win_is_normalised_to_meta() {
         assert_eq!(normalize_binding("Win+Up"), "Meta+Up");
         assert_eq!(normalize_binding("Ctrl+Shift+1"), "Ctrl+Shift+1");
+    }
+
+    #[test]
+    fn canonical_binding_key_sorts_modifiers_and_folds_win_meta() {
+        // N10: textual order must not hide a duplicate.
+        assert_eq!(
+            canonical_binding_key("Shift+Ctrl+1"),
+            canonical_binding_key("Ctrl+Shift+1")
+        );
+        assert_eq!(canonical_binding_key("Shift+Ctrl+1"), "ctrl+shift+1");
+        assert_eq!(
+            canonical_binding_key("Win+Shift+Alt+Ctrl+F9"),
+            "ctrl+alt+shift+meta+f9"
+        );
+        assert_eq!(
+            canonical_binding_key("Meta+Up"),
+            canonical_binding_key("Win+Up")
+        );
+        assert_eq!(canonical_binding_key("ctrl+shift+9"), "ctrl+shift+9");
+        // Distinct combos stay distinct.
+        assert_ne!(
+            canonical_binding_key("Ctrl+Shift+1"),
+            canonical_binding_key("Ctrl+Shift+2")
+        );
+        assert_ne!(
+            canonical_binding_key("Ctrl+1"),
+            canonical_binding_key("Ctrl+Shift+1")
+        );
+        assert_ne!(
+            canonical_binding_key("Ctrl+Alt+Left"),
+            canonical_binding_key("Ctrl+Alt+Right")
+        );
     }
 
     #[test]

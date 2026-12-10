@@ -347,6 +347,24 @@ impl Inner {
         self.drag_zones()
     }
 
+    /// Applied-profile zone rects (N1): the geometry windows were actually
+    /// snapped into, as opposed to [`Self::drag_zones`] (selected profile).
+    /// Sent alongside the unsnap mirror so drag-start validation can accept
+    /// a window still snapped into the applied profile even after a Home
+    /// select changed the selected profile without applying. Mirrors
+    /// `drag_zones`' computation with `applied_profile` in place of
+    /// `selected_profile`; an empty/unknown applied name yields no rects
+    /// (the `active()` fallback profile has no zones).
+    pub fn applied_zone_rects(&self) -> Vec<RectDto> {
+        let mut cfg = self.draft.clone();
+        cfg.active_profile = self.applied_profile.clone();
+        let area = crate::engine::work_area();
+        crate::engine_core::compute_zones(cfg.active(), area, cfg.gap)
+            .iter()
+            .map(|(_, r)| RectDto::from(r))
+            .collect()
+    }
+
     /// Record an apply outcome for snapshot mirroring (Task 4.1). Bumps
     /// the sequence so GUI clients can sync exactly once per apply.
     pub fn record_apply(&mut self, dto: crate::api::dto::ApplyResultDto) {
@@ -1244,6 +1262,37 @@ mod tests {
         assert_eq!(zones[0].label, "Code");
         // Same geometry source as the authoritative drag zones.
         assert_eq!(zones[0].rect, s.drag_zones()[0].rect);
+    }
+
+    #[test]
+    fn applied_zone_rects_follow_applied_not_selected_profile() {
+        // N1: windows were snapped into the APPLIED profile's zones, so
+        // the applied rects must track `applied_profile` even when a
+        // Home select moved `selected_profile` elsewhere.
+        let mut s = Inner::new(cfg());
+        s.draft
+            .profiles
+            .get_mut("Website")
+            .unwrap()
+            .zones
+            .push(Zone::new(1, "Web", "web.exe", 0.0, 0.0, 100.0, 100.0));
+        s.draft
+            .profiles
+            .get_mut("Coding")
+            .unwrap()
+            .zones
+            .push(Zone::new(2, "Code", "code.exe", 0.0, 0.0, 50.0, 50.0));
+        s.applied_profile = "Website".into();
+        s.selected_profile = "Coding".into();
+        let applied = s.applied_zone_rects();
+        assert_eq!(applied.len(), 1);
+        // Website zone covers the whole work area; Coding's is a quarter.
+        let area = crate::engine::work_area();
+        assert_eq!(applied[0].w, area.w - 2 * s.draft.gap);
+        assert_ne!(applied[0].w, s.drag_zones()[0].rect.w);
+        // Unknown applied name: no rects (fallback profile has no zones).
+        s.applied_profile = "Ghost".into();
+        assert!(s.applied_zone_rects().is_empty());
     }
 
     #[test]

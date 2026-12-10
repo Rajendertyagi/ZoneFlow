@@ -40,6 +40,12 @@ pub fn spawn_worker(
             let mut running_cache = None;
             let notifier = Arc::new(notifier);
 
+            // N4 startup sync: seed the native unsnap mirror (and the
+            // applied-profile zones it now carries, N1) once, regardless
+            // of the dirty flag; later syncs are dirty-gated below.
+            notifier.sync_unsnap_mirror(&inner.unsnap_cache, inner.applied_zone_rects());
+            inner.unsnap_cache.mark_synced();
+
             while let Ok(cmd) = rx.recv() {
                 // Capture before `cmd.payload` is moved into `handle`. Read-only
                 // commands (e.g. StateGet) must not broadcast `state-changed`,
@@ -64,10 +70,20 @@ pub fn spawn_worker(
                     // Same source as the MoveWindow drag-release handler so the
                     // overlay always shows exactly where a drop will snap.
                     notifier.set_zones(inner.drag_zones());
-                    // F4 Pass 3: keep the native unsnap mirror in sync with
-                    // the authoritative cache (full-state, kind-coalesced;
-                    // the native loop replaces its mirror wholesale).
-                    notifier.sync_unsnap_mirror(&inner.unsnap_cache);
+                    // F4 Pass 3 + N4: keep the native unsnap mirror in
+                    // sync with the authoritative cache (full-state,
+                    // kind-coalesced; the native loop replaces its mirror
+                    // wholesale) — but only when the cache actually
+                    // changed, not after every successful (incl.
+                    // read-only) command. The payload also carries the
+                    // applied-profile zone rects (N1).
+                    if inner.unsnap_cache.dirty {
+                        notifier.sync_unsnap_mirror(
+                            &inner.unsnap_cache,
+                            inner.applied_zone_rects(),
+                        );
+                        inner.unsnap_cache.mark_synced();
+                    }
 
                     if emits_state_change {
                         let event = serde_json::json!({
@@ -222,12 +238,13 @@ mod tests {
         worker.join().unwrap();
     }
 
-    /// F4 Pass 3: after every successful command the worker pushes the
-    /// full unsnap-cache mirror alongside `set_zones`. A trailing
-    /// `StateGet` is the barrier proving the preceding command's
-    /// post-success syncs have been queued.
+    /// F4 Pass 3 + N4: the worker pushes the full unsnap-cache mirror
+    /// once at startup, and afterwards only when the cache is dirty —
+    /// a read-only `StateGet` (which mutates nothing) must not re-push
+    /// it. A trailing `StateGet` is the barrier proving the preceding
+    /// command's post-success syncs have been queued.
     #[test]
-    fn successful_command_pushes_unsnap_mirror() {
+    fn unsnap_mirror_syncs_at_startup_then_only_when_dirty() {
         use crate::native_loop::NativeMessage;
         let (tx, rx) = mpsc::channel::<Command>();
         let (sse_tx, _sse_rx) = broadcast::channel(16);
@@ -259,14 +276,30 @@ mod tests {
             reply_rx.blocking_recv().unwrap().unwrap();
         }
 
-        send(&tx, CommandPayload::Disable);
-        send(&tx, CommandPayload::StateGet); // barrier
+        // Startup sync: the mirror is queued before any command runs.
+        // A first read-only command acts as the barrier proving the
+        // worker thread has started and queued it.
+        send(&tx, CommandPayload::StateGet);
         let drained = queue.drain();
         assert!(
             drained
                 .iter()
                 .any(|m| matches!(m, NativeMessage::UnsnapMirror { .. })),
-            "successful command must push an UnsnapMirror: {drained:?}"
+            "startup must push an UnsnapMirror: {drained:?}"
+        );
+
+        // N4 dirty gate: a further read-only command (no cache mutation)
+        // must NOT re-push the mirror. Disable also mutates no cache
+        // entry, so it must not push one either.
+        queue.drain();
+        send(&tx, CommandPayload::Disable);
+        send(&tx, CommandPayload::StateGet); // barrier
+        let drained = queue.drain();
+        assert!(
+            !drained
+                .iter()
+                .any(|m| matches!(m, NativeMessage::UnsnapMirror { .. })),
+            "clean-cache commands must not re-push the mirror (N4): {drained:?}"
         );
 
         drop(tx);

@@ -73,6 +73,53 @@ pub fn compute_zones(profile: &Profile, area: Rect, gap: i32) -> Vec<(i32, Rect)
         .collect()
 }
 
+/// Whether `rect` currently matches a snapped placement: a single zone
+/// (size within 2px AND centre inside that zone), or a multi-zone span
+/// union (rect equals the bounding box of the zones whose centres fall
+/// inside it, within 2px — F6 span snaps cover several zones, so no
+/// single-zone match exists for them). Pure (no Win32) so the snapped
+/// check is unit-testable. Moved here from `native_loop` so the engine's
+/// Win+Down unsnap (`restore_active`, N9) and the native drag-start
+/// validation (N1) share one implementation.
+pub fn window_matches_zone(rect: Rect, zones: &[(i32, Rect)]) -> bool {
+    if rect.w <= 0 || rect.h <= 0 {
+        return false;
+    }
+    let cx = rect.x + rect.w / 2;
+    let cy = rect.y + rect.h / 2;
+    if zones.iter().any(|(_, z)| {
+        (rect.w - z.w).abs() <= 2
+            && (rect.h - z.h).abs() <= 2
+            && cx >= z.x
+            && cx < z.x + z.w
+            && cy >= z.y
+            && cy < z.y + z.h
+    }) {
+        return true;
+    }
+    // Span-union fallback: bbox of zones centred inside `rect`.
+    let mut bbox: Option<(i32, i32, i32, i32)> = None;
+    for (_, z) in zones {
+        let (zcx, zcy) = (z.x + z.w / 2, z.y + z.h / 2);
+        if zcx >= rect.x && zcx < rect.x + rect.w && zcy >= rect.y && zcy < rect.y + rect.h {
+            let (zr, zb) = (z.x + z.w, z.y + z.h);
+            bbox = Some(match bbox {
+                None => (z.x, z.y, zr, zb),
+                Some((l, t, r, b)) => (l.min(z.x), t.min(z.y), r.max(zr), b.max(zb)),
+            });
+        }
+    }
+    match bbox {
+        Some((l, t, r, b)) => {
+            (rect.x - l).abs() <= 2
+                && (rect.y - t).abs() <= 2
+                && (rect.w - (r - l)).abs() <= 2
+                && (rect.h - (b - t)).abs() <= 2
+        }
+        None => false,
+    }
+}
+
 /// Look up a computed zone rectangle by id.
 pub fn zone_by_id(zones: &[(i32, Rect)], id: i32) -> Option<Rect> {
     zones.iter().find(|(zid, _)| *zid == id).map(|(_, r)| *r)
@@ -1421,5 +1468,138 @@ mod tests {
         let dups = duplicate_app_assignments(&profile);
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].1, vec![1, 2]);
+    }
+
+    #[test]
+    fn window_matches_zone_size_and_centre_matrix() {
+        let zones: Vec<(i32, Rect)> = vec![
+            (
+                1,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 960,
+                    h: 1040,
+                },
+            ),
+            (
+                2,
+                Rect {
+                    x: 960,
+                    y: 0,
+                    w: 960,
+                    h: 1040,
+                },
+            ),
+        ];
+        // Exact zone size, centre inside the zone.
+        assert!(window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 1040
+            },
+            &zones
+        ));
+        // Within 2px on both axes still matches.
+        assert!(window_matches_zone(
+            Rect {
+                x: 1,
+                y: 2,
+                w: 958,
+                h: 1042
+            },
+            &zones
+        ));
+        assert!(window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 962,
+                h: 1038
+            },
+            &zones
+        ));
+        // 3px off on either axis does not match.
+        assert!(!window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 957,
+                h: 1040
+            },
+            &zones
+        ));
+        assert!(!window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 1043
+            },
+            &zones
+        ));
+        // Zone-sized but centre outside every zone (e.g. dragged off to
+        // a second monitor): not snapped.
+        assert!(!window_matches_zone(
+            Rect {
+                x: 2000,
+                y: 0,
+                w: 960,
+                h: 1040
+            },
+            &zones
+        ));
+        // Centre inside the second zone with that zone's size matches.
+        assert!(window_matches_zone(
+            Rect {
+                x: 968,
+                y: 8,
+                w: 960,
+                h: 1040
+            },
+            &zones
+        ));
+        // Span-union snap: rect equals the bbox of both zones (F6).
+        assert!(window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040
+            },
+            &zones
+        ));
+        // Near-miss union (20px narrower / shifted) does not match.
+        assert!(!window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1900,
+                h: 1040
+            },
+            &zones
+        ));
+        assert!(!window_matches_zone(
+            Rect {
+                x: 10,
+                y: 0,
+                w: 1920,
+                h: 1040
+            },
+            &zones
+        ));
+        // Degenerate rects and empty zone lists never match.
+        assert!(!window_matches_zone(Rect::default(), &zones));
+        assert!(!window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 1040
+            },
+            &[]
+        ));
     }
 }
