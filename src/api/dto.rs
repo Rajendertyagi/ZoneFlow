@@ -188,6 +188,9 @@ pub struct SettingsDto {
     /// Default false.
     #[serde(default)]
     pub auto_snap_new_windows: bool,
+    /// Make the dragged window translucent during a drag. Default false.
+    #[serde(default)]
+    pub drag_transparent_window: bool,
     pub resolutions: Vec<crate::config::ResolutionPreset>,
     pub app_list_cap: usize,
     pub running_apps_ttl_secs: u64,
@@ -223,6 +226,7 @@ impl From<&Settings> for SettingsDto {
             drag_snap_always: s.drag_snap_always,
             restore_unsnap_size: s.restore_unsnap_size,
             auto_snap_new_windows: s.auto_snap_new_windows,
+            drag_transparent_window: s.drag_transparent_window,
             resolutions: s.resolutions.clone(),
             app_list_cap: s.app_list_cap,
             running_apps_ttl_secs: s.running_apps_ttl_secs,
@@ -256,6 +260,7 @@ impl From<SettingsDto> for Settings {
             drag_snap_always: d.drag_snap_always,
             restore_unsnap_size: d.restore_unsnap_size,
             auto_snap_new_windows: d.auto_snap_new_windows,
+            drag_transparent_window: d.drag_transparent_window,
             resolutions: d.resolutions,
             app_list_cap: d.app_list_cap,
             running_apps_ttl_secs: d.running_apps_ttl_secs,
@@ -672,6 +677,7 @@ mod tests {
             drag_snap_always: true,
             restore_unsnap_size: false,
             auto_snap_new_windows: true,
+            drag_transparent_window: true,
             ..Default::default()
         };
         let dto = SettingsDto::from(&s);
@@ -680,6 +686,7 @@ mod tests {
         assert!(dto.drag_snap_always);
         assert!(!dto.restore_unsnap_size);
         assert!(dto.auto_snap_new_windows);
+        assert!(dto.drag_transparent_window);
         let back = Settings::from(dto);
         assert_eq!(back.grid_cols, 9);
         assert_eq!(back.overlay_active_alpha, 222);
@@ -692,6 +699,7 @@ mod tests {
         assert!(back.drag_snap_always);
         assert!(!back.restore_unsnap_size);
         assert!(back.auto_snap_new_windows);
+        assert!(back.drag_transparent_window);
         assert_eq!(back.resolutions.len(), 3);
 
         // Old DTO JSON without the F1 fields defaults to Ctrl/false/false.
@@ -703,6 +711,7 @@ mod tests {
         assert!(old.restore_unsnap_size);
         // F7: old DTO JSON without the field defaults to false (opt-in).
         assert!(!old.auto_snap_new_windows);
+        assert!(!old.drag_transparent_window);
         // Unknown modifier wire values fail soft to Ctrl.
         let bogus = Settings::from(SettingsDto {
             drag_snap_modifier: "hyper".into(),

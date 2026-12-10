@@ -292,6 +292,32 @@ impl SettingsForm {
         .keywords(["editor", "snap", "auto", "new", "windows", "zone"])
         .disabled(!self.synced);
 
+        // Feature B: make the dragged window translucent during a drag.
+        let form_drag_transparent = this.clone();
+        let drag_transparent_item = SettingItem::new(
+            "Make dragged window transparent",
+            SettingField::render(move |options, _window, cx| {
+                let form_inner = form_drag_transparent.clone();
+                Switch::new("form-drag-transparent-window")
+                    .with_size(UiSize::XSmall)
+                    .accessibility_label("Make dragged window transparent")
+                    .disabled(options.is_disabled())
+                    .checked(form_drag_transparent.read(cx).drag_transparent_window)
+                    .on_click(move |requested, _, cx| {
+                        let requested = *requested;
+                        form_inner.update(cx, |f, cx| {
+                            f.drag_transparent_window = requested;
+                            cx.notify();
+                        });
+                    })
+            }),
+        )
+        .description(
+            "The window being dragged turns translucent while zones are shown, and returns to opaque when dropped",
+        )
+        .keywords(["editor", "drag", "transparent", "window", "translucent"])
+        .disabled(!self.synced);
+
         let editor_page =
             SettingPage::new("Editor")
                 .resettable(false)
@@ -357,6 +383,7 @@ impl SettingsForm {
                     drag_always_item,
                     restore_unsnap_item,
                     auto_snap_item,
+                    drag_transparent_item,
                 ]));
 
         // --- Startup & close (draft) ---

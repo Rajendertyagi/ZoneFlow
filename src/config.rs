@@ -282,6 +282,11 @@ pub struct Settings {
     /// zone (F7, Pass 3). Default false (opt-in).
     #[serde(default)]
     pub auto_snap_new_windows: bool,
+    /// When true, the window being dragged (once the drag gesture begins)
+    /// is made translucent (alpha 160) for the duration of the drag and
+    /// restored afterwards. Default false (opt-in).
+    #[serde(default)]
+    pub drag_transparent_window: bool,
     /// Retained for config compatibility; currently unused (no resolution
     /// selector in the UI). Kept so older config files still load unchanged.
     #[serde(default = "default_resolutions")]
@@ -320,6 +325,7 @@ impl Default for Settings {
             drag_snap_always: false,
             restore_unsnap_size: true,
             auto_snap_new_windows: false,
+            drag_transparent_window: false,
             resolutions: default_resolutions(),
             app_list_cap: default_app_list_cap(),
             running_apps_ttl_secs: default_running_apps_ttl_secs(),
@@ -795,6 +801,8 @@ mod tests {
         assert_eq!(old.settings.drag_snap_modifier, DragSnapModifier::Ctrl);
         assert!(!old.settings.drag_snap_right_click);
         assert!(!old.settings.drag_snap_always);
+        assert!(!old.settings.drag_transparent_window);
+        assert!(!Settings::default().drag_transparent_window);
         assert_eq!(
             Settings::default().drag_snap_modifier,
             DragSnapModifier::Ctrl
@@ -805,12 +813,14 @@ mod tests {
         cfg.settings.drag_snap_modifier = DragSnapModifier::Shift;
         cfg.settings.drag_snap_right_click = true;
         cfg.settings.drag_snap_always = true;
+        cfg.settings.drag_transparent_window = true;
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"drag_snap_modifier\":\"shift\""), "{json}");
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.settings.drag_snap_modifier, DragSnapModifier::Shift);
         assert!(back.settings.drag_snap_right_click);
         assert!(back.settings.drag_snap_always);
+        assert!(back.settings.drag_transparent_window);
 
         // Wire-name parsing is fail-soft to Ctrl.
         assert_eq!(

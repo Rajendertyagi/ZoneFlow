@@ -164,6 +164,9 @@ pub struct SettingsForm {
     /// F7 auto-snap draft value (Editor page); mirrors
     /// `Settings.auto_snap_new_windows`.
     auto_snap_new_windows: bool,
+    /// Drag-transparency draft value (Editor page); mirrors
+    /// `Settings.drag_transparent_window`.
+    drag_transparent_window: bool,
     app_store: Entity<AppStore>,
     /// Two-pane Settings state (Task F12): selected page + search
     /// query for the gpui-kit `Settings` component. Owned here so the
@@ -226,6 +229,7 @@ impl SettingsForm {
             auto_launch_on_startup: false,
             restore_unsnap_size: true,
             auto_snap_new_windows: false,
+            drag_transparent_window: false,
             app_store,
             settings_state,
         }
@@ -348,6 +352,7 @@ impl SettingsForm {
             self.auto_launch_on_startup = snap.settings.auto_launch_on_startup;
             self.restore_unsnap_size = snap.settings.restore_unsnap_size;
             self.auto_snap_new_windows = snap.settings.auto_snap_new_windows;
+            self.drag_transparent_window = snap.settings.drag_transparent_window;
 
             let s = &snap.settings;
             let values = [
@@ -744,6 +749,7 @@ impl SettingsForm {
         settings.auto_launch_on_startup = self.auto_launch_on_startup;
         settings.restore_unsnap_size = self.restore_unsnap_size;
         settings.auto_snap_new_windows = self.auto_snap_new_windows;
+        settings.drag_transparent_window = self.drag_transparent_window;
         let mut errors: FieldErrors = BTreeMap::new();
 
         if let Some(v) = read_int(&self.fields.grid_cols, cx, "grid_cols", &mut errors) {
@@ -1908,6 +1914,54 @@ mod tests {
             applied.settings.auto_snap_new_windows = true;
             form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
             assert!(form.read(app).auto_snap_new_windows);
+            assert!(!form.read(app).is_settings_dirty(app, &applied));
+        });
+    }
+
+    /// Feature B: Editor "Make dragged window transparent" switch seeds
+    /// from the snapshot (default off), dirties the form, and collects
+    /// into SettingsDto.
+    #[gpui_kit::test]
+    fn drag_transparent_switch_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let snap = snapshot(false, false);
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+            // Default off, clean.
+            assert!(!form.read(app).drag_transparent_window);
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            form.update(app, |f, cx| {
+                f.drag_transparent_window = true;
+                cx.notify();
+            });
+            assert!(
+                form.read(app).is_settings_dirty(app, &snap),
+                "drag-transparency toggle must dirty the form"
+            );
+            let (settings, _options) = form
+                .read(app)
+                .collect_settings(app, &snap)
+                .expect("drag-transparency value must collect");
+            assert!(settings.drag_transparent_window);
+            let pending = form.read(app).pending_close_values(app).unwrap().unwrap();
+            assert!(pending.settings.as_ref().unwrap().0.drag_transparent_window);
+
+            form.update(app, |f, cx| {
+                f.drag_transparent_window = false;
+                cx.notify();
+            });
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            // Snapshot with the opt-in on reseeds the switch.
+            let mut applied = snapshot(false, false);
+            applied.settings.drag_transparent_window = true;
+            form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
+            assert!(form.read(app).drag_transparent_window);
             assert!(!form.read(app).is_settings_dirty(app, &applied));
         });
     }

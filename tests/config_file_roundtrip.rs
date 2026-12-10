@@ -112,6 +112,10 @@ fn assert_settings_eq(a: &Settings, b: &Settings) {
         "Settings.auto_snap_new_windows"
     );
     assert_eq!(
+        a.drag_transparent_window, b.drag_transparent_window,
+        "Settings.drag_transparent_window"
+    );
+    assert_eq!(
         a.resolutions.len(),
         b.resolutions.len(),
         "Settings.resolutions length"
@@ -188,6 +192,7 @@ fn v0_config_missing_new_fields_uses_defaults() {
     assert!(!cfg.settings.auto_launch_on_startup);
     assert!(cfg.settings.restore_unsnap_size);
     assert!(!cfg.settings.auto_snap_new_windows);
+    assert!(!cfg.settings.drag_transparent_window);
     assert_eq!(cfg.settings.resolutions.len(), 3);
     assert_eq!(cfg.settings.resolutions[2].width, 1920);
     assert_eq!(cfg.settings.resolutions[2].work_height, 1032);
@@ -253,6 +258,7 @@ fn v1_config_round_trips_every_persisted_field() {
         drag_snap_always: true,
         restore_unsnap_size: false,
         auto_snap_new_windows: true,
+        drag_transparent_window: true,
         resolutions: vec![ResolutionPreset {
             label: "Custom".into(),
             width: 1234,

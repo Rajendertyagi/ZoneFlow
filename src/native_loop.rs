@@ -38,16 +38,18 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorInfo,
-    GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetTimer, ShowWindow, TranslateMessage, UpdateLayeredWindow, CURSORINFO, EVENT_OBJECT_SHOW,
+    GetCursorPos, GetLayeredWindowAttributes, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, CURSORINFO, EVENT_OBJECT_SHOW,
     EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HCURSOR, HWND_MESSAGE,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW,
-    PM_REMOVE, QS_ALLINPUT, SM_CXDRAG, SM_CYDRAG, SW_HIDE, SW_SHOW, ULW_ALPHA,
-    UPDATE_LAYERED_WINDOW_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY, WM_QUIT, WM_TIMER, WNDCLASSW, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+    MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT, SM_CXDRAG, SM_CYDRAG, SW_HIDE,
+    SW_SHOW, ULW_ALPHA, UPDATE_LAYERED_WINDOW_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY, WM_QUIT, WM_TIMER,
+    WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const CLASS: PCWSTR = w!("ZoneFlow.MsgHost.7f3a9b7c");
@@ -62,6 +64,10 @@ const TIMER_PROFILE_HUD: usize = 2;
 const HUD_W: i32 = 220;
 const HUD_H: i32 = 110;
 const HUD_HIDE_MS: u32 = 1500;
+/// How long zones stay flashed on a profile switch (Feature A).
+const FLASH_MS: u64 = 500;
+/// Alpha applied to the dragged window while transparency is on.
+const DRAG_TRANSPARENT_ALPHA: u8 = 160;
 const IDLE_MS: u32 = 150;
 const ACTIVE_MS: u32 = 16;
 const QUEUE_CAP: usize = 256;
@@ -85,6 +91,9 @@ pub struct DragSnapOptions {
     /// (`EVENT_SYSTEM_MOVESIZESTART`). Mirrors
     /// `Settings.restore_unsnap_size` (default true).
     pub restore_unsnap_size: bool,
+    /// Make the dragged window translucent during the drag. Mirrors
+    /// `Settings.drag_transparent_window` (default false).
+    pub drag_transparent: bool,
 }
 
 impl Default for DragSnapOptions {
@@ -94,6 +103,7 @@ impl Default for DragSnapOptions {
             right_click: false,
             always: false,
             restore_unsnap_size: true,
+            drag_transparent: false,
         }
     }
 }
@@ -112,7 +122,91 @@ impl DragSnapOptions {
             right_click: settings.drag_snap_right_click,
             always: settings.drag_snap_always,
             restore_unsnap_size: settings.restore_unsnap_size,
+            drag_transparent: settings.drag_transparent_window,
         }
+    }
+}
+
+/// Saved state of a window made transparent for a drag (Feature B).
+/// Restored on End/Cancel/EscapeCancel and on shutdown/finish. For a
+/// window that was already layered, the full previous layered attributes
+/// (colorkey + alpha + flags) are saved and restored, so a window layered
+/// via color key or mixed flags comes back exactly as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragTransparency {
+    hwnd: isize,
+    was_layered: bool,
+    prev_colorkey: u32,
+    prev_alpha: u8,
+    prev_flags: u32,
+}
+
+/// Pure: flash deadline for a flash starting at `now` (Feature A).
+fn flash_deadline(now: Instant) -> Instant {
+    now + Duration::from_millis(FLASH_MS)
+}
+
+/// Pure: should a flash hide on this tick? Only once its deadline has
+/// passed AND no gesture is active (a drag owns the overlay).
+fn flash_should_hide(flash_until: Option<Instant>, now: Instant, gesture_active: bool) -> bool {
+    !gesture_active && matches!(flash_until, Some(until) if now >= until)
+}
+
+/// Pure: wait timeout for the run loop. Active drags poll fast; a pending
+/// flash wakes at its deadline (clamped to the idle cadence) so the
+/// 500 ms flash is not stretched by the 150 ms idle tick.
+fn loop_timeout_ms(gesture_active: bool, flash_until: Option<Instant>, now: Instant) -> u32 {
+    if gesture_active {
+        return ACTIVE_MS;
+    }
+    match flash_until {
+        Some(until) => {
+            let remaining = until.saturating_duration_since(now).as_millis();
+            (remaining as u32).clamp(1, IDLE_MS)
+        }
+        None => IDLE_MS,
+    }
+}
+
+/// Pure: whether the dragged window may be made transparent.
+fn should_make_transparent(enabled: bool, is_own: bool, elevation_blocked: bool) -> bool {
+    enabled && !is_own && !elevation_blocked
+}
+
+/// Pure: exstyle with `WS_EX_LAYERED` set (apply step).
+fn transparency_apply_exstyle(prev_exstyle: isize) -> isize {
+    prev_exstyle | (WS_EX_LAYERED.0 as isize)
+}
+
+/// Pure: exstyle with `WS_EX_LAYERED` cleared (restore step for a window
+/// that was not layered before the drag).
+fn transparency_clear_exstyle(current_exstyle: isize) -> isize {
+    current_exstyle & !(WS_EX_LAYERED.0 as isize)
+}
+
+/// Pure restore decision for a saved [`DragTransparency`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransparencyRestore {
+    /// Window was already layered: put its previous layered attributes
+    /// (colorkey + alpha + flags) back exactly.
+    RestoreLayered {
+        colorkey: u32,
+        alpha: u8,
+        flags: u32,
+    },
+    /// Window was not layered: clear the `WS_EX_LAYERED` bit we added.
+    ClearLayered,
+}
+
+fn transparency_restore(state: &DragTransparency) -> TransparencyRestore {
+    if state.was_layered {
+        TransparencyRestore::RestoreLayered {
+            colorkey: state.prev_colorkey,
+            alpha: state.prev_alpha,
+            flags: state.prev_flags,
+        }
+    } else {
+        TransparencyRestore::ClearLayered
     }
 }
 
@@ -197,6 +291,7 @@ pub enum NativeMessage {
         right_click: bool,
         always: bool,
         restore_unsnap_size: bool,
+        drag_transparent: bool,
     },
     /// Show the profile HUD (F5): profile name + mini zone preview
     /// (percent rects). Full-state, kind-coalesced — latest wins.
@@ -204,6 +299,10 @@ pub enum NativeMessage {
         name: String,
         zones: Vec<crate::ui_core::geometry::RectPct>,
     },
+    /// Flash the zones of the (newly applied) profile for 500 ms
+    /// (Feature A). Full-state, kind-coalesced — latest wins; a re-flash
+    /// resets the deadline on the native thread.
+    FlashZones,
     /// Full-state auto-snap toggle (F7, Pass 3): installs/unhooks the two
     /// WinEvent hooks on the native thread. Kind-coalesced — latest wins.
     SetAutoSnap {
@@ -248,6 +347,7 @@ impl NativeMessage {
             Self::HideOverlay => 6,
             Self::SetDragSnapOptions { .. } => 7,
             Self::ShowProfileHud { .. } => 8,
+            Self::FlashZones => 12,
             Self::SetAutoSnap { .. } => 9,
             Self::AutoSnapResult { .. } => 10,
             Self::UnsnapMirror { .. } => 11,
@@ -476,6 +576,7 @@ impl NativeNotifier {
             right_click: opts.right_click,
             always: opts.always,
             restore_unsnap_size: opts.restore_unsnap_size,
+            drag_transparent: opts.drag_transparent,
         });
     }
 
@@ -532,6 +633,12 @@ impl NativeNotifier {
             name: name.to_string(),
             zones,
         });
+    }
+
+    /// Flash the applied profile's zones for 500 ms (Feature A).
+    /// Full-state and kind-coalesced; always on, like the HUD.
+    pub fn flash_zones(&self) {
+        self.send(NativeMessage::FlashZones);
     }
 
     /// Derive and push the overlay style from the authoritative Settings.
@@ -1267,6 +1374,12 @@ pub struct NativeLoop {
     /// Drag-start validation accepts a match against these as well as
     /// the selected-profile zones in `self.zones`.
     applied_zones: Vec<(i32, Rect)>,
+    /// Feature A: deadline until which the zones stay flashed after a
+    /// profile switch; `None` when no flash is showing.
+    flash_until: Option<Instant>,
+    /// Feature B: saved state of the window made transparent for the
+    /// current drag; `None` when transparency is not applied.
+    drag_transparency: Option<DragTransparency>,
 }
 
 impl NativeLoop {
@@ -1476,6 +1589,8 @@ impl NativeLoop {
             snapped: HashSet::new(),
             unsnap_mirror: HashMap::new(),
             applied_zones: Vec::new(),
+            flash_until: None,
+            drag_transparency: None,
         };
         // F7: install the WinEvent hooks now when the setting is on (the
         // queued SetAutoSnap message re-asserts the same state idempotently).
@@ -1803,7 +1918,7 @@ impl NativeLoop {
         let mut pending_exit_probe: Option<oneshot::Receiver<Result<Value, ApiError>>> = None;
         let mut pending_exit: Option<oneshot::Receiver<crate::host::DirtyOutcome>> = None;
         loop {
-            let timeout = if gesture.active { ACTIVE_MS } else { IDLE_MS };
+            let timeout = loop_timeout_ms(gesture.active, self.flash_until, Instant::now());
             // SAFETY: `self.event` is a valid manual-reset event created before
             // the loop and closed only after it exits; `self.show_event` is
             // likewise valid when present (invalid = excluded from the
@@ -1970,6 +2085,10 @@ impl NativeLoop {
                         if result.is_ok() {
                             let pct_zones = self.cached_zones_pct();
                             self.show_profile_hud(&name, &pct_zones);
+                            // Feature A: flash the applied zones alongside
+                            // the HUD on this tray/hotkey path (never on
+                            // GUI Apply, which never reaches this handler).
+                            self.flash_zones();
                         }
                         if let Some(pair) = handle_tray_apply_reply(result, &name, to_ui) {
                             pending_confirm = Some(pair);
@@ -2002,28 +2121,37 @@ impl NativeLoop {
             gesture = next;
             match step {
                 GestureStep::Begin => {
+                    // A drag owns the overlay: any flash in progress ends.
+                    self.flash_until = None;
                     self.clear_span();
                     self.show_overlay();
                     self.update_overlay(gesture.span_active);
+                    self.begin_drag_transparency();
                 }
                 GestureStep::Track => self.update_overlay(gesture.span_active),
                 GestureStep::End => {
+                    self.restore_drag_transparency();
                     self.hide_overlay();
                     self.on_drag_release(&cmd_tx);
                     self.clear_span();
                 }
                 GestureStep::Cancel => {
+                    self.restore_drag_transparency();
                     self.hide_overlay();
                     self.clear_span();
                 }
                 GestureStep::EscapeCancel => {
                     // Latched cancel: hide, clear hover, and NEVER send a drop.
+                    self.restore_drag_transparency();
                     self.hide_overlay();
                     self.hover_zone = -1;
                     self.clear_span();
                 }
                 GestureStep::Idle => {}
             }
+
+            // Feature A: expire an undisturbed flash on this tick.
+            self.tick_flash(gesture.active);
 
             if shutdown.is_shutting_down() {
                 break;
@@ -2076,15 +2204,18 @@ impl NativeLoop {
                     right_click,
                     always,
                     restore_unsnap_size,
+                    drag_transparent,
                 } => self.set_drag_snap_options(DragSnapOptions {
                     modifier_vk,
                     right_click,
                     always,
                     restore_unsnap_size,
+                    drag_transparent,
                 }),
                 NativeMessage::ShowProfileHud { name, zones } => {
                     self.show_profile_hud(&name, &zones)
                 }
+                NativeMessage::FlashZones => self.flash_zones(),
                 NativeMessage::SetAutoSnap { enabled } => self.set_auto_snap(enabled),
                 NativeMessage::AutoSnapResult { hwnd, snapped } => {
                     apply_auto_snap_result(&mut self.attempted, &mut self.snapped, hwnd, snapped)
@@ -2111,6 +2242,171 @@ impl NativeLoop {
         // SAFETY: `self.overlay` is a valid window created on this thread.
         unsafe {
             let _ = ShowWindow(self.overlay, SW_HIDE);
+        }
+    }
+
+    /// Feature A: flash the zones for 500 ms — show the overlay with no
+    /// hovered zone (every zone at its inactive alpha) and (re)set the
+    /// hide deadline. A re-flash simply resets the deadline.
+    fn flash_zones(&mut self) {
+        self.hover_zone = -1;
+        self.flash_until = Some(flash_deadline(Instant::now()));
+        self.show_overlay();
+        self.paint_overlay();
+    }
+
+    /// Feature A tick: hide the flashed overlay once its deadline has
+    /// passed and no gesture owns it. A gesture Begin clears
+    /// `flash_until` outright (see the run loop), so this only fires
+    /// for an undisturbed flash.
+    fn tick_flash(&mut self, gesture_active: bool) {
+        if flash_should_hide(self.flash_until, Instant::now(), gesture_active) {
+            self.flash_until = None;
+            self.hide_overlay();
+        }
+    }
+
+    /// Feature B: make the window under the cursor translucent for the
+    /// drag that just Began. Skips our own windows and elevation-blocked
+    /// windows; any Win32 failure is logged and leaves the drag normal.
+    fn begin_drag_transparency(&mut self) {
+        if self.drag_transparency.is_some() {
+            return;
+        }
+        let (x, y) = cursor_pos();
+        let Some(hwnd) = crate::engine::window_at(x, y) else {
+            return;
+        };
+        let window_pid = crate::engine::window_pid(hwnd);
+        let own = is_own_pid(window_pid, std::process::id());
+        let blocked = crate::engine::elevation_blocks(hwnd);
+        if !should_make_transparent(self.drag_snap.drag_transparent, own, blocked) {
+            if self.drag_snap.drag_transparent {
+                tracing::debug!(
+                    hwnd = hwnd.0 as isize,
+                    own,
+                    blocked,
+                    "drag transparency skipped for window"
+                );
+            }
+            return;
+        }
+        // SAFETY: `hwnd` came from `window_at` (WindowFromPoint +
+        // GetAncestor) on this thread and is null-checked there; every
+        // call below takes it by value and reads no caller memory beyond
+        // the out-params declared here. `IsWindow` guards reuse.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return;
+            }
+            let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let was_layered = (exstyle as u32 & WS_EX_LAYERED.0) != 0;
+            let mut prev_alpha = 255u8;
+            let mut prev_colorkey = 0u32;
+            let mut prev_flags = LWA_ALPHA.0;
+            if was_layered {
+                let mut alpha = 255u8;
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                let mut key = COLORREF(0);
+                match GetLayeredWindowAttributes(
+                    hwnd,
+                    Some(&mut key),
+                    Some(&mut alpha),
+                    Some(&mut flags),
+                ) {
+                    Ok(()) => {
+                        prev_alpha = alpha;
+                        prev_colorkey = key.0;
+                        prev_flags = flags.0;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "GetLayeredWindowAttributes failed; assuming opaque alpha");
+                    }
+                }
+            }
+            let new_exstyle = transparency_apply_exstyle(exstyle);
+            windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::WIN32_ERROR(0));
+            let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_exstyle);
+            if prev == 0 && windows::Win32::Foundation::GetLastError().0 != 0 {
+                tracing::warn!(
+                    hwnd = hwnd.0 as isize,
+                    "SetWindowLongPtr(WS_EX_LAYERED) failed; drag proceeds opaque"
+                );
+                return;
+            }
+            if let Err(e) =
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), DRAG_TRANSPARENT_ALPHA, LWA_ALPHA)
+            {
+                tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "SetLayeredWindowAttributes failed; rolling back exstyle");
+                if !was_layered {
+                    let cleared = transparency_clear_exstyle(new_exstyle);
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cleared);
+                }
+                return;
+            }
+            self.drag_transparency = Some(DragTransparency {
+                hwnd: hwnd.0 as isize,
+                was_layered,
+                prev_colorkey,
+                prev_alpha,
+                prev_flags,
+            });
+            tracing::debug!(
+                hwnd = hwnd.0 as isize,
+                was_layered,
+                prev_alpha,
+                "drag window made transparent"
+            );
+        }
+    }
+
+    /// Feature B: restore the dragged window's layered state. Guarded by
+    /// `IsWindow`; failures are logged, never panicked on.
+    fn restore_drag_transparency(&mut self) {
+        let Some(state) = self.drag_transparency.take() else {
+            return;
+        };
+        let hwnd = HWND(state.hwnd as *mut _);
+        // SAFETY: `state.hwnd` was a live window when saved; `IsWindow`
+        // re-validates it before any other call touches it.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                tracing::debug!(
+                    hwnd = state.hwnd,
+                    "drag transparency restore skipped: window gone"
+                );
+                return;
+            }
+            match transparency_restore(&state) {
+                TransparencyRestore::RestoreLayered {
+                    colorkey,
+                    alpha,
+                    flags,
+                } => {
+                    if let Err(e) = SetLayeredWindowAttributes(
+                        hwnd,
+                        COLORREF(colorkey),
+                        alpha,
+                        LAYERED_WINDOW_ATTRIBUTES_FLAGS(flags),
+                    ) {
+                        tracing::warn!(error = %e, hwnd = state.hwnd, "restoring layered attributes failed");
+                    }
+                }
+                TransparencyRestore::ClearLayered => {
+                    let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    let cleared = transparency_clear_exstyle(current);
+                    windows::Win32::Foundation::SetLastError(
+                        windows::Win32::Foundation::WIN32_ERROR(0),
+                    );
+                    let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cleared);
+                    if prev == 0 && windows::Win32::Foundation::GetLastError().0 != 0 {
+                        tracing::warn!(
+                            hwnd = state.hwnd,
+                            "clearing WS_EX_LAYERED on restore failed"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2702,11 +2998,13 @@ impl NativeLoop {
                     right_click,
                     always,
                     restore_unsnap_size,
+                    drag_transparent,
                 } => self.set_drag_snap_options(DragSnapOptions {
                     modifier_vk,
                     right_click,
                     always,
                     restore_unsnap_size,
+                    drag_transparent,
                 }),
                 NativeMessage::SetAutoSnap { enabled } => self.set_auto_snap(enabled),
                 NativeMessage::AutoSnapResult { hwnd, snapped } => {
@@ -2718,11 +3016,17 @@ impl NativeLoop {
                 } => self.set_unsnap_mirror(entries, applied_zones),
                 // Shutdown drain: never show the HUD while finishing.
                 NativeMessage::ShowProfileHud { .. } => {}
+                // Shutdown drain: never flash while finishing.
+                NativeMessage::FlashZones => {}
                 NativeMessage::ShowOverlay => self.show_overlay(),
                 NativeMessage::HideOverlay => self.hide_overlay(),
                 NativeMessage::Shutdown => {}
             }
         }
+
+        // Feature B: never leave a dragged window translucent on shutdown.
+        self.restore_drag_transparency();
+        self.flash_until = None;
 
         // Unhook the WinEvent hooks before any window is destroyed (F7/F4);
         // idempotent — Drop re-checks and finds null handles.
@@ -2781,6 +3085,8 @@ impl Drop for NativeLoop {
         // Backstop for the finish() unhook: handles are nulled after the
         // first unhook, so this runs exactly once in effect.
         self.unhook_win_events();
+        // Backstop for finish(): restore is a no-op once taken.
+        self.restore_drag_transparency();
     }
 }
 
@@ -4626,6 +4932,7 @@ mod tests {
         settings.drag_snap_modifier = crate::config::DragSnapModifier::Alt;
         settings.drag_snap_right_click = true;
         settings.drag_snap_always = true;
+        settings.drag_transparent_window = true;
         notifier.sync_drag_snap_options(&settings);
         let drained = queue.drain();
         assert_eq!(drained.len(), 1);
@@ -4635,11 +4942,13 @@ mod tests {
                 right_click,
                 always,
                 restore_unsnap_size,
+                drag_transparent,
             } => {
                 assert_eq!(*modifier_vk, VK_MENU);
                 assert!(*right_click);
                 assert!(*always);
                 assert!(*restore_unsnap_size);
+                assert!(*drag_transparent);
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -4654,11 +4963,13 @@ mod tests {
                 right_click,
                 always,
                 restore_unsnap_size,
+                drag_transparent,
             } => {
                 assert_eq!(*modifier_vk, VK_CONTROL);
                 assert!(!*right_click);
                 assert!(!*always);
                 assert!(*restore_unsnap_size);
+                assert!(!*drag_transparent);
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -5082,6 +5393,121 @@ mod tests {
         }
     }
 
+    /* --------------------- Feature A: flash zones ----------------------- */
+
+    #[test]
+    fn flash_deadline_and_hide_decision() {
+        let now = Instant::now();
+        let until = flash_deadline(now);
+        assert_eq!(until.duration_since(now), Duration::from_millis(500));
+        // Before the deadline: keep showing.
+        assert!(!flash_should_hide(Some(until), now, false));
+        // At/after the deadline with no gesture: hide.
+        assert!(flash_should_hide(Some(until), until, false));
+        assert!(flash_should_hide(
+            Some(until),
+            until + Duration::from_millis(1),
+            false
+        ));
+        // A gesture owns the overlay: never hide mid-drag.
+        assert!(!flash_should_hide(Some(until), until, true));
+        // No flash pending: never hide.
+        assert!(!flash_should_hide(None, until, false));
+        // Re-flash resets the deadline (a later deadline hides later).
+        let later = flash_deadline(now + Duration::from_millis(400));
+        assert!(later > until);
+        assert!(!flash_should_hide(Some(later), until, false));
+    }
+
+    #[test]
+    fn loop_timeout_wakes_at_flash_deadline() {
+        let now = Instant::now();
+        assert_eq!(loop_timeout_ms(true, None, now), ACTIVE_MS);
+        assert_eq!(loop_timeout_ms(false, None, now), IDLE_MS);
+        // 500 ms out clamps to the idle cadence; 50 ms out wakes in 50 ms.
+        assert_eq!(
+            loop_timeout_ms(false, Some(flash_deadline(now)), now),
+            IDLE_MS
+        );
+        assert_eq!(
+            loop_timeout_ms(false, Some(now + Duration::from_millis(50)), now),
+            50
+        );
+        // Past deadline clamps to 1 ms (hide on the next tick).
+        assert_eq!(
+            loop_timeout_ms(false, Some(now), now + Duration::from_millis(10)),
+            1
+        );
+        // Active drag always wins over the flash deadline.
+        assert_eq!(
+            loop_timeout_ms(true, Some(now + Duration::from_millis(50)), now),
+            ACTIVE_MS
+        );
+    }
+
+    #[test]
+    fn notifier_flash_zones_pushes_coalesced_message() {
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
+        notifier.flash_zones();
+        notifier.flash_zones();
+        let drained = queue.drain();
+        assert_eq!(drained.len(), 1, "re-flash must coalesce: {drained:?}");
+        assert!(matches!(drained[0], NativeMessage::FlashZones));
+        assert_eq!(NativeMessage::FlashZones.kind(), 12);
+    }
+
+    /* ---------------- Feature B: drag transparency ---------------------- */
+
+    #[test]
+    fn transparency_decision_and_exstyle_helpers() {
+        // Only when enabled, not own, not elevation-blocked.
+        assert!(should_make_transparent(true, false, false));
+        assert!(!should_make_transparent(false, false, false));
+        assert!(!should_make_transparent(true, true, false));
+        assert!(!should_make_transparent(true, false, true));
+
+        let layered_bit = WS_EX_LAYERED.0 as isize;
+        // Apply sets the bit, preserving other bits; idempotent.
+        assert_eq!(transparency_apply_exstyle(0), layered_bit);
+        assert_eq!(
+            transparency_apply_exstyle(0x10 | layered_bit),
+            0x10 | layered_bit
+        );
+        // Clear removes only the layered bit.
+        assert_eq!(transparency_clear_exstyle(0x10 | layered_bit), 0x10);
+        assert_eq!(transparency_clear_exstyle(0x10), 0x10);
+
+        // Restore: previously layered -> full attributes back; otherwise clear bit.
+        let was = DragTransparency {
+            hwnd: 42,
+            was_layered: true,
+            prev_colorkey: 0x112233,
+            prev_alpha: 200,
+            prev_flags: 0x3,
+        };
+        assert_eq!(
+            transparency_restore(&was),
+            TransparencyRestore::RestoreLayered {
+                colorkey: 0x112233,
+                alpha: 200,
+                flags: 0x3,
+            }
+        );
+        let was_not = DragTransparency {
+            hwnd: 42,
+            was_layered: false,
+            prev_colorkey: 0,
+            prev_alpha: 255,
+            prev_flags: 0,
+        };
+        assert_eq!(
+            transparency_restore(&was_not),
+            TransparencyRestore::ClearLayered
+        );
+        assert_eq!(DRAG_TRANSPARENT_ALPHA, 160);
+    }
+
     /* ------------------------ WP5: overlay labels ----------------------- */
 
     #[test]
@@ -5146,6 +5572,7 @@ mod tests {
                 right_click: false,
                 always: false,
                 restore_unsnap_size: true,
+                drag_transparent: false,
             }
             .kind(),
             NativeMessage::ShowProfileHud {
@@ -5153,6 +5580,7 @@ mod tests {
                 zones: Vec::new(),
             }
             .kind(),
+            NativeMessage::FlashZones.kind(),
             NativeMessage::SetAutoSnap { enabled: true }.kind(),
             NativeMessage::AutoSnapResult {
                 hwnd: 1,
@@ -5170,7 +5598,7 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), kinds.len());
-        assert_eq!(unique.len(), 13);
+        assert_eq!(unique.len(), 14);
     }
 
     /* ------------------------- reverse updates ------------------------- */

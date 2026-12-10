@@ -1868,6 +1868,9 @@ fn handle_action(
                 })
                 .unwrap_or_default();
             ctx.notifier.show_profile_hud(&name, hud_zones);
+            // Feature A: flash the applied zones alongside the HUD on
+            // this direct-Action path (GUI Apply never shows either).
+            ctx.notifier.flash_zones();
             ctx.notifier.rebuild_menu(inner);
             Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
@@ -5226,12 +5229,18 @@ mod tests {
             &mut ctx,
         )
         .unwrap();
+        let gui_drained = queue.drain();
         assert!(
-            !queue
-                .drain()
+            !gui_drained
                 .iter()
                 .any(|m| matches!(m, NativeMessage::ShowProfileHud { .. })),
             "GUI Apply must not show the HUD"
+        );
+        assert!(
+            !gui_drained
+                .iter()
+                .any(|m| matches!(m, NativeMessage::FlashZones)),
+            "GUI Apply must not flash zones"
         );
 
         // Hotkey path (Action::ProfileApply): HUD after successful apply.
@@ -5248,6 +5257,12 @@ mod tests {
                 NativeMessage::ShowProfileHud { name, .. } if name == "Website"
             )),
             "hotkey profile apply must show the HUD: {drained:?}"
+        );
+        assert!(
+            drained
+                .iter()
+                .any(|m| matches!(m, NativeMessage::FlashZones)),
+            "hotkey profile apply must flash zones: {drained:?}"
         );
     }
 
