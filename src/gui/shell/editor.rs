@@ -1,6 +1,7 @@
 use super::*;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
+use gpui_kit::component::toolbar::Toolbar;
 use gpui_kit::component::Sizable;
 
 impl RootView {
@@ -88,7 +89,6 @@ impl RootView {
                             .min_h_0()
                             .pt_3()
                             .child(self.profiles_section(snapshot, window, cx))
-                            .child(div().p_2().child(Label::new("Library")))
                             .child(
                                 div()
                                     .flex()
@@ -156,180 +156,158 @@ impl RootView {
             .unwrap_or((false, false, true));
         let store = self.canvas_store.clone();
 
-        // Single wrapping flow (Task F3): every control visible in one
-        // flex_wrap row flow. At wide widths this is one row; at narrow
-        // widths it wraps and the canvas shrinks (accepted tradeoff —
-        // visibility over fixed height, reversing Task 3.11's two-row
-        // + overflow-menu design per user preference). Handlers are
-        // the former overflow-menu item handlers, verbatim (minus the
-        // menu-only stop_propagation).
+        // Two-row toolbar inside the `editor-toolbar` wrapper below,
+        // matching Home's visual hierarchy: row 1 (primary) = canvas
+        // mode segmented control + Add/Wizard/Undo/Redo left,
+        // Save/Apply/Launch & Arrange/⋯ right; row 2 (compact
+        // secondary, top-border separated) = zone editing left, Gap
+        // right. Preview/Revert/Disable layout live in the ⋯ overflow
+        // menu with their exact former commands (run_apply/run_command
+        // carry the dirty-confirm guards internally).
         //
-        // Task F13b: the flow now lives in the kit `Toolbar`. The
-        // pinned component Toolbar renders a non-wrapping row
-        // (`flex_row_dir` + `flex_shrink_0`, gpui-component toolbar.rs
-        // render), so wrapping is restored through its `Styled`
-        // refinement: `.flex_wrap().w_full().min_w_0()` (applied after
-        // the component's own row styles via `refine_style`) gives the
-        // bar a definite width inside the outer wrapper below, and
-        // its items wrap exactly like the former hand-rolled div.
-        // Groups are added with `content()` (not `child()`) so a
-        // group can itself wrap/shrink instead of being trapped in
-        // the fixed-height sized wrapper `child()` puts around items
-        // (component toolbar.rs `ToolbarItem::into_element`); each
-        // group is `.small()` to match the toolbar size, and its
-        // `child()` buttons inherit that size from the group.
-        // Size choice: Small — the Small toolbar's `min_h_8` (32px)
-        // keeps the one-row toolbar min-height, but note the hosted
-        // buttons are Small `h_6` (24px) and `child()` renders them
-        // ghost+compact, so controls are visually lighter/smaller than
-        // the former default Medium (`h_8`) buttons; XSmall
-        // (`min_h_7`, 28px) would shrink the bar further. This is the
-        // kit Toolbar's intended look, accepted for F13b.
-        // Roving arrow-key focus is disabled: Left/Right are the
-        // default Editor nudge bindings and must stay
-        // focus-independent (Task 3.3), whereas the base Toolbar
-        // consumes Left/Right for roving and stops propagation.
-        let mode_group = {
-            let s = store.clone();
-            let b = Button::new("mode-layout")
-                .label("Layout")
-                .selected(mode == CanvasMode::Layout)
-                .toggled(mode == CanvasMode::Layout);
-            let layout = b.on_click(move |_, _, cx| {
-                s.update(cx, |c, cx| {
-                    c.mode = CanvasMode::Layout;
-                    cx.notify();
-                });
-            });
-            let s = store.clone();
-            let b = Button::new("mode-draw")
-                .label("Draw")
-                .selected(mode == CanvasMode::Draw)
-                .toggled(mode == CanvasMode::Draw);
-            let draw = b.on_click(move |_, _, cx| {
-                s.update(cx, |c, cx| {
-                    c.mode = CanvasMode::Draw;
-                    cx.notify();
-                });
-            });
-            ToolbarGroup::new("toolbar-mode-group")
-                .label("Canvas mode")
-                .gap_1()
-                .flex_wrap()
-                .min_w_0()
-                .flex_shrink_1()
-                .small()
-                .child(layout)
-                .child(draw)
+        // Each row is a kit `Toolbar` with roving arrow-key focus
+        // disabled (`disabled(true)`): Left/Right are the default
+        // Editor nudge bindings and must stay focus-independent
+        // (Task 3.3), whereas the base Toolbar consumes Left/Right
+        // for roving and stops propagation. Wrapping at narrow widths
+        // is restored through the Toolbar `Styled` refinement
+        // (`.flex_wrap().w_full().min_w_0()`, applied after the
+        // component's own row styles via `refine_style`); the
+        // left/right groups enter via `content()` (not `child()`) so
+        // they can wrap/shrink instead of being trapped in the
+        // fixed-height sized wrapper `child()` puts around items
+        // (component toolbar.rs `ToolbarItem::into_element`), and
+        // `justify_between` pins the right group to the row's edge.
+        // Canvas mode: segmented Layout | Draw tabs (selected_index
+        // from CanvasMode; clicks set the mode exactly as the former
+        // mode-layout/mode-draw toggle buttons did).
+        let mode_index = match mode {
+            CanvasMode::Layout => 0,
+            CanvasMode::Draw => 1,
         };
-        let file_group = {
+        let mode_store = store.clone();
+        let mode_tabs = TabBar::new("toolbar-mode")
+            .segmented()
+            .small()
+            .selected_index(mode_index)
+            .on_click(move |ix, _window, cx| {
+                let m = [CanvasMode::Layout, CanvasMode::Draw][*ix];
+                mode_store.update(cx, |c, cx| {
+                    c.mode = m;
+                    cx.notify();
+                });
+            })
+            .children([
+                Tab::new()
+                    .label("Layout")
+                    .debug_selector(|| "toolbar-mode-layout".to_string()),
+                Tab::new()
+                    .label("Draw")
+                    .debug_selector(|| "toolbar-mode-draw".to_string()),
+            ]);
+        let add_button = {
             let s = store.clone();
-            let add = Button::new("add-zone")
+            Button::new("add-zone")
                 .label("＋ Add")
+                .small()
                 .on_click(move |_, _, cx| {
                     crate::gui::canvas::add_zone_at_first_free(cx, &s);
-                });
+                })
+        };
+        let wizard_button = {
             let editor_store = self.editor_store.clone();
-            let wizard = Button::new("wizard")
+            Button::new("wizard")
                 .label("Wizard")
+                .small()
                 .on_click(move |_, _, cx| {
                     editor_store.update(cx, |e, cx| {
                         e.wizard_open = true;
                         cx.notify();
                     });
-                });
-            let save = Button::new("save").label("Save").on_click(|_, _, cx| {
+                })
+        };
+        let undo_button = Button::new("undo")
+            .label("Undo")
+            .small()
+            .disabled(!can_undo)
+            .on_click(|_, _, cx| {
+                crate::gui::commands::run_history(cx, CommandPayload::Undo);
+            });
+        let redo_button = Button::new("redo")
+            .label("Redo")
+            .small()
+            .disabled(!can_redo)
+            .on_click(|_, _, cx| {
+                crate::gui::commands::run_history(cx, CommandPayload::Redo);
+            });
+        // Save is primary while the draft is dirty (snapshot state),
+        // outline otherwise; Apply stays outline; Launch & Arrange is
+        // the primary action pinned at the row's right edge.
+        let dirty = snapshot.map(|s| s.dirty).unwrap_or(false);
+        let save_base = Button::new("save")
+            .label("Save")
+            .small()
+            .outline()
+            .on_click(|_, _, cx| {
                 crate::gui::commands::run_command(cx, CommandPayload::Save, "save");
             });
-            ToolbarGroup::new("toolbar-file-group")
-                .label("File")
-                .gap_1()
-                .flex_wrap()
-                .min_w_0()
-                .flex_shrink_1()
-                .small()
-                .child(add)
-                .child(wizard)
-                .child(save)
+        let save_button = if dirty {
+            save_base.primary()
+        } else {
+            save_base
         };
-        // Launch & Arrange goes through `content()`, not `child()`:
-        // `child()` runs `prepare_for_toolbar()` on buttons, which
-        // forces ghost+compact (gpui-component button.rs) and would
-        // strip its primary emphasis. `content()` keeps the button
-        // verbatim; `.small()` matches the group/toolbar size.
-        let apply_group = ToolbarGroup::new("toolbar-apply-group")
-            .label("Apply actions")
-            .gap_1()
-            .flex_wrap()
-            .min_w_0()
-            .flex_shrink_1()
+        let apply_button = Button::new("apply")
+            .label("Apply")
             .small()
-            .child(Button::new("apply").label("Apply").on_click(|_, _, cx| {
+            .outline()
+            .on_click(|_, _, cx| {
                 crate::gui::commands::run_apply(
                     cx,
                     CommandPayload::Apply {
                         discard_dirty: false,
                     },
                 );
-            }))
-            .content(
-                Button::new("launch-arrange")
-                    .primary()
-                    .label("Launch & Arrange")
-                    .small()
-                    .on_click(|_, _, cx| {
-                        crate::gui::commands::run_apply(
-                            cx,
-                            CommandPayload::LaunchArrange {
-                                discard_dirty: false,
-                            },
-                        );
-                    }),
-            );
-        let history_group = ToolbarGroup::new("toolbar-history-group")
-            .label("History")
-            .gap_1()
-            .flex_wrap()
-            .min_w_0()
-            .flex_shrink_1()
+            });
+        let launch_button = Button::new("launch-arrange")
+            .primary()
+            .label("Launch & Arrange")
             .small()
-            .child(
-                Button::new("undo")
-                    .label("Undo")
-                    .disabled(!can_undo)
-                    .on_click(|_, _, cx| {
-                        crate::gui::commands::run_history(cx, CommandPayload::Undo);
-                    }),
-            )
-            .child(
-                Button::new("redo")
-                    .label("Redo")
-                    .disabled(!can_redo)
-                    .on_click(|_, _, cx| {
-                        crate::gui::commands::run_history(cx, CommandPayload::Redo);
-                    }),
-            );
-        let zones_group = {
+            .on_click(|_, _, cx| {
+                crate::gui::commands::run_apply(
+                    cx,
+                    CommandPayload::LaunchArrange {
+                        discard_dirty: false,
+                    },
+                );
+            });
+        let split_x_button = {
             let s = store.clone();
-            let split_x = Button::new("split-x")
+            Button::new("split-x")
                 .label("Split ↔")
+                .small()
                 .disabled(!has_selection)
                 .on_click(move |_, _, cx| {
                     crate::gui::canvas::split_selected(cx, &s, SplitAxis::X);
-                });
+                })
+        };
+        let split_y_button = {
             let s = store.clone();
-            let split_y = Button::new("split-y")
+            Button::new("split-y")
                 .label("Split ↕")
+                .small()
                 .disabled(!has_selection)
                 .on_click(move |_, _, cx| {
                     crate::gui::canvas::split_selected(cx, &s, SplitAxis::Y);
-                });
+                })
+        };
+        let merge_button = {
             let s = store.clone();
             let b = Button::new("merge")
                 .label("Merge")
+                .small()
                 .selected(merge_armed)
                 .toggled(merge_armed);
-            let merge = b.on_click(move |_, _, cx| {
+            b.on_click(move |_, _, cx| {
                 s.update(cx, |c, cx| {
                     c.merge_armed = !c.merge_armed;
                     if !c.merge_armed {
@@ -337,34 +315,24 @@ impl RootView {
                     }
                     cx.notify();
                 });
-            });
+            })
+        };
+        let remove_button = {
             let s = store.clone();
-            let remove = Button::new("remove")
+            Button::new("remove")
                 .label("Remove")
+                .small()
                 .disabled(!has_selection)
                 .on_click(move |_, _, cx| {
                     if let Some(id) = s.read(cx).selected_zone {
                         crate::gui::canvas::commit_delete(cx, &s, id);
                     }
-                });
-            ToolbarGroup::new("toolbar-zones-group")
-                .label("Zone editing")
-                .gap_1()
-                .flex_wrap()
-                .min_w_0()
-                .flex_shrink_1()
-                .small()
-                .child(split_x)
-                .child(split_y)
-                .child(merge)
-                .child(remove)
+                })
         };
-        // Ratio label/input are plain divs (not `Sizable`), so they
-        // enter the group via `content()`, as does the dropdown
-        // (its popover wrapper is not `Sizable` either). The input
-        // is `.small()` to match the toolbar/group size (formerly
-        // Medium, like the buttons).
-        let ratio_group = {
+        // Ratio label/input are plain divs (not `Sizable`), as is the
+        // dropdown (its popover wrapper is not `Sizable` either). The
+        // input is `.small()` to match the toolbar size.
+        let ratio_unit = {
             // Ratio presets dropdown (Task F9): Word-style combo —
             // the editable input stays primary; the chevron opens
             // fixed presets merged with snapshot snap points.
@@ -419,23 +387,21 @@ impl RootView {
                     }
                     menu
                 });
-            ToolbarGroup::new("toolbar-ratio-group")
-                .label("Split ratio")
-                .gap_1()
-                .flex_wrap()
-                .min_w_0()
-                .flex_shrink_1()
-                .small()
-                .content(
+            div()
+                .h_flex()
+                .gap_2()
+                .items_center()
+                .flex_none()
+                .child(
                     div()
                         .debug_selector(|| "toolbar-ratio-label".to_string())
                         .child(Label::new("Ratio").text_color(cx.theme().muted_foreground)),
                 )
                 // Input + chevron in one gap_0 nested flex so the
                 // chevron attaches to the input instead of floating
-                // a group gap away on both sides; the group gap_1
-                // still separates this unit from the Ratio label.
-                .content(
+                // a gap away on both sides; the outer gap_2 still
+                // separates this unit from the Ratio label.
+                .child(
                     div()
                         .h_flex()
                         .flex_none()
@@ -455,6 +421,7 @@ impl RootView {
             let s = store.clone();
             let b = Button::new("gap")
                 .label("Gap")
+                .small()
                 .selected(show_gap)
                 .toggled(show_gap);
             b.on_click(move |_, _, cx| {
@@ -464,31 +431,29 @@ impl RootView {
                 });
             })
         };
-        let actions_group = ToolbarGroup::new("toolbar-actions-group")
-            .label("Preview and layout")
-            .gap_1()
-            .flex_wrap()
-            .min_w_0()
-            .flex_shrink_1()
+        // Overflow menu: Preview / Revert / Disable layout with their
+        // exact former commands (run_apply/run_command carry the
+        // dirty-confirm guards internally).
+        let more_button = Button::new("editor-more-menu")
+            .label("⋯")
             .small()
-            .child(
-                Button::new("preview")
-                    .label("Preview")
-                    .on_click(|_, _, cx| {
-                        crate::gui::commands::run_apply(cx, CommandPayload::Preview);
-                    }),
-            )
-            .child(Button::new("revert").label("Revert").on_click(|_, _, cx| {
-                crate::gui::commands::run_command(cx, CommandPayload::Revert, "revert");
-            }))
-            .child(
-                Button::new("toggle-layout")
-                    .label(if enabled {
+            .dropdown_menu(move |menu, _, _| {
+                menu.item(PopupMenuItem::new("Preview").on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                    crate::gui::commands::run_apply(cx, CommandPayload::Preview);
+                }))
+                .item(PopupMenuItem::new("Revert").on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                    crate::gui::commands::run_command(cx, CommandPayload::Revert, "revert");
+                }))
+                .item(
+                    PopupMenuItem::new(if enabled {
                         "Disable layout"
                     } else {
                         "Enable layout"
                     })
                     .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         let payload = if enabled {
                             CommandPayload::Disable
                         } else {
@@ -496,40 +461,102 @@ impl RootView {
                         };
                         crate::gui::commands::run_command(cx, payload, "toggle layout");
                     }),
-            );
+                )
+            });
 
-        // The outer wrapper keeps the former hand-rolled bar's
-        // debug selector, padding and bottom border verbatim (the
-        // component Toolbar has no `debug_selector` of its own);
-        // the Toolbar inside carries the wrapping flow. `.p_0()`
-        // cancels the Small toolbar's own `p_1` so the wrapper's
-        // `p_2` remains the only padding, as before.
-        let toolbar = Toolbar::new("editor-toolbar-bar")
+        // Vertical dividers between row groups.
+        let divider = |cx: &App| {
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .bg(cx.theme().border)
+                .flex_none()
+        };
+        let row1_left = div()
+            .h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .min_w_0()
+            .child(mode_tabs)
+            .child(divider(cx))
+            .child(add_button)
+            .child(wizard_button)
+            .child(divider(cx))
+            .child(undo_button)
+            .child(redo_button);
+        let row1_right = div()
+            .h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .min_w_0()
+            .child(save_button)
+            .child(apply_button)
+            .child(launch_button)
+            .child(more_button);
+        // `.p_0()` cancels each Small toolbar's own `p_1` so the
+        // wrapper's `p_2` remains the only padding, as before.
+        let row1 = Toolbar::new("editor-toolbar-row1")
             .disabled(true)
             .small()
             .flex_wrap()
             .w_full()
             .min_w_0()
             .p_0()
-            .content(mode_group)
-            .content(file_group)
-            .content(apply_group)
-            .content(history_group)
-            .content(zones_group)
-            .content(ratio_group)
-            .child(gap_button)
-            .content(actions_group);
+            .justify_between()
+            .content(row1_left)
+            .content(row1_right);
+        let row2_left = div()
+            .h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .min_w_0()
+            .child(split_x_button)
+            .child(split_y_button)
+            .child(ratio_unit)
+            .child(divider(cx))
+            .child(merge_button)
+            .child(remove_button);
+        let row2_right = div()
+            .h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .min_w_0()
+            .child(gap_button);
+        let row2 = Toolbar::new("editor-toolbar-row2")
+            .disabled(true)
+            .small()
+            .flex_wrap()
+            .w_full()
+            .min_w_0()
+            .p_0()
+            .justify_between()
+            .content(row2_left)
+            .content(row2_right);
 
+        // The outer wrapper keeps the former hand-rolled bar's debug
+        // selector, padding and bottom border verbatim (the component
+        // Toolbar has no `debug_selector` of its own); row 2 gets a
+        // subtle top-border separation from row 1.
         div()
             .debug_selector(|| "editor-toolbar".to_string())
-            .flex()
-            .flex_wrap()
+            .v_flex()
             .gap_1()
-            .items_center()
             .p_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(toolbar)
+            .child(row1)
+            .child(
+                div()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .pt_1()
+                    .child(row2),
+            )
             .into_any_element()
     }
 

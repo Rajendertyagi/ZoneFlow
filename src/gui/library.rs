@@ -5,12 +5,13 @@
 //! `uniform_list` (fixed-height rows, retained scroll handle) so long
 //! lists only lay out the visible subset per frame.
 
-use gpui_kit::base::Selectable;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -351,33 +352,11 @@ impl Render for LibraryState {
             )
             .into_any_element();
 
-        let source = self.source;
-        let tabs = div().h_flex().gap_1().children(
-            vec![AppSource::Installed, AppSource::Running]
-                .into_iter()
-                .map(|s| {
-                    let mut button = Button::new(match s {
-                        AppSource::Installed => "library-installed",
-                        AppSource::Running => "library-running",
-                    })
-                    .label(match s {
-                        AppSource::Installed => "Installed",
-                        AppSource::Running => "Running",
-                    });
-                    button = button.selected(source == s).toggled(source == s);
-                    let this = this.clone();
-                    button
-                        .on_click(move |_, _, cx| {
-                            this.update(cx, |l, cx| l.set_source(s, cx));
-                        })
-                        .into_any_element()
-                }),
-        );
-
-        // Header row (Task F9): source tabs left, Add-exe button right.
+        // Unified header row: "Library" semibold left, small bordered
+        // Add-exe button pinned right (matches Home's Profiles header).
         let add_button = Button::new("library-add-custom")
-            .label("Add exe…")
-            .ghost()
+            .label("＋ Add exe")
+            .small()
             .on_click(|_, _, cx| {
                 if let Some(s) = cx.try_global::<AppServices>() {
                     let editor_store = s.editor_store.clone();
@@ -393,12 +372,41 @@ impl Render for LibraryState {
             .w_full()
             .items_center()
             .justify_between()
-            .child(tabs)
+            .child(Label::new("Library").text_lg().font_semibold())
             .child(add_button)
             .into_any_element();
 
-        let mut children: Vec<AnyElement> =
-            vec![header_row, Input::new(&self.query).into_any_element()];
+        // Source switcher: segmented Installed | Running tabs
+        // (selected_index from the current source; clicks switch the
+        // source exactly as the former loose buttons did).
+        let source_index = match self.source {
+            AppSource::Installed => 0,
+            AppSource::Running => 1,
+        };
+        let switcher_this = this.clone();
+        let source_switcher = TabBar::new("library-source")
+            .segmented()
+            .small()
+            .selected_index(source_index)
+            .on_click(move |ix, _window, cx| {
+                let source = [AppSource::Installed, AppSource::Running][*ix];
+                switcher_this.update(cx, |l, cx| l.set_source(source, cx));
+            })
+            .children([
+                Tab::new()
+                    .label("Installed")
+                    .debug_selector(|| "library-source-installed".to_string()),
+                Tab::new()
+                    .label("Running")
+                    .debug_selector(|| "library-source-running".to_string()),
+            ])
+            .into_any_element();
+
+        let mut children: Vec<AnyElement> = vec![
+            header_row,
+            source_switcher,
+            Input::new(&self.query).into_any_element(),
+        ];
         if self.loading {
             children.push(Label::new("Loading…").into_any_element());
         } else {
@@ -447,7 +455,7 @@ impl Render for LibraryState {
 mod tests {
     // Explicit imports only: `use super::*` would glob gpui-kit's `test`
     // macro over the builtin and recurse (see gui/mod.rs gui_tests).
-    use super::LibraryState;
+    use super::{AppSource, LibraryState};
     use crate::api::dto::AppEntryDto;
     use crate::gui::services::AppServices;
     use crate::gui::state::{AppStore, ApplyResultsStore, CanvasStore, DialogService, EditorStore};
@@ -639,6 +647,51 @@ mod tests {
         assert!(
             exe.origin.x + exe.size.width <= row.origin.x + row.size.width + gpui_kit::px(1.0),
             "exe label must truncate inside row bounds: exe {exe:?} row {row:?}"
+        );
+    }
+
+    /// Segmented source switcher: clicking the Running tab switches
+    /// the source; clicking Installed switches back.
+    #[gpui_kit::test]
+    fn source_switcher_segmented_switches_source(cx: &mut gpui_kit::TestAppContext) {
+        let (state, window) = cx.add_window_view(|window, cx| {
+            gpui_kit::init(cx);
+            let mut s = LibraryState::new(window, cx);
+            s.apps = vec![entry("1", "Chrome")];
+            s.apps_rev = 1;
+            s.load_error = None;
+            s
+        });
+        window.update(|window, cx| window.render_frame(cx));
+        let click_tab = |window: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+            let b = window
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} tab must render"));
+            window.simulate_click(
+                gpui_kit::point(
+                    b.origin.x + b.size.width / 2.0,
+                    b.origin.y + b.size.height / 2.0,
+                ),
+                gpui_kit::Modifiers::default(),
+            );
+            window.run_until_parked();
+        };
+        assert_eq!(
+            window.update(|_, app| state.read(app).source),
+            AppSource::Installed,
+            "source must start at Installed"
+        );
+        click_tab(window, "library-source-running");
+        assert_eq!(
+            window.update(|_, app| state.read(app).source),
+            AppSource::Running,
+            "Running tab must switch the source"
+        );
+        click_tab(window, "library-source-installed");
+        assert_eq!(
+            window.update(|_, app| state.read(app).source),
+            AppSource::Installed,
+            "Installed tab must switch back"
         );
     }
 }

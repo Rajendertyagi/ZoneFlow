@@ -975,7 +975,8 @@ mod tests {
     use crate::gui::services::AppServices;
     use crate::gui::settings::PendingCloseValues;
     use crate::gui::state::{
-        AppStore, ApplyResultsStore, CanvasStore, DialogService, DialogState, EditorStore,
+        AppStore, ApplyResultsStore, CanvasMode, CanvasStore, DialogService, DialogState,
+        EditorStore,
     };
     use crate::host::{DirtyIntent, View};
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
@@ -1265,7 +1266,7 @@ mod tests {
         // Phase 1: focus a toolbar button (not the canvas), then ctrl-z
         // must still dispatch Undo.
         window.update(|window, app| {
-            window.click("mode-layout", app);
+            window.click("save", app);
             let canvas_focus = app
                 .global::<AppServices>()
                 .canvas_store
@@ -1539,6 +1540,25 @@ mod tests {
                 && menu_bounds.origin.x + menu_bounds.size.width
                     <= row_bounds.origin.x + row_bounds.size.width,
             "⋯ button must stay inside the row at 960px: menu {menu_bounds:?} row {row_bounds:?}"
+        );
+
+        // Editor rail rows: Applied pill only (no Selected pill —
+        // selection is the row fill), and the pluralized zone-count
+        // subtitle renders on line 2 under the name.
+        assert!(
+            window.debug_bounds("profile-applied-badge").is_some(),
+            "Applied pill must render on the applied rail row"
+        );
+        assert!(
+            window.debug_bounds("profile-selected-badge").is_none(),
+            "Selected pill must not render on rail rows"
+        );
+        let zones_bounds = window
+            .debug_bounds("profile-zones-Website")
+            .expect("zone-count subtitle must render");
+        assert!(
+            zones_bounds.origin.y > name_bounds.origin.y + gpui_kit::px(8.0),
+            "subtitle must sit on line 2 below the name: zones {zones_bounds:?} name {name_bounds:?}"
         );
 
         // Task F9: profiles section cap = 45% of viewport height; all
@@ -7036,9 +7056,11 @@ mod tests {
         assert_eq!(split_ratio, 0.5, "rejected text must not change the ratio");
     }
 
-    /// Task 3.7 (#5): with a long profile name and both state badges, the
-    /// name truncates and the ⋯ button stays inside the sidebar bounds;
-    /// Applied/Selected are findable as badge labels.
+    /// Editor rail rows: with a long profile name (applied + selected),
+    /// the name truncates on line 1 with the Applied pill inline, the
+    /// pluralized zone count sits on line 2, no Selected pill renders
+    /// (selection is the row fill), and the ⋯ button stays pinned
+    /// top-right inside the sidebar bounds.
     #[gpui_kit::test]
     fn long_profile_name_truncates_and_menu_button_stays_visible(
         cx: &mut gpui_kit::TestAppContext,
@@ -7050,6 +7072,13 @@ mod tests {
             let mut inner = crate::api::state::Inner::new(crate::config::default_config());
             let mut profile = inner.draft.profiles.remove("Coding").unwrap();
             profile.name = long_name.to_string();
+            // Two zones so the line-2 subtitle reads "2 zones".
+            profile.zones.push(crate::config::Zone::new(
+                1, "A", "a.exe", 0.0, 0.0, 50.0, 100.0,
+            ));
+            profile.zones.push(crate::config::Zone::new(
+                2, "B", "b.exe", 50.0, 0.0, 50.0, 100.0,
+            ));
             inner.draft.profiles.insert(long_name.to_string(), profile);
             inner.applied_profile = long_name.to_string();
             inner.selected_profile = long_name.to_string();
@@ -7128,23 +7157,35 @@ mod tests {
                 "⋯ button right edge {right:?} must stay inside the sidebar (<= {sidebar_right:?})"
             );
         });
-        // Rail-row pin: with both pills present the Selected pill wraps
-        // to the second line, and the ⋯ button's right edge must stay
-        // at the row's content right edge (row bounds minus the row's
-        // p_1 right padding), not wrap to the left beside the pills.
+        // 2-line layout: the long name truncates inside the row on
+        // line 1 (no thumbnail, no wrapping pills), and the muted
+        // pluralized zone count sits on line 2 under the name.
         let row_bounds = window
             .debug_bounds(format!("profile-row-{long_name}").leak())
             .expect("long-name profile row must render");
         let name_bounds = window
             .debug_bounds(format!("profile-name-{long_name}").leak())
             .expect("long profile name must render");
-        let pill_bounds = window
-            .debug_bounds("profile-selected-badge")
-            .expect("Selected badge must render");
         assert!(
-            pill_bounds.origin.y > name_bounds.origin.y + gpui_kit::px(8.0),
-            "Selected pill must wrap to the second line: pill {pill_bounds:?} name {name_bounds:?}"
+            name_bounds.origin.x + name_bounds.size.width
+                <= row_bounds.origin.x + row_bounds.size.width + gpui_kit::px(1.0),
+            "long name must truncate inside the row: name {name_bounds:?} row {row_bounds:?}"
         );
+        let zones_bounds = window
+            .debug_bounds(format!("profile-zones-{long_name}").leak())
+            .expect("zone-count subtitle must render");
+        assert!(
+            zones_bounds.origin.y > name_bounds.origin.y + gpui_kit::px(8.0),
+            "subtitle must sit on line 2 below the name: zones {zones_bounds:?} name {name_bounds:?}"
+        );
+        assert!(
+            zones_bounds.size.width > gpui_kit::px(0.0) && zones_bounds.size.height > gpui_kit::px(0.0),
+            "pluralized subtitle (\"2 zones\" for this harness) must render with non-zero bounds, got {zones_bounds:?}"
+        );
+        // ⋯ pinned top-right: right edge at the row's content right
+        // edge (row bounds minus the row's p_1 right padding) and top
+        // near the row top (items_start), never floating off-center
+        // on the 2-line row.
         let menu_bounds = window.update(|window, _app| {
             let menu_id = gpui_kit::ElementId::Name(format!("profile-menu-{long_name}").into());
             window.find(menu_id).bounds()
@@ -7156,18 +7197,27 @@ mod tests {
             "⋯ right edge must stay pinned at the row right edge (row {row_bounds:?}, menu {menu_bounds:?})"
         );
         assert!(
+            menu_bounds.origin.y - row_bounds.origin.y <= gpui_kit::px(8.0),
+            "⋯ must pin to the row top on 2-line rows: menu {menu_bounds:?} row {row_bounds:?}"
+        );
+        // Applied pill only on rail rows: selection is the row fill,
+        // never a Selected pill.
+        assert!(
             window.debug_bounds("profile-applied-badge").is_some(),
             "Applied badge must be present"
         );
         assert!(
-            window.debug_bounds("profile-selected-badge").is_some(),
-            "Selected badge must be present"
+            window.debug_bounds("profile-selected-badge").is_none(),
+            "Selected pill must not render on rail rows"
         );
     }
 
-    /// Task F3: every toolbar control is visible (no overflow menu):
-    /// at minimum window size all controls are present inside the
-    /// window (wrapping allowed), and at wide width they share one row.
+    /// Two-row toolbar: at minimum window size every always-visible
+    /// control is present inside the window (wrapping allowed) with
+    /// row 2 below row 1; at wide width each row shares one band and
+    /// the right groups pin to the right edge. Preview/Revert/Disable
+    /// layout live in the ⋯ overflow menu and dispatch from there;
+    /// the segmented mode control switches CanvasMode.
     #[gpui_kit::test]
     fn toolbar_controls_visible_and_wrap(cx: &mut gpui_kit::TestAppContext) {
         let (cmd_requests_tx, mut cmd_requests_rx) =
@@ -7238,28 +7288,22 @@ mod tests {
         window.run_until_parked();
         while cmd_requests_rx.try_recv().is_ok() {}
 
-        // Every toolbar control is visible (no overflow menu, Task F3)
-        // and inside the WINDOW at minimum size (wrapping allowed).
-        let labels = [
+        // Every always-visible toolbar control is inside the WINDOW
+        // at minimum size (wrapping allowed); Preview/Revert/Disable
+        // layout live in the ⋯ overflow menu (asserted below).
+        let row1_labels = [
             "Layout",
             "Draw",
             "＋ Add",
             "Wizard",
+            "Undo",
+            "Redo",
             "Save",
             "Apply",
             "Launch & Arrange",
-            "Undo",
-            "Redo",
-            "Split ↔",
-            "Split ↕",
-            "Merge",
-            "Remove",
-            "Gap",
-            "Preview",
-            "Revert",
-            "Disable layout",
         ];
-        for label in labels {
+        let row2_labels = ["Split ↔", "Split ↕", "Merge", "Remove", "Gap"];
+        for label in row1_labels.iter().chain(row2_labels.iter()) {
             let b = window.update(|window, _app| window.find_by_label(label).bounds());
             assert!(
                 b.origin.x >= gpui_kit::px(0.0)
@@ -7269,6 +7313,24 @@ mod tests {
                 "{label} bounds {b:?} must be inside the 960x600 window"
             );
         }
+        // Two-row structure at 960px: every row-2 control sits below
+        // every row-1 control.
+        let cy_of = |window: &mut gpui_kit::VisualTestContext, label: &str| {
+            let b = window.update(|window, _app| window.find_by_label(label).bounds());
+            f32::from(b.origin.y + b.size.height / 2.0)
+        };
+        let row1_max_cy = row1_labels
+            .iter()
+            .map(|l| cy_of(window, l))
+            .fold(f32::MIN, f32::max);
+        let row2_min_cy = row2_labels
+            .iter()
+            .map(|l| cy_of(window, l))
+            .fold(f32::MAX, f32::min);
+        assert!(
+            row2_min_cy > row1_max_cy,
+            "row 2 must sit below row 1 at 960px: row1 max cy {row1_max_cy:.1} row2 min cy {row2_min_cy:.1}"
+        );
         let ratio = window
             .debug_bounds("toolbar-ratio")
             .expect("ratio input bounds must be recorded");
@@ -7400,28 +7462,35 @@ mod tests {
             );
         }
 
-        // Wide width: single row — all controls share one y band.
+        // Wide width: row 1 shares one y band, row 2 sits below it on
+        // its own band, and the right groups pin to the right edge
+        // (⋯ after Launch & Arrange on row 1; Gap on row 2).
         window.simulate_resize(gpui_kit::size(gpui_kit::px(1920.0), gpui_kit::px(1080.0)));
         window.run_until_parked();
-        let mut min_cy = f32::MAX;
-        let mut max_cy = f32::MIN;
-        for label in labels {
-            let b = window.update(|window, _app| window.find_by_label(label).bounds());
-            let cy = f32::from(b.origin.y + b.size.height / 2.0);
-            min_cy = min_cy.min(cy);
-            max_cy = max_cy.max(cy);
-        }
+        let spread = |values: &[f32]| {
+            values.iter().cloned().fold(f32::MIN, f32::max)
+                - values.iter().cloned().fold(f32::MAX, f32::min)
+        };
+        let row1_cys: Vec<f32> = row1_labels.iter().map(|l| cy_of(window, l)).collect();
+        let row2_cys: Vec<f32> = row2_labels.iter().map(|l| cy_of(window, l)).collect();
         assert!(
-            max_cy - min_cy < 40.0,
-            "all controls on one row at 1920px (center-y spread {:.1}px)",
-            max_cy - min_cy
+            spread(&row1_cys) < 40.0,
+            "row 1 must share one band at 1920px (center-y spread {:.1}px)",
+            spread(&row1_cys)
+        );
+        assert!(
+            spread(&row2_cys) < 40.0,
+            "row 2 must share one band at 1920px (center-y spread {:.1}px)",
+            spread(&row2_cys)
+        );
+        assert!(
+            row2_cys.iter().cloned().fold(f32::MAX, f32::min)
+                > row1_cys.iter().cloned().fold(f32::MIN, f32::max),
+            "row 2 must sit below row 1 at 1920px"
         );
 
-        // Task F13b: the kit Toolbar wrapper keeps the
-        // `editor-toolbar` debug selector, and at a narrow width
-        // (below the real 960px window minimum, to stress the
-        // wrapping groups) every control still wraps inside the
-        // window — no group overflows as an atomic unit.
+        // The wrapper keeps the `editor-toolbar` debug selector, and
+        // the right-edge controls pin to it (within wrapper padding).
         let toolbar_bounds = window
             .debug_bounds("editor-toolbar")
             .expect("editor-toolbar debug selector must resolve");
@@ -7430,9 +7499,26 @@ mod tests {
                 && toolbar_bounds.origin.x + toolbar_bounds.size.width <= gpui_kit::px(1920.0),
             "editor-toolbar bounds {toolbar_bounds:?} must be inside the window"
         );
+        let toolbar_right = f32::from(toolbar_bounds.origin.x + toolbar_bounds.size.width);
+        let more_bounds = window.update(|window, _app| window.find("editor-more-menu").bounds());
+        let more_right = f32::from(more_bounds.origin.x + more_bounds.size.width);
+        assert!(
+            (0.0..=16.0).contains(&(toolbar_right - more_right)),
+            "⋯ must pin to the row-1 right edge: more {more_bounds:?} toolbar {toolbar_bounds:?}"
+        );
+        let gap_bounds = window.update(|window, _app| window.find_by_label("Gap").bounds());
+        let gap_right = f32::from(gap_bounds.origin.x + gap_bounds.size.width);
+        assert!(
+            (0.0..=16.0).contains(&(toolbar_right - gap_right)),
+            "Gap must pin to the row-2 right edge: gap {gap_bounds:?} toolbar {toolbar_bounds:?}"
+        );
+        // At a narrow width (below the real 960px window minimum, to
+        // stress the wrapping rows) every always-visible control
+        // still wraps inside the window — no group overflows as an
+        // atomic unit.
         window.simulate_resize(gpui_kit::size(gpui_kit::px(640.0), gpui_kit::px(600.0)));
         window.run_until_parked();
-        for label in labels {
+        for label in row1_labels.iter().chain(row2_labels.iter()) {
             let b = window.update(|window, _app| window.find_by_label(label).bounds());
             assert!(
                 b.origin.x >= gpui_kit::px(0.0)
@@ -7443,20 +7529,17 @@ mod tests {
             );
         }
         // Wrapping is real, not just in-bounds: at 640px the controls
-        // occupy more than one row (a single row's center-y spread is
-        // below 40px, as asserted at 1920px above).
-        let mut min_cy = f32::MAX;
-        let mut max_cy = f32::MIN;
-        for label in labels {
-            let b = window.update(|window, _app| window.find_by_label(label).bounds());
-            let cy = f32::from(b.origin.y + b.size.height / 2.0);
-            min_cy = min_cy.min(cy);
-            max_cy = max_cy.max(cy);
-        }
+        // occupy more than one row band (each row's center-y spread
+        // is below 40px at 1920px, as asserted above).
+        let all_cys: Vec<f32> = row1_labels
+            .iter()
+            .chain(row2_labels.iter())
+            .map(|l| cy_of(window, l))
+            .collect();
         assert!(
-            max_cy - min_cy > 40.0,
+            spread(&all_cys) > 40.0,
             "toolbar must wrap at 640px (center-y spread {:.1}px)",
-            max_cy - min_cy
+            spread(&all_cys)
         );
         let ratio_narrow = window
             .debug_bounds("toolbar-ratio")
@@ -7467,41 +7550,114 @@ mod tests {
             "ratio input bounds {ratio_narrow:?} must be inside the 640px window"
         );
 
-        // Revert button dispatches Revert (former overflow item handler).
+        // Overflow menu: Preview/Revert/Disable layout live behind
+        // the ⋯ button; opening it shows all three items inside the
+        // window and each dispatches its exact former command.
         window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)));
         window.run_until_parked();
         while cmd_requests_rx.try_recv().is_ok() {}
-        let revert_bounds = window.update(|window, _app| window.find_by_label("Revert").bounds());
+        window.update(|window, app| {
+            window.click("editor-more-menu", app);
+        });
+        window.run_until_parked();
+        for label in ["Preview", "Revert", "Disable layout"] {
+            let b = window.update(|window, _app| window.find_by_label(label).bounds());
+            assert!(
+                b.origin.x >= gpui_kit::px(0.0)
+                    && b.origin.y >= gpui_kit::px(0.0)
+                    && b.origin.x + b.size.width <= gpui_kit::px(960.0)
+                    && b.origin.y + b.size.height <= gpui_kit::px(600.0),
+                "{label} menu item bounds {b:?} must be inside the 960x600 window"
+            );
+        }
+        // Dismiss with an outside click, then dispatch each item.
+        window.simulate_click(
+            gpui_kit::point(gpui_kit::px(5.0), gpui_kit::px(5.0)),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let mut dispatch_menu_item = |window: &mut gpui_kit::VisualTestContext, label: &str| {
+            window.update(|window, app| {
+                window.click("editor-more-menu", app);
+            });
+            window.run_until_parked();
+            let item = window.update(|window, _app| window.find_by_label(label).bounds());
+            window.simulate_click(
+                gpui_kit::point(
+                    item.origin.x + item.size.width / 2.0,
+                    item.origin.y + item.size.height / 2.0,
+                ),
+                gpui_kit::Modifiers::default(),
+            );
+            window.run_until_parked();
+            let mut payloads = Vec::new();
+            while let Ok(req) = cmd_requests_rx.try_recv() {
+                payloads.push(format!("{:?}", req.payload));
+            }
+            payloads
+        };
+        let payloads = dispatch_menu_item(window, "Revert");
+        assert!(
+            payloads.iter().any(|p| p.contains("Revert")),
+            "Revert menu item must dispatch Revert, got: {payloads:?}"
+        );
+        let payloads = dispatch_menu_item(window, "Preview");
+        assert!(
+            payloads.iter().any(|p| p.contains("Preview")),
+            "Preview menu item must dispatch Preview, got: {payloads:?}"
+        );
+        let payloads = dispatch_menu_item(window, "Disable layout");
+        assert!(
+            payloads.iter().any(|p| p.contains("Disable")),
+            "Disable layout menu item must dispatch Disable, got: {payloads:?}"
+        );
+
+        // Segmented mode control: the Draw tab sets CanvasMode::Draw
+        // and the Layout tab restores CanvasMode::Layout.
+        let draw_bounds = window
+            .debug_bounds("toolbar-mode-draw")
+            .expect("Draw tab must render");
         window.simulate_click(
             gpui_kit::point(
-                revert_bounds.origin.x + revert_bounds.size.width / 2.0,
-                revert_bounds.origin.y + revert_bounds.size.height / 2.0,
+                draw_bounds.origin.x + draw_bounds.size.width / 2.0,
+                draw_bounds.origin.y + draw_bounds.size.height / 2.0,
             ),
             gpui_kit::Modifiers::default(),
         );
         window.run_until_parked();
-        let mut payloads = Vec::new();
-        while let Ok(req) = cmd_requests_rx.try_recv() {
-            payloads.push(format!("{:?}", req.payload));
-        }
-        assert!(
-            payloads.iter().any(|p| p.contains("Revert")),
-            "Revert button must dispatch Revert, got: {payloads:?}"
+        let mode = window.update(|_, app| app.global::<AppServices>().canvas_store.read(app).mode);
+        assert_eq!(mode, CanvasMode::Draw, "Draw tab click must set Draw mode");
+        let layout_bounds = window
+            .debug_bounds("toolbar-mode-layout")
+            .expect("Layout tab must render");
+        window.simulate_click(
+            gpui_kit::point(
+                layout_bounds.origin.x + layout_bounds.size.width / 2.0,
+                layout_bounds.origin.y + layout_bounds.size.height / 2.0,
+            ),
+            gpui_kit::Modifiers::default(),
+        );
+        window.run_until_parked();
+        let mode = window.update(|_, app| app.global::<AppServices>().canvas_store.read(app).mode);
+        assert_eq!(
+            mode,
+            CanvasMode::Layout,
+            "Layout tab click must set Layout mode"
         );
 
-        // Task F13b: Toolbar roving focus is disabled, so Right on a
-        // focused toolbar button must not move focus to the next
-        // button (Left/Right stay the focus-independent Editor
-        // nudge keys, Task 3.3; this test binds no nudge keys, so
-        // the keystroke is a no-op and focus must stay put).
+        // Toolbar roving focus is disabled, so Right on a focused
+        // toolbar button must not move focus to the next button
+        // (Left/Right stay the focus-independent Editor nudge keys,
+        // Task 3.3; this test binds no nudge keys, so the keystroke
+        // is a no-op and focus must stay put).
         window.update(|window, app| {
-            window.click("mode-layout", app);
+            window.click("save", app);
         });
         window.run_until_parked();
         let focused_before = window.update(|window, app| window.focused(app));
         assert!(
             focused_before.is_some(),
-            "precondition: mode-layout button must hold focus after click"
+            "precondition: save button must hold focus after click"
         );
         window.simulate_keystrokes("right");
         window.run_until_parked();
