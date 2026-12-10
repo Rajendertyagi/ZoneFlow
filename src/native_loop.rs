@@ -1062,21 +1062,95 @@ fn apply_auto_snap_result(
     }
 }
 
-/// Drag-start restore decision (F4 Pass 3): take the mirrored rect for
-/// `hwnd` only when the setting is on, the cursor is not a resize
-/// cursor, and a mirror entry exists. The entry is removed exactly when
-/// the decision passes, so a second MOVESIZESTART for the same drag
-/// cannot restore twice. Pure (no Win32) so the gate matrix is testable.
-fn take_drag_start_restore(
+/// Whether `rect` currently matches a snapped placement: a single zone
+/// (size within 2px AND centre inside that zone), or a multi-zone span
+/// union (rect equals the bounding box of the zones whose centres fall
+/// inside it, within 2px — F6 span snaps cover several zones, so no
+/// single-zone match exists for them). Pure (no Win32) so the snapped
+/// check is unit-testable.
+fn window_matches_zone(rect: Rect, zones: &[(isize, Rect)]) -> bool {
+    if rect.w <= 0 || rect.h <= 0 {
+        return false;
+    }
+    let cx = rect.x + rect.w / 2;
+    let cy = rect.y + rect.h / 2;
+    if zones.iter().any(|(_, z)| {
+        (rect.w - z.w).abs() <= 2
+            && (rect.h - z.h).abs() <= 2
+            && cx >= z.x
+            && cx < z.x + z.w
+            && cy >= z.y
+            && cy < z.y + z.h
+    }) {
+        return true;
+    }
+    // Span-union fallback: bbox of zones centred inside `rect`.
+    let mut bbox: Option<(i32, i32, i32, i32)> = None;
+    for (_, z) in zones {
+        let (zcx, zcy) = (z.x + z.w / 2, z.y + z.h / 2);
+        if zcx >= rect.x && zcx < rect.x + rect.w && zcy >= rect.y && zcy < rect.y + rect.h {
+            let (zr, zb) = (z.x + z.w, z.y + z.h);
+            bbox = Some(match bbox {
+                None => (z.x, z.y, zr, zb),
+                Some((l, t, r, b)) => (l.min(z.x), t.min(z.y), r.max(zr), b.max(zb)),
+            });
+        }
+    }
+    match bbox {
+        Some((l, t, r, b)) => {
+            (rect.x - l).abs() <= 2
+                && (rect.y - t).abs() <= 2
+                && (rect.w - (r - l)).abs() <= 2
+                && (rect.h - (b - t)).abs() <= 2
+        }
+        None => false,
+    }
+}
+
+/// Drag-start decision (F4): what to do with the mirrored unsnap entry
+/// for `hwnd` at MOVESIZESTART.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DragStartAction {
+    /// Setting off, resize cursor, or no mirror entry: keep the entry
+    /// (if any) and do nothing.
+    None,
+    /// The window is still snapped to a zone: synchronously restore the
+    /// mirrored rect. The worker entry is deliberately retained for the
+    /// drop-outside `RestoreUnsnap` path.
+    Restore(windows::Win32::Foundation::RECT),
+    /// The window no longer matches any zone (already dragged away or
+    /// resized by hand): the mirrored entry is stale. Drop it locally
+    /// and tell the worker to drop its entry too, so the next mirror
+    /// re-push cannot resurrect it.
+    Stale,
+}
+
+/// Pure drag-start decision replacing the old take-and-restore gate: a
+/// mirror hit with the setting on and a non-resize cursor restores only
+/// when the window is still snapped (`window_matches_zone` against the
+/// native zone cache); otherwise the entry is stale. The mirror entry
+/// is removed exactly when the decision is `Restore` or `Stale`, so a
+/// second MOVESIZESTART for the same drag cannot act twice. Pure (no
+/// Win32) so the gate matrix is testable.
+fn drag_start_action(
     mirror: &mut HashMap<isize, windows::Win32::Foundation::RECT>,
     hwnd: isize,
     setting_enabled: bool,
     resize_cursor: bool,
-) -> Option<windows::Win32::Foundation::RECT> {
+    current: Rect,
+    zones: &[(isize, Rect)],
+) -> DragStartAction {
     if !setting_enabled || resize_cursor {
-        return None;
+        return DragStartAction::None;
     }
-    mirror.remove(&hwnd)
+    let Some(rect) = mirror.remove(&hwnd) else {
+        return DragStartAction::None;
+    };
+    if window_matches_zone(current, zones) {
+        DragStartAction::Restore(rect)
+    } else {
+        DragStartAction::Stale
+    }
 }
 
 /// Build a fresh unsnap mirror from one full-state `UnsnapMirror`
@@ -1566,7 +1640,7 @@ impl NativeLoop {
         for (hwnd, event, at) in events {
             match event {
                 EVENT_OBJECT_SHOW => self.show_debounce.observe(hwnd, at),
-                EVENT_SYSTEM_MOVESIZESTART => self.on_move_size_start(hwnd),
+                EVENT_SYSTEM_MOVESIZESTART => self.on_move_size_start(hwnd, cmd_tx),
                 _ => {}
             }
         }
@@ -1619,28 +1693,64 @@ impl NativeLoop {
         }
     }
 
-    /// F4 drag-start restore (Pass 3): on MOVESIZESTART, when the setting
-    /// is on, the cursor is not a resize cursor, and the mirror holds the
-    /// hwnd, synchronously restore the cached size keeping the current
-    /// top-left and drop the mirror entry.
+    /// F4 drag-start restore: on MOVESIZESTART, when the setting is on,
+    /// the cursor is not a resize cursor, and the mirror holds the hwnd,
+    /// validate that the window is still snapped (its current rect
+    /// matches a cached zone) before acting:
     ///
-    /// The worker cache entry is deliberately NOT consumed here: the
-    /// Windows move loop may override this synchronous restore during the
-    /// drag (the window keeps its zone size while moving), so consuming
-    /// the worker entry at drag start left the drop-outside
-    /// `RestoreUnsnap` with nothing to restore. The worker entry is
-    /// consumed only by drop-outside `RestoreUnsnap` or Win+Down unsnap.
-    fn on_move_size_start(&mut self, hwnd: isize) {
-        let Some(rect) = take_drag_start_restore(
+    /// - Still snapped → synchronously restore the cached size keeping
+    ///   the current top-left and drop the mirror entry. The worker
+    ///   cache entry is deliberately NOT consumed here: the Windows move
+    ///   loop may override this synchronous restore during the drag (the
+    ///   window keeps its zone size while moving), so consuming the
+    ///   worker entry at drag start left the drop-outside
+    ///   `RestoreUnsnap` with nothing to restore. The worker entry is
+    ///   consumed only by drop-outside `RestoreUnsnap` or Win+Down unsnap.
+    /// - No longer snapped (plain drag-away already restored the size,
+    ///   or the user resized by hand) → the entry is stale: drop the
+    ///   mirror entry and send `UnsnapConsumed` so the worker drops its
+    ///   entry too. Without this, the worker's next full-mirror re-push
+    ///   would resurrect the stale entry and a later drag-start would
+    ///   restore the old pre-snap size over a manual resize.
+    fn on_move_size_start(&mut self, hwnd: isize, cmd_tx: &mpsc::Sender<Command>) {
+        // Current window frame rect for the snapped check. Zone rects are
+        // visible-frame rects, so this must use DWM extended frame bounds
+        // (via the engine helper), not `GetWindowRect`, whose invisible
+        // resize borders would inflate the size past the 2px tolerance
+        // and misclassify every snapped window as stale. A failed read
+        // yields a zero rect, which matches no zone (→ Stale for a dead
+        // window).
+        let current = crate::engine::window_frame_rect(HWND(hwnd as *mut _));
+        let zones: Vec<(isize, Rect)> =
+            self.zones.iter().map(|z| (z.id as isize, z.rect)).collect();
+        match drag_start_action(
             &mut self.unsnap_mirror,
             hwnd,
             self.drag_snap.restore_unsnap_size,
             is_resize_cursor(),
-        ) else {
-            return;
-        };
-        let restored = crate::engine::restore_window_size_keep_top_left(HWND(hwnd as *mut _), rect);
-        tracing::info!(hwnd, restored, "drag-start unsnap restore");
+            current,
+            &zones,
+        ) {
+            DragStartAction::None => {}
+            DragStartAction::Restore(rect) => {
+                let restored =
+                    crate::engine::restore_window_size_keep_top_left(HWND(hwnd as *mut _), rect);
+                tracing::info!(hwnd, restored, "drag-start unsnap restore");
+            }
+            DragStartAction::Stale => {
+                tracing::info!(
+                    hwnd,
+                    "drag-start unsnap entry stale (window no longer snapped); dropping worker entry"
+                );
+                let (reply, _) = oneshot::channel();
+                if let Err(e) = cmd_tx.send(Command {
+                    payload: CommandPayload::UnsnapConsumed { hwnd },
+                    reply,
+                }) {
+                    tracing::warn!(error = %e, hwnd, "failed to forward UnsnapConsumed to worker");
+                }
+            }
+        }
     }
 
     /// Refresh cached overlay colours/alpha from a Settings change so the next
@@ -3467,7 +3577,7 @@ mod tests {
 
     #[test]
     fn f4_drag_start_restore_gate_matrix() {
-        use super::take_drag_start_restore;
+        use super::{drag_start_action, DragStartAction};
         use windows::Win32::Foundation::RECT;
         let rect = RECT {
             left: 5,
@@ -3475,23 +3585,205 @@ mod tests {
             right: 505,
             bottom: 406,
         };
+        // Zone the window is snapped to, and a current rect matching it.
+        let zones: Vec<(isize, Rect)> = vec![(
+            1,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 1040,
+            },
+        )];
+        let snapped = Rect {
+            x: 8,
+            y: 8,
+            w: 960,
+            h: 1040,
+        };
+        // A manually resized window: size matches no zone.
+        let unsnapped = Rect {
+            x: 100,
+            y: 100,
+            w: 500,
+            h: 400,
+        };
         let mut mirror: HashMap<isize, RECT> = HashMap::new();
         mirror.insert(42, rect);
-        // Setting off: no restore, entry kept.
-        assert_eq!(take_drag_start_restore(&mut mirror, 42, false, false), None);
-        assert!(mirror.contains_key(&42));
-        // Resize cursor: no restore, entry kept.
-        assert_eq!(take_drag_start_restore(&mut mirror, 42, true, true), None);
-        assert!(mirror.contains_key(&42));
-        // Unknown hwnd: no restore.
-        assert_eq!(take_drag_start_restore(&mut mirror, 7, true, false), None);
-        // Happy path: rect returned and entry consumed (no double-restore).
+        // Setting off: no action, entry kept.
         assert_eq!(
-            take_drag_start_restore(&mut mirror, 42, true, false),
-            Some(rect)
+            drag_start_action(&mut mirror, 42, false, false, snapped, &zones),
+            DragStartAction::None
+        );
+        assert!(mirror.contains_key(&42));
+        // Resize cursor: no action, entry kept.
+        assert_eq!(
+            drag_start_action(&mut mirror, 42, true, true, snapped, &zones),
+            DragStartAction::None
+        );
+        assert!(mirror.contains_key(&42));
+        // Unknown hwnd: no action.
+        assert_eq!(
+            drag_start_action(&mut mirror, 7, true, false, snapped, &zones),
+            DragStartAction::None
+        );
+        // Still snapped: Restore with the mirrored rect, entry consumed
+        // (no double-restore on a second MOVESIZESTART).
+        assert_eq!(
+            drag_start_action(&mut mirror, 42, true, false, snapped, &zones),
+            DragStartAction::Restore(rect)
         );
         assert!(!mirror.contains_key(&42));
-        assert_eq!(take_drag_start_restore(&mut mirror, 42, true, false), None);
+        assert_eq!(
+            drag_start_action(&mut mirror, 42, true, false, snapped, &zones),
+            DragStartAction::None
+        );
+        // No longer snapped: Stale, entry consumed locally (the caller
+        // forwards UnsnapConsumed so the worker drops its entry too).
+        mirror.insert(42, rect);
+        assert_eq!(
+            drag_start_action(&mut mirror, 42, true, false, unsnapped, &zones),
+            DragStartAction::Stale
+        );
+        assert!(!mirror.contains_key(&42));
+        assert_eq!(
+            drag_start_action(&mut mirror, 42, true, false, unsnapped, &zones),
+            DragStartAction::None
+        );
+    }
+
+    #[test]
+    fn window_matches_zone_size_and_centre_matrix() {
+        use super::window_matches_zone;
+        let zones: Vec<(isize, Rect)> = vec![
+            (
+                1,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 960,
+                    h: 1040,
+                },
+            ),
+            (
+                2,
+                Rect {
+                    x: 960,
+                    y: 0,
+                    w: 960,
+                    h: 1040,
+                },
+            ),
+        ];
+        // Exact zone size, centre inside the zone.
+        assert!(window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 1040
+            },
+            &zones
+        ));
+        // Within 2px on both axes still matches.
+        assert!(window_matches_zone(
+            Rect {
+                x: 1,
+                y: 2,
+                w: 958,
+                h: 1042
+            },
+            &zones
+        ));
+        assert!(window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 962,
+                h: 1038
+            },
+            &zones
+        ));
+        // 3px off on either axis does not match.
+        assert!(!window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 957,
+                h: 1040
+            },
+            &zones
+        ));
+        assert!(!window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 1043
+            },
+            &zones
+        ));
+        // Zone-sized but centre outside every zone (e.g. dragged off to
+        // a second monitor): not snapped.
+        assert!(!window_matches_zone(
+            Rect {
+                x: 2000,
+                y: 0,
+                w: 960,
+                h: 1040
+            },
+            &zones
+        ));
+        // Centre inside the second zone with that zone's size matches.
+        assert!(window_matches_zone(
+            Rect {
+                x: 968,
+                y: 8,
+                w: 960,
+                h: 1040
+            },
+            &zones
+        ));
+        // Span-union snap: rect equals the bbox of both zones (F6).
+        assert!(window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040
+            },
+            &zones
+        ));
+        // Near-miss union (20px narrower / shifted) does not match.
+        assert!(!window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1900,
+                h: 1040
+            },
+            &zones
+        ));
+        assert!(!window_matches_zone(
+            Rect {
+                x: 10,
+                y: 0,
+                w: 1920,
+                h: 1040
+            },
+            &zones
+        ));
+        // Degenerate rects and empty zone lists never match.
+        assert!(!window_matches_zone(Rect::default(), &zones));
+        assert!(!window_matches_zone(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 960,
+                h: 1040
+            },
+            &[]
+        ));
     }
 
     #[test]

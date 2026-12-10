@@ -191,6 +191,14 @@ pub enum CommandPayload {
     RestoreUnsnap {
         hwnd: isize,
     },
+    /// The native thread found the mirrored unsnap entry stale at drag
+    /// start (the window no longer matches any zone, so it was already
+    /// unsnapped/resized by hand); drop the worker cache entry so a later
+    /// command's mirror re-push cannot resurrect it. Idempotent; no state
+    /// change is emitted.
+    UnsnapConsumed {
+        hwnd: isize,
+    },
     /// Multi-zone span drop (F6): move `hwnd` to the bounding-box union
     /// `rect`. The worker validates the rect against the active profile's
     /// zones before moving.
@@ -240,6 +248,8 @@ impl CommandPayload {
             | CommandPayload::HotkeysResume
             // Drop-outside unsnap restore changes no authoritative state.
             | CommandPayload::RestoreUnsnap { .. }
+            // Stale-entry drop at drag start changes no authoritative state.
+            | CommandPayload::UnsnapConsumed { .. }
             // Auto-snap is a fire-and-forget native round-trip; the
             // AutoSnapResult/UnsnapMirror messages carry the outcome, not
             // a state-changed broadcast.
@@ -1575,7 +1585,11 @@ pub fn handle(
             // Persist before re-registering live: if the disk write fails
             // the command errors and the previously registered bindings stay
             // live, so live state never diverges from what is on disk.
-            inner.save().map_err(ApiError::Internal)?;
+            // Only hotkey bindings are written — any other unsaved draft
+            // edits must stay unsaved/dirty (same class as Task P1).
+            inner
+                .save_hotkey_bindings_only()
+                .map_err(ApiError::Internal)?;
             // F5: register the combined global + profile-switch map.
             ctx.notifier
                 .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
@@ -1622,7 +1636,11 @@ pub fn handle(
             inner.push_history();
             // Persist before re-registering live, mirroring HotkeysSet:
             // a failed write errors and live bindings stay unchanged.
-            inner.save().map_err(ApiError::Internal)?;
+            // Only hotkey bindings are written — any other unsaved draft
+            // edits must stay unsaved/dirty (same class as Task P1).
+            inner
+                .save_hotkey_bindings_only()
+                .map_err(ApiError::Internal)?;
             ctx.notifier
                 .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
             if binding.is_empty() {
@@ -1703,6 +1721,14 @@ pub fn handle(
                     }
                 }
             }
+            ok()
+        }
+        CommandPayload::UnsnapConsumed { hwnd } => {
+            // Stale-entry drop (drag start found the window no longer
+            // snapped): remove the worker cache entry so the next
+            // successful command's mirror re-push cannot resurrect it.
+            // Idempotent — an absent entry is still ok.
+            inner.unsnap_cache.remove(hwnd);
             ok()
         }
         CommandPayload::MoveWindowUnion { hwnd, rect } => {
@@ -2043,6 +2069,7 @@ mod tests {
             CommandPayload::SettingsGet,
             CommandPayload::HotkeysGet,
             CommandPayload::RestoreUnsnap { hwnd: 1 },
+            CommandPayload::UnsnapConsumed { hwnd: 1 },
             CommandPayload::AutoSnapWindow { hwnd: 1 },
             CommandPayload::LogsGet { since: 0 },
         ];
@@ -2165,10 +2192,10 @@ mod tests {
                 "mutation must emit state-changed: {payload:?}"
             );
         }
-        // 11 read-only + 34 mutations = all 45 variants listed here. Guards
+        // 12 read-only + 34 mutations = all 46 variants listed here. Guards
         // against a new variant being added to the match but forgotten in
         // this test.
-        assert_eq!(read_only.len() + mutating.len(), 45);
+        assert_eq!(read_only.len() + mutating.len(), 46);
     }
 
     /// The native completion ack must be classified as emitting so the worker
@@ -4386,6 +4413,77 @@ mod tests {
     }
 
     #[test]
+    fn hotkeys_set_with_unsaved_gap_edit_keeps_gap_unsaved_and_stays_dirty() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let path = inner.save_path.clone().unwrap();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        // Unsaved zone-layout edit that a hotkey-only save must not persist.
+        inner.draft.gap = 15;
+        assert!(inner.is_dirty());
+        let mut hotkeys = inner.draft.hotkeys.clone();
+        hotkeys.insert("clear_layout".into(), "Ctrl+Alt+F9".into());
+        handle(CommandPayload::HotkeysSet { hotkeys }, &mut inner, &mut ctx).unwrap();
+        assert_eq!(inner.draft.gap, 15, "draft gap edit is retained in memory");
+        assert!(
+            inner.is_dirty(),
+            "the unsaved gap edit must stay dirty after a hotkey-only save"
+        );
+        let written: crate::config::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.gap, 8, "on-disk gap must be the OLD saved value");
+        assert_eq!(
+            written.hotkeys.get("clear_layout").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        let baseline: crate::config::AppConfig =
+            serde_json::from_str(&inner.last_saved_json).unwrap();
+        assert_eq!(baseline.gap, 8, "baseline gap must be unchanged");
+        assert_eq!(
+            baseline.hotkeys.get("clear_layout").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_profile_hotkey_with_unsaved_gap_edit_keeps_gap_unsaved_and_stays_dirty() {
+        let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let path = inner.save_path.clone().unwrap();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        inner.draft.gap = 15;
+        assert!(inner.is_dirty());
+        handle(
+            CommandPayload::SetProfileHotkey {
+                name: "Coding".into(),
+                binding: "Ctrl+Alt+F9".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.gap, 15, "draft gap edit is retained in memory");
+        assert!(
+            inner.is_dirty(),
+            "the unsaved gap edit must stay dirty after a profile-hotkey save"
+        );
+        let written: crate::config::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.gap, 8, "on-disk gap must be the OLD saved value");
+        assert_eq!(written.profiles["Coding"].hotkey, "Ctrl+Alt+F9");
+        let baseline: crate::config::AppConfig =
+            serde_json::from_str(&inner.last_saved_json).unwrap();
+        assert_eq!(baseline.gap, 8, "baseline gap must be unchanged");
+        assert_eq!(baseline.profiles["Coding"].hotkey, "Ctrl+Alt+F9");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn hotkeys_set_save_failure_returns_error_without_reregistering() {
         let (mut inner, queue, shutdown, mut cache) = setup();
         inner.save_path = Some(failing_save_path());
@@ -5279,6 +5377,40 @@ mod tests {
             "setting off must not consult/consume the entry"
         );
         destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn unsnap_consumed_drops_worker_entry_idempotently() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        inner.unsnap_cache.map.insert(
+            4242,
+            windows::Win32::Foundation::RECT {
+                left: 10,
+                top: 20,
+                right: 410,
+                bottom: 320,
+            },
+        );
+        assert!(inner.unsnap_cache.contains(4242));
+        handle(
+            CommandPayload::UnsnapConsumed { hwnd: 4242 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(
+            !inner.unsnap_cache.contains(4242),
+            "stale entry must be dropped from the worker cache"
+        );
+        // Second consume (already gone): still ok, no panic.
+        handle(
+            CommandPayload::UnsnapConsumed { hwnd: 4242 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(!inner.unsnap_cache.contains(4242));
     }
 
     /* ---------------- F7: auto-snap (Pass 3) ---------------- */

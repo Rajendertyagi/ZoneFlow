@@ -77,6 +77,47 @@ pub fn work_area() -> Rect {
     }
 }
 
+/// The window's visible-frame rect (DWM extended frame bounds), falling
+/// back to the outer `GetWindowRect` when DWM refuses. Zone rects are
+/// frame rects (see the border compensation in `move_window_with_retries`),
+/// so snapped-ness comparisons must use this, not the outer rect, which
+/// includes invisible resize borders. Returns a zero rect when both
+/// queries fail (dead window).
+pub(crate) fn window_frame_rect(hwnd: HWND) -> Rect {
+    // SAFETY: `hwnd` is a caller-supplied handle used only for these
+    // synchronous calls. Both output `RECT`s are locals that live for the
+    // whole call; the DWM attribute id and byte size match `RECT`. No
+    // pointer escapes.
+    unsafe {
+        let mut dwm = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut dwm as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+        {
+            return Rect {
+                x: dwm.left,
+                y: dwm.top,
+                w: dwm.right - dwm.left,
+                h: dwm.bottom - dwm.top,
+            };
+        }
+        let mut win = RECT::default();
+        if GetWindowRect(hwnd, &mut win).is_ok() {
+            return Rect {
+                x: win.left,
+                y: win.top,
+                w: win.right - win.left,
+                h: win.bottom - win.top,
+            };
+        }
+        Rect::default()
+    }
+}
+
 fn invisible_borders(hwnd: HWND) -> (i32, i32, i32, i32) {
     // SAFETY: `hwnd` is a caller-supplied window handle used only for the duration
     // of these synchronous calls. Both output `RECT`s are local, aligned, and live

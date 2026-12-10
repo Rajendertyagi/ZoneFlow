@@ -388,20 +388,14 @@ impl Inner {
         Ok(())
     }
 
-    /// Persist ONLY the draft's `custom_apps`, leaving every other unsaved
-    /// draft edit unsaved (Task P1).
-    ///
-    /// The saved config is reconstructed from the dirty baseline
-    /// (`last_saved_json`); if that is empty/unparsable the config file is
-    /// read instead. If neither yields a config, this returns an error and
-    /// changes nothing — it never falls back to saving the full draft.
-    /// On success the baseline becomes the patched saved config, so dirty
-    /// state is exactly what it was before the custom-app change: other
-    /// unsaved edits stay dirty and a clean draft stays clean. Settings did
-    /// not change, so `refresh_loaded_settings` is intentionally not called.
-    pub fn save_custom_apps_only(&mut self) -> Result<(), String> {
-        let mut saved: AppConfig = match serde_json::from_str::<AppConfig>(&self.last_saved_json) {
-            Ok(cfg) => cfg,
+    /// Reconstruct the saved config for a partial (single-field-group) save:
+    /// from the dirty baseline (`last_saved_json`) first; if that is
+    /// empty/unparsable, from the config file instead. If neither yields a
+    /// config, returns an error and changes nothing — callers must never
+    /// fall back to saving the full draft.
+    fn saved_baseline_config(&self) -> Result<AppConfig, String> {
+        match serde_json::from_str::<AppConfig>(&self.last_saved_json) {
+            Ok(cfg) => Ok(cfg),
             Err(baseline_err) => {
                 let path = self
                     .save_path
@@ -418,19 +412,62 @@ impl Inner {
                         "saved baseline is invalid ({baseline_err}) and config file {} could not be parsed: {e}",
                         path.display()
                     )
-                })?
+                })
             }
-        };
-        saved.custom_apps = self.draft.custom_apps.clone();
+        }
+    }
+
+    /// Write a patched saved config (see [`Self::saved_baseline_config`]) to
+    /// disk and, only on success, make it the new dirty baseline. Settings
+    /// did not change in a partial save, so `refresh_loaded_settings` is
+    /// intentionally not called. A failed write leaves the baseline
+    /// untouched.
+    fn persist_patched_saved(&mut self, saved: &AppConfig) -> Result<(), String> {
         match self.save_path.clone() {
-            Some(path) => {
-                crate::config::save_config_to(&path, &saved).map_err(|e| e.to_string())?
-            }
-            None => crate::config::save_config_to(&crate::config::config_path(), &saved)
+            Some(path) => crate::config::save_config_to(&path, saved).map_err(|e| e.to_string())?,
+            None => crate::config::save_config_to(&crate::config::config_path(), saved)
                 .map_err(|e| e.to_string())?,
         }
-        self.last_saved_json = serde_json::to_string(&saved).unwrap_or_default();
+        self.last_saved_json = serde_json::to_string(saved).unwrap_or_default();
         Ok(())
+    }
+
+    /// Persist ONLY the draft's `custom_apps`, leaving every other unsaved
+    /// draft edit unsaved (Task P1).
+    ///
+    /// The saved config is reconstructed from the dirty baseline
+    /// (`last_saved_json`); if that is empty/unparsable the config file is
+    /// read instead. If neither yields a config, this returns an error and
+    /// changes nothing — it never falls back to saving the full draft.
+    /// On success the baseline becomes the patched saved config, so dirty
+    /// state is exactly what it was before the custom-app change: other
+    /// unsaved edits stay dirty and a clean draft stays clean. Settings did
+    /// not change, so `refresh_loaded_settings` is intentionally not called.
+    pub fn save_custom_apps_only(&mut self) -> Result<(), String> {
+        let mut saved = self.saved_baseline_config()?;
+        saved.custom_apps = self.draft.custom_apps.clone();
+        self.persist_patched_saved(&saved)
+    }
+
+    /// Persist ONLY the draft's hotkey bindings — the global `hotkeys` map
+    /// and each profile's `hotkey` — leaving every other unsaved draft edit
+    /// unsaved. Mirrors [`Self::save_custom_apps_only`] (Task P1 class):
+    /// baseline-first reconstruction, file fallback, error changes nothing,
+    /// baseline updated only on success, no `refresh_loaded_settings`.
+    ///
+    /// A draft profile that is missing from the saved config is skipped:
+    /// the hotkey handlers never add profiles, so such a profile is itself
+    /// an unsaved edit and its hotkey stays unsaved (and the draft stays
+    /// dirty) until a full save.
+    pub fn save_hotkey_bindings_only(&mut self) -> Result<(), String> {
+        let mut saved = self.saved_baseline_config()?;
+        saved.hotkeys = self.draft.hotkeys.clone();
+        for (name, profile) in &self.draft.profiles {
+            if let Some(saved_profile) = saved.profiles.get_mut(name) {
+                saved_profile.hotkey = profile.hotkey.clone();
+            }
+        }
+        self.persist_patched_saved(&saved)
     }
 
     /// Build the full `GET /api/state` snapshot. `work_area`, the shared
@@ -771,6 +808,210 @@ mod tests {
             "the config file must be unchanged on failure"
         );
         assert_eq!(s.draft.gap, 15);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_hotkey_bindings_only_persists_only_hotkeys_and_keeps_other_edits_dirty() {
+        let path = temp_save_path("hotkey_only_dirty");
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(path.clone());
+        // Unsaved edit that must NOT be persisted by the hotkey save.
+        s.draft.gap = 15;
+        s.draft
+            .hotkeys
+            .insert("clear_layout".into(), "Ctrl+Alt+F9".into());
+        s.draft.profiles.get_mut("Coding").unwrap().hotkey = "Ctrl+Alt+F8".into();
+        assert!(s.is_dirty());
+
+        s.save_hotkey_bindings_only().unwrap();
+
+        assert_eq!(s.draft.gap, 15, "draft edit is retained in memory");
+        assert!(s.is_dirty(), "other unsaved edits stay dirty");
+        let written: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.gap, 8, "on-disk gap must be the OLD saved value");
+        assert_eq!(
+            written.hotkeys.get("clear_layout").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        assert_eq!(written.profiles["Coding"].hotkey, "Ctrl+Alt+F8");
+        let baseline: AppConfig = serde_json::from_str(&s.last_saved_json).unwrap();
+        assert_eq!(baseline.gap, 8, "baseline reflects only the hotkey changes");
+        assert_eq!(
+            baseline.hotkeys.get("clear_layout").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        assert_eq!(baseline.profiles["Coding"].hotkey, "Ctrl+Alt+F8");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_hotkey_bindings_only_on_clean_draft_stays_clean() {
+        let path = temp_save_path("hotkey_only_clean");
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(path.clone());
+        assert!(!s.is_dirty());
+        s.draft
+            .hotkeys
+            .insert("clear_layout".into(), "Ctrl+Alt+F9".into());
+        s.draft.profiles.get_mut("Coding").unwrap().hotkey = "Ctrl+Alt+F8".into();
+
+        s.save_hotkey_bindings_only().unwrap();
+
+        assert!(!s.is_dirty(), "a clean draft stays clean after the patch");
+        let written: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written.hotkeys.get("clear_layout").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        assert_eq!(written.profiles["Coding"].hotkey, "Ctrl+Alt+F8");
+        assert_eq!(written.gap, 8);
+
+        // Clearing a profile hotkey on a clean draft also stays clean.
+        s.draft.profiles.get_mut("Coding").unwrap().hotkey.clear();
+        s.save_hotkey_bindings_only().unwrap();
+        assert!(!s.is_dirty());
+        let written: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.profiles["Coding"].hotkey, "");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_hotkey_bindings_only_failure_keeps_baseline_unchanged() {
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(failing_save_path());
+        s.draft.gap = 15;
+        s.draft
+            .hotkeys
+            .insert("clear_layout".into(), "Ctrl+Alt+F9".into());
+        s.draft.profiles.get_mut("Coding").unwrap().hotkey = "Ctrl+Alt+F8".into();
+        let baseline_before = s.last_saved_json.clone();
+        assert!(s.is_dirty());
+
+        assert!(
+            s.save_hotkey_bindings_only().is_err(),
+            "the write must fail"
+        );
+        assert_eq!(
+            s.last_saved_json, baseline_before,
+            "a failed patch must not move the baseline"
+        );
+        assert!(s.is_dirty());
+        assert_eq!(s.draft.gap, 15);
+        assert_eq!(
+            s.draft.hotkeys.get("clear_layout").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        assert_eq!(s.draft.profiles["Coding"].hotkey, "Ctrl+Alt+F8");
+    }
+
+    #[test]
+    fn save_hotkey_bindings_only_falls_back_to_config_file_when_baseline_invalid() {
+        let path = temp_save_path("hotkey_only_fallback");
+        // On-disk saved config: old gap, old hotkeys.
+        let mut on_disk = cfg();
+        on_disk.gap = 8;
+        crate::config::save_config_to(&path, &on_disk).unwrap();
+
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(path.clone());
+        s.last_saved_json = "not valid json".into();
+        s.draft.gap = 15;
+        s.draft
+            .hotkeys
+            .insert("clear_layout".into(), "Ctrl+Alt+F9".into());
+        s.draft.profiles.get_mut("Coding").unwrap().hotkey = "Ctrl+Alt+F8".into();
+
+        s.save_hotkey_bindings_only().unwrap();
+
+        let written: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.gap, 8, "fallback must patch the file's old gap");
+        assert_eq!(
+            written.hotkeys.get("clear_layout").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        assert_eq!(written.profiles["Coding"].hotkey, "Ctrl+Alt+F8");
+        assert_eq!(s.draft.gap, 15);
+        assert!(s.is_dirty(), "the unsaved gap edit stays dirty");
+        let baseline: AppConfig = serde_json::from_str(&s.last_saved_json).unwrap();
+        assert_eq!(baseline.gap, 8);
+        assert_eq!(
+            baseline.hotkeys.get("clear_layout").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        assert_eq!(baseline.profiles["Coding"].hotkey, "Ctrl+Alt+F8");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_hotkey_bindings_only_errors_when_baseline_and_file_both_invalid() {
+        let path = temp_save_path("hotkey_only_both_invalid");
+        std::fs::write(&path, "{ not json").unwrap();
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(path.clone());
+        s.last_saved_json = String::new();
+        s.draft.gap = 15;
+        s.draft
+            .hotkeys
+            .insert("clear_layout".into(), "Ctrl+Alt+F9".into());
+        let baseline_before = s.last_saved_json.clone();
+
+        assert!(
+            s.save_hotkey_bindings_only().is_err(),
+            "must never fall back to saving the full draft"
+        );
+        assert_eq!(s.last_saved_json, baseline_before);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ not json",
+            "the config file must be unchanged on failure"
+        );
+        assert_eq!(s.draft.gap, 15);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_hotkey_bindings_only_skips_profiles_missing_from_saved() {
+        let path = temp_save_path("hotkey_only_missing_profile");
+        let mut s = Inner::new(cfg());
+        s.save_path = Some(path.clone());
+        // A draft-only profile (itself an unsaved edit) with a hotkey: the
+        // hotkey save must not invent it in the saved config.
+        s.draft.profiles.insert(
+            "DraftOnly".into(),
+            Profile {
+                name: "DraftOnly".into(),
+                hotkey: "Ctrl+Alt+F7".into(),
+                zones: Vec::new(),
+            },
+        );
+        s.draft
+            .hotkeys
+            .insert("clear_layout".into(), "Ctrl+Alt+F9".into());
+        assert!(s.is_dirty());
+
+        s.save_hotkey_bindings_only().unwrap();
+
+        let written: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            !written.profiles.contains_key("DraftOnly"),
+            "a profile missing from the saved config is skipped, not inserted"
+        );
+        assert_eq!(
+            written.hotkeys.get("clear_layout").map(String::as_str),
+            Some("Ctrl+Alt+F9")
+        );
+        assert!(
+            s.is_dirty(),
+            "the unsaved new profile keeps the draft dirty"
+        );
+        let baseline: AppConfig = serde_json::from_str(&s.last_saved_json).unwrap();
+        assert!(!baseline.profiles.contains_key("DraftOnly"));
         let _ = std::fs::remove_file(&path);
     }
 
