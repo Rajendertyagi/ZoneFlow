@@ -431,37 +431,36 @@ impl RootView {
                 });
             })
         };
-        // Overflow menu: Preview / Revert / Disable layout with their
-        // exact former commands (run_apply/run_command carry the
+        // Preview / Revert / Disable layout: direct Row 2 buttons with
+        // their exact former commands (run_apply/run_command carry the
         // dirty-confirm guards internally).
-        let more_button = Button::new("editor-more-menu")
-            .label("⋯")
-            .small()
-            .dropdown_menu(move |menu, _, _| {
-                menu.item(PopupMenuItem::new("Preview").on_click(|_, _, cx| {
-                    cx.stop_propagation();
+        let preview_button =
+            Button::new("preview")
+                .label("Preview")
+                .small()
+                .on_click(|_, _, cx| {
                     crate::gui::commands::run_apply(cx, CommandPayload::Preview);
-                }))
-                .item(PopupMenuItem::new("Revert").on_click(|_, _, cx| {
-                    cx.stop_propagation();
-                    crate::gui::commands::run_command(cx, CommandPayload::Revert, "revert");
-                }))
-                .item(
-                    PopupMenuItem::new(if enabled {
-                        "Disable layout"
-                    } else {
-                        "Enable layout"
-                    })
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let payload = if enabled {
-                            CommandPayload::Disable
-                        } else {
-                            CommandPayload::Enable
-                        };
-                        crate::gui::commands::run_command(cx, payload, "toggle layout");
-                    }),
-                )
+                });
+        let revert_button = Button::new("revert")
+            .label("Revert")
+            .small()
+            .on_click(|_, _, cx| {
+                crate::gui::commands::run_command(cx, CommandPayload::Revert, "revert");
+            });
+        let toggle_layout_button = Button::new("toggle-layout")
+            .label(if enabled {
+                "Disable layout"
+            } else {
+                "Enable layout"
+            })
+            .small()
+            .on_click(move |_, _, cx| {
+                let payload = if enabled {
+                    CommandPayload::Disable
+                } else {
+                    CommandPayload::Enable
+                };
+                crate::gui::commands::run_command(cx, payload, "toggle layout");
             });
 
         // Vertical dividers between row groups.
@@ -493,8 +492,7 @@ impl RootView {
             .min_w_0()
             .child(save_button)
             .child(apply_button)
-            .child(launch_button)
-            .child(more_button);
+            .child(launch_button);
         // `.p_0()` cancels each Small toolbar's own `p_1` so the
         // wrapper's `p_2` remains the only padding, as before.
         let row1 = Toolbar::new("editor-toolbar-row1")
@@ -525,7 +523,11 @@ impl RootView {
             .items_center()
             .flex_wrap()
             .min_w_0()
-            .child(gap_button);
+            .child(gap_button)
+            .child(preview_button)
+            .child(divider(cx))
+            .child(revert_button)
+            .child(toggle_layout_button);
         let row2 = Toolbar::new("editor-toolbar-row2")
             .disabled(true)
             .small()

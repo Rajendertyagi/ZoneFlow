@@ -387,6 +387,7 @@ impl Render for LibraryState {
         let source_switcher = TabBar::new("library-source")
             .segmented()
             .small()
+            .w_full()
             .selected_index(source_index)
             .on_click(move |ix, _window, cx| {
                 let source = [AppSource::Installed, AppSource::Running][*ix];
@@ -395,9 +396,11 @@ impl Render for LibraryState {
             .children([
                 Tab::new()
                     .label("Installed")
+                    .flex_1()
                     .debug_selector(|| "library-source-installed".to_string()),
                 Tab::new()
                     .label("Running")
+                    .flex_1()
                     .debug_selector(|| "library-source-running".to_string()),
             ])
             .into_any_element();
@@ -663,6 +666,27 @@ mod tests {
             s
         });
         window.update(|window, cx| window.render_frame(cx));
+        // The segmented switcher stretches to the full sidebar width:
+        // both tabs share it equally and the Running tab's right edge
+        // aligns with the ＋ Add exe button pinned at the header's
+        // right edge (same content column as the search input below).
+        let installed = window
+            .debug_bounds("library-source-installed")
+            .expect("Installed tab must render");
+        let running = window
+            .debug_bounds("library-source-running")
+            .expect("Running tab must render");
+        let add_exe = window.update(|window, _app| window.find("library-add-custom").bounds());
+        assert!(
+            (f32::from(installed.size.width) - f32::from(running.size.width)).abs() < 2.0,
+            "segmented tabs must share the width equally: installed {installed:?} running {running:?}"
+        );
+        let running_right = f32::from(running.origin.x + running.size.width);
+        let add_right = f32::from(add_exe.origin.x + add_exe.size.width);
+        assert!(
+            (running_right - add_right).abs() < 4.0,
+            "switcher must stretch to the sidebar width: running right {running_right} vs add-exe right {add_right}"
+        );
         let click_tab = |window: &mut gpui_kit::VisualTestContext, selector: &'static str| {
             let b = window
                 .debug_bounds(selector)

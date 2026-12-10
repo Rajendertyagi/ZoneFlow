@@ -7216,7 +7216,7 @@ mod tests {
     /// control is present inside the window (wrapping allowed) with
     /// row 2 below row 1; at wide width each row shares one band and
     /// the right groups pin to the right edge. Preview/Revert/Disable
-    /// layout live in the ⋯ overflow menu and dispatch from there;
+    /// layout sit directly on row 2 and dispatch from there;
     /// the segmented mode control switches CanvasMode.
     #[gpui_kit::test]
     fn toolbar_controls_visible_and_wrap(cx: &mut gpui_kit::TestAppContext) {
@@ -7290,7 +7290,7 @@ mod tests {
 
         // Every always-visible toolbar control is inside the WINDOW
         // at minimum size (wrapping allowed); Preview/Revert/Disable
-        // layout live in the ⋯ overflow menu (asserted below).
+        // layout sit directly on row 2 (asserted below).
         let row1_labels = [
             "Layout",
             "Draw",
@@ -7302,7 +7302,16 @@ mod tests {
             "Apply",
             "Launch & Arrange",
         ];
-        let row2_labels = ["Split ↔", "Split ↕", "Merge", "Remove", "Gap"];
+        let row2_labels = [
+            "Split ↔",
+            "Split ↕",
+            "Merge",
+            "Remove",
+            "Gap",
+            "Preview",
+            "Revert",
+            "Disable layout",
+        ];
         for label in row1_labels.iter().chain(row2_labels.iter()) {
             let b = window.update(|window, _app| window.find_by_label(label).bounds());
             assert!(
@@ -7500,17 +7509,19 @@ mod tests {
             "editor-toolbar bounds {toolbar_bounds:?} must be inside the window"
         );
         let toolbar_right = f32::from(toolbar_bounds.origin.x + toolbar_bounds.size.width);
-        let more_bounds = window.update(|window, _app| window.find("editor-more-menu").bounds());
-        let more_right = f32::from(more_bounds.origin.x + more_bounds.size.width);
+        let launch_bounds =
+            window.update(|window, _app| window.find_by_label("Launch & Arrange").bounds());
+        let launch_right = f32::from(launch_bounds.origin.x + launch_bounds.size.width);
         assert!(
-            (0.0..=16.0).contains(&(toolbar_right - more_right)),
-            "⋯ must pin to the row-1 right edge: more {more_bounds:?} toolbar {toolbar_bounds:?}"
+            (0.0..=16.0).contains(&(toolbar_right - launch_right)),
+            "Launch & Arrange must pin to the row-1 right edge: launch {launch_bounds:?} toolbar {toolbar_bounds:?}"
         );
-        let gap_bounds = window.update(|window, _app| window.find_by_label("Gap").bounds());
-        let gap_right = f32::from(gap_bounds.origin.x + gap_bounds.size.width);
+        let toggle_bounds =
+            window.update(|window, _app| window.find_by_label("Disable layout").bounds());
+        let toggle_right = f32::from(toggle_bounds.origin.x + toggle_bounds.size.width);
         assert!(
-            (0.0..=16.0).contains(&(toolbar_right - gap_right)),
-            "Gap must pin to the row-2 right edge: gap {gap_bounds:?} toolbar {toolbar_bounds:?}"
+            (0.0..=16.0).contains(&(toolbar_right - toggle_right)),
+            "Disable layout must pin to the row-2 right edge: toggle {toggle_bounds:?} toolbar {toolbar_bounds:?}"
         );
         // At a narrow width (below the real 960px window minimum, to
         // stress the wrapping rows) every always-visible control
@@ -7550,45 +7561,15 @@ mod tests {
             "ratio input bounds {ratio_narrow:?} must be inside the 640px window"
         );
 
-        // Overflow menu: Preview/Revert/Disable layout live behind
-        // the ⋯ button; opening it shows all three items inside the
-        // window and each dispatches its exact former command.
+        // Preview/Revert/Disable layout sit directly on row 2; each
+        // dispatches its exact former command.
         window.simulate_resize(gpui_kit::size(gpui_kit::px(960.0), gpui_kit::px(600.0)));
         window.run_until_parked();
         while cmd_requests_rx.try_recv().is_ok() {}
-        window.update(|window, app| {
-            window.click("editor-more-menu", app);
-        });
-        window.run_until_parked();
-        for label in ["Preview", "Revert", "Disable layout"] {
-            let b = window.update(|window, _app| window.find_by_label(label).bounds());
-            assert!(
-                b.origin.x >= gpui_kit::px(0.0)
-                    && b.origin.y >= gpui_kit::px(0.0)
-                    && b.origin.x + b.size.width <= gpui_kit::px(960.0)
-                    && b.origin.y + b.size.height <= gpui_kit::px(600.0),
-                "{label} menu item bounds {b:?} must be inside the 960x600 window"
-            );
-        }
-        // Dismiss with an outside click, then dispatch each item.
-        window.simulate_click(
-            gpui_kit::point(gpui_kit::px(5.0), gpui_kit::px(5.0)),
-            gpui_kit::Modifiers::default(),
-        );
-        window.run_until_parked();
-        let mut dispatch_menu_item = |window: &mut gpui_kit::VisualTestContext, label: &str| {
+        let mut dispatch_button = |window: &mut gpui_kit::VisualTestContext, id: &'static str| {
             window.update(|window, app| {
-                window.click("editor-more-menu", app);
+                window.click(id, app);
             });
-            window.run_until_parked();
-            let item = window.update(|window, _app| window.find_by_label(label).bounds());
-            window.simulate_click(
-                gpui_kit::point(
-                    item.origin.x + item.size.width / 2.0,
-                    item.origin.y + item.size.height / 2.0,
-                ),
-                gpui_kit::Modifiers::default(),
-            );
             window.run_until_parked();
             let mut payloads = Vec::new();
             while let Ok(req) = cmd_requests_rx.try_recv() {
@@ -7596,20 +7577,20 @@ mod tests {
             }
             payloads
         };
-        let payloads = dispatch_menu_item(window, "Revert");
+        let payloads = dispatch_button(window, "revert");
         assert!(
             payloads.iter().any(|p| p.contains("Revert")),
-            "Revert menu item must dispatch Revert, got: {payloads:?}"
+            "Revert button must dispatch Revert, got: {payloads:?}"
         );
-        let payloads = dispatch_menu_item(window, "Preview");
+        let payloads = dispatch_button(window, "preview");
         assert!(
             payloads.iter().any(|p| p.contains("Preview")),
-            "Preview menu item must dispatch Preview, got: {payloads:?}"
+            "Preview button must dispatch Preview, got: {payloads:?}"
         );
-        let payloads = dispatch_menu_item(window, "Disable layout");
+        let payloads = dispatch_button(window, "toggle-layout");
         assert!(
             payloads.iter().any(|p| p.contains("Disable")),
-            "Disable layout menu item must dispatch Disable, got: {payloads:?}"
+            "Disable layout button must dispatch Disable, got: {payloads:?}"
         );
 
         // Segmented mode control: the Draw tab sets CanvasMode::Draw
