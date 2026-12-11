@@ -1394,6 +1394,20 @@ pub struct NativeLoop {
     overlay_old: HGDIOBJ,
     /// Work-area size the cached DIB was created for.
     overlay_size: (i32, i32),
+    /// Perf H1b (Phase 2): when true, the next `paint_overlay` must
+    /// full-clear and repaint every zone (zone-set/style/work-area/show
+    /// transitions, DIB recreation, upload failure). Starts true so the
+    /// first paint is always full.
+    overlay_full_dirty: bool,
+    /// Perf H1b: dynamic overlay state painted by the last successful
+    /// `paint_overlay`. A paint whose current hover/span state matches
+    /// these (and `overlay_full_dirty` is false) is skipped entirely —
+    /// the DIB and the layered-window surface already show exactly that
+    /// frame. Otherwise the dirty clips are the previous + current hover
+    /// and span rects.
+    overlay_prev_hover: i32,
+    overlay_prev_span: Option<Rect>,
+    overlay_prev_span_anchor: Option<i32>,
 }
 
 impl NativeLoop {
@@ -1610,6 +1624,10 @@ impl NativeLoop {
             overlay_bits: std::ptr::null_mut(),
             overlay_old: HGDIOBJ::default(),
             overlay_size: (0, 0),
+            overlay_full_dirty: true,
+            overlay_prev_hover: -1,
+            overlay_prev_span: None,
+            overlay_prev_span_anchor: None,
         };
         // F7: install the WinEvent hooks now when the setting is on (the
         // queued SetAutoSnap message re-asserts the same state idempotently).
@@ -1627,6 +1645,8 @@ impl NativeLoop {
     /// worker after every state change.
     pub fn set_zones(&mut self, zones: Vec<OverlayZone>) {
         self.zones = zones;
+        // Perf H1b: a new zone set invalidates the painted buffer.
+        self.overlay_full_dirty = true;
     }
 
     /// Refresh the drag-snap trigger options from a Settings change (F1) so
@@ -1909,6 +1929,8 @@ impl NativeLoop {
         }
         self.inactive_alpha = inactive_alpha;
         self.active_alpha = active_alpha;
+        // Perf H1b: restyling invalidates the painted buffer.
+        self.overlay_full_dirty = true;
     }
 
     /// Run the message loop. Returns when the shutdown event is signalled or
@@ -2250,14 +2272,19 @@ impl NativeLoop {
         }
     }
 
-    fn show_overlay(&self) {
+    fn show_overlay(&mut self) {
+        // Perf H1b: the layered surface may not survive a hide/show cycle
+        // (and zones may have changed while hidden), so the next paint
+        // after a show is always a full repaint.
+        self.overlay_full_dirty = true;
         // SAFETY: `self.overlay` is a valid window created on this thread.
         unsafe {
             let _ = ShowWindow(self.overlay, SW_SHOW);
         }
     }
 
-    fn hide_overlay(&self) {
+    fn hide_overlay(&mut self) {
+        self.overlay_full_dirty = true;
         // SAFETY: `self.overlay` is a valid window created on this thread.
         unsafe {
             let _ = ShowWindow(self.overlay, SW_HIDE);
@@ -2792,6 +2819,9 @@ impl NativeLoop {
     /// Release the cached overlay DIB exactly once. Idempotent: handles are
     /// invalidated here, so the `Drop` backstop after `finish()` is a no-op.
     fn release_overlay_dib(&mut self) {
+        // Perf H1b: whatever follows a release recreates the DIB, and a
+        // fresh DIB must be fully repainted before it is uploaded.
+        self.overlay_full_dirty = true;
         if self.overlay_bitmap.is_invalid() {
             return;
         }
@@ -2870,6 +2900,8 @@ impl NativeLoop {
             self.overlay_bits = bits;
             self.overlay_old = old;
             self.overlay_size = (self.work.w, self.work.h);
+            // Perf H1b: a freshly created DIB holds no valid frame.
+            self.overlay_full_dirty = true;
             true
         }
     }
@@ -2878,12 +2910,65 @@ impl NativeLoop {
     /// Each zone is filled with its tint at the configured alpha and outlined;
     /// the hovered zone gets a thicker, fully opaque highlight border. The DIB
     /// is cached across frames (perf H1) and released in `finish()`/`Drop`.
+    ///
+    /// Perf H1b (Phase 2, measured): only the dynamic state (hover zone +
+    /// span union) changes between drag frames, so a paint whose dynamic
+    /// state matches the previous frame is skipped entirely, and otherwise
+    /// only the previous + current dynamic rects are cleared and repainted
+    /// (zones intersecting those clips, blits clipped to them, labels only
+    /// for repainted zones). Zone-set/style/work-area/show transitions and
+    /// upload failures force a full repaint. The upload itself remains the
+    /// classic full-window `UpdateLayeredWindow`: measured upload share was
+    /// ~29% of paint time (CPU buffer work dominated), below the >50%
+    /// threshold for adopting `UpdateLayeredWindowIndirect`.
     fn paint_overlay(&mut self) {
         if self.zones.is_empty() || self.tints.is_empty() {
             return;
         }
         if !self.ensure_overlay_dib() {
             return;
+        }
+        // Unchanged dynamic state: the DIB and the layered-window surface
+        // already show exactly this frame (perf H1b skip).
+        if !self.overlay_full_dirty
+            && self.overlay_prev_hover == self.hover_zone
+            && self.overlay_prev_span == self.span_union
+            && self.overlay_prev_span_anchor == self.span_anchor
+        {
+            return;
+        }
+        let full_rect = (
+            0usize,
+            0usize,
+            self.work.w.max(0) as usize,
+            self.work.h.max(0) as usize,
+        );
+        let mut full = self.overlay_full_dirty;
+        let mut clips: Vec<(usize, usize, usize, usize)> = vec![full_rect];
+        if !full {
+            let prev_hover_rect = if self.overlay_prev_hover >= 0 {
+                self.zone_rect(self.overlay_prev_hover)
+            } else {
+                None
+            };
+            let curr_hover_rect = if self.hover_zone >= 0 {
+                self.zone_rect(self.hover_zone)
+            } else {
+                None
+            };
+            clips = overlay_dirty_clips(
+                prev_hover_rect,
+                curr_hover_rect,
+                self.overlay_prev_span,
+                self.span_union,
+                self.work,
+            );
+            if clips.is_empty() {
+                // Dynamic state changed but every rect fell outside the
+                // work area (or vanished): fall back to a safe full repaint.
+                full = true;
+                clips = vec![full_rect];
+            }
         }
         // SAFETY: `ensure_overlay_dib` left a valid bitmap selected into
         // `overlay_dc` with a non-null bits pointer; the bits are used only
@@ -2896,26 +2981,33 @@ impl NativeLoop {
                 self.overlay_bits as *mut u8,
                 (self.work.w as usize) * (self.work.h as usize) * 4,
             );
-            pixels.fill(0);
             let stride = self.work.w as usize;
+            if full {
+                pixels.fill(0);
+            } else {
+                // Clear only the dirty clips; everything outside them keeps
+                // the previous frame's (still correct) pixels.
+                for clip in &clips {
+                    clear_buffer_rect(pixels, stride, *clip);
+                }
+            }
             for (idx, zone) in self.zones.iter().enumerate() {
+                let Some(zrect) = buffer_rect(zone.rect, self.work) else {
+                    continue;
+                };
+                if !clips.iter().any(|c| buf_rects_intersect(zrect, *c)) {
+                    continue;
+                }
                 let (r, g, b) = self.tints[idx % self.tints.len()];
                 let hovered = zone.id == self.hover_zone;
-                let z = zone.rect;
                 let alpha = if hovered {
                     self.active_alpha
                 } else {
                     self.inactive_alpha
                 };
-                let x0 = (z.x - self.work.x).max(0) as usize;
-                let y0 = (z.y - self.work.y).max(0) as usize;
-                let x1 = ((z.x - self.work.x + z.w) as usize).min(self.work.w as usize);
-                let y1 = ((z.y - self.work.y + z.h) as usize).min(self.work.h as usize);
-                if x1 <= x0 || y1 <= y0 {
-                    continue;
-                }
+                let (x0, y0, x1, y1) = zrect;
                 // Zone body at the configured alpha.
-                blit_rect(pixels, stride, (x0, y0, x1, y1), (r, g, b, alpha));
+                blit_rect_clipped(pixels, stride, zrect, (r, g, b, alpha), &clips);
                 // Outline: thicker and fully opaque on the hovered zone, a
                 // subtle brighter edge elsewhere so every drop target is clear.
                 let border = if hovered { 3usize } else { 1usize };
@@ -2925,77 +3017,95 @@ impl NativeLoop {
                     alpha.saturating_add(40).min(200)
                 };
                 let edge = (r, g, b, edge_alpha);
-                blit_rect(pixels, stride, (x0, y0, x1, (y0 + border).min(y1)), edge);
-                blit_rect(
+                blit_rect_clipped(
+                    pixels,
+                    stride,
+                    (x0, y0, x1, (y0 + border).min(y1)),
+                    edge,
+                    &clips,
+                );
+                blit_rect_clipped(
                     pixels,
                     stride,
                     (x0, y1.saturating_sub(border).max(y0), x1, y1),
                     edge,
+                    &clips,
                 );
-                blit_rect(pixels, stride, (x0, y0, (x0 + border).min(x1), y1), edge);
-                blit_rect(
+                blit_rect_clipped(
+                    pixels,
+                    stride,
+                    (x0, y0, (x0 + border).min(x1), y1),
+                    edge,
+                    &clips,
+                );
+                blit_rect_clipped(
                     pixels,
                     stride,
                     (x1.saturating_sub(border).max(x0), y0, x1, y1),
                     edge,
+                    &clips,
                 );
             }
 
             // F6 span: fill the bounding-box union at the active alpha
             // with a bright outline, over the per-zone inactive paint.
             if let Some(union) = self.span_union {
-                let (r, g, b) = self
-                    .span_anchor
-                    .and_then(|id| {
-                        self.zones
-                            .iter()
-                            .position(|z| z.id == id)
-                            .map(|idx| self.tints[idx % self.tints.len()])
-                    })
-                    .unwrap_or(self.tints[0]);
-                let ux0 = (union.x - self.work.x).max(0) as usize;
-                let uy0 = (union.y - self.work.y).max(0) as usize;
-                let ux1 = ((union.x - self.work.x + union.w) as usize).min(self.work.w as usize);
-                let uy1 = ((union.y - self.work.y + union.h) as usize).min(self.work.h as usize);
-                if ux1 > ux0 && uy1 > uy0 {
-                    blit_rect(
-                        pixels,
-                        stride,
-                        (ux0, uy0, ux1, uy1),
-                        (r, g, b, self.active_alpha),
-                    );
-                    let border = 3usize;
-                    let edge = (r, g, b, 255u8);
-                    blit_rect(
-                        pixels,
-                        stride,
-                        (ux0, uy0, ux1, (uy0 + border).min(uy1)),
-                        edge,
-                    );
-                    blit_rect(
-                        pixels,
-                        stride,
-                        (ux0, uy1.saturating_sub(border).max(uy0), ux1, uy1),
-                        edge,
-                    );
-                    blit_rect(
-                        pixels,
-                        stride,
-                        (ux0, uy0, (ux0 + border).min(ux1), uy1),
-                        edge,
-                    );
-                    blit_rect(
-                        pixels,
-                        stride,
-                        (ux1.saturating_sub(border).max(ux0), uy0, ux1, uy1),
-                        edge,
-                    );
+                if let Some(urect) = buffer_rect(union, self.work) {
+                    if clips.iter().any(|c| buf_rects_intersect(urect, *c)) {
+                        let (r, g, b) = self
+                            .span_anchor
+                            .and_then(|id| {
+                                self.zones
+                                    .iter()
+                                    .position(|z| z.id == id)
+                                    .map(|idx| self.tints[idx % self.tints.len()])
+                            })
+                            .unwrap_or(self.tints[0]);
+                        let (ux0, uy0, ux1, uy1) = urect;
+                        blit_rect_clipped(
+                            pixels,
+                            stride,
+                            urect,
+                            (r, g, b, self.active_alpha),
+                            &clips,
+                        );
+                        let border = 3usize;
+                        let edge = (r, g, b, 255u8);
+                        blit_rect_clipped(
+                            pixels,
+                            stride,
+                            (ux0, uy0, ux1, (uy0 + border).min(uy1)),
+                            edge,
+                            &clips,
+                        );
+                        blit_rect_clipped(
+                            pixels,
+                            stride,
+                            (ux0, uy1.saturating_sub(border).max(uy0), ux1, uy1),
+                            edge,
+                            &clips,
+                        );
+                        blit_rect_clipped(
+                            pixels,
+                            stride,
+                            (ux0, uy0, (ux0 + border).min(ux1), uy1),
+                            edge,
+                            &clips,
+                        );
+                        blit_rect_clipped(
+                            pixels,
+                            stride,
+                            (ux1.saturating_sub(border).max(ux0), uy0, ux1, uy1),
+                            edge,
+                            &clips,
+                        );
+                    }
                 }
             }
 
             // Draw index badges and short labels last so they sit above the
             // zone fills. Best-effort: text failure never blocks the overlay.
-            draw_zone_labels(mem_dc, pixels, stride, &self.zones, self.work);
+            draw_zone_labels(mem_dc, pixels, stride, &self.zones, self.work, &clips);
 
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
@@ -3012,7 +3122,7 @@ impl NativeLoop {
                 x: self.work.x,
                 y: self.work.y,
             };
-            if let Err(e) = UpdateLayeredWindow(
+            match UpdateLayeredWindow(
                 self.overlay,
                 None,
                 Some(&pt_dst),
@@ -3023,7 +3133,18 @@ impl NativeLoop {
                 Some(&blend),
                 UPDATE_LAYERED_WINDOW_FLAGS(ULW_ALPHA.0),
             ) {
-                tracing::warn!(error = %e, "UpdateLayeredWindow failed");
+                Ok(()) => {
+                    self.overlay_prev_hover = self.hover_zone;
+                    self.overlay_prev_span = self.span_union;
+                    self.overlay_prev_span_anchor = self.span_anchor;
+                    self.overlay_full_dirty = false;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "UpdateLayeredWindow failed");
+                    // Retry as a full repaint on the next tick instead of
+                    // trusting the (possibly stale) window surface.
+                    self.overlay_full_dirty = true;
+                }
             }
             // DIB stays cached for the next frame (perf H1); released by
             // `release_overlay_dib` in finish()/Drop.
@@ -3606,6 +3727,14 @@ fn truncate_label(label: &str, max: usize) -> String {
 /// the drop target. Rendering is best-effort: failure is ignored, never fatal
 /// to the overlay or the Escape/cancel safety path.
 ///
+/// Perf H1b: only zones intersecting `clips` are drawn, badge chips are
+/// blitted clipped to `clips`, and the alpha-restore pass scans only the
+/// label strip of each drawn zone instead of the whole DIB (measured at
+/// ~7 ms/frame over the full 3840×2112 buffer). TextOut itself is not
+/// clipped by GDI, but redrawing identical glyphs over identical glyphs is
+/// idempotent, and the strip is sized generously (see
+/// [`label_alpha_strip`]) to cover badge + label + spill.
+///
 /// # Safety
 ///
 /// The caller must guarantee all of the following:
@@ -3616,6 +3745,8 @@ fn truncate_label(label: &str, max: usize) -> String {
 ///   must remain valid for the whole call and must not alias another writer.
 /// - `work` is the same work-area rectangle used to create the DIB, so the
 ///   zone-to-overlay coordinate conversion stays in bounds.
+/// - `clips` are buffer-coordinate rectangles already clipped to the DIB
+///   bounds (see [`buffer_rect`]).
 /// - The call happens on the owning (native main) thread, which created the
 ///   DC/DIB and is the only thread that touches them.
 unsafe fn draw_zone_labels(
@@ -3624,6 +3755,7 @@ unsafe fn draw_zone_labels(
     stride: usize,
     zones: &[OverlayZone],
     work: Rect,
+    clips: &[(usize, usize, usize, usize)],
 ) {
     let font = GetStockObject(DEFAULT_GUI_FONT);
     if font.is_invalid() {
@@ -3636,12 +3768,15 @@ unsafe fn draw_zone_labels(
 
     const BADGE_W: usize = 20;
     const BADGE_H: usize = 18;
+    let mut strips: Vec<(usize, usize, usize, usize)> = Vec::new();
     for (idx, zone) in zones.iter().enumerate() {
-        let x0 = (zone.rect.x - work.x).max(0) as usize;
-        let y0 = (zone.rect.y - work.y).max(0) as usize;
-        let x1 = ((zone.rect.x - work.x + zone.rect.w) as usize).min(work.w as usize);
-        let y1 = ((zone.rect.y - work.y + zone.rect.h) as usize).min(work.h as usize);
-        if x1 <= x0 || y1 <= y0 {
+        let Some((x0, y0, x1, y1)) = buffer_rect(zone.rect, work) else {
+            continue;
+        };
+        if !clips
+            .iter()
+            .any(|c| buf_rects_intersect((x0, y0, x1, y1), *c))
+        {
             continue;
         }
 
@@ -3649,11 +3784,12 @@ unsafe fn draw_zone_labels(
         let bx = x0 + 4;
         let by = y0 + 4;
         if bx + BADGE_W <= x1 && by + BADGE_H <= y1 {
-            blit_rect(
+            blit_rect_clipped(
                 pixels,
                 stride,
                 (bx, by, bx + BADGE_W, by + BADGE_H),
                 (16, 20, 28, 230),
+                clips,
             );
             let index_text: Vec<u16> = (idx + 1).to_string().encode_utf16().collect();
             let _ = TextOutW(mem_dc, (bx + 5) as i32, (by + 2) as i32, &index_text);
@@ -3669,6 +3805,7 @@ unsafe fn draw_zone_labels(
                 let _ = TextOutW(mem_dc, tx, ty, &text);
             }
         }
+        strips.push(label_alpha_strip(x0, y0, x1, work));
     }
 
     if !old_font.is_invalid() {
@@ -3676,10 +3813,20 @@ unsafe fn draw_zone_labels(
     }
 
     // GDI may leave the alpha byte at 0 for glyph pixels; make any drawn
-    // (non-black) pixel opaque so UpdateLayeredWindow's AC_SRC_ALPHA shows it.
-    for px in pixels.as_chunks_mut::<4>().0 {
-        if px[3] == 0 && (px[0] != 0 || px[1] != 0 || px[2] != 0) {
-            px[3] = 255;
+    // (non-black) pixel opaque so UpdateLayeredWindow's AC_SRC_ALPHA shows
+    // it. Perf H1b: restricted to the label strips of the zones drawn above
+    // (the only pixels TextOut can have touched) instead of the whole DIB.
+    for (sx0, sy0, sx1, sy1) in strips {
+        for y in sy0..sy1 {
+            for x in sx0..sx1 {
+                let off = (y * stride + x) * 4;
+                if off + 3 < pixels.len()
+                    && pixels[off + 3] == 0
+                    && (pixels[off] != 0 || pixels[off + 1] != 0 || pixels[off + 2] != 0)
+                {
+                    pixels[off + 3] = 255;
+                }
+            }
         }
     }
 }
@@ -3699,6 +3846,116 @@ fn cursor_pos() -> (i32, i32) {
             tracing::warn!(error = %e, "GetCursorPos failed; using default position");
         }
         (p.x, p.y)
+    }
+}
+
+/// Convert a screen-space rect to clipped DIB buffer coordinates
+/// `(x0, y0, x1, y1)` relative to `work`. Returns `None` when the rect does
+/// not intersect the work area. Perf H1b: clamping is done in `i32` first,
+/// so a rect entirely left/above the work area yields `None` instead of
+/// wrapping through `usize` casts (the old inline conversion clamped such
+/// rects to the full width).
+fn buffer_rect(rect: Rect, work: Rect) -> Option<(usize, usize, usize, usize)> {
+    if work.w <= 0 || work.h <= 0 {
+        return None;
+    }
+    let x0 = (rect.x - work.x).clamp(0, work.w);
+    let y0 = (rect.y - work.y).clamp(0, work.h);
+    let x1 = (rect.x - work.x + rect.w).clamp(0, work.w);
+    let y1 = (rect.y - work.y + rect.h).clamp(0, work.h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0 as usize, y0 as usize, x1 as usize, y1 as usize))
+}
+
+/// Whether two buffer-coordinate rects `(x0, y0, x1, y1)` overlap with
+/// positive area.
+fn buf_rects_intersect(a: (usize, usize, usize, usize), b: (usize, usize, usize, usize)) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
+/// Perf H1b dirty clips for one overlay frame: the previous + current hover
+/// rects and span-union rects, converted to buffer coordinates, empties
+/// dropped, exact duplicates removed (order preserved). Pure so the dirty
+/// set is unit-testable.
+fn overlay_dirty_clips(
+    prev_hover: Option<Rect>,
+    curr_hover: Option<Rect>,
+    prev_span: Option<Rect>,
+    curr_span: Option<Rect>,
+    work: Rect,
+) -> Vec<(usize, usize, usize, usize)> {
+    let mut clips: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for rect in [prev_hover, curr_hover, prev_span, curr_span]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(buf) = buffer_rect(rect, work) {
+            if !clips.contains(&buf) {
+                clips.push(buf);
+            }
+        }
+    }
+    clips
+}
+
+/// Fill a rectangle in a top-down 32bpp BGRA DIB, clipped to each of
+/// `clips` (buffer coordinates). Overlapping clips repaint the overlap with
+/// the same color, which is idempotent. Coordinates are clipped by the
+/// caller to the DIB bounds; out-of-range pixels are ignored rather than
+/// wrapping rows (see [`blit_rect`]).
+fn blit_rect_clipped(
+    pixels: &mut [u8],
+    stride: usize,
+    rect: (usize, usize, usize, usize),
+    color: (u8, u8, u8, u8),
+    clips: &[(usize, usize, usize, usize)],
+) {
+    for clip in clips {
+        let x0 = rect.0.max(clip.0);
+        let y0 = rect.1.max(clip.1);
+        let x1 = rect.2.min(clip.2);
+        let y1 = rect.3.min(clip.3);
+        if x1 > x0 && y1 > y0 {
+            blit_rect(pixels, stride, (x0, y0, x1, y1), color);
+        }
+    }
+}
+
+/// Perf H1b: the strip around a zone's badge/label where GDI `TextOut` may
+/// have written glyph pixels with a zero alpha byte. The label is drawn at
+/// the zone's top-left (badge at +4/+4, text starting at +30/+5, at most 18
+/// ellipsized chars), so the strip extends generously right (384 px past
+/// the zone's right edge covers label spill past narrow zones even at high
+/// DPI) and down (64 px covers the stock font at high DPI and spill below
+/// short zones), clamped to the work area.
+fn label_alpha_strip(x0: usize, y0: usize, x1: usize, work: Rect) -> (usize, usize, usize, usize) {
+    let max_x = work.w.max(0) as usize;
+    let max_y = work.h.max(0) as usize;
+    (
+        x0.min(max_x),
+        y0.min(max_y),
+        x1.saturating_add(384).min(max_x),
+        y0.saturating_add(64).min(max_y),
+    )
+}
+
+/// Zero a buffer-coordinate rect in a top-down 32bpp BGRA DIB, one memset
+/// per row (far faster than a per-pixel loop for large clips). Coordinates
+/// are clipped by the caller to the DIB bounds.
+fn clear_buffer_rect(
+    pixels: &mut [u8],
+    stride: usize,
+    (x0, y0, x1, y1): (usize, usize, usize, usize),
+) {
+    let row_bytes = (x1 - x0) * 4;
+    for y in y0..y1 {
+        let start = (y * stride + x0) * 4;
+        let end = start + row_bytes;
+        if end <= pixels.len() {
+            pixels[start..end].fill(0);
+        }
     }
 }
 
@@ -5612,6 +5869,224 @@ mod tests {
         assert_eq!(short.chars().count(), 10);
         assert!(short.ends_with('…'));
         assert_eq!(truncate_label("Anything", 0), "");
+    }
+
+    #[test]
+    fn buffer_rect_converts_and_clamps_to_work() {
+        let work = Rect {
+            x: 100,
+            y: 50,
+            w: 800,
+            h: 600,
+        };
+        // Fully inside: plain offset.
+        assert_eq!(
+            buffer_rect(
+                Rect {
+                    x: 200,
+                    y: 150,
+                    w: 300,
+                    h: 200
+                },
+                work
+            ),
+            Some((100, 100, 400, 300))
+        );
+        // Partially off the left/top and right/bottom edges: clamped.
+        assert_eq!(
+            buffer_rect(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 300,
+                    h: 200
+                },
+                work
+            ),
+            Some((0, 0, 200, 150))
+        );
+        assert_eq!(
+            buffer_rect(
+                Rect {
+                    x: 800,
+                    y: 550,
+                    w: 300,
+                    h: 200
+                },
+                work
+            ),
+            Some((700, 500, 800, 600))
+        );
+    }
+
+    #[test]
+    fn buffer_rect_outside_work_is_none() {
+        let work = Rect {
+            x: 100,
+            y: 50,
+            w: 800,
+            h: 600,
+        };
+        // Entirely left of the work area (must not wrap to full width).
+        assert_eq!(
+            buffer_rect(
+                Rect {
+                    x: 0,
+                    y: 100,
+                    w: 50,
+                    h: 100
+                },
+                work
+            ),
+            None
+        );
+        // Entirely below the work area.
+        assert_eq!(
+            buffer_rect(
+                Rect {
+                    x: 200,
+                    y: 700,
+                    w: 100,
+                    h: 100
+                },
+                work
+            ),
+            None
+        );
+        // Degenerate work area.
+        assert_eq!(
+            buffer_rect(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 10,
+                    h: 10
+                },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn overlay_dirty_clips_cover_prev_and_curr_hover_and_span() {
+        let work = Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 800,
+        };
+        let a = Rect {
+            x: 0,
+            y: 0,
+            w: 500,
+            h: 800,
+        };
+        let b = Rect {
+            x: 500,
+            y: 0,
+            w: 500,
+            h: 800,
+        };
+        let span = Rect {
+            x: 100,
+            y: 100,
+            w: 800,
+            h: 600,
+        };
+        // Hover moved A -> B: both rects are dirty, in order.
+        assert_eq!(
+            overlay_dirty_clips(Some(a), Some(b), None, None, work),
+            vec![(0, 0, 500, 800), (500, 0, 1000, 800)]
+        );
+        // Hover unchanged + span appeared: hover rect once (deduped), span.
+        assert_eq!(
+            overlay_dirty_clips(Some(a), Some(a), None, Some(span), work),
+            vec![(0, 0, 500, 800), (100, 100, 900, 700)]
+        );
+        // Nothing dynamic on either frame: no clips.
+        assert!(overlay_dirty_clips(None, None, None, None, work).is_empty());
+        // Span shrank: previous (larger) span rect stays dirty.
+        let small_span = Rect {
+            x: 200,
+            y: 200,
+            w: 200,
+            h: 200,
+        };
+        assert_eq!(
+            overlay_dirty_clips(None, None, Some(span), Some(small_span), work),
+            vec![(100, 100, 900, 700), (200, 200, 400, 400)]
+        );
+    }
+
+    #[test]
+    fn blit_rect_clipped_paints_only_the_intersection() {
+        // 8x4 BGRA buffer, stride 8.
+        let mut pixels = vec![0u8; 8 * 4 * 4];
+        blit_rect_clipped(
+            &mut pixels,
+            8,
+            (2, 1, 6, 3),
+            (10, 20, 30, 40),
+            &[(0, 0, 4, 4)],
+        );
+        let px = |x: usize, y: usize| {
+            let off = (y * 8 + x) * 4;
+            (
+                pixels[off],
+                pixels[off + 1],
+                pixels[off + 2],
+                pixels[off + 3],
+            )
+        };
+        // Inside both rect and clip: painted (BGRA byte order).
+        assert_eq!(px(3, 2), (30, 20, 10, 40));
+        assert_eq!(px(2, 1), (30, 20, 10, 40));
+        // Inside rect but outside clip: untouched.
+        assert_eq!(px(5, 2), (0, 0, 0, 0));
+        // Inside clip but outside rect: untouched.
+        assert_eq!(px(2, 0), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn clear_buffer_rect_zeroes_only_the_rect() {
+        let mut pixels = vec![7u8; 8 * 4 * 4];
+        clear_buffer_rect(&mut pixels, 8, (2, 1, 5, 3));
+        let px = |x: usize, y: usize| {
+            let off = (y * 8 + x) * 4;
+            (
+                pixels[off],
+                pixels[off + 1],
+                pixels[off + 2],
+                pixels[off + 3],
+            )
+        };
+        assert_eq!(px(2, 1), (0, 0, 0, 0));
+        assert_eq!(px(4, 2), (0, 0, 0, 0));
+        assert_eq!(px(5, 2), (7, 7, 7, 7));
+        assert_eq!(px(2, 0), (7, 7, 7, 7));
+        assert_eq!(px(2, 3), (7, 7, 7, 7));
+    }
+
+    #[test]
+    fn label_alpha_strip_extends_right_and_down_clamped_to_work() {
+        let work = Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 800,
+        };
+        assert_eq!(label_alpha_strip(10, 20, 200, work), (10, 20, 584, 84));
+        // Near the right/bottom edges the strip clamps to the work area.
+        assert_eq!(
+            label_alpha_strip(900, 780, 990, work),
+            (900, 780, 1000, 800)
+        );
     }
 
     #[test]
