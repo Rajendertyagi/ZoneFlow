@@ -1381,12 +1381,16 @@ pub fn handle(
                 )));
             }
             inner.draft.custom_apps.push(entry);
+            // Perf H3: draft mutated without `push_history` — invalidate the
+            // cached serialization (also on the rollback path below).
+            inner.bump_draft_rev();
             // Persist immediately (explicit user action); roll back on
             // save failure so memory never diverges from disk silently.
             // Only `custom_apps` is written — any other unsaved draft edits
             // must stay unsaved/dirty (Task P1).
             if let Err(e) = inner.save_custom_apps_only() {
                 inner.draft.custom_apps.pop();
+                inner.bump_draft_rev();
                 return Err(ApiError::Internal(e.to_string()));
             }
             inner.log("info", "Added custom application");
@@ -1403,10 +1407,14 @@ pub fn handle(
                 return Err(bad_request(format!("'{path}' is not in your library")));
             };
             let removed = inner.draft.custom_apps.remove(ix);
+            // Perf H3: draft mutated without `push_history` — invalidate the
+            // cached serialization (also on the rollback path below).
+            inner.bump_draft_rev();
             // Only `custom_apps` is written — any other unsaved draft edits
             // must stay unsaved/dirty (Task P1).
             if let Err(e) = inner.save_custom_apps_only() {
                 inner.draft.custom_apps.insert(ix, removed);
+                inner.bump_draft_rev();
                 return Err(ApiError::Internal(e.to_string()));
             }
             inner.log("info", "Removed custom application");
@@ -2969,6 +2977,7 @@ mod tests {
 
         // Unsaved edit, then remove the custom app.
         inner.draft.gap = 15;
+        inner.bump_draft_rev();
         assert!(inner.is_dirty());
         handle(
             CommandPayload::CustomAppRemove {

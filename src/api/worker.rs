@@ -69,7 +69,15 @@ pub fn spawn_worker(
                     // the authoritative draft (reverse update, §3.3 step 4).
                     // Same source as the MoveWindow drag-release handler so the
                     // overlay always shows exactly where a drop will snap.
-                    notifier.set_zones(inner.drag_zones());
+                    // Gated on `emits_state_change` (perf H2): drag zones derive
+                    // from the draft + selected profile, which only mutating
+                    // commands can change — `ProfileSelect` is mutating-classified
+                    // precisely because it moves `selected_profile`. Read-only
+                    // commands (StateGet on every broadcast refresh) must not
+                    // recompute + re-push identical geometry.
+                    if emits_state_change {
+                        notifier.set_zones(inner.drag_zones());
+                    }
                     // F4 Pass 3 + N4: keep the native unsnap mirror in
                     // sync with the authoritative cache (full-state,
                     // kind-coalesced; the native loop replaces its mirror
@@ -300,6 +308,74 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, NativeMessage::UnsnapMirror { .. })),
             "clean-cache commands must not re-push the mirror (N4): {drained:?}"
+        );
+
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    /// Perf H2: the worker pushes overlay zones only after a mutating
+    /// command. A read-only `StateGet` (fired on every broadcast refresh)
+    /// must not recompute + re-push identical geometry; a mutation
+    /// (`Disable`) must push exactly one `SetZones`. Trailing `StateGet`s
+    /// are barriers proving the preceding command's post-success syncs ran.
+    #[test]
+    fn zones_sync_only_after_mutating_commands() {
+        use crate::native_loop::NativeMessage;
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (sse_tx, _sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue.clone(),
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+        let worker = spawn_worker(
+            rx,
+            default_config(),
+            sse_tx,
+            notifier,
+            shutdown,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        )
+        .expect("spawn worker");
+
+        fn send(tx: &mpsc::Sender<Command>, payload: CommandPayload) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(Command {
+                payload,
+                reply: reply_tx,
+            })
+            .unwrap();
+            reply_rx.blocking_recv().unwrap().unwrap();
+        }
+
+        // Barrier: startup done. Read-only commands push no zones.
+        send(&tx, CommandPayload::StateGet);
+        queue.drain();
+        send(&tx, CommandPayload::StateGet);
+        send(&tx, CommandPayload::StateGet); // barrier
+        let drained = queue.drain();
+        assert!(
+            !drained
+                .iter()
+                .any(|m| matches!(m, NativeMessage::SetZones { .. })),
+            "read-only commands must not push zones (H2): {drained:?}"
+        );
+
+        // A mutation pushes zones exactly once.
+        send(&tx, CommandPayload::Disable);
+        send(&tx, CommandPayload::StateGet); // barrier
+        let drained = queue.drain();
+        let zones_pushes = drained
+            .iter()
+            .filter(|m| matches!(m, NativeMessage::SetZones { .. }))
+            .count();
+        assert_eq!(
+            zones_pushes, 1,
+            "a mutating command must push zones exactly once: {drained:?}"
         );
 
         drop(tx);

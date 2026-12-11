@@ -30,7 +30,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetStockObject, SelectObject,
     SetBkMode, SetTextColor, TextOutW, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, DEFAULT_GUI_FONT, DIB_RGB_COLORS, TRANSPARENT,
+    BI_RGB, BLENDFUNCTION, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetEvent;
@@ -1380,6 +1380,20 @@ pub struct NativeLoop {
     /// Feature B: saved state of the window made transparent for the
     /// current drag; `None` when transparency is not applied.
     drag_transparency: Option<DragTransparency>,
+    /// Perf H1: cached overlay DIB (memory DC + bitmap + bits), created
+    /// lazily on first paint and reused across frames; recreated only when
+    /// the work-area size changes. Handles are invalid until first creation
+    /// and after `release_overlay_dib`. The bitmap stays selected into
+    /// `overlay_dc` for the cache's whole lifetime, so `overlay_bits` is
+    /// dereferenced only while selected (the old per-paint discipline).
+    overlay_dc: HDC,
+    overlay_bitmap: HBITMAP,
+    overlay_bits: *mut c_void,
+    /// Object displaced by selecting `overlay_bitmap` at creation; restored
+    /// on release before the bitmap/DC are deleted.
+    overlay_old: HGDIOBJ,
+    /// Work-area size the cached DIB was created for.
+    overlay_size: (i32, i32),
 }
 
 impl NativeLoop {
@@ -1591,6 +1605,11 @@ impl NativeLoop {
             applied_zones: Vec::new(),
             flash_until: None,
             drag_transparency: None,
+            overlay_dc: HDC::default(),
+            overlay_bitmap: HBITMAP::default(),
+            overlay_bits: std::ptr::null_mut(),
+            overlay_old: HGDIOBJ::default(),
+            overlay_size: (0, 0),
         };
         // F7: install the WinEvent hooks now when the setting is on (the
         // queued SetAutoSnap message re-asserts the same state idempotently).
@@ -2770,29 +2789,56 @@ impl NativeLoop {
         }
     }
 
-    /// Paint the layered overlay with per-zone alpha via `UpdateLayeredWindow`.
-    /// Each zone is filled with its tint at the configured alpha and outlined;
-    /// the hovered zone gets a thicker, fully opaque highlight border. The DIB
-    /// is created and released per frame so no GDI handle is retained across
-    /// drag sessions.
-    fn paint_overlay(&self) {
-        if self.zones.is_empty() || self.tints.is_empty() {
+    /// Release the cached overlay DIB exactly once. Idempotent: handles are
+    /// invalidated here, so the `Drop` backstop after `finish()` is a no-op.
+    fn release_overlay_dib(&mut self) {
+        if self.overlay_bitmap.is_invalid() {
             return;
         }
-        // SAFETY: all GDI handles below are local, checked for validity, and
-        // released exactly once before the function returns. The DIB bits
-        // pointer is used only while the bitmap is selected into the DC.
+        // SAFETY: `overlay_bitmap` is selected into `overlay_dc` (since
+        // creation) and both are valid handles owned by this loop on this
+        // thread. Restore the displaced object first, then delete the
+        // bitmap and DC exactly once.
+        unsafe {
+            if !self.overlay_old.is_invalid() {
+                let _ = SelectObject(self.overlay_dc, self.overlay_old);
+            }
+            let _ = DeleteObject(self.overlay_bitmap.into());
+            let _ = DeleteDC(self.overlay_dc);
+        }
+        self.overlay_dc = HDC::default();
+        self.overlay_bitmap = HBITMAP::default();
+        self.overlay_bits = std::ptr::null_mut();
+        self.overlay_old = HGDIOBJ::default();
+        self.overlay_size = (0, 0);
+    }
+
+    /// Ensure the cached overlay DIB exists at the current work-area size,
+    /// creating it lazily on first paint and recreating only on a size
+    /// change (perf H1: the old code allocated a full-screen DIB per frame).
+    /// Returns `false` — after logging, mirroring the old per-paint failure
+    /// behavior — when creation failed; the caller then skips this paint.
+    /// On failure the cache is left invalid and nothing is leaked.
+    fn ensure_overlay_dib(&mut self) -> bool {
+        if !self.overlay_bitmap.is_invalid() && self.overlay_size == (self.work.w, self.work.h) {
+            return true;
+        }
+        self.release_overlay_dib();
+        // SAFETY: creation discipline mirrors the old per-paint code. The
+        // screen DC is released as soon as the compatible DC exists (the
+        // memory DC is independent afterwards); every failure path deletes
+        // what was created. On success the bitmap stays selected into the
+        // DC for the cache's lifetime and `overlay_bits` is non-null.
         unsafe {
             let screen_dc = windows::Win32::Graphics::Gdi::GetDC(None);
             if screen_dc.is_invalid() {
-                return;
+                return false;
             }
             let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
             if mem_dc.is_invalid() {
-                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
-                return;
+                return false;
             }
-
             let mut info: BITMAPINFO = std::mem::zeroed();
             info.bmiHeader = BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -2810,20 +2856,44 @@ impl NativeLoop {
                     Err(e) => {
                         tracing::warn!(error = %e, "CreateDIBSection failed");
                         let _ = DeleteDC(mem_dc);
-                        let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
-                        return;
+                        return false;
                     }
                 };
             if bits.is_null() {
                 let _ = DeleteObject(bitmap.into());
                 let _ = DeleteDC(mem_dc);
-                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
-                return;
+                return false;
             }
             let old = SelectObject(mem_dc, bitmap.into());
+            self.overlay_dc = mem_dc;
+            self.overlay_bitmap = bitmap;
+            self.overlay_bits = bits;
+            self.overlay_old = old;
+            self.overlay_size = (self.work.w, self.work.h);
+            true
+        }
+    }
 
+    /// Paint the layered overlay with per-zone alpha via `UpdateLayeredWindow`.
+    /// Each zone is filled with its tint at the configured alpha and outlined;
+    /// the hovered zone gets a thicker, fully opaque highlight border. The DIB
+    /// is cached across frames (perf H1) and released in `finish()`/`Drop`.
+    fn paint_overlay(&mut self) {
+        if self.zones.is_empty() || self.tints.is_empty() {
+            return;
+        }
+        if !self.ensure_overlay_dib() {
+            return;
+        }
+        // SAFETY: `ensure_overlay_dib` left a valid bitmap selected into
+        // `overlay_dc` with a non-null bits pointer; the bits are used only
+        // here, while the bitmap remains selected. The DIB is intentionally
+        // NOT deselected/deleted per frame — it is cached and released
+        // exactly once by `release_overlay_dib`.
+        unsafe {
+            let mem_dc = self.overlay_dc;
             let pixels = std::slice::from_raw_parts_mut(
-                bits as *mut u8,
+                self.overlay_bits as *mut u8,
                 (self.work.w as usize) * (self.work.h as usize) * 4,
             );
             pixels.fill(0);
@@ -2955,13 +3025,8 @@ impl NativeLoop {
             ) {
                 tracing::warn!(error = %e, "UpdateLayeredWindow failed");
             }
-
-            if !old.is_invalid() {
-                let _ = SelectObject(mem_dc, old);
-            }
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(mem_dc);
-            let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
+            // DIB stays cached for the next frame (perf H1); released by
+            // `release_overlay_dib` in finish()/Drop.
         }
     }
 
@@ -3041,6 +3106,10 @@ impl NativeLoop {
             }
         }
 
+        // Perf H1: release the cached overlay DIB before its window is
+        // destroyed (idempotent — the Drop backstop becomes a no-op).
+        self.release_overlay_dib();
+
         // 10) Destroy overlay then hidden window. All producers are joined.
         // SAFETY: both handles are valid windows created on this thread and no
         // producer can post to them any more.
@@ -3087,6 +3156,8 @@ impl Drop for NativeLoop {
         self.unhook_win_events();
         // Backstop for finish(): restore is a no-op once taken.
         self.restore_drag_transparency();
+        // Backstop for finish(): release is a no-op once handles are invalid.
+        self.release_overlay_dib();
     }
 }
 

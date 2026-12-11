@@ -101,6 +101,15 @@ pub struct Inner {
     /// only (never persisted, not part of snapshots); threaded through
     /// every engine snap entry point by the worker handlers.
     pub unsnap_cache: crate::engine::UnsnapCache,
+    /// Perf H3: draft-serialization cache revision. Bumped at every
+    /// production mutation site (see [`Inner::bump_draft_rev`]); the cached
+    /// JSON is trusted only while its revision matches this counter.
+    draft_rev: u64,
+    /// Perf H3: `(revision, serialized draft)` cache so `is_dirty` /
+    /// `snapshot` need not re-serialize the whole draft per `StateGet`.
+    /// Interior mutability because both take `&self`; `Inner` is owned by
+    /// the single worker thread, so no synchronization is needed.
+    cached_draft_json: std::cell::RefCell<Option<(u64, String)>>,
 }
 
 impl Inner {
@@ -134,21 +143,55 @@ impl Inner {
             last_apply_inactive: false,
             last_apply_seq: 0,
             unsnap_cache: crate::engine::UnsnapCache::default(),
+            draft_rev: 0,
+            cached_draft_json: std::cell::RefCell::new(None),
         }
+    }
+
+    /// Perf H3: invalidate the cached draft serialization. Must be called
+    /// after any direct `draft` mutation that is not already covered by
+    /// [`Self::push_history`] (which bumps first thing) or by the
+    /// whole-draft restores (`apply_snapshot` / `revert_draft` /
+    /// `apply_reloaded_config`, which bump internally). Production sites
+    /// without `push_history`: `CustomAppAdd` / `CustomAppRemove` in
+    /// `commands.rs` (including their save-failure rollbacks).
+    pub fn bump_draft_rev(&mut self) {
+        self.draft_rev = self.draft_rev.wrapping_add(1);
+        *self.cached_draft_json.borrow_mut() = None;
+    }
+
+    /// Serialized draft, served from the revision-keyed cache when the
+    /// revision is unchanged since the last serialization.
+    fn draft_json(&self) -> String {
+        if let Some((rev, json)) = self.cached_draft_json.borrow().as_ref() {
+            if *rev == self.draft_rev {
+                return json.clone();
+            }
+        }
+        let json = serde_json::to_string(&self.draft).unwrap_or_default();
+        *self.cached_draft_json.borrow_mut() = Some((self.draft_rev, json.clone()));
+        json
     }
 
     /// D2: the draft is dirty when its serialization differs from the last
     /// saved/loaded baseline. `AppConfig` uses `BTreeMap`, so serialization is
-    /// deterministic and this comparison is stable.
+    /// deterministic and this comparison is stable. Perf H3: compares the
+    /// cached serialization without re-serializing when the draft revision
+    /// is unchanged.
     pub fn is_dirty(&self) -> bool {
-        serde_json::to_string(&self.draft).unwrap_or_default() != self.last_saved_json
+        if let Some((rev, json)) = self.cached_draft_json.borrow().as_ref() {
+            if *rev == self.draft_rev {
+                return *json != self.last_saved_json;
+            }
+        }
+        self.draft_json() != self.last_saved_json
     }
 
     /// Current history snapshot (without pushing). Captures all four dimensions
     /// that profile/zone commands can mutate atomically with the draft.
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
-            cfg_json: serde_json::to_string(&self.draft).unwrap_or_default(),
+            cfg_json: self.draft_json(),
             selected_zone: self.selected_zone,
             selected_profile: self.selected_profile.clone(),
             applied_profile: self.applied_profile.clone(),
@@ -157,6 +200,10 @@ impl Inner {
 
     /// Record the current state as a new undo point. No-op when unchanged.
     pub fn push_history(&mut self) {
+        // Bump FIRST: handlers mutate the draft before calling this, so any
+        // serialization cached at the old revision must be invalidated
+        // before `snapshot()` reads the draft.
+        self.bump_draft_rev();
         let snap = self.snapshot();
         if self.history.get(self.hindex) == Some(&snap) {
             return;
@@ -183,6 +230,10 @@ impl Inner {
         // Guarantee the restored config has a valid active profile before any
         // fallback reads `active_profile` below.
         self.draft.validate();
+        // Perf H3: whole-draft restore — cached serialization is stale.
+        // (Not seeded from `snap.cfg_json`: `validate()` may have repaired
+        // the draft, so its serialization can differ.)
+        self.bump_draft_rev();
         self.selected_zone = snap.selected_zone;
 
         // Apply/Select are operational actions that do NOT create a history
@@ -268,7 +319,11 @@ impl Inner {
     /// `discard_dirty=true` path). Does not change applied/selected profiles.
     pub fn revert_draft(&mut self) {
         match serde_json::from_str::<AppConfig>(&self.last_saved_json) {
-            Ok(cfg) => self.draft = cfg,
+            Ok(cfg) => {
+                self.draft = cfg;
+                // Perf H3: whole-draft restore — cached serialization is stale.
+                self.bump_draft_rev();
+            }
             Err(e) => tracing::warn!(error = %e, "revert failed: saved baseline is invalid"),
         }
     }
@@ -294,6 +349,10 @@ impl Inner {
         }
         self.draft = cfg.clone();
         self.last_saved_json = serde_json::to_string(&cfg).unwrap_or_default();
+        // Perf H3: whole-draft replace. The draft is exactly `cfg`, so the
+        // fresh baseline serialization is also the draft's — seed the cache.
+        self.bump_draft_rev();
+        *self.cached_draft_json.borrow_mut() = Some((self.draft_rev, self.last_saved_json.clone()));
         // `selected_zone` indexes the zones shown in the editor. Keep it only
         // while it still addresses a real zone in the reloaded draft; otherwise
         // clear it to the same -1 sentinel a fresh `Inner` uses.
@@ -390,6 +449,10 @@ impl Inner {
             None => {
                 crate::config::save_config(&self.draft).map_err(|e| e.to_string())?;
                 self.last_saved_json = serde_json::to_string(&self.draft).unwrap_or_default();
+                // Perf H3: draft unchanged by a save; the new baseline is its
+                // serialization, so it seeds the cache at the current revision.
+                *self.cached_draft_json.borrow_mut() =
+                    Some((self.draft_rev, self.last_saved_json.clone()));
                 Ok(())
             }
         }
@@ -403,6 +466,8 @@ impl Inner {
         crate::config::save_config_to(path, &self.draft).map_err(|e| e.to_string())?;
         crate::config::refresh_loaded_settings(&self.draft.settings);
         self.last_saved_json = serde_json::to_string(&self.draft).unwrap_or_default();
+        // Perf H3: see `save` — baseline serialization seeds the cache.
+        *self.cached_draft_json.borrow_mut() = Some((self.draft_rev, self.last_saved_json.clone()));
         Ok(())
     }
 
@@ -599,10 +664,82 @@ mod tests {
         let mut s = Inner::new(cfg());
         assert!(!s.is_dirty());
         s.draft.gap = 99;
+        s.bump_draft_rev();
         assert!(s.is_dirty());
         s.revert_draft();
         assert!(!s.is_dirty());
         assert_eq!(s.draft.gap, 8);
+    }
+
+    /// Perf H3: a clean draft stays clean across repeated snapshots (the
+    /// cached serialization must not drift from the baseline).
+    #[test]
+    fn clean_stays_clean_across_snapshots() {
+        let s = Inner::new(cfg());
+        for _ in 0..3 {
+            assert!(!s.is_dirty());
+            let snap = s.state_snapshot(
+                RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1,
+                    h: 1,
+                },
+                &HotkeyFailures::default(),
+                false,
+            );
+            assert!(!snap.dirty);
+        }
+    }
+
+    /// Perf H3: a dirty draft stays dirty across an unrelated snapshot
+    /// (StateGet must not "clean" it by refreshing the cache baseline).
+    #[test]
+    fn dirty_preserved_across_unrelated_snapshot() {
+        let mut s = Inner::new(cfg());
+        s.draft.gap = 42;
+        s.bump_draft_rev();
+        assert!(s.is_dirty());
+        let snap = s.state_snapshot(
+            RectDto {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            &HotkeyFailures::default(),
+            false,
+        );
+        assert!(snap.dirty);
+        assert!(s.is_dirty(), "snapshot must not clear the dirty flag");
+    }
+
+    /// Perf H3: a revision bump invalidates the cached serialization, so a
+    /// mutation after the cache was populated flips the dirty answer — and
+    /// mutating back to the baseline value flips it clean again.
+    #[test]
+    fn mutation_invalidates_cached_serialization() {
+        let mut s = Inner::new(cfg());
+        assert!(!s.is_dirty(), "populates the cache with the clean draft");
+        s.draft.gap = 99;
+        s.bump_draft_rev();
+        assert!(s.is_dirty());
+        s.draft.gap = 8;
+        s.bump_draft_rev();
+        assert!(!s.is_dirty(), "back at the baseline value means clean");
+    }
+
+    /// Perf H3: `push_history` bumps the revision before snapshotting, so a
+    /// handler that mutated the draft without an explicit bump is still
+    /// reflected correctly by the next dirty check.
+    #[test]
+    fn push_history_invalidates_cached_serialization() {
+        let mut s = Inner::new(cfg());
+        assert!(!s.is_dirty(), "populates the cache with the clean draft");
+        s.draft.gap = 33; // no explicit bump — push_history must cover it
+        s.push_history();
+        assert!(s.is_dirty());
+        assert_eq!(s.history.len(), 2);
     }
 
     #[test]
@@ -729,6 +866,7 @@ mod tests {
             name: "Portable".into(),
             path: r"C:\Portable\app.exe".into(),
         });
+        s.bump_draft_rev();
 
         s.save_custom_apps_only().unwrap();
 
@@ -740,6 +878,7 @@ mod tests {
 
         // Removal on a clean draft also stays clean.
         s.draft.custom_apps.clear();
+        s.bump_draft_rev();
         s.save_custom_apps_only().unwrap();
         assert!(!s.is_dirty());
         let written: AppConfig =
@@ -874,6 +1013,7 @@ mod tests {
             .hotkeys
             .insert("clear_layout".into(), "Ctrl+Alt+F9".into());
         s.draft.profiles.get_mut("Coding").unwrap().hotkey = "Ctrl+Alt+F8".into();
+        s.bump_draft_rev();
 
         s.save_hotkey_bindings_only().unwrap();
 
@@ -889,6 +1029,7 @@ mod tests {
 
         // Clearing a profile hotkey on a clean draft also stays clean.
         s.draft.profiles.get_mut("Coding").unwrap().hotkey.clear();
+        s.bump_draft_rev();
         s.save_hotkey_bindings_only().unwrap();
         assert!(!s.is_dirty());
         let written: AppConfig =
