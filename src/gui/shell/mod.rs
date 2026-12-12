@@ -96,6 +96,8 @@ mod profiles_rail;
 mod status_bar;
 mod titlebar;
 
+pub(crate) use titlebar::restore_own_minimized_window;
+
 use modal::DialogView;
 
 impl RootView {

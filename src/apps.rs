@@ -774,10 +774,13 @@ fn enumerate_running_processes() -> Vec<RunningProcess> {
 }
 
 /// Collect the PIDs of processes that own at least one real top-level window
-/// (visible, non-tool, larger than `min_window_px`). Reuses the engine's single
-/// `is_real_window_min` implementation so the Running UI list agrees with the
-/// window matcher (U-06). System-only processes such as `System`, `Registry`
-/// and `csrss` own no such window and are therefore excluded.
+/// (visible, non-tool, larger than `min_window_px`). Reuses the engine's
+/// `is_real_window_min_allow_iconic` implementation so a process whose only
+/// window(s) are minimized still appears in Library → Running: the Running
+/// list is intentionally broader than the strict window matcher (U-06) —
+/// iconic windows count via their restored (placement) rect. System-only
+/// processes such as `System`, `Registry` and `csrss` own no such window and
+/// are therefore excluded.
 ///
 /// Returns `None` when `EnumWindows` fails. The caller must then skip window
 /// filtering entirely (fail-open) so a Win32 failure cannot empty the Running
@@ -799,7 +802,7 @@ fn pids_with_real_windows() -> Option<HashSet<u32>> {
     // every invocation and the context is not dropped until it returns.
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut WindowPidCtx);
-        if crate::engine::is_real_window_min(hwnd, ctx.min_px) {
+        if crate::engine::is_real_window_min_allow_iconic(hwnd, ctx.min_px) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid != 0 {

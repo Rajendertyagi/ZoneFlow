@@ -124,6 +124,10 @@ pub fn focus_or_open(app: &mut App, view: View) {
     if is_open {
         match handle {
             Some(handle) => {
+                // `activate_window` alone does not un-minimize on
+                // Windows: restore our own window first when it is
+                // iconic (a visible maximized window is left alone).
+                crate::gui::shell::restore_own_minimized_window();
                 if handle
                     .update(app, |_, window, _| window.activate_window())
                     .is_ok()

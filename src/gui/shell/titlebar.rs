@@ -18,6 +18,18 @@ fn is_restore_target(pid: u32, current_pid: u32, visible: bool, zoomed: bool) ->
     pid == current_pid && visible && zoomed
 }
 
+/// Pure selection rule for the tray-focus minimized-restore target:
+/// a window is the target iff it is ours (`pid == current_pid`),
+/// visible, and iconic (minimized). Mirrors [`is_restore_target`];
+/// a visible maximized (zoomed) window is not iconic, so it is never
+/// picked here — tray focus must not `SW_RESTORE` it (that would
+/// un-maximize it). Pure and allocation-free so the `EnumWindows`
+/// callback can apply it directly.
+#[allow(dead_code)]
+fn is_minimized_restore_target(pid: u32, current_pid: u32, visible: bool, iconic: bool) -> bool {
+    pid == current_pid && visible && iconic
+}
+
 /// Restore from maximized (Task F11/D2): pinned GPUI's `zoom()` only
 /// ever calls `ShowWindowAsync(SW_MAXIMIZE)` — it never restores — so
 /// the caption Restore button needs an app-side `SW_RESTORE`; the OS
@@ -104,6 +116,95 @@ fn restore_from_maximized() {
 
 #[cfg(not(windows))]
 fn restore_from_maximized() {}
+
+/// Restore our own window from minimized (tray / second-instance
+/// focus): `activate_window` alone does not un-minimize a window on
+/// Windows, so tray focus must `SW_RESTORE` an iconic own window
+/// first. The target is found by enumerating top-level windows
+/// (`EnumWindows`) scoped to our own process id, mirroring
+/// [`restore_from_maximized`]'s P4 pattern; matching happens inside
+/// the enumeration callback via the pure
+/// [`is_minimized_restore_target`] rule, and the first match wins.
+/// A visible maximized window is not iconic and is therefore never
+/// restored here (that would un-maximize it). When nothing matches
+/// (or enumeration fails) this is a harmless no-op.
+#[cfg(windows)]
+pub(crate) fn restore_own_minimized_window() {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindow, SW_RESTORE,
+    };
+
+    struct RestoreCtx {
+        current_pid: u32,
+        found: Option<HWND>,
+    }
+
+    // SAFETY: this callback is only ever handed to `EnumWindows` by
+    // `restore_own_minimized_window`, with `lparam` set to the address
+    // of a live `RestoreCtx`. `EnumWindows` is synchronous, so the
+    // pointer is valid for every invocation and the context is not
+    // dropped until it returns. The callback is allocation-free and
+    // panic-free (only stack locals and a `ctx.found` assignment — no
+    // `String`/`Vec`/`push`), so nothing can unwind across this
+    // `extern "system"` boundary. Matching is done here via the pure
+    // `is_minimized_restore_target` rule; the first match stops
+    // enumeration.
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut RestoreCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if is_minimized_restore_target(
+            pid,
+            ctx.current_pid,
+            IsWindowVisible(hwnd).as_bool(),
+            IsIconic(hwnd).as_bool(),
+        ) {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    // SAFETY: `GetCurrentProcessId` takes no arguments and returns
+    // the calling process's id; it cannot fail or invalidate anything.
+    let current_pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = RestoreCtx {
+        current_pid,
+        found: None,
+    };
+    // SAFETY: `ctx` is a live stack local for the whole call; its
+    // address is passed as `LPARAM` and cast back by `enum_proc`
+    // while `EnumWindows` runs synchronously.
+    unsafe {
+        if let Err(e) = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)) {
+            // `EnumWindows` also returns failure when the callback
+            // stops enumeration early (BOOL(0) on a match), which the
+            // windows crate surfaces as `Err` — that is the success
+            // path here, so only warn (and give up) when no match was
+            // found. A found window must still reach `ShowWindow`.
+            if ctx.found.is_none() {
+                tracing::warn!(
+                    error = %e,
+                    "EnumWindows failed during minimized-window restore lookup"
+                );
+                return;
+            }
+        }
+    }
+    if let Some(hwnd) = ctx.found {
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn restore_own_minimized_window() {}
 
 /// One caption-bar window button (Task 7.4 #52): ghost icon button with
 /// hover background; clicks run the pinned Window APIs (minimize /
@@ -326,7 +427,7 @@ impl RootView {
 
 #[cfg(test)]
 mod tests {
-    use super::is_restore_target;
+    use super::{is_minimized_restore_target, is_restore_target};
 
     const OUR_PID: u32 = 42;
     const OTHER_PID: u32 = 999;
@@ -372,6 +473,29 @@ mod tests {
             .iter()
             .position(|&(pid, visible, zoomed)| is_restore_target(pid, OUR_PID, visible, zoomed));
         assert_eq!(picked, Some(3));
+    }
+
+    #[test]
+    fn own_visible_iconic_window_is_picked_for_minimized_restore() {
+        assert!(is_minimized_restore_target(OUR_PID, OUR_PID, true, true));
+    }
+
+    #[test]
+    fn own_visible_non_iconic_window_is_not_picked_for_minimized_restore() {
+        // A visible maximized (zoomed) window is not iconic: tray focus
+        // must not SW_RESTORE it, which would un-maximize it.
+        assert!(!is_minimized_restore_target(OUR_PID, OUR_PID, true, false));
+    }
+
+    #[test]
+    fn foreign_iconic_window_is_not_picked_for_minimized_restore() {
+        assert!(!is_minimized_restore_target(OTHER_PID, OUR_PID, true, true));
+    }
+
+    #[test]
+    fn own_hidden_iconic_window_is_not_picked_for_minimized_restore() {
+        assert!(!is_minimized_restore_target(OUR_PID, OUR_PID, false, true));
+        assert!(!is_minimized_restore_target(OUR_PID, OUR_PID, false, false));
     }
 
     #[test]
