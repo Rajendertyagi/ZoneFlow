@@ -147,6 +147,61 @@ impl LastZoneMemory {
         self.map.get(profile)?.get(app_key).cloned()
     }
 
+    /// Move all entries from `old` to `new`. Returns `true` iff the map
+    /// or order actually mutated. If `new` already has entries (stale
+    /// from a deleted profile), merge with the old entries winning per
+    /// app key; new-only keys are kept. The eviction order's profile
+    /// component is rewritten for the moved keys and deduped (first
+    /// occurrence retained), and the cap is enforced afterwards. An
+    /// empty `old` entry is still removed (a map mutation), but no
+    /// empty `new` entry is created for it.
+    pub fn rename_profile(&mut self, old: &str, new: &str) -> bool {
+        if old.is_empty() || new.is_empty() || old == new {
+            return false;
+        }
+        let Some(old_apps) = self.map.remove(old) else {
+            return false;
+        };
+        let moved_keys: Vec<String> = old_apps.keys().cloned().collect();
+        if !old_apps.is_empty() {
+            match self.map.get_mut(new) {
+                Some(new_apps) => {
+                    for (app_key, zone_ids) in old_apps {
+                        new_apps.insert(app_key, zone_ids);
+                    }
+                }
+                None => {
+                    self.map.insert(new.to_string(), old_apps);
+                }
+            }
+        }
+        if !moved_keys.is_empty() {
+            for entry in self.order.iter_mut() {
+                if entry.0 == old && moved_keys.contains(&entry.1) {
+                    entry.0 = new.to_string();
+                }
+            }
+            let mut deduped: VecDeque<(String, String)> = VecDeque::new();
+            for entry in self.order.drain(..) {
+                if !deduped.contains(&entry) {
+                    deduped.push_back(entry);
+                }
+            }
+            self.order = deduped;
+        }
+        self.enforce_cap();
+        true
+    }
+
+    /// Remove every entry for `name` from both the map and the eviction
+    /// order. Returns `true` iff anything was removed.
+    pub fn purge_profile(&mut self, name: &str) -> bool {
+        let removed_map = self.map.remove(name).is_some();
+        let order_len_before = self.order.len();
+        self.order.retain(|(profile, _)| profile.as_str() != name);
+        removed_map || self.order.len() != order_len_before
+    }
+
     /// Rebuild the eviction order from the map (sorted key order — the
     /// persisted file carries no recency information).
     fn rebuild_order(&mut self) {
@@ -320,5 +375,148 @@ mod tests {
         let path = temp_path("missing");
         let _ = std::fs::remove_file(&path);
         assert_eq!(LastZoneMemory::load_from(&path), LastZoneMemory::default());
+    }
+
+    #[test]
+    fn rename_moves_entries_to_new_profile() {
+        let mut memory = LastZoneMemory::default();
+        memory.record("Coding", r"c:\apps\a.exe", &[1, 2]);
+        memory.record("Coding", r"c:\apps\b.exe", &[3]);
+        assert!(memory.rename_profile("Coding", "AICoding"));
+        assert_eq!(
+            memory.lookup("AICoding", r"c:\apps\a.exe"),
+            Some(vec![1, 2])
+        );
+        assert_eq!(memory.lookup("AICoding", r"c:\apps\b.exe"), Some(vec![3]));
+        assert_eq!(memory.lookup("Coding", r"c:\apps\a.exe"), None);
+        assert!(!memory.map.contains_key("Coding"));
+        assert_eq!(memory.total_entries(), 2);
+    }
+
+    #[test]
+    fn rename_merges_stale_target_with_old_winning_per_key() {
+        let mut memory = LastZoneMemory::default();
+        memory.record("Old", r"c:\apps\a.exe", &[1]);
+        memory.record("Old", r"c:\apps\b.exe", &[2]);
+        // Stale entries under the target name (e.g. from a deleted profile).
+        memory.record("New", r"c:\apps\a.exe", &[99]);
+        memory.record("New", r"c:\apps\c.exe", &[3]);
+        assert!(memory.rename_profile("Old", "New"));
+        // Old wins for the shared key; new-only keys are kept.
+        assert_eq!(memory.lookup("New", r"c:\apps\a.exe"), Some(vec![1]));
+        assert_eq!(memory.lookup("New", r"c:\apps\b.exe"), Some(vec![2]));
+        assert_eq!(memory.lookup("New", r"c:\apps\c.exe"), Some(vec![3]));
+        assert_eq!(memory.lookup("Old", r"c:\apps\a.exe"), None);
+        assert!(!memory.map.contains_key("Old"));
+        assert_eq!(memory.total_entries(), 3);
+    }
+
+    #[test]
+    fn rename_rewrites_order_and_dedupes_retaining_first() {
+        let mut memory = LastZoneMemory::default();
+        memory.record("New", r"c:\apps\a.exe", &[99]);
+        memory.record("Old", r"c:\apps\a.exe", &[1]);
+        memory.record("Old", r"c:\apps\b.exe", &[2]);
+        memory.record("New", r"c:\apps\c.exe", &[3]);
+        assert!(memory.rename_profile("Old", "New"));
+        // (Old, a) rewrites to (New, a) and dedupes against the earlier
+        // (New, a); the relative order of first occurrences is preserved.
+        let expected: VecDeque<(String, String)> = [
+            ("New".to_string(), r"c:\apps\a.exe".to_string()),
+            ("New".to_string(), r"c:\apps\b.exe".to_string()),
+            ("New".to_string(), r"c:\apps\c.exe".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(memory.order, expected);
+        assert_eq!(memory.lookup("New", r"c:\apps\a.exe"), Some(vec![1]));
+    }
+
+    #[test]
+    fn rename_enforces_cap_after_merge() {
+        // Build the map/order directly (bypassing `record`'s cap) so the
+        // merge itself is what pushes the total over the cap.
+        let mut memory = LastZoneMemory::default();
+        for i in 0..200 {
+            let key = format!(r"c:\apps\o{i}.exe");
+            memory
+                .map
+                .entry("Old".to_string())
+                .or_default()
+                .insert(key.clone(), vec![1]);
+            memory.order.push_back(("Old".to_string(), key));
+        }
+        for i in 0..100 {
+            let key = format!(r"c:\apps\n{i}.exe");
+            memory
+                .map
+                .entry("New".to_string())
+                .or_default()
+                .insert(key.clone(), vec![1]);
+            memory.order.push_back(("New".to_string(), key));
+        }
+        assert_eq!(memory.total_entries(), 300);
+        assert!(memory.rename_profile("Old", "New"));
+        assert_eq!(memory.total_entries(), LAST_ZONES_CAP);
+        // Oldest 44 entries (o0..o43) are evicted; the rest survive.
+        assert_eq!(memory.lookup("New", r"c:\apps\o0.exe"), None);
+        assert_eq!(memory.lookup("New", r"c:\apps\o43.exe"), None);
+        assert_eq!(memory.lookup("New", r"c:\apps\o44.exe"), Some(vec![1]));
+        assert_eq!(memory.lookup("New", r"c:\apps\n99.exe"), Some(vec![1]));
+        assert!(!memory.map.contains_key("Old"));
+    }
+
+    #[test]
+    fn rename_empty_old_entry_is_removed_without_creating_new() {
+        let mut memory = LastZoneMemory::default();
+        memory.map.insert("Empty".to_string(), BTreeMap::new());
+        memory.record("New", r"c:\apps\a.exe", &[7]);
+        // Removing the empty entry mutates the map, so it reports a change.
+        assert!(memory.rename_profile("Empty", "New"));
+        assert!(!memory.map.contains_key("Empty"));
+        assert_eq!(memory.lookup("New", r"c:\apps\a.exe"), Some(vec![7]));
+        // With no target entry, no empty target entry is created.
+        let mut memory = LastZoneMemory::default();
+        memory.map.insert("Empty".to_string(), BTreeMap::new());
+        assert!(memory.rename_profile("Empty", "Fresh"));
+        assert!(!memory.map.contains_key("Empty"));
+        assert!(!memory.map.contains_key("Fresh"));
+    }
+
+    #[test]
+    fn purge_removes_map_and_order_entries() {
+        let mut memory = LastZoneMemory::default();
+        memory.record("P", r"c:\apps\a.exe", &[1]);
+        memory.record("P", r"c:\apps\b.exe", &[2]);
+        memory.record("Q", r"c:\apps\a.exe", &[3]);
+        assert!(memory.purge_profile("P"));
+        assert_eq!(memory.lookup("P", r"c:\apps\a.exe"), None);
+        assert_eq!(memory.lookup("P", r"c:\apps\b.exe"), None);
+        assert_eq!(memory.lookup("Q", r"c:\apps\a.exe"), Some(vec![3]));
+        assert!(!memory.map.contains_key("P"));
+        assert!(memory.order.iter().all(|(profile, _)| profile != "P"));
+        assert_eq!(memory.total_entries(), 1);
+    }
+
+    #[test]
+    fn rename_and_purge_changed_flags() {
+        let mut memory = LastZoneMemory::default();
+        memory.record("Coding", r"c:\apps\a.exe", &[1]);
+        // Missing profile: no change, and no new entry is created.
+        assert!(!memory.rename_profile("Missing", "New"));
+        assert!(!memory.map.contains_key("New"));
+        assert!(!memory.purge_profile("Missing"));
+        // Same name / empty names: no change.
+        assert!(!memory.rename_profile("Coding", "Coding"));
+        assert!(!memory.rename_profile("", "New"));
+        assert!(!memory.rename_profile("Coding", ""));
+        assert!(!memory.rename_profile("", ""));
+        assert_eq!(memory.lookup("Coding", r"c:\apps\a.exe"), Some(vec![1]));
+        // A real rename reports a change exactly once.
+        assert!(memory.rename_profile("Coding", "AICoding"));
+        assert!(!memory.rename_profile("Coding", "AICoding"));
+        assert!(memory.purge_profile("AICoding"));
+        assert!(!memory.purge_profile("AICoding"));
+        assert_eq!(memory.total_entries(), 0);
     }
 }

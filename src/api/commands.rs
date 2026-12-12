@@ -1141,6 +1141,9 @@ pub fn handle(
             if inner.draft.active_profile == name {
                 inner.draft.active_profile = new_name.clone();
             }
+            // Last-zone hygiene: move remembered zones to the new name
+            // so the history is not orphaned under the old profile name.
+            inner.rename_last_zone_profile(&name, &new_name);
             inner.push_history();
             ctx.notifier.rebuild_menu(inner);
             // F5: the profile_switch key embeds the profile name, so a
@@ -1174,6 +1177,9 @@ pub fn handle(
             if inner.draft.active_profile == name {
                 inner.draft.active_profile = fallback;
             }
+            // Last-zone hygiene: purge remembered zones for the deleted
+            // profile so stale entries do not linger in the sidecar.
+            inner.purge_last_zone_profile(&name);
             inner.draft.validate();
             inner.push_history();
             ctx.notifier.rebuild_menu(inner);
@@ -6662,6 +6668,17 @@ mod tests {
         inner.last_zones = crate::api::last_zones::LastZoneMemory::default();
     }
 
+    /// Unique temp directory for a last-zones integration test, so the
+    /// sidecar (`last_zones.json` next to the seam config) is isolated
+    /// per test instead of sharing `temp_dir()/last_zones.json` with
+    /// parallel tests. The caller removes it when done.
+    fn unique_last_zones_dir(stem: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("zoneflow_lz_{}_{}", stem, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn intersecting_zone_ids_and_zones_bbox() {
         use crate::engine_core::Rect;
@@ -7235,5 +7252,91 @@ mod tests {
             "assignment success re-records the assigned zone"
         );
         destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn profile_rename_moves_last_zones_and_updates_sidecar() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let dir = unique_last_zones_dir("rename");
+        inner.save_path = Some(dir.join("ScreenLayout.json"));
+        reset_last_zones(&mut inner);
+        // Direct seed (existing pattern): a non-empty memory is preserved
+        // by `ensure_last_zones_loaded`, so the rename helper operates on
+        // the seeded entries rather than loading the (absent) sidecar.
+        inner.last_zones.record("Coding", r"c:\apps\a.exe", &[1, 2]);
+        inner.last_zones.record("Coding", r"c:\apps\b.exe", &[3]);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ProfileRename {
+                name: "Coding".into(),
+                // Padded on purpose: the handler trims, and the last-zone
+                // rename must use the trimmed name.
+                new_name: "  AICoding  ".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            inner.last_zones.lookup("AICoding", r"c:\apps\a.exe"),
+            Some(vec![1, 2]),
+            "rename must move last-zone history to the new profile name"
+        );
+        assert_eq!(
+            inner.last_zones.lookup("AICoding", r"c:\apps\b.exe"),
+            Some(vec![3])
+        );
+        assert_eq!(inner.last_zones.lookup("Coding", r"c:\apps\a.exe"), None);
+        let sidecar = inner.last_zones_path();
+        let text = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(
+            text.contains("\"AICoding\""),
+            "sidecar must contain the new profile name: {text}"
+        );
+        assert!(
+            !text.contains("\"Coding\""),
+            "sidecar must not contain the old profile name as a key: {text}"
+        );
+        let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
+        assert_eq!(
+            loaded.lookup("AICoding", r"c:\apps\a.exe"),
+            Some(vec![1, 2])
+        );
+        assert_eq!(loaded.lookup("Coding", r"c:\apps\a.exe"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_delete_purges_last_zones_and_updates_sidecar() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let dir = unique_last_zones_dir("delete");
+        inner.save_path = Some(dir.join("ScreenLayout.json"));
+        reset_last_zones(&mut inner);
+        inner.last_zones.record("Coding", r"c:\apps\a.exe", &[1, 2]);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ProfileDelete {
+                name: "Coding".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            inner.last_zones.lookup("Coding", r"c:\apps\a.exe"),
+            None,
+            "delete must purge last-zone history for the deleted profile"
+        );
+        assert_eq!(inner.last_zones.total_entries(), 0);
+        let sidecar = inner.last_zones_path();
+        let text = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(
+            !text.contains("\"Coding\""),
+            "sidecar must not retain the deleted profile: {text}"
+        );
+        let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
+        assert_eq!(loaded.lookup("Coding", r"c:\apps\a.exe"), None);
+        assert_eq!(loaded.total_entries(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

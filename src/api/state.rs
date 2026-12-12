@@ -215,6 +215,33 @@ impl Inner {
         }
     }
 
+    /// Move last-zone entries from `old` to `new` after a successful
+    /// profile rename, persisting the sidecar iff anything changed.
+    /// Loads lazily first so an unloaded empty memory is never saved
+    /// over the sidecar.
+    pub fn rename_last_zone_profile(&mut self, old: &str, new: &str) -> bool {
+        self.ensure_last_zones_loaded();
+        let changed = self.last_zones.rename_profile(old, new);
+        if changed {
+            let path = self.last_zones_path();
+            self.last_zones.save_to(&path);
+        }
+        changed
+    }
+
+    /// Purge last-zone entries for `name` after a successful profile
+    /// delete, persisting the sidecar iff anything changed. Loads
+    /// lazily first (see [`Self::rename_last_zone_profile`]).
+    pub fn purge_last_zone_profile(&mut self, name: &str) -> bool {
+        self.ensure_last_zones_loaded();
+        let changed = self.last_zones.purge_profile(name);
+        if changed {
+            let path = self.last_zones_path();
+            self.last_zones.save_to(&path);
+        }
+        changed
+    }
+
     /// Perf H3: invalidate the cached draft serialization. Must be called
     /// after any direct `draft` mutation that is not already covered by
     /// [`Self::push_history`] (which bumps first thing) or by the
