@@ -51,7 +51,6 @@ struct Fields {
     app_list_cap: Entity<InputState>,
     running_ttl: Entity<InputState>,
     zone_tints: Entity<InputState>,
-    gap: Entity<InputState>,
 }
 
 /// A submitted hotkey save whose native re-registration ack has not landed
@@ -80,14 +79,13 @@ pub(crate) struct PendingCloseValues {
 pub(crate) type FieldErrors = BTreeMap<String, String>;
 
 /// Field ids in tab/focus order, for focusing the first invalid field.
-const FIELD_ORDER: [&str; 14] = [
+const FIELD_ORDER: [&str; 13] = [
     "grid_cols",
     "grid_rows",
     "snap_points",
     "min_zone_pct",
     "boundary_tolerance",
     "undo_depth",
-    "gap",
     "inactive_alpha",
     "active_alpha",
     "dwm_retries",
@@ -207,7 +205,6 @@ impl SettingsForm {
             app_list_cap: f("200"),
             running_ttl: f("2"),
             zone_tints: f(&crate::config::Settings::default().zone_tints.join(", ")),
-            gap: f("8"),
         };
         let settings_state = cx.new(|cx| SettingsState::new(window, cx));
         Self {
@@ -309,11 +306,8 @@ impl SettingsForm {
         // while plain draft edits leave a user's pending toggle alone
         // until they Apply.
         let settings_signature = format!(
-            "{:?}|{}|{}|{}",
-            snap.settings,
-            snap.draft.gap,
-            snap.auto_start_registered,
-            snap.draft.close_action as u8
+            "{:?}|{}|{}",
+            snap.settings, snap.auto_start_registered, snap.draft.close_action as u8
         );
         // Profile count is part of the signature (Task 5.9 fix): adding
         // or removing profiles changes the desired row set even when
@@ -398,7 +392,6 @@ impl SettingsForm {
                     s.running_apps_ttl_secs.to_string(),
                 ),
                 (&self.fields.zone_tints, s.zone_tints.join(", ")),
-                (&self.fields.gap, snap.draft.gap.to_string()),
             ];
             for (input, value) in values {
                 let input = input.clone();
@@ -696,7 +689,6 @@ impl SettingsForm {
             "min_zone_pct" => &self.fields.min_zone_pct,
             "boundary_tolerance" => &self.fields.boundary_tolerance,
             "undo_depth" => &self.fields.undo_depth,
-            "gap" => &self.fields.gap,
             "inactive_alpha" => &self.fields.inactive_alpha,
             "active_alpha" => &self.fields.active_alpha,
             "dwm_retries" => &self.fields.dwm_retries,
@@ -715,8 +707,7 @@ impl SettingsForm {
     /// apply-pending-edits step. Integer fields parse as integers
     /// ("1.5" is rejected); float fields (min zone %, boundary
     /// tolerance, snap points) keep f32 parsing. Existing clamp
-    /// semantics are preserved except gap, which now rejects
-    /// out-of-range values in the UI (worker clamp remains backstop).
+    /// semantics are preserved.
     fn collect_settings(
         &self,
         cx: &App,
@@ -833,18 +824,6 @@ impl SettingsForm {
         if let Some(v) = read_int(&self.fields.running_ttl, cx, "running_ttl", &mut errors) {
             settings.running_apps_ttl_secs = v.max(0) as u64;
         }
-        let gap = match read_int(&self.fields.gap, cx, "gap", &mut errors) {
-            Some(v) if (0..=20).contains(&v) => Some(v as i32),
-            Some(_) => {
-                errors.insert(
-                    "gap".to_string(),
-                    "Gap must be between 0 and 20".to_string(),
-                );
-                None
-            }
-            None => None,
-        };
-
         {
             let mut tints: Vec<String> = Vec::new();
             let mut valid = true;
@@ -886,14 +865,13 @@ impl SettingsForm {
         let options = AppOptionsDto {
             auto_start: self.auto_start,
             close_action: self.close_action,
-            gap: gap.unwrap_or(snapshot.draft.gap),
             app_shortcuts,
         };
         Ok((settings, options))
     }
 
     /// Whether the settings fields differ from the snapshot baseline: the
-    /// snapshot's settings plus draft gap/close-action and the *registered*
+    /// snapshot's settings plus draft close-action and the *registered*
     /// autostart truth the switch was seeded from. Unparsable field text
     /// counts as dirty (it is certainly not the baseline).
     pub(crate) fn is_settings_dirty(&self, cx: &App, snapshot: &StateSnapshot) -> bool {
@@ -904,7 +882,6 @@ impl SettingsForm {
                         != AppOptionsDto {
                             auto_start: snapshot.auto_start_registered,
                             close_action: snapshot.draft.close_action,
-                            gap: snapshot.draft.gap,
                             app_shortcuts: snapshot.draft.app_shortcuts.clone(),
                         }
             }
@@ -1572,7 +1549,7 @@ mod tests {
             store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
             let form = app.new(|cx| SettingsForm::new(window, cx, store));
             form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
-            let gap_input = form.read(app).fields.gap.clone();
+            let gap_input = form.read(app).fields.grid_cols.clone();
 
             // Freshly seeded: clean everywhere, nothing pending for close.
             assert!(
@@ -1588,22 +1565,22 @@ mod tests {
                 "clean form must yield no pending close values"
             );
 
-            // Edit the gap field: settings dirty, close captures gap=15.
+            // Edit the grid-cols field: settings dirty, close captures it.
             gap_input.update(app, |i, cx| i.set_value("15", window, cx));
             assert!(
                 form.read(app).is_settings_dirty(app, &snap),
-                "edited gap must be dirty"
+                "edited grid_cols must be dirty"
             );
             let pending = form.read(app).pending_close_values(app).unwrap().unwrap();
-            assert_eq!(pending.settings.as_ref().unwrap().1.gap, 15);
+            assert_eq!(pending.settings.as_ref().unwrap().0.grid_cols, 15);
             assert!(pending.hotkeys.is_none());
 
             // Revert the text to the baseline: clean again (an unchanged
             // snapshot alone does not fake dirty).
-            gap_input.update(app, |i, cx| i.set_value("8", window, cx));
+            gap_input.update(app, |i, cx| i.set_value("12", window, cx));
             assert!(
                 !form.read(app).is_settings_dirty(app, &snap),
-                "reverted gap text must be clean again"
+                "reverted grid_cols text must be clean again"
             );
 
             // Autostart switch toggle is a settings edit too.
@@ -1628,10 +1605,10 @@ mod tests {
             );
 
             // A snapshot that now matches an edited value clears that part
-            // via the normal reseed (gap 8 -> 15 in the snapshot).
+            // via the normal reseed (grid_cols 12 -> 15 in the snapshot).
             gap_input.update(app, |i, cx| i.set_value("15", window, cx));
             let mut applied = snapshot(false, false);
-            applied.draft.gap = 15;
+            applied.settings.grid_cols = 15;
             form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
             assert!(
                 !form.read(app).is_settings_dirty(app, &applied),
@@ -1657,8 +1634,9 @@ mod tests {
     }
 
     /// Task 5.5 (#40): collect_settings reports per-field errors —
-    /// non-integer text in an int field, out-of-range gap, and strict
-    /// rgba ranges — while a valid rgba tint passes.
+    /// non-integer text in an int field and strict rgba ranges — while a
+    /// valid rgba tint passes. (Phase A: the Settings gap field is gone;
+    /// per-zone gap lives in the Inspector.)
     #[gpui_kit::test]
     fn collect_settings_reports_per_field_errors(cx: &mut gpui_kit::TestAppContext) {
         let window = cx.add_empty_window();
@@ -1693,15 +1671,11 @@ mod tests {
             );
             set(&grid_cols, "12", window, app);
 
-            // Gap out of range: rejected in the UI (no silent clamp).
-            let gap = form.read(app).fields.gap.clone();
-            set(&gap, "99", window, app);
-            let errors = collect(&form, app).expect_err("gap 99 must fail");
+            // Phase A: no Settings gap field exists any more.
             assert!(
-                errors.get("gap").is_some_and(|m| m.contains("0 and 20")),
-                "expected gap range error, got {errors:?}"
+                form.read(app).input_for_key("gap").is_none(),
+                "Settings must not expose a gap field"
             );
-            set(&gap, "8", window, app);
 
             // Strict rgba ranges: 999/2 rejected, 255/0.5 accepted.
             let tints = form.read(app).fields.zone_tints.clone();

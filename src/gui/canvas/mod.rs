@@ -58,7 +58,6 @@ pub(crate) struct CanvasFrame {
     min_pct: f32,
     cols: u32,
     rows: u32,
-    gap: i32,
     work_w: i32,
     work_h: i32,
     tints: Vec<String>,
@@ -118,7 +117,6 @@ pub(crate) fn build_frame(snapshot: &StateSnapshot, canvas: &CanvasStore) -> Can
         min_pct: snapshot.settings.min_zone_pct,
         cols: snapshot.settings.grid_cols,
         rows: snapshot.settings.grid_rows,
-        gap: snapshot.draft.gap,
         work_w: snapshot.status.work_area.w,
         work_h: snapshot.status.work_area.h,
         tints: snapshot.settings.zone_tints.clone(),
@@ -359,8 +357,8 @@ mod tests {
     fn frame_with_two_zones() -> CanvasFrame {
         CanvasFrame {
             zones: vec![
-                ZoneRect::new(1, 0.0, 0.0, 50.0, 100.0),
-                ZoneRect::new(2, 50.0, 0.0, 50.0, 100.0),
+                ZoneRect::new(1, 0.0, 0.0, 50.0, 100.0, 8),
+                ZoneRect::new(2, 50.0, 0.0, 50.0, 100.0, 0),
             ],
             snapshot_zones: Vec::new(),
             snapshot_dtos: Vec::new(),
@@ -371,7 +369,6 @@ mod tests {
             min_pct: 0.0,
             cols: 12,
             rows: 8,
-            gap: 8,
             work_w: 1920,
             work_h: 1080,
             tints: Vec::new(),
@@ -407,5 +404,12 @@ mod tests {
         };
         let stage = stage_of(tiny, &frame);
         assert!(stage.width >= 1.0 && stage.height > 0.0);
+    }
+
+    #[test]
+    fn frame_zones_carry_distinct_per_zone_gaps() {
+        let frame = frame_with_two_zones();
+        assert_eq!(frame.zones[0].gap, 8);
+        assert_eq!(frame.zones[1].gap, 0);
     }
 }

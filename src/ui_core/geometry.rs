@@ -37,11 +37,19 @@ pub struct ZoneRect {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    pub gap: i32,
 }
 
 impl ZoneRect {
-    pub fn new(id: i32, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { id, x, y, w, h }
+    pub fn new(id: i32, x: f32, y: f32, w: f32, h: f32, gap: i32) -> Self {
+        Self {
+            id,
+            x,
+            y,
+            w,
+            h,
+            gap,
+        }
     }
 
     pub fn rect(&self) -> RectPct {
@@ -72,6 +80,7 @@ impl From<&ZoneDto> for ZoneRect {
             y: z.y,
             w: z.w,
             h: z.h,
+            gap: z.gap,
         }
     }
 }
@@ -541,6 +550,7 @@ pub fn blank_zone(rect: RectPct, label: &str) -> ZoneDto {
     ZoneDto {
         id: 0,
         label: label.to_string(),
+        gap: 0,
         x: rect.x,
         y: rect.y,
         w: rect.w,
@@ -775,7 +785,7 @@ mod tests {
     use super::*;
 
     fn z(id: i32, x: f32, y: f32, w: f32, h: f32) -> ZoneRect {
-        ZoneRect::new(id, x, y, w, h)
+        ZoneRect::new(id, x, y, w, h, 0)
     }
 
     #[test]
@@ -1114,6 +1124,31 @@ mod tests {
         assert_eq!((cx, cy), (0.0, 100.0));
     }
 
+    #[test]
+    fn zone_rect_from_dto_copies_gap() {
+        let dto = ZoneDto {
+            id: 5,
+            gap: 13,
+            x: 10.0,
+            ..Default::default()
+        };
+        let rect = ZoneRect::from(&dto);
+        assert_eq!(rect.gap, 13);
+        assert_eq!(rect.id, 5);
+        assert_eq!(rect.x, 10.0);
+        // blank_zone (wizard/canvas-created zones) defaults gap to 0.
+        let blank = blank_zone(
+            RectPct {
+                x: 0.0,
+                y: 0.0,
+                w: 50.0,
+                h: 100.0,
+            },
+            "New",
+        );
+        assert_eq!(blank.gap, 0);
+    }
+
     /// Task 3.2 regression (#30): gap preview insets must be the real
     /// pixel gap converted per-axis (gap 8px on 1920x1080 → x inset
     /// 4/1920*100 ≈ 0.2083%, y inset 4/1080*100 ≈ 0.3704%), not the old
@@ -1124,7 +1159,7 @@ mod tests {
         let approx = |a: f32, b: f32| (a - b).abs() < 1e-4;
 
         // Interior zone: half-gap (4px) per side, per-axis percent.
-        let interior = ZoneRect::new(1, 25.0, 25.0, 50.0, 50.0);
+        let interior = ZoneRect::new(1, 25.0, 25.0, 50.0, 50.0, 8);
         let r = gap_inset_rect(&interior, 8, 1920, 1080);
         assert!(approx(r.x, 25.0 + 4.0 / 1920.0 * 100.0), "x={}", r.x);
         assert!(approx(r.y, 25.0 + 4.0 / 1080.0 * 100.0), "y={}", r.y);
@@ -1135,7 +1170,7 @@ mod tests {
 
         // Left-edge zone: full 8px on the left, half (4px) on the right;
         // top/bottom interior here.
-        let edge = ZoneRect::new(2, 0.0, 25.0, 50.0, 50.0);
+        let edge = ZoneRect::new(2, 0.0, 25.0, 50.0, 50.0, 8);
         let r = gap_inset_rect(&edge, 8, 1920, 1080);
         assert!(approx(r.x, 8.0 / 1920.0 * 100.0), "x={}", r.x);
         assert!(approx(r.w, 50.0 - 12.0 / 1920.0 * 100.0), "w={}", r.w);
@@ -1154,7 +1189,7 @@ mod tests {
         );
 
         // Large gap on a tiny zone/work area clamps at 0, never inverts.
-        let tiny = ZoneRect::new(3, 40.0, 40.0, 10.0, 10.0);
+        let tiny = ZoneRect::new(3, 40.0, 40.0, 10.0, 10.0, 20);
         let r = gap_inset_rect(&tiny, 20, 100, 100);
         assert_eq!(r.w, 0.0);
         assert_eq!(r.h, 0.0);

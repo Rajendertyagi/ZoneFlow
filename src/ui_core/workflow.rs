@@ -49,6 +49,7 @@ pub fn merged_inspector_patch(zone: &ZoneDto, mut patch: ZoneDto) -> ZoneDto {
     merged.macro_text = patch.macro_text;
     merged.notes = patch.notes;
     merged.key_delay = patch.key_delay;
+    merged.gap = patch.gap;
     merged
 }
 
@@ -172,6 +173,16 @@ mod tests {
 
         // Unassigned zones are ignored.
         assert!(duplicate_assignments(&[zone(1, "", ""), zone(2, "", "")]).is_empty());
+    }
+
+    #[test]
+    fn merged_inspector_patch_copies_gap() {
+        let mut base = zone();
+        base.gap = 3;
+        let mut patch = zone();
+        patch.gap = 17;
+        let merged = merged_inspector_patch(&base, patch);
+        assert_eq!(merged.gap, 17, "inspector patch must carry the gap edit");
     }
 
     #[test]

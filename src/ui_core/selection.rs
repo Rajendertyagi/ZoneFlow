@@ -34,7 +34,7 @@ mod tests {
 
     fn zones(ids: &[i32]) -> Vec<ZoneRect> {
         ids.iter()
-            .map(|&id| ZoneRect::new(id, 0.0, 0.0, 10.0, 10.0))
+            .map(|&id| ZoneRect::new(id, 0.0, 0.0, 10.0, 10.0, 0))
             .collect()
     }
 

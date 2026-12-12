@@ -608,8 +608,8 @@ mod tests {
     fn frame_with_two_zones() -> CanvasFrame {
         CanvasFrame {
             zones: vec![
-                ZoneRect::new(1, 0.0, 0.0, 50.0, 100.0),
-                ZoneRect::new(2, 50.0, 0.0, 50.0, 100.0),
+                ZoneRect::new(1, 0.0, 0.0, 50.0, 100.0, 8),
+                ZoneRect::new(2, 50.0, 0.0, 50.0, 100.0, 8),
             ],
             snapshot_zones: Vec::new(),
             snapshot_dtos: Vec::new(),
@@ -620,7 +620,6 @@ mod tests {
             min_pct: 0.0,
             cols: 12,
             rows: 8,
-            gap: 8,
             work_w: 1920,
             work_h: 1080,
             tints: Vec::new(),

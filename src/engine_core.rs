@@ -44,8 +44,10 @@ pub fn pixel_to_percent(px: i32, len: i32) -> f32 {
     }
 }
 
-/// Convert a zone's percent rectangle into absolute pixels, applying the gap.
-pub fn zone_pixels(zone: &Zone, area: Rect, gap: i32) -> Rect {
+/// Convert a zone's percent rectangle into absolute pixels, applying the
+/// zone's own per-zone gap (`zone.gap`).
+pub fn zone_pixels(zone: &Zone, area: Rect) -> Rect {
+    let gap = zone.gap;
     let half = (gap as f32 / 2.0).round() as i32;
     let raw_x = area.x + percent_to_pixel(zone.x, area.w);
     let raw_y = area.y + percent_to_pixel(zone.y, area.h);
@@ -65,11 +67,12 @@ pub fn zone_pixels(zone: &Zone, area: Rect, gap: i32) -> Rect {
 }
 
 /// Compute pixel rectangles for every zone in a profile, preserving zone ids.
-pub fn compute_zones(profile: &Profile, area: Rect, gap: i32) -> Vec<(i32, Rect)> {
+/// Each zone uses its own `gap`.
+pub fn compute_zones(profile: &Profile, area: Rect) -> Vec<(i32, Rect)> {
     profile
         .zones
         .iter()
-        .map(|z| (z.id, zone_pixels(z, area, gap)))
+        .map(|z| (z.id, zone_pixels(z, area)))
         .collect()
 }
 
@@ -737,6 +740,12 @@ mod tests {
         Zone::new(id, "", "", x, y, w, h)
     }
 
+    fn zone_gap(id: i32, x: f32, y: f32, w: f32, h: f32, gap: i32) -> Zone {
+        let mut z = zone(id, x, y, w, h);
+        z.gap = gap;
+        z
+    }
+
     #[test]
     fn zone_pixels_applies_gap_symmetrically() {
         let area = Rect {
@@ -745,8 +754,8 @@ mod tests {
             w: 1000,
             h: 800,
         };
-        let left = zone_pixels(&zone(1, 0.0, 0.0, 50.0, 100.0), area, 10);
-        let right = zone_pixels(&zone(2, 50.0, 0.0, 50.0, 100.0), area, 10);
+        let left = zone_pixels(&zone_gap(1, 0.0, 0.0, 50.0, 100.0, 10), area);
+        let right = zone_pixels(&zone_gap(2, 50.0, 0.0, 50.0, 100.0, 10), area);
         assert_eq!(
             left,
             Rect {
@@ -770,6 +779,38 @@ mod tests {
     }
 
     #[test]
+    fn zone_pixels_mixed_per_zone_gaps_interior_space_is_sum_of_halves() {
+        // Adjacent zones with different gaps: interior space = half of each
+        // zone's gap. Left gap 8 (half 4 on its right/interior edge), right
+        // gap 0 (half 0 on its left/interior edge) => 4px at 3840w.
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 3840,
+            h: 2160,
+        };
+        let left = zone_pixels(&zone_gap(1, 0.0, 0.0, 50.0, 100.0, 8), area);
+        let right = zone_pixels(&zone_gap(2, 50.0, 0.0, 50.0, 100.0, 0), area);
+        assert_eq!(right.x - (left.x + left.w), 4, "interior space = 4 + 0");
+        // Outer edges: left zone full gap 8 at x=0 edge; right zone gap 0
+        // at the right work-area edge.
+        assert_eq!(left.x, 8);
+        assert_eq!(right.x + right.w, 3840);
+        // compute_zones uses each zone's own gap too.
+        let profile = Profile {
+            name: "test".into(),
+            hotkey: String::new(),
+            zones: vec![
+                zone_gap(1, 0.0, 0.0, 50.0, 100.0, 8),
+                zone_gap(2, 50.0, 0.0, 50.0, 100.0, 0),
+            ],
+        };
+        let computed = compute_zones(&profile, area);
+        assert_eq!(computed[0].1, left);
+        assert_eq!(computed[1].1, right);
+    }
+
+    #[test]
     fn zone_pixels_clamps_to_minimum_size() {
         let area = Rect {
             x: 0,
@@ -777,7 +818,7 @@ mod tests {
             w: 1000,
             h: 800,
         };
-        let tiny = zone_pixels(&zone(1, 0.0, 0.0, 1.0, 1.0), area, 0);
+        let tiny = zone_pixels(&zone(1, 0.0, 0.0, 1.0, 1.0), area);
         assert_eq!(tiny.w, 100);
         assert_eq!(tiny.h, 100);
     }
@@ -790,7 +831,7 @@ mod tests {
             w: 1000,
             h: 800,
         };
-        let r = zone_pixels(&zone(1, 0.0, 0.0, 100.0, 100.0), area, 0);
+        let r = zone_pixels(&zone(1, 0.0, 0.0, 100.0, 100.0), area);
         assert_eq!(
             r,
             Rect {
@@ -818,11 +859,11 @@ mod tests {
             w: 1000,
             h: 800,
         };
-        let computed = compute_zones(&profile, area, 0);
+        let computed = compute_zones(&profile, area);
         assert_eq!(computed.len(), 2);
         assert_eq!(computed[0].0, 7);
         assert_eq!(computed[1].0, 3);
-        assert_eq!(computed[0].1, zone_pixels(&profile.zones[0], area, 0));
+        assert_eq!(computed[0].1, zone_pixels(&profile.zones[0], area));
         assert_eq!(zone_by_id(&computed, 3), Some(computed[1].1));
         assert_eq!(zone_by_id(&computed, 99), None);
     }

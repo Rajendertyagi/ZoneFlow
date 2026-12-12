@@ -452,7 +452,7 @@ impl Inner {
         cfg.active_profile = self.selected_profile.clone();
         let area = crate::engine::work_area();
         let profile = cfg.active();
-        let geometry = crate::engine_core::compute_zones(profile, area, cfg.gap);
+        let geometry = crate::engine_core::compute_zones(profile, area);
         // `compute_zones` maps 1:1 over `profile.zones` in order, so zipping
         // preserves the id → label association without a second lookup.
         geometry
@@ -485,7 +485,7 @@ impl Inner {
         let mut cfg = self.draft.clone();
         cfg.active_profile = self.applied_profile.clone();
         let area = crate::engine::work_area();
-        crate::engine_core::compute_zones(cfg.active(), area, cfg.gap)
+        crate::engine_core::compute_zones(cfg.active(), area)
             .iter()
             .map(|(_, r)| RectDto::from(r))
             .collect()
@@ -1496,7 +1496,8 @@ mod tests {
         assert_eq!(applied.len(), 1);
         // Website zone covers the whole work area; Coding's is a quarter.
         let area = crate::engine::work_area();
-        assert_eq!(applied[0].w, area.w - 2 * s.draft.gap);
+        let zone_gap = s.draft.profiles.get("Website").unwrap().zones[0].gap;
+        assert_eq!(applied[0].w, area.w - 2 * zone_gap);
         assert_ne!(applied[0].w, s.drag_zones()[0].rect.w);
         // Unknown applied name: no rects (fallback profile has no zones).
         s.applied_profile = "Ghost".into();

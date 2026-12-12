@@ -266,16 +266,16 @@ fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAct
     // read — also keeps the capturing row's "Press keys…" placeholder
     // out of the pending hotkey map when the window cancel lands.
     cancel_capture_for_close(app);
-    let (shutdown, cmd_requests_tx, mut auto_start, mut gap, lost, pending_result, window_handle) = {
+    let (shutdown, cmd_requests_tx, mut auto_start, lost, pending_result, window_handle) = {
         let Some(s) = app.try_global::<AppServices>() else {
             return;
         };
         let store = s.app_store.read(app);
-        let (auto_start, gap) = store
+        let auto_start = store
             .snapshot
             .as_ref()
-            .map(|snap| (snap.draft.auto_start, snap.draft.gap))
-            .unwrap_or((false, 0));
+            .map(|snap| snap.draft.auto_start)
+            .unwrap_or(false);
         // Live form edits that differ from the snapshot (Task 1.5-B): read
         // synchronously while the window (and thus the form) is alive.
         // Skipped when Lost — the worker is unreachable and the close
@@ -292,7 +292,6 @@ fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAct
             s.shutdown.clone(),
             s.cmd_requests_tx.clone(),
             auto_start,
-            gap,
             store.is_lost(),
             pending_result,
             s.window_handle,
@@ -318,12 +317,11 @@ fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAct
         .map(|p| p.profile_hotkeys.clone())
         .unwrap_or_default();
     let pending_hotkeys = pending.and_then(|p| p.hotkeys);
-    // The persist step below writes auto_start/gap from the snapshot; when
+    // The persist step below writes auto_start from the snapshot; when
     // the form's pending values are being applied first, persist must carry
     // those instead or it would revert them straight back.
     if let Some((_, options)) = &pending_settings {
         auto_start = options.auto_start;
-        gap = options.gap;
     }
 
     let task = app.spawn(async move |cx| {
@@ -366,7 +364,6 @@ fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAct
                             options: AppOptionsDto {
                                 auto_start,
                                 close_action: action,
-                                gap,
                                 ..Default::default()
                             },
                         },
@@ -654,16 +651,17 @@ mod tests {
     /// Task 1.5-B: pending form edits are applied through the normal
     /// `SettingsApply` path before the close persist+Save, and the persist
     /// step carries the form's values (not the stale snapshot's), so
-    /// closing never silently reverts a gap/autostart edit. The form was
-    /// synced at gap=8; the store snapshot then moved to gap=3 without a
-    /// resync, making the live form dirty against the current snapshot.
+    /// closing never silently reverts an autostart/close-action edit. The
+    /// form was synced at grid_cols=12; the store snapshot then moved to
+    /// grid_cols=9 without a resync, making the live form dirty against
+    /// the current snapshot.
     #[gpui_kit::test]
     fn finish_close_applies_pending_form_values_before_persist(cx: &mut gpui_kit::TestAppContext) {
         let window = cx.add_empty_window();
         let recorded = window.update(|window, app| {
-            let snap = |gap: i32| {
+            let snap = |grid_cols: u32| {
                 let mut inner = crate::api::state::Inner::new(crate::config::default_config());
-                inner.draft.gap = gap;
+                inner.draft.settings.grid_cols = grid_cols;
                 inner.state_snapshot(
                     crate::api::dto::RectDto {
                         x: 0,
@@ -675,8 +673,8 @@ mod tests {
                     false,
                 )
             };
-            let snap_form = snap(8);
-            let snap_store = snap(3);
+            let snap_form = snap(12);
+            let snap_store = snap(9);
 
             // Live bridge channel with a pump that records payloads and
             // answers Ok, like the real bridge forwarding to the worker.
@@ -708,8 +706,8 @@ mod tests {
             let form = app
                 .new(|cx| crate::gui::settings::SettingsForm::new(window, cx, app_store.clone()));
             form.update(app, |f, cx| f.sync(Some(&snap_form), window, cx));
-            // Snapshot moves on without the form resyncing: gap 8 (form)
-            // vs gap 3 (store) makes the form dirty against the baseline.
+            // Snapshot moves on without the form resyncing: grid_cols 12
+            // (form) vs 9 (store) makes the form dirty against the baseline.
             app_store.update(app, |s, _cx| s.snapshot = Some(snap_store));
 
             let dialog_service = app.new(|_| crate::gui::state::DialogService::new());
@@ -752,13 +750,13 @@ mod tests {
             "expected SettingsApply + persist + Save, got: {recorded:?}"
         );
         assert!(
-            recorded[0].contains("SettingsApply") && recorded[0].contains("gap: 8"),
-            "pending form values must apply first, with the form's gap: {}",
+            recorded[0].contains("SettingsApply") && recorded[0].contains("grid_cols: 12"),
+            "pending form values must apply first, with the form's grid_cols: {}",
             recorded[0]
         );
         assert!(
-            recorded[1].contains("AppOptionsSet") && recorded[1].contains("gap: 8"),
-            "persist must carry the form gap, not the snapshot's: {}",
+            recorded[1].contains("AppOptionsSet") && recorded[1].contains("close_action: Exit"),
+            "persist must carry the close action: {}",
             recorded[1]
         );
         assert!(
@@ -913,9 +911,9 @@ mod tests {
         let window = cx.add_empty_window();
         window.update(|window, app| {
             gpui_kit::init(app);
-            let snap = |gap: i32, snap_points: Vec<f32>| {
+            let snap = |grid_cols: u32, snap_points: Vec<f32>| {
                 let mut inner = crate::api::state::Inner::new(crate::config::default_config());
-                inner.draft.gap = gap;
+                inner.draft.settings.grid_cols = grid_cols;
                 inner.draft.settings.snap_points = snap_points;
                 inner.state_snapshot(
                     crate::api::dto::RectDto {
@@ -928,9 +926,9 @@ mod tests {
                     false,
                 )
             };
-            let snap8 = snap(8, vec![25.0, 50.0, 75.0]);
-            let snap3 = snap(3, vec![25.0, 50.0, 75.0]);
-            let snap_invalid = snap(8, vec![]);
+            let snap8 = snap(12, vec![25.0, 50.0, 75.0]);
+            let snap3 = snap(9, vec![25.0, 50.0, 75.0]);
+            let snap_invalid = snap(12, vec![]);
 
             let (cmd_requests_tx, _cmd_requests_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
@@ -1000,7 +998,7 @@ mod tests {
             // harness does not need to create a second real window.
             app.global_mut::<AppServices>().window_open = true;
 
-            // Worker clean but form dirty (store moved to gap=3, form at 8):
+            // Worker clean but form dirty (store moved to grid_cols=9, form at 12):
             // the Exit dialog must show and the reply must stay pending.
             app_store.update(app, |s, _cx| s.snapshot = Some(snap3.clone()));
             let (tx, mut rx) = oneshot::channel();

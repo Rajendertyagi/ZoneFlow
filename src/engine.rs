@@ -1638,7 +1638,7 @@ fn chord(mod_vk: u16, key_vk: u16) {
 
 pub fn retile(cfg: &AppConfig, cache: &mut UnsnapCache) {
     let area = work_area();
-    let zones = compute_zones(cfg.active(), area, cfg.gap);
+    let zones = compute_zones(cfg.active(), area);
     let retries = cfg.settings.dwm_snap_retries;
     let min_px = cfg.settings.min_window_px;
     // Report ambiguous duplicate assignments rather than silently moving the
@@ -1697,7 +1697,7 @@ pub fn restore_active(cfg: &AppConfig, cache: &mut UnsnapCache) -> RestoreOutcom
             return RestoreOutcome::Restored;
         }
         let area = work_area();
-        let zones = compute_zones(cfg.active(), area, cfg.gap);
+        let zones = compute_zones(cfg.active(), area);
         // F4 Win+Down matrix: a maximized window keeps the historical
         // behaviour below (back into its zone); a snapped, non-maximized
         // window with a cached pre-snap rect unsnaps to its original size
@@ -1796,7 +1796,7 @@ pub fn cycle_zone(cfg: &AppConfig, forward: bool, cache: &mut UnsnapCache) -> Op
             return None;
         }
         let area = work_area();
-        let zones = compute_zones(cfg.active(), area, cfg.gap);
+        let zones = compute_zones(cfg.active(), area);
         if zones.is_empty() {
             return None;
         }
@@ -1846,7 +1846,7 @@ pub fn cycle_zone_axis(
             return None;
         }
         let area = work_area();
-        let zones = compute_zones(cfg.active(), area, cfg.gap);
+        let zones = compute_zones(cfg.active(), area);
         if zones.is_empty() {
             return None;
         }
@@ -2018,7 +2018,7 @@ pub fn cycle_window_in_zone(cfg: &AppConfig, delta: i32) {
             return;
         }
         let area = work_area();
-        let zones = compute_zones(cfg.active(), area, cfg.gap);
+        let zones = compute_zones(cfg.active(), area);
         if zones.is_empty() {
             return;
         }
@@ -2941,7 +2941,7 @@ mod tests {
         let original = test_window_rect(hwnd);
         let cfg = restore_test_cfg();
         let area = work_area();
-        let zone_rect = compute_zones(cfg.active(), area, cfg.gap)[0].1;
+        let zone_rect = compute_zones(cfg.active(), area)[0].1;
         // Snap into the zone, remembering the original rect first (F4).
         let mut cache = UnsnapCache::default();
         cache.record(hwnd.0 as isize);
@@ -3002,7 +3002,7 @@ mod tests {
         let original = test_window_rect(hwnd);
         let cfg = restore_test_cfg();
         let area = work_area();
-        let zone_rect = compute_zones(cfg.active(), area, cfg.gap)[0].1;
+        let zone_rect = compute_zones(cfg.active(), area)[0].1;
         let mut cache = UnsnapCache::default();
         cache.insert_first_seen(hwnd.0 as isize, original);
         // SAFETY: `hwnd` is a live test window.
@@ -3047,7 +3047,7 @@ mod tests {
         let hwnd = create_test_window(200, 200, 420, 320);
         let cfg = restore_test_cfg();
         let area = work_area();
-        let zone_rect = compute_zones(cfg.active(), area, cfg.gap)[0].1;
+        let zone_rect = compute_zones(cfg.active(), area)[0].1;
         move_window_with_retries(hwnd, zone_rect, 2);
         pump_test_messages();
         focus_window_attached(hwnd);
@@ -3068,7 +3068,7 @@ mod tests {
         let mut cfg = restore_test_cfg();
         cfg.settings.restore_unsnap_size = false;
         let area = work_area();
-        let zone_rect = compute_zones(cfg.active(), area, cfg.gap)[0].1;
+        let zone_rect = compute_zones(cfg.active(), area)[0].1;
         let mut cache = UnsnapCache::default();
         cache.insert_first_seen(hwnd.0 as isize, original);
         move_window_with_retries(hwnd, zone_rect, 2);

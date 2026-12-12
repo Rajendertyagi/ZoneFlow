@@ -67,6 +67,11 @@ pub enum CommandPayload {
         id: i32,
         zone: ZoneDto,
     },
+    /// Set every zone's per-zone gap in the active profile as ONE history
+    /// entry (Inspector "Apply to all zones").
+    ZoneGapSetAll {
+        gap: i32,
+    },
     ZonesBatchUpdate {
         updates: Vec<ZoneGeometryUpdateDto>,
     },
@@ -270,6 +275,7 @@ impl CommandPayload {
             | CommandPayload::ProfileApply { .. }
             | CommandPayload::ZoneCreate { .. }
             | CommandPayload::ZoneUpdate { .. }
+            | CommandPayload::ZoneGapSetAll { .. }
             | CommandPayload::ZonesBatchUpdate { .. }
             | CommandPayload::WizardApply { .. }
             | CommandPayload::ZoneDelete { .. }
@@ -466,9 +472,6 @@ fn apply_options_dto(
 fn apply_options_fields(inner: &mut Inner, options: super::dto::AppOptionsDto) {
     inner.draft.auto_start = options.auto_start;
     inner.draft.close_action = options.close_action;
-    // The Settings UI advertises 0..20; clamp here too so a crafted PUT cannot
-    // store an out-of-range gap (the loopback API has no HTML validation).
-    inner.draft.gap = options.gap.clamp(0, 20);
     inner.draft.app_shortcuts = options.app_shortcuts;
 }
 
@@ -517,7 +520,7 @@ fn apply_profile(inner: &mut Inner, name: &str, launch: bool) -> Result<ApplyRes
     let mut cfg = inner.draft.clone();
     cfg.active_profile = name.to_string();
     let area = crate::engine::work_area();
-    let zones = crate::engine_core::compute_zones(cfg.active(), area, cfg.gap);
+    let zones = crate::engine_core::compute_zones(cfg.active(), area);
     // One process snapshot for the whole profile — resolution is per zone but
     // enumeration is not (Decision 5). The snapshot is mutable: when a zone
     // launches an app, its resolved path is added so later zones targeting the
@@ -688,7 +691,7 @@ fn auto_snap_zone_for_path(
             .iter()
             .any(|c| normalize_path_key(c) == normalized_exe)
         {
-            let rect = crate::engine_core::zone_pixels(zone, area, cfg.gap);
+            let rect = crate::engine_core::zone_pixels(zone, area);
             return Some((zone.label.clone(), rect, zone.id));
         }
     }
@@ -743,7 +746,7 @@ fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
             {
                 return false;
             }
-            let computed = crate::engine_core::compute_zones(cfg.active(), area, cfg.gap);
+            let computed = crate::engine_core::compute_zones(cfg.active(), area);
             let Some(bbox) = rects_bbox_for_ids(&computed, &remembered) else {
                 return false;
             };
@@ -1286,6 +1289,7 @@ pub fn handle(
         }
         CommandPayload::ZoneCreate { zone } => {
             let mut z: Zone = zone.into();
+            z.gap = crate::config::clamp_gap(z.gap);
             let next = inner
                 .draft
                 .active()
@@ -1305,6 +1309,7 @@ pub fn handle(
         }
         CommandPayload::ZoneUpdate { id, zone } => {
             let mut z: Zone = zone.into();
+            z.gap = crate::config::clamp_gap(z.gap);
             z.id = id;
             let zones = &mut inner.draft.active_mut().zones;
             let slot = zones
@@ -1315,6 +1320,18 @@ pub fn handle(
             inner.push_history();
             Ok(serde_json::to_value(ZoneDto::from(&z))
                 .map_err(|e| ApiError::Internal(e.to_string()))?)
+        }
+        CommandPayload::ZoneGapSetAll { gap } => {
+            let gap = crate::config::clamp_gap(gap);
+            for zone in &mut inner.draft.active_mut().zones {
+                zone.gap = gap;
+            }
+            // Exactly ONE history entry for the whole profile (no-op when
+            // nothing changed, like every other mutating command), so a
+            // single Undo restores every zone's previous gap.
+            inner.push_history();
+            inner.log("info", format!("Set all zone gaps to {gap}"));
+            ok()
         }
         CommandPayload::ZonesBatchUpdate { updates } => {
             {
@@ -1399,6 +1416,7 @@ pub fn handle(
                 zones.drain(1..);
                 for t in template_zones.iter().skip(1) {
                     let mut z: Zone = t.clone().into();
+                    z.gap = crate::config::clamp_gap(z.gap);
                     z.id = next_id;
                     next_id += 1;
                     selected = z.id;
@@ -1407,6 +1425,7 @@ pub fn handle(
             } else {
                 for t in &template_zones {
                     let mut z: Zone = t.clone().into();
+                    z.gap = crate::config::clamp_gap(z.gap);
                     z.id = next_id;
                     next_id += 1;
                     selected = z.id;
@@ -1746,7 +1765,7 @@ pub fn handle(
             let mut cfg = inner.draft.clone();
             cfg.active_profile = name.clone();
             let area = crate::engine::work_area();
-            let zones = crate::engine_core::compute_zones(cfg.active(), area, cfg.gap);
+            let zones = crate::engine_core::compute_zones(cfg.active(), area);
             let mut steps: Vec<String> = Vec::new();
             let mut placements: Vec<super::dto::PreviewPlacement> = Vec::new();
             for z in cfg.active().zones.iter() {
@@ -2220,7 +2239,7 @@ fn handle_action(
             cfg.active_profile = inner.selected_profile.clone();
             if let Some(z) = cfg.active().zones.get(i).cloned() {
                 let area = crate::engine::work_area();
-                let rect = crate::engine_core::zone_pixels(&z, area, cfg.gap);
+                let rect = crate::engine_core::zone_pixels(&z, area);
                 let execution = crate::engine::execute_zone_with_config(
                     &z,
                     rect,
@@ -3732,6 +3751,143 @@ mod tests {
     }
 
     #[test]
+    fn zone_create_defaults_gap_zero_and_clamps() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        // Default DTO gap (0) stays 0 for a new zone.
+        let dto = ZoneDto {
+            label: "New".into(),
+            ..Default::default()
+        };
+        handle(
+            CommandPayload::ZoneCreate { zone: dto },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.active().zones[0].gap, 0);
+        // Out-of-range gaps are clamped by the worker.
+        let dto = ZoneDto {
+            label: "Huge".into(),
+            gap: 999,
+            ..Default::default()
+        };
+        handle(
+            CommandPayload::ZoneCreate { zone: dto },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.active().zones[1].gap, 20);
+        let dto = ZoneDto {
+            label: "Neg".into(),
+            gap: -7,
+            ..Default::default()
+        };
+        handle(
+            CommandPayload::ZoneCreate { zone: dto },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.active().zones[2].gap, 0);
+    }
+
+    #[test]
+    fn zone_update_clamps_gap() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_two_zones(&mut inner);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let mut dto = ZoneDto::from(&inner.draft.active().zones[0].clone());
+        dto.gap = 999;
+        handle(
+            CommandPayload::ZoneUpdate {
+                id: 1,
+                zone: dto.clone(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.active().zones[0].gap, 20);
+        dto.gap = -3;
+        handle(
+            CommandPayload::ZoneUpdate { id: 1, zone: dto },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.active().zones[0].gap, 0);
+    }
+
+    #[test]
+    fn zone_gap_set_all_clamps_and_is_single_undo() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_two_zones(&mut inner);
+        inner.draft.active_mut().zones[0].gap = 3;
+        inner.draft.active_mut().zones[1].gap = 5;
+        inner.push_history();
+        let before = inner.history.len();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ZoneGapSetAll { gap: 999 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.active().zones[0].gap, 20, "clamped to 20");
+        assert_eq!(inner.draft.active().zones[1].gap, 20);
+        assert_eq!(inner.history.len(), before + 1, "exactly one history entry");
+        // One Undo restores every zone's previous gap.
+        handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
+        assert_eq!(inner.draft.active().zones[0].gap, 3);
+        assert_eq!(inner.draft.active().zones[1].gap, 5);
+        // Negative clamps to 0.
+        handle(
+            CommandPayload::ZoneGapSetAll { gap: -9 },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.active().zones[0].gap, 0);
+        assert_eq!(inner.draft.active().zones[1].gap, 0);
+    }
+
+    #[test]
+    fn wizard_apply_replace_preserves_existing_zone_gap() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_two_zones(&mut inner);
+        inner.draft.active_mut().zones[0].gap = 11;
+        inner.push_history();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let template = vec![ZoneDto {
+            label: "Trio 1".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 34.0,
+            h: 100.0,
+            gap: 2,
+            ..Default::default()
+        }];
+        handle(
+            CommandPayload::WizardApply {
+                zones: template,
+                replace: true,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            inner.draft.active().zones[0].gap,
+            11,
+            "replace-first-slot must preserve the existing zone gap"
+        );
+        assert_eq!(inner.draft.active().zones[0].label, "Trio 1");
+        assert_eq!(inner.draft.active().zones[0].w, 34.0);
+    }
+
+    #[test]
     fn batch_zone_update_creates_exactly_one_history_entry() {
         let (mut inner, queue, shutdown, mut cache) = setup();
         seed_two_zones(&mut inner);
@@ -4584,7 +4740,6 @@ mod tests {
                 options: super::super::dto::AppOptionsDto {
                     auto_start: false,
                     close_action: crate::config::CloseAction::Exit,
-                    gap: 12,
                     ..Default::default()
                 },
             },
@@ -4594,20 +4749,23 @@ mod tests {
         .unwrap();
         assert!(!inner.draft.auto_start);
         assert_eq!(inner.draft.close_action, crate::config::CloseAction::Exit);
-        assert_eq!(inner.draft.gap, 12);
+        assert_eq!(
+            inner.draft.gap, 8,
+            "global gap is retained/deprecated, untouched by options"
+        );
     }
 
     #[test]
-    fn app_options_set_clamps_out_of_range_gap() {
+    fn app_options_set_leaves_global_gap_untouched() {
+        // Phase A: AppOptionsDto no longer carries a gap; the retained
+        // AppConfig.gap (migration source / dirty sentinel) is untouched.
         let (mut inner, queue, shutdown, mut cache) = setup();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
-        // A crafted PUT must not store a gap outside the UI's 0..20 range.
         handle(
             CommandPayload::AppOptionsSet {
                 options: AppOptionsDto {
                     auto_start: false,
                     close_action: crate::config::CloseAction::Ask,
-                    gap: 999,
                     ..Default::default()
                 },
             },
@@ -4615,22 +4773,7 @@ mod tests {
             &mut ctx,
         )
         .unwrap();
-        assert_eq!(inner.draft.gap, 20);
-
-        handle(
-            CommandPayload::AppOptionsSet {
-                options: AppOptionsDto {
-                    auto_start: false,
-                    close_action: crate::config::CloseAction::Ask,
-                    gap: -5,
-                    ..Default::default()
-                },
-            },
-            &mut inner,
-            &mut ctx,
-        )
-        .unwrap();
-        assert_eq!(inner.draft.gap, 0);
+        assert_eq!(inner.draft.gap, 8);
     }
 
     #[test]
@@ -4674,7 +4817,6 @@ mod tests {
             // a no-op on any machine (never write the real registry in tests).
             auto_start: crate::autostart::is_auto_start(),
             close_action: crate::config::CloseAction::Exit,
-            gap: 12,
             ..Default::default()
         };
         handle(
@@ -4690,7 +4832,10 @@ mod tests {
         );
         assert_eq!(inner.draft.settings.grid_cols, 9);
         assert_eq!(inner.draft.close_action, crate::config::CloseAction::Exit);
-        assert_eq!(inner.draft.gap, 12);
+        assert_eq!(
+            inner.draft.gap, 8,
+            "retained global gap untouched by options"
+        );
 
         // A single undo reverts settings and options together.
         handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
@@ -4716,7 +4861,6 @@ mod tests {
             // a no-op on any machine (never write the real registry in tests).
             auto_start: crate::autostart::is_auto_start(),
             close_action: crate::config::CloseAction::Exit,
-            gap: 12,
             ..Default::default()
         };
         handle(
@@ -4729,7 +4873,7 @@ mod tests {
         let written: crate::config::AppConfig =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written.settings.grid_cols, 9);
-        assert_eq!(written.gap, 12);
+        assert_eq!(written.gap, 8, "retained global gap persists unchanged");
         assert_eq!(written.close_action, crate::config::CloseAction::Exit);
         let _ = std::fs::remove_file(&path);
     }
@@ -4761,7 +4905,6 @@ mod tests {
                 options: AppOptionsDto {
                     auto_start: false,
                     close_action: crate::config::CloseAction::Ask,
-                    gap: 12,
                     ..Default::default()
                 },
             },
@@ -4849,7 +4992,6 @@ mod tests {
                 options: AppOptionsDto {
                     auto_start: !registered_before,
                     close_action: crate::config::CloseAction::Ask,
-                    gap: 8,
                     ..Default::default()
                 },
             },
@@ -4887,7 +5029,6 @@ mod tests {
         let options = AppOptionsDto {
             auto_start: crate::autostart::is_auto_start(),
             close_action: crate::config::CloseAction::Ask,
-            gap: 8,
             ..Default::default()
         };
         let grid = |cols: u32| SettingsDto {
@@ -6083,8 +6224,7 @@ mod tests {
         );
         // Window now sits in zone A (left half of the work area).
         let area = crate::engine::work_area();
-        let zone_rect =
-            crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area, inner.draft.gap);
+        let zone_rect = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
         let (x, _y, w, _h) = worker_window_rect(hwnd_h);
         assert!(
             (x - zone_rect.x).abs() <= 8,
@@ -6262,8 +6402,7 @@ mod tests {
 
         assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, true)));
         let area = crate::engine::work_area();
-        let zone_rect =
-            crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area, inner.draft.gap);
+        let zone_rect = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
         let (x, y, w, h) = worker_window_rect(hwnd_h);
         assert!(
             (x - zone_rect.x).abs() <= 8 && (y - zone_rect.y).abs() <= 8,
@@ -6994,8 +7133,7 @@ mod tests {
             "memory fallback must snap the unassigned window"
         );
         let area = crate::engine::work_area();
-        let zone_rect =
-            crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area, inner.draft.gap);
+        let zone_rect = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
         let (x, _y, _w, _h) = worker_window_rect(hwnd_h);
         assert!(
             (x - zone_rect.x).abs() <= 8,
@@ -7084,8 +7222,7 @@ mod tests {
         pump_worker_test_messages();
         assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, true)));
         let area = crate::engine::work_area();
-        let zone1 =
-            crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area, inner.draft.gap);
+        let zone1 = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
         let (x, _y, _w, _h) = worker_window_rect(hwnd_h);
         assert!(
             (x - zone1.x).abs() <= 8,

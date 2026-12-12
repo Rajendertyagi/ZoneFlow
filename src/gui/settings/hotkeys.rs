@@ -394,7 +394,6 @@ impl SettingsForm {
                     let options = AppOptionsDto {
                         auto_start: self.auto_start,
                         close_action: self.close_action,
-                        gap: snapshot.draft.gap,
                         app_shortcuts,
                     };
                     crate::gui::commands::run_command_capture(

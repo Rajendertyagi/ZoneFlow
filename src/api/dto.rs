@@ -59,6 +59,9 @@ pub struct ZoneDto {
     pub macro_text: String,
     pub notes: String,
     pub key_delay: u32,
+    /// Per-zone gap in pixels (0..=20). Missing in old payloads — defaults 0.
+    #[serde(default)]
+    pub gap: i32,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -89,6 +92,7 @@ impl From<&Zone> for ZoneDto {
             macro_text: z.macro_text.clone(),
             notes: z.notes.clone(),
             key_delay: z.key_delay,
+            gap: z.gap,
             x: z.x,
             y: z.y,
             w: z.w,
@@ -115,6 +119,7 @@ impl From<ZoneDto> for Zone {
             macro_text: d.macro_text,
             notes: d.notes,
             key_delay: d.key_delay,
+            gap: d.gap,
             x: d.x,
             y: d.y,
             w: d.w,
@@ -289,8 +294,6 @@ impl From<SettingsDto> for Settings {
 pub struct AppOptionsDto {
     pub auto_start: bool,
     pub close_action: crate::config::CloseAction,
-    /// Gap between zones (percent of the work area), also on `AppConfig`.
-    pub gap: i32,
     /// In-app shortcuts (action name -> GPUI keystroke strings), also
     /// on `AppConfig` (Task 5.10). Not `Copy` anymore (map field).
     pub app_shortcuts: std::collections::BTreeMap<String, Vec<String>>,
@@ -301,7 +304,6 @@ impl Default for AppOptionsDto {
         Self {
             auto_start: false,
             close_action: crate::config::CloseAction::Ask,
-            gap: 8,
             app_shortcuts: crate::config::default_app_shortcuts(),
         }
     }
@@ -605,6 +607,7 @@ mod tests {
         z.macro_text = "^t".into();
         z.notes = "merged".into();
         z.key_delay = 123;
+        z.gap = 14;
 
         let dto = ZoneDto::from(&z);
         let back = Zone::from(dto);
@@ -623,6 +626,7 @@ mod tests {
         assert_eq!(back.macro_text, "^t");
         assert_eq!(back.notes, "merged");
         assert_eq!(back.key_delay, 123);
+        assert_eq!(back.gap, 14);
         assert_eq!((back.x, back.y, back.w, back.h), (10.0, 20.0, 30.0, 40.0));
     }
 

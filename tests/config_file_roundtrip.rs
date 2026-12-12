@@ -40,6 +40,7 @@ fn assert_zone_eq(a: &Zone, b: &Zone) {
     assert_eq!(a.macro_text, b.macro_text, "Zone.macro_text");
     assert_eq!(a.notes, b.notes, "Zone.notes");
     assert_eq!(a.key_delay, b.key_delay, "Zone.key_delay");
+    assert_eq!(a.gap, b.gap, "Zone.gap");
     assert_eq!(a.x, b.x, "Zone.x");
     assert_eq!(a.y, b.y, "Zone.y");
     assert_eq!(a.w, b.w, "Zone.w");
@@ -288,6 +289,7 @@ fn v1_config_round_trips_every_persisted_field() {
         macro_text: "^t".into(),
         notes: "merged app: old [old.exe]".into(),
         key_delay: 120,
+        gap: 9,
         x: 1.0,
         y: 2.0,
         w: 50.0,

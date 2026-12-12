@@ -5,7 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
 /// Current on-disk schema version. Bump when the structure changes incompatibly.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// Clamp a per-zone gap (pixels) to the advertised 0..=20 range. The single
+/// authoritative clamp used by migration, validation, and every worker
+/// handler that accepts a gap.
+pub fn clamp_gap(gap: i32) -> i32 {
+    gap.clamp(0, 20)
+}
 
 fn zero() -> u32 {
     0
@@ -160,6 +167,10 @@ pub struct Zone {
     #[serde(default)]
     pub notes: String,
     pub key_delay: u32,
+    /// Per-zone gap in pixels (0..=20). Missing in pre-v2 configs — defaults
+    /// to 0 via serde; `migrate()` fills it from the legacy global gap.
+    #[serde(default)]
+    pub gap: i32,
     /// Normalized rectangle in percent (0..100) of the work area.
     pub x: f32,
     pub y: f32,
@@ -184,6 +195,7 @@ impl Default for Zone {
             macro_text: String::new(),
             notes: String::new(),
             key_delay: 80,
+            gap: 0,
             x: 0.0,
             y: 0.0,
             w: 100.0,
@@ -198,6 +210,7 @@ impl Zone {
             id,
             label: label.into(),
             exe: exe.into(),
+            gap: 0,
             x,
             y,
             w,
@@ -456,6 +469,10 @@ pub struct AppConfig {
     pub schema_version: u32,
     pub profiles: BTreeMap<String, Profile>,
     pub active_profile: String,
+    /// Deprecated: retained only as the serde migration source for the
+    /// pre-v2 global gap. Placement ignores it after migration (per-zone
+    /// `Zone::gap` is authoritative); kept so old configs load and the
+    /// dirty-sentinel tests that mutate it still compile.
     pub gap: i32,
     pub close_action: CloseAction,
     pub auto_start: bool,
@@ -583,10 +600,34 @@ pub fn config_path() -> PathBuf {
 }
 
 /// Migrate older schemas forward. v0 had no `schema_version`/`settings`; serde's
-/// `#[serde(default)]` already filled those, so we only need to bump the version
-/// and preserve the user's existing profiles/zones (never delete user data).
+/// `#[serde(default)]` already filled those. The v2 step (single idempotent
+/// block for every schema < 2) fills each zone's per-zone gap from the legacy
+/// global gap — so migrated zones at gap 8 render pixel-identical — and
+/// remaps the exact-default maximize/restore hotkeys off Win+Up/Win+Down
+/// (customized bindings and missing keys are untouched). Never deletes user
+/// data.
 fn migrate(mut cfg: AppConfig) -> AppConfig {
-    if cfg.schema_version == 0 {
+    if cfg.schema_version < 2 {
+        let fill = clamp_gap(cfg.gap);
+        for profile in cfg.profiles.values_mut() {
+            for zone in &mut profile.zones {
+                zone.gap = fill;
+            }
+        }
+        if matches!(
+            cfg.hotkeys.get("maximize").map(String::as_str),
+            Some("Win+Up")
+        ) {
+            cfg.hotkeys
+                .insert("maximize".to_string(), "Ctrl+Alt+Home".to_string());
+        }
+        if matches!(
+            cfg.hotkeys.get("restore").map(String::as_str),
+            Some("Win+Down")
+        ) {
+            cfg.hotkeys
+                .insert("restore".to_string(), "Ctrl+Alt+End".to_string());
+        }
         cfg.schema_version = SCHEMA_VERSION;
     }
     cfg.validate();
@@ -707,7 +748,12 @@ impl AppConfig {
         }
         // Repair corrupt/out-of-range tunables on load (via `migrate`) as well
         // as on any other validation pass. Idempotent for already-valid values.
-        self.gap = self.gap.clamp(0, 20);
+        self.gap = clamp_gap(self.gap);
+        for profile in self.profiles.values_mut() {
+            for zone in &mut profile.zones {
+                zone.gap = clamp_gap(zone.gap);
+            }
+        }
         self.settings.validate();
     }
 
@@ -1272,5 +1318,128 @@ mod tests {
         let json = r#"{"profiles":{},"active_profile":"","gap":-5}"#;
         let cfg: AppConfig = serde_json::from_str(json).unwrap();
         assert_eq!(migrate(cfg).gap, 0);
+    }
+
+    #[test]
+    fn migrate_v1_global_gap_fills_every_zone_and_renders_identical() {
+        // v1 JSON: global gap=8, zones have no per-zone gap field.
+        let json = r#"{"schema_version":1,"profiles":{"P":{"name":"P","zones":[{"id":1,"label":"A","exe":"a.exe","x":0,"y":0,"w":50,"h":100},{"id":2,"label":"B","exe":"b.exe","x":50,"y":0,"w":50,"h":100}]}},"active_profile":"P","gap":8}"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.schema_version, 1);
+        assert_eq!(cfg.active().zones[0].gap, 0, "pre-migration serde default");
+        // Pre-migration placement used the global gap for every zone.
+        let area = crate::engine_core::Rect {
+            x: 0,
+            y: 0,
+            w: 3840,
+            h: 2160,
+        };
+        let pre: Vec<crate::engine_core::Rect> = cfg
+            .active()
+            .zones
+            .iter()
+            .map(|z| {
+                // Reproduce the old global-gap math via a zone carrying gap 8.
+                let mut zz = z.clone();
+                zz.gap = 8;
+                crate::engine_core::zone_pixels(&zz, area)
+            })
+            .collect();
+        let migrated = migrate(cfg);
+        assert_eq!(migrated.schema_version, 2);
+        assert!(migrated.active().zones.iter().all(|z| z.gap == 8));
+        let post = crate::engine_core::compute_zones(migrated.active(), area);
+        assert_eq!(post.len(), 2);
+        assert_eq!(
+            post[0].1, pre[0],
+            "migrated zone must render pixel-identical"
+        );
+        assert_eq!(
+            post[1].1, pre[1],
+            "migrated zone must render pixel-identical"
+        );
+        // Idempotent: a second migrate leaves gaps untouched.
+        let again = migrate(migrated.clone());
+        assert!(again.active().zones.iter().all(|z| z.gap == 8));
+    }
+
+    #[test]
+    fn migrate_v0_global_gap_fills_zones_via_lt2_block() {
+        let json = r#"{"profiles":{"P":{"name":"P","zones":[{"id":1,"label":"A","exe":"a.exe","x":0,"y":0,"w":100,"h":100}]}},"active_profile":"P","gap":6}"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.schema_version, 0);
+        let migrated = migrate(cfg);
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+        assert_eq!(migrated.active().zones[0].gap, 6);
+    }
+
+    #[test]
+    fn migrate_remaps_only_exact_default_hotkeys() {
+        // Exact defaults remap; customized bindings untouched; missing keys
+        // must not panic (safe get).
+        let json = r#"{"schema_version":1,"profiles":{},"active_profile":"","gap":8,"hotkeys":{"maximize":"Win+Up","restore":"Win+Down"}}"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        let migrated = migrate(cfg);
+        assert_eq!(
+            migrated.hotkeys.get("maximize").map(String::as_str),
+            Some("Ctrl+Alt+Home")
+        );
+        assert_eq!(
+            migrated.hotkeys.get("restore").map(String::as_str),
+            Some("Ctrl+Alt+End")
+        );
+
+        let json = r#"{"schema_version":1,"profiles":{},"active_profile":"","gap":8,"hotkeys":{"maximize":"Ctrl+Q","restore":"Win+Down"}}"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        let migrated = migrate(cfg);
+        assert_eq!(
+            migrated.hotkeys.get("maximize").map(String::as_str),
+            Some("Ctrl+Q"),
+            "customized binding untouched"
+        );
+        assert_eq!(
+            migrated.hotkeys.get("restore").map(String::as_str),
+            Some("Ctrl+Alt+End")
+        );
+
+        let json = r#"{"schema_version":1,"profiles":{},"active_profile":"","gap":8,"hotkeys":{}}"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        let migrated = migrate(cfg);
+        assert!(!migrated.hotkeys.contains_key("maximize"));
+        assert!(!migrated.hotkeys.contains_key("restore"));
+    }
+
+    #[test]
+    fn migrate_clamps_zone_gaps_from_global() {
+        let json = r#"{"schema_version":1,"profiles":{"P":{"name":"P","zones":[{"id":1,"label":"A","exe":"a.exe","x":0,"y":0,"w":100,"h":100}]}},"active_profile":"P","gap":999}"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        let migrated = migrate(cfg);
+        assert_eq!(migrated.active().zones[0].gap, 20);
+        assert_eq!(clamp_gap(-3), 0);
+        assert_eq!(clamp_gap(25), 20);
+        assert_eq!(clamp_gap(7), 7);
+    }
+
+    #[test]
+    fn validate_clamps_every_zone_gap() {
+        let mut cfg = default_config();
+        cfg.active_mut()
+            .zones
+            .push(Zone::new(1, "A", "a.exe", 0.0, 0.0, 50.0, 100.0));
+        cfg.active_mut().zones[0].gap = 999;
+        cfg.validate();
+        assert_eq!(cfg.active().zones[0].gap, 20);
+        cfg.active_mut().zones[0].gap = -4;
+        cfg.validate();
+        assert_eq!(cfg.active().zones[0].gap, 0);
+    }
+
+    #[test]
+    fn new_zone_defaults_gap_zero() {
+        assert_eq!(Zone::default().gap, 0);
+        assert_eq!(Zone::new(1, "A", "a.exe", 0.0, 0.0, 50.0, 100.0).gap, 0);
+        // Old zone JSON without the field defaults to 0.
+        let z: Zone = serde_json::from_str(r#"{"id":1,"label":"A","exe":"a.exe"}"#).unwrap();
+        assert_eq!(z.gap, 0);
     }
 }

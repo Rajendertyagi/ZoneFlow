@@ -990,7 +990,6 @@ mod tests {
                 AppOptionsDto {
                     auto_start: false,
                     close_action: CloseAction::Ask,
-                    gap: 8,
                     ..Default::default()
                 },
             )),
@@ -4282,8 +4281,8 @@ mod tests {
                     .expect("settings form registered");
                 let input = form
                     .read(app)
-                    .input_for_key("gap")
-                    .expect("gap input")
+                    .input_for_key("grid_cols")
+                    .expect("grid_cols input")
                     .clone();
                 input.read(app).value().to_string()
             })
@@ -4300,7 +4299,7 @@ mod tests {
             })
         };
 
-        // Dirty the gap field (baseline 8), then Reload → confirm.
+        // Dirty the grid_cols field (baseline 12), then Reload → confirm.
         window.update(|window, app| {
             let form = app
                 .global::<AppServices>()
@@ -4309,8 +4308,8 @@ mod tests {
                 .expect("settings form registered");
             let input = form
                 .read(app)
-                .input_for_key("gap")
-                .expect("gap input")
+                .input_for_key("grid_cols")
+                .expect("grid_cols input")
                 .clone();
             input.update(app, |i, cx| i.set_value("15".to_string(), window, cx));
             window.click("form-reload", app);
@@ -4338,7 +4337,7 @@ mod tests {
         window.run_until_parked();
         assert_eq!(
             gap_value(&mut *window),
-            "8",
+            "12",
             "Confirm must reload to baseline"
         );
     }
@@ -4545,14 +4544,14 @@ mod tests {
             });
         });
         window.run_until_parked();
-        // Dirty the gap field (baseline 8 -> 9): pending settings exist.
+        // Dirty the grid_cols field (baseline 12 -> 9): pending settings exist.
         window.update(|window, app| {
             let form = app
                 .global::<AppServices>()
                 .settings_form
                 .clone()
                 .expect("settings form registered after sync");
-            let input = form.read(app).input_for_key("gap").unwrap().clone();
+            let input = form.read(app).input_for_key("grid_cols").unwrap().clone();
             input.update(app, |state, cx| state.set_value("9", window, cx));
         });
         window.run_until_parked();

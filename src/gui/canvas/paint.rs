@@ -270,12 +270,12 @@ pub(crate) fn paint_canvas(
     }
 
     for (index, zone) in frame.zones.iter().enumerate() {
-        // Gap preview if real tiling units: `frame.gap` is work-area
+        // Gap preview if real tiling units: `zone.gap` is work-area
         // pixels, converted per-axis to percent by `gap_inset_rect`
         // (interior edges gap/2, work-area edges full gap — mirroring
         // `engine_core::zone_pixels`).
         let rect = if frame.show_gap {
-            gap_inset_rect(zone, frame.gap, frame.work_w, frame.work_h)
+            gap_inset_rect(zone, zone.gap, frame.work_w, frame.work_h)
         } else {
             RectPct {
                 x: zone.x,
