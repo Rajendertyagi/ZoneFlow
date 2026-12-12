@@ -5474,7 +5474,7 @@ mod tests {
                     label: "A".into(),
                     exe: "a.exe".into(),
                     status: ZoneOutcomeStatus::NoEligibleWindow,
-                    message: "a.exe has no arrangeable window (minimized/hidden/0x0)".into(),
+                    message: "a.exe has no arrangeable window (hidden/0x0)".into(),
                     launched: true, // spawned, but no window appeared
                 },
                 ZoneOutcomeDto {

@@ -227,6 +227,7 @@ pub fn move_window_with_retries(hwnd: HWND, zone: Rect, retries: u32) {
     // `DWMWA_WINDOW_CORNER_PREFERENCE`. `SetWindowPos` receives no borrowed
     // pointers. All calls are synchronous and self-contained.
     unsafe {
+        let was_iconic = IsIconic(hwnd).as_bool();
         let was_visible = ShowWindow(hwnd, SW_RESTORE);
         if !was_visible.as_bool() {
             tracing::debug!("ShowWindow(SW_RESTORE) reported the window was previously hidden");
@@ -239,6 +240,11 @@ pub fn move_window_with_retries(hwnd: HWND, zone: Rect, retries: u32) {
             std::mem::size_of::<i32>() as u32,
         ) {
             tracing::warn!(error = %e, "DwmSetWindowAttribute(corner preference) failed");
+        }
+        if was_iconic {
+            // A just-restored minimized window needs a beat to leave the
+            // minimized state before SetWindowPos can place it reliably.
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let (l, t, r, b) = invisible_borders(hwnd);
         let target = compensate_rect(zone, (l, t, r, b));
@@ -562,18 +568,22 @@ fn is_real_window(hwnd: HWND) -> bool {
     is_real_window_min(hwnd, DEFAULT_MIN_WINDOW_PX)
 }
 
-/// Whether `hwnd` is a visible, non-tool window larger than `min_px` on both
-/// axes. `is_real_window` keeps the historical 150 px default so existing
-/// callers are unchanged; pass `settings.min_window_px` here when a config is
-/// available.
-///
-/// # Safety contract
-/// `hwnd` must be a valid window handle for the duration of the call.
-pub fn is_real_window_min(hwnd: HWND, min_px: i32) -> bool {
-    // SAFETY: `hwnd` is valid for the duration of the calls. `r` is a local,
-    // correctly aligned `RECT` whose address is valid for `GetWindowRect`.
-    // `IsWindowVisible` and `GetWindowLongPtrW` take no caller pointers. All
-    // calls are synchronous and no pointer escapes this block.
+/// Pure size/cloaked decision for the iconic branch of
+/// [`is_real_window_min_allow_iconic`]: a cloaked-minimized window (on
+/// another virtual desktop) is never eligible, and the normal (restored)
+/// rect must exceed `min_px` on both axes. Factored pure so the
+/// cloaked-minimized branch is unit-testable without a second virtual
+/// desktop.
+fn iconic_rect_eligible(cloaked: bool, normal: RECT, min_px: i32) -> bool {
+    !cloaked && (normal.right - normal.left) > min_px && (normal.bottom - normal.top) > min_px
+}
+
+fn is_real_window_min_inner(hwnd: HWND, min_px: i32, allow_iconic: bool) -> bool {
+    // SAFETY: `hwnd` is valid for the duration of the calls. `r` and
+    // `placement` are local, correctly aligned structs whose addresses are
+    // valid for `GetWindowRect` / `GetWindowPlacement`.
+    // `IsWindowVisible`, `IsIconic` and `GetWindowLongPtrW` take no caller
+    // pointers. All calls are synchronous and no pointer escapes this block.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return false;
@@ -582,12 +592,52 @@ pub fn is_real_window_min(hwnd: HWND, min_px: i32) -> bool {
         if (ex & WS_EX_TOOLWINDOW.0 as isize) != 0 {
             return false;
         }
+        if allow_iconic && IsIconic(hwnd).as_bool() {
+            // Cloaked-minimized (another virtual desktop) must remain
+            // ineligible: restoring it would yank a window off that desktop.
+            let cloaked = is_cloaked(hwnd);
+            if cloaked {
+                return false;
+            }
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut placement).is_err() {
+                return false;
+            }
+            return iconic_rect_eligible(cloaked, placement.rcNormalPosition, min_px);
+        }
         let mut r = RECT::default();
         if GetWindowRect(hwnd, &mut r).is_err() {
             return false;
         }
         (r.right - r.left) > min_px && (r.bottom - r.top) > min_px
     }
+}
+
+/// Whether `hwnd` is a visible, non-tool window larger than `min_px` on both
+/// axes. `is_real_window` keeps the historical 150 px default so existing
+/// callers are unchanged; pass `settings.min_window_px` here when a config is
+/// available.
+///
+/// # Safety contract
+/// `hwnd` must be a valid window handle for the duration of the call.
+pub fn is_real_window_min(hwnd: HWND, min_px: i32) -> bool {
+    is_real_window_min_inner(hwnd, min_px, false)
+}
+
+/// Like [`is_real_window_min`], but a minimized (iconic) window is also
+/// eligible when it is not cloaked and its normal (restored) rect exceeds
+/// `min_px` on both axes. Used only at arrange sites for windows the user
+/// explicitly assigned to zones, so a minimized assigned app can be
+/// restored and placed instead of failing with "no arrangeable window".
+/// Hidden, cloaked, 0x0 and tool windows remain ineligible.
+///
+/// # Safety contract
+/// `hwnd` must be a valid window handle for the duration of the call.
+pub fn is_real_window_min_allow_iconic(hwnd: HWND, min_px: i32) -> bool {
+    is_real_window_min_inner(hwnd, min_px, true)
 }
 
 /// Normalize a Windows path for case-insensitive comparison: trim surrounding
@@ -605,6 +655,9 @@ struct FindCtx {
     candidates: Vec<String>,
     /// Minimum real-window size in pixels (from `settings.min_window_px`).
     min_px: i32,
+    /// When true, minimized (iconic) windows are eligible via their normal
+    /// rect (see [`is_real_window_min_allow_iconic`]); arrange sites only.
+    allow_iconic: bool,
     /// First matching window handle.
     found: Option<HWND>,
 }
@@ -617,7 +670,7 @@ struct FindCtx {
 // Any other caller must uphold the same `lparam` contract.
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam.0 as *mut FindCtx);
-    if !is_real_window_min(hwnd, ctx.min_px) {
+    if !is_real_window_min_inner(hwnd, ctx.min_px, ctx.allow_iconic) {
         return BOOL(1);
     }
     let mut pid = 0u32;
@@ -643,6 +696,22 @@ fn path_matches(process_path: &str, normalized_candidates: &[String]) -> bool {
 /// `candidates` (case-insensitive, `/` and `\` normalized). `min_px` is the
 /// minimum real-window size from `settings.min_window_px`.
 pub fn find_window_by_paths_min(candidates: &[String], min_px: i32) -> Option<HWND> {
+    find_window_by_paths_min_inner(candidates, min_px, false)
+}
+
+/// Like [`find_window_by_paths_min`], but minimized (iconic) windows are
+/// also eligible via their normal rect (see
+/// [`is_real_window_min_allow_iconic`]). Arrange sites only: a minimized
+/// window found here is restored by the mover before placement.
+pub fn find_window_by_paths_min_restoring(candidates: &[String], min_px: i32) -> Option<HWND> {
+    find_window_by_paths_min_inner(candidates, min_px, true)
+}
+
+fn find_window_by_paths_min_inner(
+    candidates: &[String],
+    min_px: i32,
+    allow_iconic: bool,
+) -> Option<HWND> {
     if candidates.is_empty() {
         return None;
     }
@@ -650,6 +719,7 @@ pub fn find_window_by_paths_min(candidates: &[String], min_px: i32) -> Option<HW
     let mut ctx = FindCtx {
         candidates: normalized,
         min_px,
+        allow_iconic,
         found: None,
     };
     // SAFETY: `ctx` is a live stack local for the whole call. Its address is
@@ -1240,7 +1310,7 @@ fn execute_launcher_zone(
                 };
             }
             let candidates = vec![zone.path.trim().to_string()];
-            match find_window_by_paths_min(&candidates, min_px) {
+            match find_window_by_paths_min_restoring(&candidates, min_px) {
                 Some(h) => h,
                 None => {
                     return ZoneExecution::Failed {
@@ -1376,12 +1446,12 @@ fn execute_zone_inner(
     };
 
     let normalized: Vec<String> = candidates.iter().map(|c| normalize_path(c)).collect();
-    let mut hwnd = find_window_by_paths_min(&normalized, min_px);
+    let mut hwnd = find_window_by_paths_min_restoring(&normalized, min_px);
     if hwnd.is_none() && launched {
         // Preserve the 8-second post-launch poll, now by resolved path only.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while std::time::Instant::now() < deadline {
-            if let Some(h) = find_window_by_paths_min(&normalized, min_px) {
+            if let Some(h) = find_window_by_paths_min_restoring(&normalized, min_px) {
                 hwnd = Some(h);
                 break;
             }
@@ -1402,10 +1472,7 @@ fn execute_zone_inner(
                 format!("{} is not running after launch", zone.exe)
             }
             ZoneFailure::NotRunning => format!("{} is not running (attach mode)", zone.exe),
-            _ => format!(
-                "{} has no arrangeable window (minimized/hidden/0x0)",
-                zone.exe
-            ),
+            _ => format!("{} has no arrangeable window (hidden/0x0)", zone.exe),
         };
         return no_window_execution(failure, message, launched);
     };
@@ -1588,7 +1655,7 @@ pub fn retile(cfg: &AppConfig, cache: &mut UnsnapCache) {
         match resolve_zone_paths(z, &running) {
             ZoneResolution::Resolved { candidates, .. } => {
                 if let Some(r) = zone_by_id(&zones, z.id) {
-                    if let Some(h) = find_window_by_paths_min(&candidates, min_px) {
+                    if let Some(h) = find_window_by_paths_min_restoring(&candidates, min_px) {
                         cache.record(h.0 as isize);
                         move_window_with_retries(h, r, retries);
                     }
@@ -2076,6 +2143,29 @@ mod tests {
     #[test]
     fn find_window_by_paths_min_short_circuits_on_empty_candidates() {
         assert!(find_window_by_paths_min(&[], DEFAULT_MIN_WINDOW_PX).is_none());
+        assert!(find_window_by_paths_min_restoring(&[], DEFAULT_MIN_WINDOW_PX).is_none());
+    }
+
+    #[test]
+    fn iconic_rect_eligible_rejects_cloaked_and_small_normal_rects() {
+        // Cloaked-minimized (another virtual desktop) stays ineligible even
+        // with a large normal rect — the branch that cannot be covered with
+        // a real window without a second virtual desktop.
+        assert!(!iconic_rect_eligible(true, rect(0, 0, 800, 600), 150));
+        assert!(iconic_rect_eligible(false, rect(0, 0, 800, 600), 150));
+        // Both axes must exceed min_px (strictly greater, matching the
+        // non-iconic GetWindowRect check).
+        assert!(!iconic_rect_eligible(false, rect(0, 0, 150, 600), 150));
+        assert!(!iconic_rect_eligible(false, rect(0, 0, 800, 150), 150));
+        assert!(!iconic_rect_eligible(false, rect(0, 0, 100, 100), 150));
+        assert!(iconic_rect_eligible(false, rect(0, 0, 151, 151), 150));
+        // Position is irrelevant, only size (a minimized window's normal
+        // rect keeps its pre-minimize position/size).
+        assert!(iconic_rect_eligible(
+            false,
+            rect(-32000, -32000, -31200, -31400),
+            150
+        ));
     }
 
     #[test]
@@ -2210,7 +2300,7 @@ mod tests {
         // by execute_zone_inner pins the flag on the failure path.
         let execution = no_window_execution(
             ZoneFailure::NoEligibleWindow,
-            "app.exe has no arrangeable window (minimized/hidden/0x0)".into(),
+            "app.exe has no arrangeable window (hidden/0x0)".into(),
             true,
         );
         assert!(!execution.is_success());
@@ -2220,7 +2310,7 @@ mod tests {
         );
         assert_eq!(
             execution.message(),
-            "app.exe has no arrangeable window (minimized/hidden/0x0)"
+            "app.exe has no arrangeable window (hidden/0x0)"
         );
     }
 
@@ -2990,6 +3080,92 @@ mod tests {
         assert!(
             cache.contains(hwnd.0 as isize),
             "setting off must leave the cache entry untouched"
+        );
+        destroy_test_window(hwnd);
+    }
+
+    /* ---------------- Minimized-window arrange (restore-on-arrange) ---------------- */
+
+    #[test]
+    fn minimized_window_missed_by_strict_found_by_restoring_and_restored_by_mover() {
+        let _guard = REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hwnd = create_test_window(200, 200, 420, 320);
+        let exe = std::env::current_exe().expect("current exe");
+        let candidates = vec![exe.to_string_lossy().into_owned()];
+        // SAFETY: `hwnd` is a live test window created above on this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
+        }
+        pump_test_messages();
+        assert!(
+            unsafe { IsIconic(hwnd) }.as_bool(),
+            "window must be minimized"
+        );
+        assert!(
+            !is_real_window_min(hwnd, DEFAULT_MIN_WINDOW_PX),
+            "strict predicate must miss a minimized window"
+        );
+        assert!(
+            is_real_window_min_allow_iconic(hwnd, DEFAULT_MIN_WINDOW_PX),
+            "restoring predicate must accept a non-cloaked minimized window \
+             with a large normal rect"
+        );
+        assert_ne!(
+            find_window_by_paths_min(&candidates, DEFAULT_MIN_WINDOW_PX),
+            Some(hwnd),
+            "strict lookup must miss the minimized window"
+        );
+        assert_eq!(
+            find_window_by_paths_min_restoring(&candidates, DEFAULT_MIN_WINDOW_PX),
+            Some(hwnd),
+            "restoring lookup must find the minimized window"
+        );
+        let target = Rect {
+            x: 300,
+            y: 250,
+            w: 500,
+            h: 400,
+        };
+        move_window_with_retries(hwnd, target, 2);
+        pump_test_messages();
+        assert!(
+            !unsafe { IsIconic(hwnd) }.as_bool(),
+            "mover must restore the minimized window"
+        );
+        let after = test_window_rect(hwnd);
+        assert!(
+            (after.left - target.x).abs() <= 24
+                && (after.top - target.y).abs() <= 24
+                && ((after.right - after.left) - target.w).abs() <= 24
+                && ((after.bottom - after.top) - target.h).abs() <= 24,
+            "restored window must land in the target rect: after {after:?}, target {target:?}"
+        );
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn hidden_window_missed_by_restoring_lookup() {
+        let _guard = REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hwnd = create_test_window(200, 200, 420, 320);
+        let exe = std::env::current_exe().expect("current exe");
+        let candidates = vec![exe.to_string_lossy().into_owned()];
+        // SAFETY: `hwnd` is a live test window created above on this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+        }
+        pump_test_messages();
+        assert!(
+            !is_real_window_min_allow_iconic(hwnd, DEFAULT_MIN_WINDOW_PX),
+            "restoring predicate must still miss a hidden window"
+        );
+        assert_ne!(
+            find_window_by_paths_min_restoring(&candidates, DEFAULT_MIN_WINDOW_PX),
+            Some(hwnd),
+            "restoring lookup must still miss a hidden window"
         );
         destroy_test_window(hwnd);
     }
