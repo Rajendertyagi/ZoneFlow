@@ -1381,7 +1381,8 @@ pub struct NativeLoop {
     /// current drag; `None` when transparency is not applied.
     drag_transparency: Option<DragTransparency>,
     /// Perf H1: cached overlay DIB (memory DC + bitmap + bits), created
-    /// lazily on first paint and reused across frames; recreated only when
+    /// lazily on first paint and reused across frames while shown; released
+    /// on hide (idle RAM) and recreated lazily on the next paint, or when
     /// the work-area size changes. Handles are invalid until first creation
     /// and after `release_overlay_dib`. The bitmap stays selected into
     /// `overlay_dc` for the cache's whole lifetime, so `overlay_bits` is
@@ -2284,11 +2285,17 @@ impl NativeLoop {
     }
 
     fn hide_overlay(&mut self) {
-        self.overlay_full_dirty = true;
         // SAFETY: `self.overlay` is a valid window created on this thread.
         unsafe {
             let _ = ShowWindow(self.overlay, SW_HIDE);
         }
+        // Idle RAM: every hide path (gesture End/Cancel/EscapeCancel, flash
+        // expiry, explicit HideOverlay) funnels through here, so release
+        // the cached full-screen DIB (~31 MiB at 3840x2112) now instead of
+        // retaining it until exit. `ensure_overlay_dib` recreates it lazily
+        // on the next paint (which then full-repaints: release and recreate
+        // both set `overlay_full_dirty`). Idempotent when never created.
+        self.release_overlay_dib();
     }
 
     /// Feature A: flash the zones for 500 ms — show the overlay with no
@@ -2844,8 +2851,9 @@ impl NativeLoop {
     }
 
     /// Ensure the cached overlay DIB exists at the current work-area size,
-    /// creating it lazily on first paint and recreating only on a size
-    /// change (perf H1: the old code allocated a full-screen DIB per frame).
+    /// creating it lazily on first paint (and again after a hide released
+    /// it) and recreating only on a size change (perf H1: the old code
+    /// allocated a full-screen DIB per frame).
     /// Returns `false` — after logging, mirroring the old per-paint failure
     /// behavior — when creation failed; the caller then skips this paint.
     /// On failure the cache is left invalid and nothing is leaked.
@@ -2909,7 +2917,8 @@ impl NativeLoop {
     /// Paint the layered overlay with per-zone alpha via `UpdateLayeredWindow`.
     /// Each zone is filled with its tint at the configured alpha and outlined;
     /// the hovered zone gets a thicker, fully opaque highlight border. The DIB
-    /// is cached across frames (perf H1) and released in `finish()`/`Drop`.
+    /// is cached across frames while shown (perf H1) and released on hide
+    /// (`hide_overlay`), in `finish()`, and by the `Drop` backstop.
     ///
     /// Perf H1b (Phase 2, measured): only the dynamic state (hover zone +
     /// span union) changes between drag frames, so a paint whose dynamic
@@ -3146,8 +3155,8 @@ impl NativeLoop {
                     self.overlay_full_dirty = true;
                 }
             }
-            // DIB stays cached for the next frame (perf H1); released by
-            // `release_overlay_dib` in finish()/Drop.
+            // DIB stays cached for the next frame while shown (perf H1);
+            // released on hide and by `release_overlay_dib` in finish()/Drop.
         }
     }
 
