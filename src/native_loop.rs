@@ -951,22 +951,38 @@ fn handle_tray_apply_reply(
     }
 }
 
-/// Poll a pending dirty-draft confirmation. Discard (or Save, which the
-/// switch dialog never offers) re-sends the guarded apply with
-/// `discard_dirty=true`; Cancel or a dropped sender leaves authoritative
-/// state untouched. No-op when nothing is pending; `Empty` keeps waiting
-/// without blocking the loop.
+/// Poll a pending dirty-draft confirmation. Discard re-sends the guarded
+/// apply with `discard_dirty=true`; Save dispatches a worker Save and parks
+/// its reply in `pending_save_for_switch` (NOT `pending_applies` — the main
+/// loop reads any `pending_applies` Ok as an apply result/HUD, so a Save
+/// reply there would be misread and skip the real apply); Cancel or a
+/// dropped sender leaves authoritative state untouched. No-op when nothing
+/// is pending; `Empty` keeps waiting without blocking the loop.
 fn poll_pending_confirm(
     pending: &mut Option<(String, oneshot::Receiver<crate::host::DirtyOutcome>)>,
     cmd_tx: &mpsc::Sender<Command>,
     pending_applies: &mut Vec<(String, oneshot::Receiver<Result<Value, ApiError>>)>,
+    pending_save_for_switch: &mut Option<(String, oneshot::Receiver<Result<Value, ApiError>>)>,
 ) {
     let state = match pending.as_mut() {
         None => return,
         Some((_, rx)) => rx.try_recv(),
     };
     match state {
-        Ok(crate::host::DirtyOutcome::Save | crate::host::DirtyOutcome::Discard) => {
+        Ok(crate::host::DirtyOutcome::Save) => {
+            if let Some((name, _)) = pending.take() {
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = cmd_tx.send(Command {
+                    payload: CommandPayload::Save,
+                    reply,
+                }) {
+                    tracing::warn!(error = %e, profile = %name, "failed to send save-for-switch command");
+                } else {
+                    *pending_save_for_switch = Some((name, rx));
+                }
+            }
+        }
+        Ok(crate::host::DirtyOutcome::Discard) => {
             if let Some((name, _)) = pending.take() {
                 // Keep the reply receiver (instead of dropping it) so the
                 // F5 HUD can show on this discard-and-apply success too.
@@ -993,6 +1009,52 @@ fn poll_pending_confirm(
         Err(oneshot::error::TryRecvError::Closed) => {
             pending.take();
             tracing::info!("tray profile switch cancelled (confirm channel closed)");
+        }
+    }
+}
+
+/// Poll the Save dispatched for a tray switch (see `poll_pending_confirm`).
+/// Only a successful Save reply releases the clean retry
+/// (`ProfileApply{discard_dirty:false}`, whose reply receiver joins
+/// `pending_applies` for the HUD path); a failed or dropped Save aborts the
+/// switch with no apply. No-op when nothing is pending; `Empty` keeps
+/// waiting without blocking the loop.
+fn poll_pending_save_for_switch(
+    pending_save_for_switch: &mut Option<(String, oneshot::Receiver<Result<Value, ApiError>>)>,
+    cmd_tx: &mpsc::Sender<Command>,
+    pending_applies: &mut Vec<(String, oneshot::Receiver<Result<Value, ApiError>>)>,
+) {
+    let state = match pending_save_for_switch.as_mut() {
+        None => return,
+        Some((_, rx)) => rx.try_recv(),
+    };
+    match state {
+        Ok(Ok(_)) => {
+            if let Some((name, _)) = pending_save_for_switch.take() {
+                let (reply, rx) = oneshot::channel();
+                if let Err(e) = cmd_tx.send(Command {
+                    payload: CommandPayload::ProfileApply {
+                        name: name.clone(),
+                        discard_dirty: false,
+                    },
+                    reply,
+                }) {
+                    tracing::warn!(error = %e, profile = %name, "failed to send save-and-apply command");
+                } else {
+                    pending_applies.push((name, rx));
+                }
+            }
+        }
+        Ok(Err(e)) => {
+            if let Some((name, _)) = pending_save_for_switch.take() {
+                tracing::warn!(error = %e, profile = %name, "tray profile switch save failed; apply aborted");
+            }
+        }
+        Err(oneshot::error::TryRecvError::Empty) => {}
+        Err(oneshot::error::TryRecvError::Closed) => {
+            if let Some((name, _)) = pending_save_for_switch.take() {
+                tracing::warn!(profile = %name, "tray profile switch save reply channel closed; apply aborted");
+            }
         }
     }
 }
@@ -2485,6 +2547,13 @@ impl NativeLoop {
         // `pending_applies` until it resolves.
         let mut pending_confirm: Option<(String, oneshot::Receiver<crate::host::DirtyOutcome>)> =
             None;
+        // Save dispatched for a pending tray switch (Save answer): the
+        // clean ProfileApply retry is released only when this reply lands
+        // Ok (see `poll_pending_save_for_switch`).
+        let mut pending_save_for_switch: Option<(
+            String,
+            oneshot::Receiver<Result<Value, ApiError>>,
+        )> = None;
         // Exit confirmation (Task 1.4): a `StateGet` probe in flight, then
         // the GUI dirty-confirm answer. A second Exit while either is
         // pending is ignored (single-shot), so intents cannot stack.
@@ -2561,20 +2630,27 @@ impl NativeLoop {
             for action in self.system.poll() {
                 match action {
                     Action::ProfileApply(name) => {
-                        // D6/D2: route tray profile clicks through the guarded
-                        // ProfileApply command so a dirty draft yields 409
-                        // instead of being silently overwritten.
-                        let (reply, rx) = oneshot::channel();
-                        if let Err(e) = cmd_tx.send(Command {
-                            payload: CommandPayload::ProfileApply {
-                                name: name.clone(),
-                                discard_dirty: false,
-                            },
-                            reply,
-                        }) {
-                            tracing::warn!(error = %e, "failed to forward tray profile apply");
+                        // While a dirty-confirm (or its Save) is in flight,
+                        // a new tray apply would race the pending switch:
+                        // skip it (logged) instead of queueing behind it.
+                        if pending_confirm.is_some() || pending_save_for_switch.is_some() {
+                            tracing::debug!(profile = %name, "tray profile apply ignored while dirty-confirm pending");
                         } else {
-                            pending_applies.push((name, rx));
+                            // D6/D2: route tray profile clicks through the guarded
+                            // ProfileApply command so a dirty draft yields 409
+                            // instead of being silently overwritten.
+                            let (reply, rx) = oneshot::channel();
+                            if let Err(e) = cmd_tx.send(Command {
+                                payload: CommandPayload::ProfileApply {
+                                    name: name.clone(),
+                                    discard_dirty: false,
+                                },
+                                reply,
+                            }) {
+                                tracing::warn!(error = %e, "failed to forward tray profile apply");
+                            } else {
+                                pending_applies.push((name, rx));
+                            }
                         }
                     }
                     Action::OpenEditor => {
@@ -2628,7 +2704,19 @@ impl NativeLoop {
             // legacy presenter already replied synchronously (its modal ran
             // inside `confirm_dirty`); the GUI presenter replies when its
             // dialog closes.
-            poll_pending_confirm(&mut pending_confirm, &cmd_tx, &mut pending_applies);
+            poll_pending_confirm(
+                &mut pending_confirm,
+                &cmd_tx,
+                &mut pending_applies,
+                &mut pending_save_for_switch,
+            );
+            // Release the clean retry as soon as the switch Save lands,
+            // before draining apply replies below.
+            poll_pending_save_for_switch(
+                &mut pending_save_for_switch,
+                &cmd_tx,
+                &mut pending_applies,
+            );
             poll_pending_exit(
                 &mut pending_exit_probe,
                 &mut pending_exit,
@@ -2643,7 +2731,7 @@ impl NativeLoop {
             // confirmation is pending, later applies wait their turn.
             let mut i = 0;
             while i < pending_applies.len() {
-                if pending_confirm.is_some() {
+                if pending_confirm.is_some() || pending_save_for_switch.is_some() {
                     break;
                 }
                 match pending_applies[i].1.try_recv() {
@@ -7165,15 +7253,11 @@ mod tests {
     /// Answer the pending dirty-confirm the way the GPUI dialog would.
     fn answer_confirm(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiEvent>,
-        discard: bool,
+        outcome: crate::host::DirtyOutcome,
     ) -> bool {
         match rx.try_recv() {
             Ok(UiEvent::DirtyConfirm { reply, .. }) => {
-                let _ = reply.send(if discard {
-                    crate::host::DirtyOutcome::Discard
-                } else {
-                    crate::host::DirtyOutcome::Cancel
-                });
+                let _ = reply.send(outcome);
                 true
             }
             _ => false,
@@ -7187,11 +7271,13 @@ mod tests {
         let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
         assert!(pending.is_some(), "DirtyState must start a confirmation");
         assert!(
-            answer_confirm(&mut ui_rx, true),
+            answer_confirm(&mut ui_rx, crate::host::DirtyOutcome::Discard),
             "the dialog must be shown once"
         );
         let mut pending_applies = Vec::new();
-        poll_pending_confirm(&mut pending, &tx, &mut pending_applies);
+        let mut pending_save = None;
+        poll_pending_confirm(&mut pending, &tx, &mut pending_applies, &mut pending_save);
+        assert!(pending_save.is_none(), "Discard must not park a Save");
         assert_eq!(
             pending_applies.len(),
             1,
@@ -7215,11 +7301,115 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Command>();
         let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
         let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
-        assert!(answer_confirm(&mut ui_rx, false));
+        assert!(answer_confirm(
+            &mut ui_rx,
+            crate::host::DirtyOutcome::Cancel
+        ));
         let mut pending_applies = Vec::new();
-        poll_pending_confirm(&mut pending, &tx, &mut pending_applies);
+        let mut pending_save = None;
+        poll_pending_confirm(&mut pending, &tx, &mut pending_applies, &mut pending_save);
+        assert!(pending_save.is_none(), "Cancel must not park a Save");
         assert!(pending_applies.is_empty(), "Cancel must not queue an apply");
         assert!(rx.try_recv().is_err(), "Cancel must not send a command");
+    }
+
+    /// Tray Save path: the Save answer dispatches a worker Save (parked
+    /// outside `pending_applies`), and the clean
+    /// `ProfileApply{discard_dirty:false}` retry is dispatched only after
+    /// the Save reply succeeds — its reply receiver then joins
+    /// `pending_applies` for the HUD path.
+    #[test]
+    fn d2_save_dispatches_save_then_clean_apply_after_save_success() {
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
+        assert!(answer_confirm(&mut ui_rx, crate::host::DirtyOutcome::Save));
+        let mut pending_applies = Vec::new();
+        let mut pending_save = None;
+        poll_pending_confirm(&mut pending, &tx, &mut pending_applies, &mut pending_save);
+        assert!(pending.is_none());
+        assert!(
+            pending_applies.is_empty(),
+            "the Save reply must not enter pending_applies (it would be misread as an apply result)"
+        );
+        assert!(pending_save.is_some(), "Save must park its reply receiver");
+        let save_cmd = rx.try_recv().expect("Save answer must dispatch Save");
+        assert!(
+            matches!(save_cmd.payload, CommandPayload::Save),
+            "expected Save, got {:?}",
+            save_cmd.payload
+        );
+
+        // Before the Save reply lands, polling must not dispatch the apply.
+        poll_pending_save_for_switch(&mut pending_save, &tx, &mut pending_applies);
+        assert!(pending_save.is_some(), "still waiting on the Save reply");
+        assert!(pending_applies.is_empty());
+        assert!(rx.try_recv().is_err(), "no apply before Save succeeds");
+
+        // Save succeeds: the clean retry is dispatched now.
+        save_cmd
+            .reply
+            .send(Ok(serde_json::json!({ "ok": true })))
+            .unwrap();
+        poll_pending_save_for_switch(&mut pending_save, &tx, &mut pending_applies);
+        assert!(pending_save.is_none());
+        assert_eq!(
+            pending_applies.len(),
+            1,
+            "clean retry must keep its reply for the HUD path"
+        );
+        let apply_cmd = rx.try_recv().expect("Save success must dispatch the apply");
+        match apply_cmd.payload {
+            CommandPayload::ProfileApply {
+                name,
+                discard_dirty,
+            } => {
+                assert_eq!(name, "Coding");
+                assert!(
+                    !discard_dirty,
+                    "Save retry must be clean (discard_dirty=false)"
+                );
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        // The apply reply channel is the one parked in pending_applies.
+        apply_cmd
+            .reply
+            .send(Ok(serde_json::json!({ "ok": true })))
+            .unwrap();
+        assert!(matches!(pending_applies[0].1.try_recv(), Ok(Ok(_))));
+    }
+
+    /// Tray Save path failure: a failed Save reply aborts the switch — no
+    /// apply is dispatched and nothing is queued.
+    #[test]
+    fn d2_save_failure_dispatches_no_apply() {
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
+        assert!(answer_confirm(&mut ui_rx, crate::host::DirtyOutcome::Save));
+        let mut pending_applies = Vec::new();
+        let mut pending_save = None;
+        poll_pending_confirm(&mut pending, &tx, &mut pending_applies, &mut pending_save);
+        let save_cmd = rx.try_recv().expect("Save answer must dispatch Save");
+        assert!(matches!(save_cmd.payload, CommandPayload::Save));
+        save_cmd
+            .reply
+            .send(Err(ApiError::Internal("boom".into())))
+            .unwrap();
+        poll_pending_save_for_switch(&mut pending_save, &tx, &mut pending_applies);
+        assert!(
+            pending_save.is_none(),
+            "failed Save must clear the parked state"
+        );
+        assert!(
+            pending_applies.is_empty(),
+            "failed Save must not queue an apply"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "failed Save must not dispatch an apply"
+        );
     }
 
     #[test]

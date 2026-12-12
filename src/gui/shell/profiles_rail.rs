@@ -66,6 +66,10 @@ impl RootView {
             let n_rename = name.clone();
             let n_dup = name.clone();
             let n_del = name.clone();
+            // Render-time capture for the delete confirm copy: deleting the
+            // active profile while the draft is dirty also removes its
+            // unsaved edits (other profiles' edits are preserved).
+            let del_active_dirty = snap.dirty && snap.draft.active_profile == *name;
 
             rows.push(
                 div()
@@ -144,6 +148,7 @@ impl RootView {
                                     let n_rename = n_rename.clone();
                                     let n_dup = n_dup.clone();
                                     let n_del = n_del.clone();
+                                    let del_active_dirty = del_active_dirty;
                                     menu.item(PopupMenuItem::new("Apply").on_click(
                                         move |_, _, cx| {
                                             cx.stop_propagation();
@@ -208,12 +213,18 @@ impl RootView {
                                             move |_, _, cx| {
                                                 cx.stop_propagation();
                                                 let target = n_del.clone();
+                                                let mut description = format!(
+                                                    "Delete \"{target}\"? You can undo with Ctrl+Z."
+                                                );
+                                                if del_active_dirty {
+                                                    description.push_str(
+                                                        " Unsaved edits in this profile will also be removed.",
+                                                    );
+                                                }
                                                 crate::gui::profiles::confirm_then(
                                                     cx,
                                                     "Delete profile?",
-                                                    &format!(
-                                                    "Delete \"{target}\"? This cannot be undone."
-                                                ),
+                                                    &description,
                                                     "Delete",
                                                     true,
                                                     move |app| {

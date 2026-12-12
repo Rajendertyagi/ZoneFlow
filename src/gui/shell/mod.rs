@@ -2037,6 +2037,566 @@ mod tests {
         }
     }
 
+    /// Profile switch actions (Load/Select/Apply/Create) on a dirty draft
+    /// show the single shared 3-choice dirty-confirm (SwitchProfile):
+    /// Save persists then retries clean, Discard retries with
+    /// `discard_dirty=true`, Cancel aborts with no retry.
+    #[gpui_kit::test]
+    fn profile_switch_dirty_confirm_save_discard_cancel(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded_outer = recorded.clone();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            // Recording pump: clean switch payloads answer DirtyState
+            // unless a Save just preceded them (the Save-&-switch retry).
+            let recorded_pump = recorded_outer.clone();
+            cx.spawn(async move |_this, _cx| {
+                let mut saved = false;
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_pump
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let reply = match &req.payload {
+                        CommandPayload::Save => {
+                            saved = true;
+                            Ok(serde_json::json!({ "ok": true }))
+                        }
+                        CommandPayload::ProfileLoad {
+                            discard_dirty: false,
+                            ..
+                        }
+                        | CommandPayload::ProfileSelect {
+                            discard_dirty: false,
+                            ..
+                        }
+                        | CommandPayload::ProfileApply {
+                            discard_dirty: false,
+                            ..
+                        }
+                        | CommandPayload::ProfileCreate {
+                            discard_dirty: false,
+                            ..
+                        } => {
+                            if saved {
+                                saved = false;
+                                Ok(serde_json::json!({ "ok": true }))
+                            } else {
+                                Err(crate::api::ApiError::DirtyState)
+                            }
+                        }
+                        _ => Ok(serde_json::json!({ "ok": true })),
+                    };
+                    let _ = req.reply.send(reply);
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            inner.draft.gap = 3; // dirty draft
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            assert!(snap.dirty, "harness snapshot must be dirty");
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+
+        macro_rules! assert_switch_dialog {
+            ($profile:expr) => {{
+                let shown = window.update(|_, app| {
+                    match &app.global::<AppServices>().dialog_service.read(app).current {
+                        Some(DialogState::DirtyConfirm {
+                            profile,
+                            intent: DirtyIntent::SwitchProfile,
+                            ..
+                        }) => Some(profile.clone()),
+                        _ => None,
+                    }
+                });
+                assert_eq!(
+                    shown.as_deref(),
+                    Some($profile),
+                    "dirty switch must show the SwitchProfile dirty-confirm for the target"
+                );
+            }};
+        }
+        macro_rules! click_dialog_button {
+            ($id:expr) => {{
+                window.update(|window, app| {
+                    window.click($id, app);
+                });
+                window.run_until_parked();
+                let gone = window.update(|_, app| {
+                    app.global::<AppServices>()
+                        .dialog_service
+                        .read(app)
+                        .current
+                        .is_none()
+                });
+                assert!(gone, "dialog must close after answering");
+            }};
+        }
+        macro_rules! recorded_matching {
+            ($needle:expr) => {{
+                let recorded = recorded.lock().unwrap();
+                recorded
+                    .iter()
+                    .filter(|p| p.contains($needle))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }};
+        }
+
+        // Phase 1 — Load + Cancel: no retry, no Save.
+        window.update(|_, app| crate::gui::profiles::load_profile(app, "Coding"));
+        window.run_until_parked();
+        assert_switch_dialog!("Coding");
+        click_dialog_button!("dirty-cancel");
+        let loads = recorded_matching!("ProfileLoad");
+        assert_eq!(loads.len(), 1, "Cancel must not retry: {loads:?}");
+        assert!(loads[0].contains("discard_dirty: false"), "{}", loads[0]);
+        assert!(
+            recorded_matching!("Save").is_empty(),
+            "Cancel must not save"
+        );
+
+        // Phase 2 — Load + Discard & switch: retry with discard_dirty=true.
+        window.update(|_, app| crate::gui::profiles::load_profile(app, "Coding"));
+        window.run_until_parked();
+        assert_switch_dialog!("Coding");
+        click_dialog_button!("switch-discard");
+        let loads = recorded_matching!("ProfileLoad");
+        assert_eq!(loads.len(), 3, "got: {loads:?}");
+        assert!(loads[2].contains("discard_dirty: true"), "{}", loads[2]);
+
+        // Phase 3 — Load + Save & switch: Save dispatched, then clean retry.
+        window.update(|_, app| crate::gui::profiles::load_profile(app, "Coding"));
+        window.run_until_parked();
+        assert_switch_dialog!("Coding");
+        click_dialog_button!("switch-save");
+        let loads = recorded_matching!("ProfileLoad");
+        assert_eq!(loads.len(), 5, "got: {loads:?}");
+        assert!(loads[4].contains("discard_dirty: false"), "{}", loads[4]);
+        let saves = recorded_matching!("Save");
+        assert_eq!(
+            saves.len(),
+            1,
+            "Save & switch must dispatch Save once: {saves:?}"
+        );
+
+        // Phase 4 — Select + Discard & switch.
+        window.update(|_, app| crate::gui::profiles::select_profile(app, "Coding"));
+        window.run_until_parked();
+        assert_switch_dialog!("Coding");
+        click_dialog_button!("switch-discard");
+        let selects = recorded_matching!("ProfileSelect");
+        assert_eq!(selects.len(), 2, "got: {selects:?}");
+        assert!(selects[1].contains("discard_dirty: true"), "{}", selects[1]);
+
+        // Phase 5 — ProfileApply + Save & switch: Save, then clean retry.
+        window.update(|_, app| crate::gui::profiles::apply_profile(app, "Coding"));
+        window.run_until_parked();
+        assert_switch_dialog!("Coding");
+        click_dialog_button!("switch-save");
+        let applies = recorded_matching!("ProfileApply");
+        assert_eq!(applies.len(), 2, "got: {applies:?}");
+        assert!(
+            applies[1].contains("discard_dirty: false"),
+            "{}",
+            applies[1]
+        );
+        assert_eq!(recorded_matching!("Save").len(), 2);
+
+        // Phase 6 — Create + Discard & switch (label is the new name).
+        window.update(|_, app| crate::gui::profiles::create_profile(app, "Gaming".to_string()));
+        window.run_until_parked();
+        assert_switch_dialog!("Gaming");
+        click_dialog_button!("switch-discard");
+        let creates = recorded_matching!("ProfileCreate");
+        assert_eq!(creates.len(), 2, "got: {creates:?}");
+        assert!(creates[1].contains("discard_dirty: true"), "{}", creates[1]);
+        assert!(creates[1].contains("Gaming"), "{}", creates[1]);
+    }
+
+    /// Rename / Duplicate / Delete dispatch directly (no clean-draft
+    /// confirm, no Revert) even while the draft is dirty: exactly one
+    /// dispatch each and no dialog left open.
+    #[gpui_kit::test]
+    fn profile_rename_duplicate_delete_while_dirty_dispatch_directly(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded_outer = recorded.clone();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let recorded_pump = recorded_outer.clone();
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_pump
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            inner.draft.gap = 3; // dirty draft
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            assert!(snap.dirty, "harness snapshot must be dirty");
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+
+        macro_rules! assert_no_dialog {
+            () => {{
+                let open = window.update(|_, app| {
+                    app.global::<AppServices>()
+                        .dialog_service
+                        .read(app)
+                        .current
+                        .is_some()
+                });
+                assert!(!open, "direct dispatch must not open any dialog");
+            }};
+        }
+        macro_rules! assert_dispatched {
+            ($needle:expr) => {{
+                let recorded = recorded.lock().unwrap();
+                assert!(
+                    recorded.iter().any(|p| p.contains($needle)),
+                    "expected dispatch containing {}, got: {recorded:?}",
+                    $needle
+                );
+                assert!(
+                    !recorded.iter().any(|p| p.contains("Revert")),
+                    "direct dispatch must never Revert: {recorded:?}"
+                );
+            }};
+        }
+
+        window.update(|_, app| {
+            crate::gui::profiles::rename_profile(app, "Coding".to_string(), "Dev".to_string())
+        });
+        window.run_until_parked();
+        assert_no_dialog!();
+        assert_dispatched!("ProfileRename");
+
+        window.update(|_, app| {
+            crate::gui::profiles::duplicate_profile(
+                app,
+                "Website".to_string(),
+                "Website copy".to_string(),
+            )
+        });
+        window.run_until_parked();
+        assert_no_dialog!();
+        assert_dispatched!("ProfileDuplicate");
+
+        window.update(|_, app| crate::gui::profiles::delete_profile(app, "Dev".to_string()));
+        window.run_until_parked();
+        assert_no_dialog!();
+        assert_dispatched!("ProfileDelete");
+    }
+
+    /// Delete confirm copy: undoable wording always; the unsaved-edits
+    /// note appears only when deleting the ACTIVE profile while dirty.
+    /// Cancel dispatches nothing; confirming a non-active delete while
+    /// dirty dispatches exactly one ProfileDelete (no second dialog).
+    #[gpui_kit::test]
+    fn profile_delete_dialog_copy_active_dirty_and_cancel(cx: &mut gpui_kit::TestAppContext) {
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded_outer = recorded.clone();
+        let (_root, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            let recorded_pump = recorded_outer.clone();
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_pump
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let app_store = cx.new(|_| AppStore::new());
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            inner.draft.gap = 3; // dirty draft; active profile is Website
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            assert!(snap.dirty, "harness snapshot must be dirty");
+            assert_eq!(snap.draft.active_profile, "Website");
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.run_until_parked();
+
+        macro_rules! open_delete_confirm {
+            ($name:expr) => {{
+                window.update(|window, app| {
+                    window.click(concat!("profile-menu-", $name), app);
+                });
+                window.run_until_parked();
+                let delete_bounds = window.update(|window, _app| {
+                    window
+                        .find_all_by_label("Delete")
+                        .into_iter()
+                        .find(|s| format!("{:?}", s.path()).contains("popup-menu"))
+                        .expect("menu Delete item must exist")
+                        .bounds()
+                });
+                window.simulate_click(
+                    gpui_kit::point(
+                        delete_bounds.origin.x + delete_bounds.size.width / 2.0,
+                        delete_bounds.origin.y + delete_bounds.size.height / 2.0,
+                    ),
+                    gpui_kit::Modifiers::default(),
+                );
+                window.run_until_parked();
+            }};
+        }
+        macro_rules! confirm_description {
+            () => {{
+                window.update(|_, app| {
+                    match &app.global::<AppServices>().dialog_service.read(app).current {
+                        Some(DialogState::Confirm { description, .. }) => description.clone(),
+                        _ => panic!("expected a Confirm dialog"),
+                    }
+                })
+            }};
+        }
+
+        // Phase 1 — active + dirty: note present; Cancel dispatches nothing.
+        open_delete_confirm!("Website");
+        let description = confirm_description!();
+        assert!(
+            description.contains("You can undo with Ctrl+Z."),
+            "got: {description}"
+        );
+        assert!(
+            description.contains("Unsaved edits in this profile will also be removed."),
+            "active+dirty delete must carry the unsaved-edits note, got: {description}"
+        );
+        window.update(|window, app| {
+            window.click("confirm-cancel", app);
+        });
+        window.run_until_parked();
+        {
+            let recorded = recorded.lock().unwrap();
+            assert!(
+                !recorded.iter().any(|p| p.contains("ProfileDelete")),
+                "Cancel must not dispatch a delete: {recorded:?}"
+            );
+        }
+
+        // Phase 2 — non-active + dirty: no note; confirm dispatches once.
+        open_delete_confirm!("Coding");
+        let description = confirm_description!();
+        assert!(
+            description.contains("You can undo with Ctrl+Z."),
+            "got: {description}"
+        );
+        assert!(
+            !description.contains("Unsaved edits"),
+            "non-active delete must not carry the unsaved-edits note, got: {description}"
+        );
+        window.update(|window, app| {
+            window.click("confirm-ok", app);
+        });
+        window.run_until_parked();
+        {
+            let recorded = recorded.lock().unwrap();
+            let deletes: Vec<_> = recorded
+                .iter()
+                .filter(|p| p.contains("ProfileDelete"))
+                .collect();
+            assert_eq!(deletes.len(), 1, "got: {deletes:?}");
+            assert!(deletes[0].contains("Coding"), "{}", deletes[0]);
+            assert!(
+                !recorded.iter().any(|p| p.contains("Revert")),
+                "delete must not Revert: {recorded:?}"
+            );
+        }
+        let open = window.update(|_, app| {
+            app.global::<AppServices>()
+                .dialog_service
+                .read(app)
+                .current
+                .is_some()
+        });
+        assert!(!open, "no second dialog may follow the delete confirm");
+    }
+
     /// Tasks 4.3-A (#42) + 4.3-D (#45): failures must surface as toasts,
     /// not silent no-ops — `refresh_state` on a dead command channel,
     /// and a pre-snapshot toolbar Add click (no snapshot in the store).

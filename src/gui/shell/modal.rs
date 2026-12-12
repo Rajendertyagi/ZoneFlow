@@ -552,21 +552,44 @@ impl RootView {
                         ))
                         .into_any_element()
                 } else {
+                    // SwitchProfile (profile load/select/apply/create and
+                    // the tray switch): Save persists then retries clean,
+                    // Discard retries with discard_dirty, Cancel aborts —
+                    // the awaiting caller owns the retry.
+                    let save_svc = dialog_service.clone();
+                    let discard_svc = dialog_service.clone();
+                    let message = if profile.is_empty() {
+                        "You have unsaved changes. Save, discard, or cancel?".to_string()
+                    } else {
+                        format!("\"{profile}\" has unsaved changes. Save, discard, or cancel?")
+                    };
                     div()
                         .v_flex()
                         .gap_2()
                         .p_3()
                         .border_1()
                         .border_color(cx.theme().border)
-                        .child(Label::new(format!(
-                            "\"{profile}\" has unsaved changes. Discard them and switch profiles?"
-                        )))
+                        .child(Label::new(message))
                         .child(
-                            Button::new("dirty-discard")
+                            Button::new("switch-save")
                                 .primary()
-                                .label("Discard")
+                                .label("Save & switch")
                                 .on_click(move |_, _, cx| {
-                                    dialog_service.update(cx, |d, cx| d.resolve_dirty(true, cx));
+                                    save_svc.update(cx, |d, cx| {
+                                        d.resolve_dirty_outcome(crate::host::DirtyOutcome::Save, cx)
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("switch-discard")
+                                .label("Discard & switch")
+                                .on_click(move |_, _, cx| {
+                                    discard_svc.update(cx, |d, cx| {
+                                        d.resolve_dirty_outcome(
+                                            crate::host::DirtyOutcome::Discard,
+                                            cx,
+                                        )
+                                    });
                                 }),
                         )
                         .child(Button::new("dirty-cancel").label("Cancel").on_click(

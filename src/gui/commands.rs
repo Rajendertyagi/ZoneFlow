@@ -407,12 +407,21 @@ pub fn run_apply(app: &mut App, payload: CommandPayload) {
     .detach();
 }
 
-/// Run a command that may answer 409 (dirty draft): confirm, then retry with
-/// the discard variant. Used for profile load/select/apply.
+/// Run a command that may answer 409 (dirty draft): offer Save / Discard /
+/// Cancel through the shared dirty-confirm dialog (mirroring `run_apply`),
+/// then retry — Save persists first and retries clean (`discard_dirty=false`,
+/// the original payload), Discard retries with the discard variant, Cancel
+/// aborts with no state change. Used for the genuine switch actions
+/// (profile load/select/apply/create), which replace the canvas worker-side.
+/// `profile_label` names the switch target in the dialog (empty = neutral
+/// copy). Apply-result surfacing is unchanged: ProfileApply replies land in
+/// the results panel via `store_apply_result`; Select/Load/Create replies
+/// (`{ok:true}`) don't parse as apply results and remain silent.
 pub fn run_discardable(
     app: &mut App,
     payload: CommandPayload,
     retry: CommandPayload,
+    profile_label: String,
     what: &'static str,
 ) {
     let Some((tx, dialogs)) = app
@@ -421,6 +430,9 @@ pub fn run_discardable(
     else {
         return;
     };
+    // The Save retry resends the original (clean) payload, so keep a clone
+    // before the first dispatch consumes it.
+    let save_retry = payload.clone();
     app.spawn(async move |cx| {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if tx
@@ -434,10 +446,6 @@ pub fn run_discardable(
             return;
         }
         match reply_rx.await {
-            // ProfileApply replies carry per-zone outcomes: surface them
-            // in the results panel exactly like toolbar Apply (Task 4.1).
-            // Select/Load replies ({ok:true}) don't parse as apply results
-            // and remain silent, as before.
             Ok(Ok(value)) => {
                 cx.update(|app| {
                     let _ = store_apply_result(app, value);
@@ -446,38 +454,46 @@ pub fn run_discardable(
             Ok(Err(crate::api::ApiError::DirtyState)) => {
                 let (confirm_tx, confirm_rx) = tokio::sync::oneshot::channel();
                 dialogs.update(cx, |d, cx| {
-                    d.show_confirm(
-                        "Unsaved changes",
-                        "The selected profile has unsaved changes. Discard them to continue?",
-                        "Discard",
-                        true,
+                    d.show_dirty(
+                        profile_label,
+                        crate::host::DirtyIntent::SwitchProfile,
                         confirm_tx,
                         cx,
                     )
                 });
-                if matches!(confirm_rx.await, Ok(true)) {
-                    let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
-                    match tx.send(CommandRequest {
-                        payload: retry,
-                        reply: retry_tx,
-                    }) {
-                        Ok(()) => match retry_rx.await {
-                            Ok(Ok(value)) => {
-                                cx.update(|app| {
-                                    let _ = store_apply_result(app, value);
-                                });
-                            }
+                let outcome = confirm_rx
+                    .await
+                    .unwrap_or(crate::host::DirtyOutcome::Cancel);
+                let retry_payload = match outcome {
+                    crate::host::DirtyOutcome::Save => {
+                        match dispatch_apply(&tx, CommandPayload::Save).await {
+                            Ok(Ok(_)) => save_retry,
                             Ok(Err(e)) => {
-                                let message = format!("retry failed: {e}");
+                                let message = format!("save failed: {e}");
                                 cx.update(move |app| push_error(app, &message));
+                                return;
                             }
-                            Err(_) => {
-                                cx.update(|app| push_error(app, "retry failed: worker unreachable"))
+                            Err(()) => {
+                                cx.update(|app| push_error(app, "save failed: worker unreachable"));
+                                return;
                             }
-                        },
-                        Err(_) => {
-                            cx.update(|app| push_error(app, "retry failed: worker unreachable"))
                         }
+                    }
+                    crate::host::DirtyOutcome::Discard => retry,
+                    crate::host::DirtyOutcome::Cancel => return,
+                };
+                match dispatch_apply(&tx, retry_payload).await {
+                    Ok(Ok(value)) => {
+                        cx.update(|app| {
+                            let _ = store_apply_result(app, value);
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let message = format!("retry failed: {e}");
+                        cx.update(move |app| push_error(app, &message));
+                    }
+                    Err(()) => {
+                        cx.update(|app| push_error(app, "retry failed: worker unreachable"));
                     }
                 }
             }
@@ -487,85 +503,6 @@ pub fn run_discardable(
             }
             Err(_) => {
                 cx.update(|app| push_error(app, "worker unreachable"));
-            }
-        }
-    })
-    .detach();
-}
-
-/// Run a command that needs a clean draft: if dirty, confirm, revert, then run.
-pub fn run_with_revert_if_dirty(app: &mut App, payload: CommandPayload, what: &'static str) {
-    let dirty = app
-        .try_global::<AppServices>()
-        .and_then(|s| {
-            s.app_store
-                .read(app)
-                .snapshot
-                .as_ref()
-                .map(|snap| snap.dirty)
-        })
-        .unwrap_or(false);
-    if !dirty {
-        run_command(app, payload, what);
-        return;
-    }
-    let Some((tx, dialogs)) = app
-        .try_global::<AppServices>()
-        .map(|s| (s.cmd_requests_tx.clone(), s.dialog_service.clone()))
-    else {
-        return;
-    };
-    app.spawn(async move |cx| {
-        let (confirm_tx, confirm_rx) = tokio::sync::oneshot::channel();
-        dialogs.update(cx, |d, cx| {
-            d.show_confirm(
-                "Unsaved changes",
-                "This operation needs a clean draft; your unsaved changes will be discarded.",
-                "Discard",
-                true,
-                confirm_tx,
-                cx,
-            )
-        });
-        if !matches!(confirm_rx.await, Ok(true)) {
-            return;
-        }
-        let (revert_tx, revert_rx) = tokio::sync::oneshot::channel();
-        if tx
-            .send(CommandRequest {
-                payload: CommandPayload::Revert,
-                reply: revert_tx,
-            })
-            .is_err()
-        {
-            cx.update(|app| push_error(app, "revert failed: worker unreachable"));
-            return;
-        }
-        if !matches!(revert_rx.await, Ok(Ok(_))) {
-            cx.update(|app| push_error(app, "revert failed; operation cancelled"));
-            return;
-        }
-        let (op_tx, op_rx) = tokio::sync::oneshot::channel();
-        if tx
-            .send(CommandRequest {
-                payload,
-                reply: op_tx,
-            })
-            .is_err()
-        {
-            let message = format!("{what} failed: worker unreachable");
-            cx.update(move |app| push_error(app, &message));
-            return;
-        }
-        match op_rx.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                let message = format!("{what} failed: {e}");
-                cx.update(move |app| push_error(app, &message));
-            }
-            Err(_) => {
-                let message = format!("{what} failed: worker unreachable");
-                cx.update(move |app| push_error(app, &message));
             }
         }
     })

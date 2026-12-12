@@ -21,7 +21,7 @@ use std::time::Instant;
 
 /// Every operation the worker can perform. Covers all §5 endpoints plus the
 /// native-side `Action` / `MoveWindow` inputs and shutdown.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum CommandPayload {
     // --- state / status ---
     StateGet,
@@ -4018,6 +4018,144 @@ mod tests {
         )
         .unwrap();
         assert!(!inner.draft.profiles.contains_key("Copy"));
+    }
+
+    /// Rename / Duplicate / Delete carry no `guard_dirty`: while the draft
+    /// is dirty they succeed directly, preserve the active profile's
+    /// unsaved edits, and Duplicate copies those unsaved edits into the
+    /// copy (the draft is the source of truth).
+    #[test]
+    fn profile_rename_duplicate_delete_while_dirty_preserve_unsaved_edits() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        // Unsaved edit in the active profile (Website): a zone that exists
+        // only in the draft, never saved.
+        inner.draft.active_mut().zones.push(Zone::new(
+            77,
+            "Unsaved",
+            "unsaved.exe",
+            0.0,
+            0.0,
+            10.0,
+            10.0,
+        ));
+        assert!(inner.is_dirty(), "seeded zone must make the draft dirty");
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+
+        // Rename a non-active profile while dirty: succeeds, edits kept.
+        handle(
+            CommandPayload::ProfileRename {
+                name: "Coding".into(),
+                new_name: "Dev".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(inner.draft.profiles.contains_key("Dev"));
+        assert!(
+            inner
+                .draft
+                .profiles
+                .get("Website")
+                .unwrap()
+                .zones
+                .iter()
+                .any(|z| z.id == 77),
+            "rename must preserve the active profile's unsaved zone"
+        );
+        assert!(inner.is_dirty(), "rename must not clean the draft");
+
+        // Duplicate the active profile while dirty: the copy inherits the
+        // unsaved zone.
+        handle(
+            CommandPayload::ProfileDuplicate {
+                name: "Website".into(),
+                new_name: "Website copy".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(
+            inner
+                .draft
+                .profiles
+                .get("Website copy")
+                .unwrap()
+                .zones
+                .iter()
+                .any(|z| z.id == 77),
+            "duplicate while dirty must copy the unsaved edits"
+        );
+
+        // Delete a non-active profile while dirty: succeeds, active edits
+        // preserved, draft still dirty.
+        handle(
+            CommandPayload::ProfileDelete { name: "Dev".into() },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(!inner.draft.profiles.contains_key("Dev"));
+        assert!(
+            inner
+                .draft
+                .profiles
+                .get("Website")
+                .unwrap()
+                .zones
+                .iter()
+                .any(|z| z.id == 77),
+            "deleting another profile must preserve the active unsaved zone"
+        );
+        assert!(inner.is_dirty());
+    }
+
+    /// Deleting the ACTIVE profile while dirty succeeds directly (no
+    /// DirtyState), falls back coherently, and one Undo restores the
+    /// profile together with its unsaved zone.
+    #[test]
+    fn profile_delete_active_while_dirty_succeeds_and_undoes() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        inner.draft.active_mut().zones.push(Zone::new(
+            77,
+            "Unsaved",
+            "unsaved.exe",
+            0.0,
+            0.0,
+            10.0,
+            10.0,
+        ));
+        // A real zone edit records a history point; mirror that so Undo
+        // lands on the seeded state.
+        inner.push_history();
+        assert!(inner.is_dirty());
+        assert_eq!(inner.draft.active_profile, "Website");
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ProfileDelete {
+                name: "Website".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(!inner.draft.profiles.contains_key("Website"));
+        assert_profile_dimensions_coherent(&inner);
+
+        handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
+        assert!(
+            inner
+                .draft
+                .profiles
+                .get("Website")
+                .unwrap()
+                .zones
+                .iter()
+                .any(|z| z.id == 77),
+            "undo must restore the deleted profile with its unsaved zone"
+        );
+        assert_profile_dimensions_coherent(&inner);
     }
 
     /// Every runtime profile name must either be empty (Applied after a delete)

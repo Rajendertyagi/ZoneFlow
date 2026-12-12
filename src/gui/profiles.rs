@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 
 use crate::api::commands::CommandPayload;
 use crate::config::Profile;
-use crate::gui::commands::{run_discardable, run_with_revert_if_dirty};
+use crate::gui::commands::{run_command, run_discardable};
 use crate::gui::services::AppServices;
 
 pub use crate::gui::widgets::profile_thumbnail;
@@ -24,6 +24,7 @@ pub fn select_profile(app: &mut App, name: &str) {
             name: name.to_string(),
             discard_dirty: true,
         },
+        name.to_string(),
         "select profile",
     );
 }
@@ -39,6 +40,7 @@ pub fn load_profile(app: &mut App, name: &str) {
             name: name.to_string(),
             discard_dirty: true,
         },
+        name.to_string(),
         "load profile",
     );
 }
@@ -54,23 +56,33 @@ pub fn apply_profile(app: &mut App, name: &str) {
             name: name.to_string(),
             discard_dirty: true,
         },
+        name.to_string(),
         "apply profile",
     );
 }
 
 pub fn create_profile(app: &mut App, name: String) {
-    run_with_revert_if_dirty(
+    run_discardable(
         app,
         CommandPayload::ProfileCreate {
-            name,
+            name: name.clone(),
             discard_dirty: false,
         },
+        CommandPayload::ProfileCreate {
+            name: name.clone(),
+            discard_dirty: true,
+        },
+        name,
         "create profile",
     );
 }
 
+// Rename / Duplicate / Delete mutate `draft.profiles` directly worker-side
+// (no `guard_dirty`, history-backed so Ctrl+Z undoes them): they dispatch
+// straight through, with no clean-draft confirm — unsaved edits in other
+// profiles are preserved.
 pub fn rename_profile(app: &mut App, name: String, new_name: String) {
-    run_with_revert_if_dirty(
+    run_command(
         app,
         CommandPayload::ProfileRename { name, new_name },
         "rename profile",
@@ -78,7 +90,7 @@ pub fn rename_profile(app: &mut App, name: String, new_name: String) {
 }
 
 pub fn duplicate_profile(app: &mut App, name: String, new_name: String) {
-    run_with_revert_if_dirty(
+    run_command(
         app,
         CommandPayload::ProfileDuplicate { name, new_name },
         "duplicate profile",
@@ -86,7 +98,7 @@ pub fn duplicate_profile(app: &mut App, name: String, new_name: String) {
 }
 
 pub fn delete_profile(app: &mut App, name: String) {
-    run_with_revert_if_dirty(
+    run_command(
         app,
         CommandPayload::ProfileDelete { name },
         "delete profile",

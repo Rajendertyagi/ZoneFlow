@@ -6,10 +6,9 @@ use super::*;
 pub enum DialogState {
     /// Close-confirmation (Cancel / Minimize / Exit + remember switch).
     Close,
-    /// Tray dirty-draft confirmation. `SwitchProfile` offers Discard /
-    /// Cancel; `Exit` and `Apply` additionally offer Save (executed
-    /// GUI-side before answering/retrying) — see the shell dialog
-    /// rendering.
+    /// Dirty-draft confirmation. `SwitchProfile`, `Exit` and `Apply` all
+    /// offer Save / Discard / Cancel (Save is executed by the awaiting
+    /// caller before retrying) — see the shell dialog rendering.
     DirtyConfirm {
         profile: String,
         intent: DirtyIntent,
