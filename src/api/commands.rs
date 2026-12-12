@@ -183,6 +183,9 @@ pub enum CommandPayload {
     MoveWindow {
         hwnd: isize,
         zone_id: i32,
+        /// True when this move came from a snap-assist thumbnail pick:
+        /// suppresses re-triggering the assist (drag-drop only trigger).
+        from_assist: bool,
     },
     /// Drop-outside unsnap restore (F4): restore the cached pre-snap size
     /// keeping the current top-left, when the setting is on and an entry
@@ -557,6 +560,12 @@ fn apply_profile(inner: &mut Inner, name: &str, launch: bool) -> Result<ApplyRes
             }
             crate::engine::ZoneExecution::Failed { failure, .. } => outcome_status(*failure),
         };
+        // Last-known-zone memory: record per-zone successes under the
+        // applied profile name (the window's actual exe via pid).
+        if let crate::engine::ZoneExecution::Snapped { hwnd, .. } = &execution {
+            let snapped_hwnd = *hwnd;
+            inner.record_last_zone(name, snapped_hwnd, &[z.id]);
+        }
         if !status.is_success() {
             tracing::warn!(
                 profile = %name,
@@ -584,28 +593,72 @@ fn apply_profile(inner: &mut Inner, name: &str, launch: bool) -> Result<ApplyRes
     Ok(result)
 }
 
+/// Ids of the zones intersecting `rect` (strict overlap on both axes),
+/// in zone order. Extracted from the span validation so `MoveWindowUnion`
+/// recording and the snap-assist exclusion share the exact same set.
+fn intersecting_zone_ids(
+    rect: crate::engine_core::Rect,
+    zones: &[crate::native_loop::OverlayZone],
+) -> Vec<i32> {
+    zones
+        .iter()
+        .filter(|zone| {
+            let z = zone.rect;
+            rect.x < z.x + z.w
+                && z.x < rect.x + rect.w
+                && rect.y < z.y + z.h
+                && z.y < rect.y + rect.h
+        })
+        .map(|zone| zone.id)
+        .collect()
+}
+
+/// Bounding-box union of the zones whose ids are in `ids`; `None` when
+/// no listed zone exists in `zones`.
+fn zones_bbox(
+    zones: &[crate::native_loop::OverlayZone],
+    ids: &[i32],
+) -> Option<crate::engine_core::Rect> {
+    let mut bbox: Option<crate::engine_core::Rect> = None;
+    for zone in zones {
+        if ids.contains(&zone.id) {
+            bbox = Some(match bbox {
+                None => zone.rect,
+                Some(b) => crate::engine_core::zones_span_union(b, zone.rect),
+            });
+        }
+    }
+    bbox
+}
+
+/// Bounding-box union over `(id, rect)` pairs (the `compute_zones`
+/// shape) — the applied-profile counterpart of [`zones_bbox`].
+fn rects_bbox_for_ids(
+    zones: &[(i32, crate::engine_core::Rect)],
+    ids: &[i32],
+) -> Option<crate::engine_core::Rect> {
+    let mut bbox: Option<crate::engine_core::Rect> = None;
+    for (id, rect) in zones {
+        if ids.contains(id) {
+            bbox = Some(match bbox {
+                None => *rect,
+                Some(b) => crate::engine_core::zones_span_union(b, *rect),
+            });
+        }
+    }
+    bbox
+}
+
 /// Whether `target` equals (within ±2 px per edge) the bounding-box union
 /// of the zones intersecting it (F6 span validation). Pure so the accept /
-/// reject decision is testable without moving a real window.
+/// reject decision is testable without moving a real window. The ±2px
+/// per-edge tolerance is normative — not literal equality.
 fn union_rect_matches_zones(
     target: crate::engine_core::Rect,
     zones: &[crate::native_loop::OverlayZone],
 ) -> bool {
-    let mut bbox: Option<crate::engine_core::Rect> = None;
-    for zone in zones {
-        let z = zone.rect;
-        let intersects = target.x < z.x + z.w
-            && z.x < target.x + target.w
-            && target.y < z.y + z.h
-            && z.y < target.y + target.h;
-        if intersects {
-            bbox = Some(match bbox {
-                None => z,
-                Some(b) => crate::engine_core::zones_span_union(b, z),
-            });
-        }
-    }
-    let Some(bbox) = bbox else {
+    let ids = intersecting_zone_ids(target, zones);
+    let Some(bbox) = zones_bbox(zones, &ids) else {
         return false;
     };
     (target.x - bbox.x).abs() <= 2
@@ -623,7 +676,7 @@ fn auto_snap_zone_for_path(
     cfg: &AppConfig,
     exe_path: &str,
     area: crate::engine_core::Rect,
-) -> Option<(String, crate::engine_core::Rect)> {
+) -> Option<(String, crate::engine_core::Rect, i32)> {
     let running = [exe_path.to_string()];
     let normalized_exe = normalize_path_key(exe_path);
     for zone in &cfg.active().zones {
@@ -636,7 +689,7 @@ fn auto_snap_zone_for_path(
             .any(|c| normalize_path_key(c) == normalized_exe)
         {
             let rect = crate::engine_core::zone_pixels(zone, area, cfg.gap);
-            return Some((zone.label.clone(), rect));
+            return Some((zone.label.clone(), rect, zone.id));
         }
     }
     None
@@ -664,11 +717,38 @@ fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
         return false;
     };
     // Resolve against the APPLIED profile, not the draft's active one.
+    let applied = inner.applied_profile.clone();
     let mut cfg = inner.draft.clone();
-    cfg.active_profile = inner.applied_profile.clone();
+    cfg.active_profile = applied.clone();
     let area = crate::engine::work_area();
-    let Some((label, rect)) = auto_snap_zone_for_path(&cfg, &exe_path, area) else {
-        return false;
+    let (label, rect, zone_ids) = match auto_snap_zone_for_path(&cfg, &exe_path, area) {
+        Some((label, rect, zone_id)) => (label, rect, vec![zone_id]),
+        None => {
+            // Last-known-zone fallback (assignment always wins): when the
+            // setting is on, snap into the bounding-box union of the zone
+            // set this app was last snapped into under the applied
+            // profile. Every remembered id must still exist there.
+            if !inner.draft.settings.last_known_zone_snap {
+                return false;
+            }
+            let app_key = super::last_zones::app_key_for_path(&exe_path);
+            inner.ensure_last_zones_loaded();
+            let Some(remembered) = inner.last_zones.lookup(&applied, &app_key) else {
+                return false;
+            };
+            if remembered.is_empty()
+                || !remembered
+                    .iter()
+                    .all(|id| cfg.active().zones.iter().any(|z| z.id == *id))
+            {
+                return false;
+            }
+            let computed = crate::engine_core::compute_zones(cfg.active(), area, cfg.gap);
+            let Some(bbox) = rects_bbox_for_ids(&computed, &remembered) else {
+                return false;
+            };
+            (format!("last zone(s) {remembered:?}"), bbox, remembered)
+        }
     };
     // F4: remember the pre-snap rect (first-seen only) before the move.
     inner.unsnap_cache.record(hwnd);
@@ -682,7 +762,218 @@ fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
         "info",
         format!("Auto-snapped window {hwnd} into zone {label}"),
     );
+    // Record on assignment-success AND fallback-success (the fallback
+    // re-records the same set, refreshing its eviction recency).
+    inner.record_last_zone(&applied, hwnd, &zone_ids);
     true
+}
+
+/* ------------------------- snap assist (worker) ------------------------- */
+
+/// Facts about one enumerated real window for the snap-assist decision.
+/// Gathered on the worker from `enumerate_real_windows` (visible,
+/// non-tool, above the minimum size) plus the cloaked/iconic/elevation
+/// probes the pure helpers need. Pure helpers below take these facts so
+/// the whole occupancy/candidate matrix is unit-testable without Win32.
+#[derive(Clone, Debug, PartialEq)]
+struct AssistWindowFact {
+    hwnd: isize,
+    pid: u32,
+    rect: crate::engine_core::Rect,
+    title: String,
+    exe_name: String,
+    cloaked: bool,
+    iconic: bool,
+    /// Target elevated while we are not (`engine::elevation_blocks`):
+    /// such windows are never offered as candidates, but they DO count
+    /// toward occupancy (they physically cover space).
+    elevation_blocked: bool,
+}
+
+/// Own-process test mirroring `native_loop::is_own_pid`: pid 0 (query
+/// failed) never counts as own.
+fn assist_is_own(pid: u32, own_pid: u32) -> bool {
+    pid != 0 && pid == own_pid
+}
+
+/// Eligible snap-assist candidates in enumeration (Z-)order, capped at
+/// 6: visible real windows that are not minimized, not cloaked, not
+/// ours, not elevation-blocked, and not the just-snapped window.
+fn assist_candidates(
+    facts: &[AssistWindowFact],
+    just_snapped: isize,
+    own_pid: u32,
+) -> Vec<crate::native_loop::AssistCandidate> {
+    facts
+        .iter()
+        .filter(|f| {
+            !f.cloaked
+                && !f.iconic
+                && !f.elevation_blocked
+                && f.pid != 0
+                && !assist_is_own(f.pid, own_pid)
+                && f.hwnd != just_snapped
+        })
+        .take(6)
+        .map(|f| crate::native_loop::AssistCandidate {
+            hwnd: f.hwnd,
+            exe_name: f.exe_name.clone(),
+            title: f.title.clone(),
+        })
+        .collect()
+}
+
+/// Whether any window of the occupancy population covers `zone_rect`:
+/// its centre lies inside the zone, OR it intersects the zone with
+/// intersection area > 50% of the ZONE's area (degenerate zones with
+/// area <= 0 skip the intersection test). The population is every
+/// enumerated visible real window except cloaked, iconic/minimized,
+/// own-pid and the just-snapped window; elevated windows count.
+fn assist_zone_occupied(
+    zone_rect: crate::engine_core::Rect,
+    facts: &[AssistWindowFact],
+    just_snapped: isize,
+    own_pid: u32,
+) -> bool {
+    let zone_area = zone_rect.w as i64 * zone_rect.h as i64;
+    facts.iter().any(|f| {
+        if f.cloaked || f.iconic || f.hwnd == just_snapped || assist_is_own(f.pid, own_pid) {
+            return false;
+        }
+        let cx = f.rect.x + f.rect.w / 2;
+        let cy = f.rect.y + f.rect.h / 2;
+        if cx >= zone_rect.x
+            && cx < zone_rect.x + zone_rect.w
+            && cy >= zone_rect.y
+            && cy < zone_rect.y + zone_rect.h
+        {
+            return true;
+        }
+        if zone_area <= 0 {
+            return false;
+        }
+        let ix = (f.rect.x + f.rect.w).min(zone_rect.x + zone_rect.w) - f.rect.x.max(zone_rect.x);
+        let iy = (f.rect.y + f.rect.h).min(zone_rect.y + zone_rect.h) - f.rect.y.max(zone_rect.y);
+        if ix <= 0 || iy <= 0 {
+            return false;
+        }
+        2 * (ix as i64 * iy as i64) > zone_area
+    })
+}
+
+/// Drag zones that are neither excluded (the just-snapped target zone /
+/// intersecting span set — defense in depth on top of occupancy) nor
+/// occupied, in zone order.
+fn empty_assist_zones(
+    zones: &[crate::native_loop::OverlayZone],
+    facts: &[AssistWindowFact],
+    just_snapped: isize,
+    own_pid: u32,
+    excluded_ids: &[i32],
+) -> Vec<crate::native_loop::OverlayZone> {
+    zones
+        .iter()
+        .filter(|z| !excluded_ids.contains(&z.id))
+        .filter(|z| !assist_zone_occupied(z.rect, facts, just_snapped, own_pid))
+        .cloned()
+        .collect()
+}
+
+/// Pure snap-assist decision: `Some((target_zone, target_rect,
+/// candidates))` only when the setting is on, the layout is enabled,
+/// at least one candidate exists, and at least one empty zone remains.
+/// The target is the first empty zone by zone order.
+fn compute_assist_payload(
+    snap_assist_on: bool,
+    layout_enabled: bool,
+    zones: &[crate::native_loop::OverlayZone],
+    facts: &[AssistWindowFact],
+    just_snapped: isize,
+    own_pid: u32,
+    excluded_ids: &[i32],
+) -> Option<(
+    i32,
+    crate::engine_core::Rect,
+    Vec<crate::native_loop::AssistCandidate>,
+)> {
+    if !snap_assist_on || !layout_enabled {
+        return None;
+    }
+    let candidates = assist_candidates(facts, just_snapped, own_pid);
+    if candidates.is_empty() {
+        return None;
+    }
+    let empties = empty_assist_zones(zones, facts, just_snapped, own_pid, excluded_ids);
+    let target = empties.first()?;
+    Some((target.id, target.rect, candidates))
+}
+
+/// Shell/desktop window classes that must never count as assist
+/// candidates or occupants: the desktop itself (Progman/WorkerW cover
+/// the whole screen and would mark every zone occupied) and the
+/// taskbar. Mirrors the auto-snap excluded classes in `native_loop`.
+fn assist_shell_class_excluded(class: &str) -> bool {
+    ["Progman", "WorkerW", "Shell_TrayWnd"]
+        .iter()
+        .any(|c| class.eq_ignore_ascii_case(c))
+}
+
+/// Gather assist facts from the live desktop (worker thread).
+fn gather_assist_facts(min_px: i32) -> Vec<AssistWindowFact> {
+    crate::engine::enumerate_real_windows(min_px)
+        .into_iter()
+        .filter(|w| !assist_shell_class_excluded(&w.class))
+        .map(|w| {
+            let h = windows::Win32::Foundation::HWND(w.hwnd as *mut _);
+            let exe_name = w
+                .process_path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or("")
+                .to_string();
+            AssistWindowFact {
+                hwnd: w.hwnd,
+                pid: w.pid,
+                rect: w.rect,
+                title: w.title,
+                exe_name,
+                cloaked: crate::engine::is_cloaked(h),
+                iconic: unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(h).as_bool() },
+                elevation_blocked: crate::engine::elevation_blocks(h),
+            }
+        })
+        .collect()
+}
+
+/// Worker snap-assist trigger, called at the MoveWindow/MoveWindowUnion
+/// success points only (zone found / union validated + move issued).
+/// Sends `ShowSnapAssist` when the pure decision yields a payload.
+fn maybe_show_snap_assist(
+    inner: &Inner,
+    notifier: &NativeNotifier,
+    zones: &[crate::native_loop::OverlayZone],
+    anchor: crate::engine_core::Rect,
+    excluded_ids: &[i32],
+    just_snapped: isize,
+) {
+    let facts = gather_assist_facts(inner.draft.settings.min_window_px);
+    let Some((target_zone, target_rect, candidates)) = compute_assist_payload(
+        inner.draft.settings.snap_assist,
+        inner.layout_enabled,
+        zones,
+        &facts,
+        just_snapped,
+        std::process::id(),
+        excluded_ids,
+    ) else {
+        return;
+    };
+    tracing::info!(
+        target_zone,
+        candidates = candidates.len(),
+        "snap assist offered after drag-snap"
+    );
+    notifier.show_snap_assist(anchor, target_zone, target_rect, candidates);
 }
 
 fn inactive_result(inner: &Inner) -> Value {
@@ -1500,6 +1791,8 @@ pub fn handle(
             inner.layout_enabled = false;
             ctx.notifier.set_toggle_label(false);
             ctx.notifier.rebuild_menu(inner);
+            // Snap assist must never survive a layout disable.
+            ctx.notifier.hide_snap_assist();
             inner.log("info", "Layout disabled (runtime only)");
             ok()
         }
@@ -1696,7 +1989,11 @@ pub fn handle(
             inner.hotkey_registration_seq = inner.hotkey_registration_seq.wrapping_add(1);
             ok()
         }
-        CommandPayload::MoveWindow { hwnd, zone_id } => {
+        CommandPayload::MoveWindow {
+            hwnd,
+            zone_id,
+            from_assist,
+        } => {
             if !inner.layout_enabled {
                 return Ok(inactive_result(inner));
             }
@@ -1708,10 +2005,26 @@ pub fn handle(
             // the selected zone_id crosses the native → worker boundary.
             let zones = inner.drag_zones();
             if let Some(zone) = zones.iter().find(|z| z.id == zone_id) {
+                let target_rect = zone.rect;
                 // F4: remember the pre-snap rect (first-seen only) before
                 // the move so a later unsnap can restore this size.
                 inner.unsnap_cache.record(hwnd);
-                crate::engine::move_window_raw(hwnd, zone.rect);
+                crate::engine::move_window_raw(hwnd, target_rect);
+                // Last-known-zone memory + snap assist at the success
+                // point (zone found + move issued), under the SELECTED
+                // profile whose geometry resolved the drop.
+                let selected = inner.selected_profile.clone();
+                inner.record_last_zone(&selected, hwnd, &[zone_id]);
+                if !from_assist {
+                    maybe_show_snap_assist(
+                        inner,
+                        &ctx.notifier,
+                        &zones,
+                        target_rect,
+                        &[zone_id],
+                        hwnd,
+                    );
+                }
             } else {
                 tracing::warn!(zone_id, "drag release referenced an unknown zone");
             }
@@ -1788,6 +2101,13 @@ pub fn handle(
                 target,
                 inner.draft.settings.dwm_snap_retries,
             );
+            // Last-known-zone memory + snap assist at the success point
+            // (union validated + move issued), under the SELECTED
+            // profile with the extracted intersecting zone-id set.
+            let intersecting = intersecting_zone_ids(target, &zones);
+            let selected = inner.selected_profile.clone();
+            inner.record_last_zone(&selected, hwnd, &intersecting);
+            maybe_show_snap_assist(inner, &ctx.notifier, &zones, target, &intersecting, hwnd);
             ok()
         }
         CommandPayload::AutoSnapWindow { hwnd } => {
@@ -1821,6 +2141,8 @@ fn handle_action(
                 inner.layout_enabled = false;
                 ctx.notifier.set_toggle_label(false);
                 ctx.notifier.rebuild_menu(inner);
+                // Snap assist must never survive a layout disable.
+                ctx.notifier.hide_snap_assist();
                 inner.log("info", "Layout disabled (runtime only)");
             } else {
                 // disabled → enabled: same re-apply path as the UI Enable
@@ -1906,6 +2228,13 @@ fn handle_action(
                     true,
                     &mut inner.unsnap_cache,
                 );
+                // Last-known-zone memory on success, under the SELECTED
+                // profile (the one whose zone geometry was used).
+                if let crate::engine::ZoneExecution::Snapped { hwnd, .. } = &execution {
+                    let snapped_hwnd = *hwnd;
+                    let selected = inner.selected_profile.clone();
+                    inner.record_last_zone(&selected, snapped_hwnd, &[z.id]);
+                }
                 if execution.is_success() {
                     inner.log("info", execution.message().to_string());
                 } else {
@@ -1935,7 +2264,12 @@ fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            crate::engine::cycle_zone(&cfg, true, &mut inner.unsnap_cache);
+            let selected = inner.selected_profile.clone();
+            if let Some((hwnd, zone_id)) =
+                crate::engine::cycle_zone(&cfg, true, &mut inner.unsnap_cache)
+            {
+                inner.record_last_zone(&selected, hwnd, &[zone_id]);
+            }
             ok()
         }
         Action::CyclePrev => {
@@ -1944,7 +2278,12 @@ fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            crate::engine::cycle_zone(&cfg, false, &mut inner.unsnap_cache);
+            let selected = inner.selected_profile.clone();
+            if let Some((hwnd, zone_id)) =
+                crate::engine::cycle_zone(&cfg, false, &mut inner.unsnap_cache)
+            {
+                inner.record_last_zone(&selected, hwnd, &[zone_id]);
+            }
             ok()
         }
         Action::CycleAxis(dx, dy) => {
@@ -1953,7 +2292,12 @@ fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            crate::engine::cycle_zone_axis(&cfg, dx, dy, &mut inner.unsnap_cache);
+            let selected = inner.selected_profile.clone();
+            if let Some((hwnd, zone_id)) =
+                crate::engine::cycle_zone_axis(&cfg, dx, dy, &mut inner.unsnap_cache)
+            {
+                inner.record_last_zone(&selected, hwnd, &[zone_id]);
+            }
             ok()
         }
         Action::StartupAutoApply => {
@@ -2186,6 +2530,7 @@ mod tests {
             CommandPayload::MoveWindow {
                 hwnd: 1,
                 zone_id: 1,
+                from_assist: false,
             },
             CommandPayload::MoveWindowUnion {
                 hwnd: 1,
@@ -5385,7 +5730,11 @@ mod tests {
         // Snap to zone A, then zone B: the cache must keep the ORIGINAL
         // rect (first-seen only), not the zone-A rect.
         handle(
-            CommandPayload::MoveWindow { hwnd, zone_id: 1 },
+            CommandPayload::MoveWindow {
+                hwnd,
+                zone_id: 1,
+                from_assist: false,
+            },
             &mut inner,
             &mut ctx,
         )
@@ -5393,7 +5742,11 @@ mod tests {
         pump_worker_test_messages();
         assert!(inner.unsnap_cache.contains(hwnd));
         handle(
-            CommandPayload::MoveWindow { hwnd, zone_id: 2 },
+            CommandPayload::MoveWindow {
+                hwnd,
+                zone_id: 2,
+                from_assist: false,
+            },
             &mut inner,
             &mut ctx,
         )
@@ -5451,7 +5804,11 @@ mod tests {
         let hwnd_h = create_worker_test_window(200, 200, 420, 320);
         let hwnd = hwnd_h.0 as isize;
         handle(
-            CommandPayload::MoveWindow { hwnd, zone_id: 1 },
+            CommandPayload::MoveWindow {
+                hwnd,
+                zone_id: 1,
+                from_assist: false,
+            },
             &mut inner,
             &mut ctx,
         )
@@ -5540,10 +5897,12 @@ mod tests {
             h: 1040,
         };
         // Path-assigned zone matches its exact path (case/slash-insensitive).
-        let (label, _) = auto_snap_zone_for_path(&cfg, r"c:/apps/A.EXE", area).unwrap();
+        let (label, _, zone_id) = auto_snap_zone_for_path(&cfg, r"c:/apps/A.EXE", area).unwrap();
         assert_eq!(label, "PathZone");
+        assert_eq!(zone_id, 1);
         // Exe-only zone matches by basename; first matching zone wins.
-        let (label, _) = auto_snap_zone_for_path(&cfg, r"D:\Other\b.exe", area).unwrap();
+        let (label, _, zone_id) = auto_snap_zone_for_path(&cfg, r"D:\Other\b.exe", area).unwrap();
+        assert_eq!(zone_id, 2);
         assert_eq!(label, "ExeZone");
         // Path-assigned zone does NOT match a different path with the same
         // basename, and an unassigned exe matches nothing.
@@ -5793,7 +6152,11 @@ mod tests {
         let hwnd = hwnd_h.0 as isize;
         let (_, _, ow, oh) = worker_window_rect(hwnd_h);
         handle(
-            CommandPayload::MoveWindow { hwnd, zone_id: 1 },
+            CommandPayload::MoveWindow {
+                hwnd,
+                zone_id: 1,
+                from_assist: false,
+            },
             &mut inner,
             &mut ctx,
         )
@@ -5986,6 +6349,615 @@ mod tests {
         assert!(
             (x - union.x).abs() <= 24 && (y - union.y).abs() <= 24,
             "window origin must match the union: got ({x},{y}), union {union:?}"
+        );
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    /* ---------------- last-known-zone memory + snap assist ---------------- */
+
+    fn drain_snap_assist(
+        queue: &NativeQueue,
+    ) -> Option<(
+        i32,
+        crate::engine_core::Rect,
+        Vec<crate::native_loop::AssistCandidate>,
+    )> {
+        queue.drain().iter().find_map(|m| match m {
+            NativeMessage::ShowSnapAssist {
+                target_zone,
+                target_rect,
+                candidates,
+                ..
+            } => Some((*target_zone, *target_rect, candidates.clone())),
+            _ => None,
+        })
+    }
+
+    fn test_exe_key() -> String {
+        let exe_path = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        crate::api::last_zones::app_key_for_path(&exe_path)
+    }
+
+    fn reset_last_zones(inner: &mut Inner) {
+        inner.last_zones = crate::api::last_zones::LastZoneMemory::default();
+    }
+
+    #[test]
+    fn intersecting_zone_ids_and_zones_bbox() {
+        use crate::engine_core::Rect;
+        use crate::native_loop::OverlayZone;
+        let zones = vec![
+            OverlayZone {
+                id: 1,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+                label: "A".into(),
+            },
+            OverlayZone {
+                id: 2,
+                rect: Rect {
+                    x: 100,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+                label: "B".into(),
+            },
+            OverlayZone {
+                id: 3,
+                rect: Rect {
+                    x: 0,
+                    y: 100,
+                    w: 200,
+                    h: 100,
+                },
+                label: "C".into(),
+            },
+        ];
+        let span = Rect {
+            x: 0,
+            y: 0,
+            w: 200,
+            h: 100,
+        };
+        assert_eq!(intersecting_zone_ids(span, &zones), vec![1, 2]);
+        assert_eq!(zones_bbox(&zones, &[1, 2]), Some(span));
+        assert_eq!(
+            intersecting_zone_ids(
+                Rect {
+                    x: 500,
+                    y: 500,
+                    w: 10,
+                    h: 10
+                },
+                &zones
+            ),
+            Vec::<i32>::new()
+        );
+        assert_eq!(zones_bbox(&zones, &[99]), None);
+        assert_eq!(zones_bbox(&zones, &[]), None);
+        // Edge-touching does not intersect (strict overlap).
+        assert_eq!(
+            intersecting_zone_ids(
+                Rect {
+                    x: 200,
+                    y: 0,
+                    w: 50,
+                    h: 50
+                },
+                &zones
+            ),
+            Vec::<i32>::new()
+        );
+    }
+
+    fn assist_fact(
+        hwnd: isize,
+        pid: u32,
+        rect: crate::engine_core::Rect,
+        cloaked: bool,
+        iconic: bool,
+        elevation_blocked: bool,
+    ) -> AssistWindowFact {
+        AssistWindowFact {
+            hwnd,
+            pid,
+            rect,
+            title: format!("title-{hwnd}"),
+            exe_name: format!("app{hwnd}.exe"),
+            cloaked,
+            iconic,
+            elevation_blocked,
+        }
+    }
+
+    fn assist_test_zones() -> Vec<crate::native_loop::OverlayZone> {
+        use crate::engine_core::Rect;
+        use crate::native_loop::OverlayZone;
+        vec![
+            OverlayZone {
+                id: 1,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+                label: "A".into(),
+            },
+            OverlayZone {
+                id: 2,
+                rect: Rect {
+                    x: 100,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+                label: "B".into(),
+            },
+            OverlayZone {
+                id: 3,
+                rect: Rect {
+                    x: 0,
+                    y: 100,
+                    w: 200,
+                    h: 100,
+                },
+                label: "C".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn assist_candidates_filter_and_cap() {
+        use crate::engine_core::Rect;
+        let own = 999u32;
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 50,
+            h: 50,
+        };
+        let mut facts = vec![
+            assist_fact(1, 50, r, false, false, false), // just-snapped below
+            assist_fact(2, 50, r, true, false, false),  // cloaked
+            assist_fact(3, 50, r, false, true, false),  // iconic
+            assist_fact(4, 50, r, false, false, true),  // elevation-blocked
+            assist_fact(5, own, r, false, false, false), // own pid
+            assist_fact(6, 0, r, false, false, false),  // unknown pid
+        ];
+        for hwnd in 10..18 {
+            facts.push(assist_fact(hwnd, 50, r, false, false, false));
+        }
+        let candidates = assist_candidates(&facts, 1, own);
+        let hwnds: Vec<isize> = candidates.iter().map(|c| c.hwnd).collect();
+        assert_eq!(hwnds, vec![10, 11, 12, 13, 14, 15], "cap 6, Z-order kept");
+        assert_eq!(candidates[0].exe_name, "app10.exe");
+        assert_eq!(candidates[0].title, "title-10");
+    }
+
+    #[test]
+    fn assist_occupancy_matrix() {
+        use crate::engine_core::Rect;
+        let own = 999u32;
+        let zones = assist_test_zones();
+        let z1 = zones[0].rect;
+        let plain =
+            |hwnd: isize, pid: u32, rect: Rect| assist_fact(hwnd, pid, rect, false, false, false);
+        // Centre inside -> occupied.
+        let facts = vec![plain(
+            1,
+            50,
+            Rect {
+                x: 10,
+                y: 10,
+                w: 20,
+                h: 20,
+            },
+        )];
+        assert!(assist_zone_occupied(z1, &facts, -1, own));
+        // >50% of the ZONE area without centre inside (centre on the
+        // far corner, half-open outside) -> occupied via intersection.
+        let facts = vec![plain(
+            1,
+            50,
+            Rect {
+                x: -10,
+                y: -10,
+                w: 220,
+                h: 220,
+            },
+        )];
+        assert!(assist_zone_occupied(z1, &facts, -1, own));
+        // Straddle <50% of zone area, centre outside -> not occupied.
+        let facts = vec![plain(
+            1,
+            50,
+            Rect {
+                x: 60,
+                y: 0,
+                w: 100,
+                h: 100,
+            },
+        )];
+        assert!(!assist_zone_occupied(z1, &facts, -1, own));
+        // Cloaked / iconic windows never occupy, even fully covering.
+        let cover = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let facts = vec![assist_fact(1, 50, cover, true, false, false)];
+        assert!(!assist_zone_occupied(z1, &facts, -1, own));
+        let facts = vec![assist_fact(1, 50, cover, false, true, false)];
+        assert!(!assist_zone_occupied(z1, &facts, -1, own));
+        // Elevated windows DO occupy (they cover space).
+        let facts = vec![assist_fact(1, 50, cover, false, false, true)];
+        assert!(assist_zone_occupied(z1, &facts, -1, own));
+        // Own-pid and just-snapped windows do not occupy.
+        let facts = vec![plain(1, own, cover)];
+        assert!(!assist_zone_occupied(z1, &facts, -1, own));
+        let facts = vec![plain(7, 50, cover)];
+        assert!(!assist_zone_occupied(z1, &facts, 7, own));
+        // Degenerate zone (area 0): intersection test skipped, centre
+        // test cannot hit -> never occupied.
+        let degenerate = Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 100,
+        };
+        let facts = vec![plain(1, 50, cover)];
+        assert!(!assist_zone_occupied(degenerate, &facts, -1, own));
+        // Pre-existing span window blocks both spanned zones.
+        let facts = vec![plain(
+            1,
+            50,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 200,
+                h: 100,
+            },
+        )];
+        assert!(assist_zone_occupied(zones[0].rect, &facts, -1, own));
+        assert!(assist_zone_occupied(zones[1].rect, &facts, -1, own));
+        assert!(!assist_zone_occupied(zones[2].rect, &facts, -1, own));
+    }
+
+    #[test]
+    fn assist_shell_classes_are_excluded() {
+        // The desktop shell covers the whole screen; counting it would
+        // mark every zone occupied and the assist could never show.
+        assert!(assist_shell_class_excluded("Progman"));
+        assert!(assist_shell_class_excluded("WorkerW"));
+        assert!(assist_shell_class_excluded("shell_traywnd"));
+        assert!(!assist_shell_class_excluded("Notepad"));
+        assert!(!assist_shell_class_excluded("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn assist_payload_decision_matrix() {
+        use crate::engine_core::Rect;
+        let own = 999u32;
+        let zones = assist_test_zones();
+        let candidate = assist_fact(
+            10,
+            50,
+            Rect {
+                x: 500,
+                y: 500,
+                w: 50,
+                h: 50,
+            },
+            false,
+            false,
+            false,
+        );
+        let facts = vec![candidate];
+        // Success: first empty zone (zone 2 excluded as just-snapped
+        // target; zone 1 is first empty by zone order).
+        let payload = compute_assist_payload(true, true, &zones, &facts, 99, own, &[2]);
+        let (zone_id, rect, candidates) = payload.expect("payload expected");
+        assert_eq!(zone_id, 1);
+        assert_eq!(rect, zones[0].rect);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].hwnd, 10);
+        // Setting off / layout disabled -> none.
+        assert!(compute_assist_payload(false, true, &zones, &facts, 99, own, &[2]).is_none());
+        assert!(compute_assist_payload(true, false, &zones, &facts, 99, own, &[2]).is_none());
+        // No candidates -> none.
+        assert!(compute_assist_payload(true, true, &zones, &[], 99, own, &[2]).is_none());
+        // No empty zones (all excluded) -> none.
+        assert!(compute_assist_payload(true, true, &zones, &facts, 99, own, &[1, 2, 3]).is_none());
+        // Just-snapped exclusion: zone 2 excluded even though the
+        // just-snapped window itself does not occupy it.
+        let empties = empty_assist_zones(&zones, &facts, 99, own, &[2]);
+        assert_eq!(empties.iter().map(|z| z.id).collect::<Vec<_>>(), vec![1, 3]);
+    }
+
+    #[test]
+    fn move_window_unknown_zone_records_nothing_and_shows_no_assist() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        reset_last_zones(&mut inner);
+        seed_two_zones(&mut inner);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::MoveWindow {
+                hwnd: 424242,
+                zone_id: 99,
+                from_assist: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(
+            drain_snap_assist(&queue).is_none(),
+            "unknown-zone drop must not show snap assist"
+        );
+        assert_eq!(inner.last_zones.total_entries(), 0);
+    }
+
+    #[test]
+    fn move_window_from_assist_pick_does_not_retrigger_assist() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        reset_last_zones(&mut inner);
+        seed_two_zones(&mut inner);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::MoveWindow {
+                hwnd: 424242,
+                zone_id: 1,
+                from_assist: true,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(
+            drain_snap_assist(&queue).is_none(),
+            "assist-originated moves must not re-trigger snap assist"
+        );
+    }
+
+    #[test]
+    fn move_window_union_rejected_shows_no_assist() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        reset_last_zones(&mut inner);
+        seed_two_zones(&mut inner);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::MoveWindowUnion {
+                hwnd: 424242,
+                rect: RectDto {
+                    x: 12345,
+                    y: 12345,
+                    w: 50,
+                    h: 50,
+                },
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert!(
+            drain_snap_assist(&queue).is_none(),
+            "rejected union must not show snap assist"
+        );
+        assert_eq!(inner.last_zones.total_entries(), 0);
+    }
+
+    #[test]
+    fn move_window_records_last_zone_and_setting_off_shows_no_assist() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        reset_last_zones(&mut inner);
+        seed_two_zones(&mut inner);
+        inner.draft.settings.snap_assist = false;
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        handle(
+            CommandPayload::MoveWindow {
+                hwnd,
+                zone_id: 2,
+                from_assist: false,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        assert_eq!(
+            inner.last_zones.lookup("Website", &test_exe_key()),
+            Some(vec![2]),
+            "MoveWindow success must record the zone under the selected profile"
+        );
+        assert!(
+            drain_snap_assist(&queue).is_none(),
+            "snap_assist setting off must show no assist"
+        );
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn move_window_union_records_intersecting_set() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        reset_last_zones(&mut inner);
+        seed_two_zones(&mut inner);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        let zones = inner.drag_zones();
+        let union = crate::engine_core::zones_span_union(zones[0].rect, zones[1].rect);
+        handle(
+            CommandPayload::MoveWindowUnion {
+                hwnd,
+                rect: RectDto {
+                    x: union.x,
+                    y: union.y,
+                    w: union.w,
+                    h: union.h,
+                },
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        assert_eq!(
+            inner.last_zones.lookup("Website", &test_exe_key()),
+            Some(vec![1, 2]),
+            "MoveWindowUnion success must record the intersecting zone set"
+        );
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn auto_snap_fallback_snaps_into_last_zone() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        reset_last_zones(&mut inner);
+        // Zone assigned to a DIFFERENT app: no assignment match for the
+        // test window's exe, so only the memory fallback can snap it.
+        seed_auto_snap_zone(&mut inner, "zoneflow-no-such-app-xyz.exe", "");
+        inner.draft.settings.auto_snap_new_windows = true;
+        inner.draft.settings.last_known_zone_snap = true;
+        inner.last_zones.record("Website", &test_exe_key(), &[1]);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        handle(
+            CommandPayload::AutoSnapWindow { hwnd },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        assert_eq!(
+            drain_auto_snap_result(&queue),
+            Some((hwnd, true)),
+            "memory fallback must snap the unassigned window"
+        );
+        let area = crate::engine::work_area();
+        let zone_rect =
+            crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area, inner.draft.gap);
+        let (x, _y, _w, _h) = worker_window_rect(hwnd_h);
+        assert!(
+            (x - zone_rect.x).abs() <= 8,
+            "fallback must land in the remembered zone: x {x} vs {}",
+            zone_rect.x
+        );
+        assert_eq!(
+            inner.last_zones.lookup("Website", &test_exe_key()),
+            Some(vec![1])
+        );
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn auto_snap_fallback_setting_off_and_missing_zone_do_not_snap() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        reset_last_zones(&mut inner);
+        seed_auto_snap_zone(&mut inner, "zoneflow-no-such-app-xyz.exe", "");
+        inner.draft.settings.auto_snap_new_windows = true;
+        inner.last_zones.record("Website", &test_exe_key(), &[1]);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        let before = worker_window_rect(hwnd_h);
+
+        // Setting off (default): memory is not consulted.
+        handle(
+            CommandPayload::AutoSnapWindow { hwnd },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, false)));
+        assert_eq!(worker_window_rect(hwnd_h), before);
+
+        // Setting on but the remembered zone no longer exists: skip.
+        inner.draft.settings.last_known_zone_snap = true;
+        inner.last_zones.record("Website", &test_exe_key(), &[99]);
+        handle(
+            CommandPayload::AutoSnapWindow { hwnd },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, false)));
+        assert_eq!(worker_window_rect(hwnd_h), before);
+        destroy_worker_test_window(hwnd_h);
+    }
+
+    #[test]
+    fn auto_snap_assignment_beats_memory() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        reset_last_zones(&mut inner);
+        let exe_path = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        // Zone 1 assigned to the test exe; zone 2 unassigned. Memory
+        // points at zone 2, but the assignment must win.
+        seed_auto_snap_zone(&mut inner, "ignored.exe", &exe_path);
+        inner
+            .draft
+            .active_mut()
+            .zones
+            .push(Zone::new(2, "B", "b.exe", 50.0, 0.0, 50.0, 100.0));
+        inner.draft.settings.auto_snap_new_windows = true;
+        inner.draft.settings.last_known_zone_snap = true;
+        inner.last_zones.record("Website", &test_exe_key(), &[2]);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        handle(
+            CommandPayload::AutoSnapWindow { hwnd },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        pump_worker_test_messages();
+        assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, true)));
+        let area = crate::engine::work_area();
+        let zone1 =
+            crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area, inner.draft.gap);
+        let (x, _y, _w, _h) = worker_window_rect(hwnd_h);
+        assert!(
+            (x - zone1.x).abs() <= 8,
+            "assignment zone must win over memory: x {x} vs {}",
+            zone1.x
+        );
+        assert_eq!(
+            inner.last_zones.lookup("Website", &test_exe_key()),
+            Some(vec![1]),
+            "assignment success re-records the assigned zone"
         );
         destroy_worker_test_window(hwnd_h);
     }

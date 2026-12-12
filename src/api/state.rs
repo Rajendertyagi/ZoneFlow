@@ -110,6 +110,14 @@ pub struct Inner {
     /// Interior mutability because both take `&self`; `Inner` is owned by
     /// the single worker thread, so no synchronization is needed.
     cached_draft_json: std::cell::RefCell<Option<(u64, String)>>,
+    /// Last-known-zone memory (per-profile zone sets per app), loaded
+    /// lazily from the `last_zones.json` sidecar on first use (seam-aware:
+    /// `Inner::new` must not touch the real user sidecar in tests) and
+    /// persisted on every recorded snap. Runtime-owned like the draft;
+    /// never part of undo snapshots.
+    pub last_zones: super::last_zones::LastZoneMemory,
+    /// Whether `last_zones` has been loaded from disk yet (lazy, seam-aware).
+    last_zones_loaded: bool,
 }
 
 impl Inner {
@@ -145,6 +153,65 @@ impl Inner {
             unsnap_cache: crate::engine::UnsnapCache::default(),
             draft_rev: 0,
             cached_draft_json: std::cell::RefCell::new(None),
+            last_zones: super::last_zones::LastZoneMemory::default(),
+            last_zones_loaded: false,
+        }
+    }
+
+    /// Load the last-zone sidecar once, from the seam-aware path
+    /// (`last_zones_path()`), so `Inner::new` never touches the real user
+    /// sidecar in tests. A memory seeded directly by a test (non-empty)
+    /// is preserved instead of being overwritten by the disk load.
+    pub fn ensure_last_zones_loaded(&mut self) {
+        if self.last_zones_loaded {
+            return;
+        }
+        self.last_zones_loaded = true;
+        if self.last_zones.total_entries() == 0 {
+            let path = self.last_zones_path();
+            self.last_zones = super::last_zones::LastZoneMemory::load_from(&path);
+        }
+    }
+
+    /// Sidecar path for the last-zone memory: next to the config file the
+    /// `save_path` test seam points at, or next to the production config.
+    pub fn last_zones_path(&self) -> PathBuf {
+        match &self.save_path {
+            Some(path) => {
+                let mut sidecar = path.clone();
+                sidecar.pop();
+                sidecar.push("last_zones.json");
+                sidecar
+            }
+            None => super::last_zones::LastZoneMemory::default_path(),
+        }
+    }
+
+    /// Record that `hwnd` was snapped into `zone_ids` under `profile`:
+    /// resolve the window's exe path via pid (the `auto_snap_window`
+    /// pattern), normalize it to an app key, and persist the sidecar on
+    /// change. Unresolvable windows (dead handle, unknown pid/path) are
+    /// skipped silently.
+    pub fn record_last_zone(&mut self, profile: &str, hwnd: isize, zone_ids: &[i32]) {
+        if zone_ids.is_empty() {
+            return;
+        }
+        self.ensure_last_zones_loaded();
+        let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        let pid = crate::engine::window_pid(h);
+        if pid == 0 {
+            return;
+        }
+        let Some(exe_path) = crate::engine::process_path(pid) else {
+            return;
+        };
+        if exe_path.is_empty() {
+            return;
+        }
+        let app_key = super::last_zones::app_key_for_path(&exe_path);
+        if self.last_zones.record(profile, &app_key, zone_ids) {
+            let path = self.last_zones_path();
+            self.last_zones.save_to(&path);
         }
     }
 

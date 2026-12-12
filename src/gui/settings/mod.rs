@@ -164,6 +164,12 @@ pub struct SettingsForm {
     /// F7 auto-snap draft value (Editor page); mirrors
     /// `Settings.auto_snap_new_windows`.
     auto_snap_new_windows: bool,
+    /// Last-known-zone draft value (Editor page); mirrors
+    /// `Settings.last_known_zone_snap`.
+    last_known_zone_snap: bool,
+    /// Snap-assist draft value (Editor page); mirrors
+    /// `Settings.snap_assist`.
+    snap_assist: bool,
     /// Drag-transparency draft value (Editor page); mirrors
     /// `Settings.drag_transparent_window`.
     drag_transparent_window: bool,
@@ -229,6 +235,8 @@ impl SettingsForm {
             auto_launch_on_startup: false,
             restore_unsnap_size: true,
             auto_snap_new_windows: false,
+            last_known_zone_snap: false,
+            snap_assist: true,
             drag_transparent_window: false,
             app_store,
             settings_state,
@@ -352,6 +360,8 @@ impl SettingsForm {
             self.auto_launch_on_startup = snap.settings.auto_launch_on_startup;
             self.restore_unsnap_size = snap.settings.restore_unsnap_size;
             self.auto_snap_new_windows = snap.settings.auto_snap_new_windows;
+            self.last_known_zone_snap = snap.settings.last_known_zone_snap;
+            self.snap_assist = snap.settings.snap_assist;
             self.drag_transparent_window = snap.settings.drag_transparent_window;
 
             let s = &snap.settings;
@@ -749,6 +759,8 @@ impl SettingsForm {
         settings.auto_launch_on_startup = self.auto_launch_on_startup;
         settings.restore_unsnap_size = self.restore_unsnap_size;
         settings.auto_snap_new_windows = self.auto_snap_new_windows;
+        settings.last_known_zone_snap = self.last_known_zone_snap;
+        settings.snap_assist = self.snap_assist;
         settings.drag_transparent_window = self.drag_transparent_window;
         let mut errors: FieldErrors = BTreeMap::new();
 
@@ -1962,6 +1974,102 @@ mod tests {
             applied.settings.drag_transparent_window = true;
             form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
             assert!(form.read(app).drag_transparent_window);
+            assert!(!form.read(app).is_settings_dirty(app, &applied));
+        });
+    }
+
+    /// Last-known-zone: Editor "Move newly opened windows to their last
+    /// zone" switch seeds from the snapshot (default off), dirties the
+    /// form, and collects into SettingsDto.
+    #[gpui_kit::test]
+    fn last_known_zone_switch_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let snap = snapshot(false, false);
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+            // Default off, clean.
+            assert!(!form.read(app).last_known_zone_snap);
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            form.update(app, |f, cx| {
+                f.last_known_zone_snap = true;
+                cx.notify();
+            });
+            assert!(
+                form.read(app).is_settings_dirty(app, &snap),
+                "last-known-zone toggle must dirty the form"
+            );
+            let (settings, _options) = form
+                .read(app)
+                .collect_settings(app, &snap)
+                .expect("last-known-zone value must collect");
+            assert!(settings.last_known_zone_snap);
+            let pending = form.read(app).pending_close_values(app).unwrap().unwrap();
+            assert!(pending.settings.as_ref().unwrap().0.last_known_zone_snap);
+
+            form.update(app, |f, cx| {
+                f.last_known_zone_snap = false;
+                cx.notify();
+            });
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            // Snapshot with the opt-in on reseeds the switch.
+            let mut applied = snapshot(false, false);
+            applied.settings.last_known_zone_snap = true;
+            form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
+            assert!(form.read(app).last_known_zone_snap);
+            assert!(!form.read(app).is_settings_dirty(app, &applied));
+        });
+    }
+
+    /// Snap assist: Editor "Show snap assist after snapping" switch
+    /// seeds from the snapshot (default on), dirties the form, and
+    /// collects into SettingsDto.
+    #[gpui_kit::test]
+    fn snap_assist_switch_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let snap = snapshot(false, false);
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+            // Default on, clean.
+            assert!(form.read(app).snap_assist);
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            form.update(app, |f, cx| {
+                f.snap_assist = false;
+                cx.notify();
+            });
+            assert!(
+                form.read(app).is_settings_dirty(app, &snap),
+                "snap-assist toggle must dirty the form"
+            );
+            let (settings, _options) = form
+                .read(app)
+                .collect_settings(app, &snap)
+                .expect("snap-assist value must collect");
+            assert!(!settings.snap_assist);
+            let pending = form.read(app).pending_close_values(app).unwrap().unwrap();
+            assert!(!pending.settings.as_ref().unwrap().0.snap_assist);
+
+            form.update(app, |f, cx| {
+                f.snap_assist = true;
+                cx.notify();
+            });
+            assert!(!form.read(app).is_settings_dirty(app, &snap));
+
+            // Snapshot with the opt-out on reseeds the switch.
+            let mut applied = snapshot(false, false);
+            applied.settings.snap_assist = false;
+            form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
+            assert!(!form.read(app).snap_assist);
             assert!(!form.read(app).is_settings_dirty(app, &applied));
         });
     }

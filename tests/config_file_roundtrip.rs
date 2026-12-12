@@ -258,6 +258,8 @@ fn v1_config_round_trips_every_persisted_field() {
         drag_snap_always: true,
         restore_unsnap_size: false,
         auto_snap_new_windows: true,
+        last_known_zone_snap: true,
+        snap_assist: false,
         drag_transparent_window: true,
         resolutions: vec![ResolutionPreset {
             label: "Custom".into(),

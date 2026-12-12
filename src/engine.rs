@@ -794,6 +794,10 @@ pub enum ZoneExecution {
     Snapped {
         message: String,
         launched: bool,
+        /// The window that was snapped (raw HWND value), set at the sole
+        /// construction site in `arrange_and_apply` so callers can record
+        /// last-known-zone memory for the window's actual exe.
+        hwnd: isize,
     },
     Failed {
         failure: ZoneFailure,
@@ -1458,6 +1462,7 @@ fn arrange_and_apply(
             display_name, rect.x, rect.y, rect.w, rect.h
         ),
         launched,
+        hwnd: hwnd.0 as isize,
     }
 }
 
@@ -1711,23 +1716,26 @@ pub fn restore_active(cfg: &AppConfig, cache: &mut UnsnapCache) -> RestoreOutcom
     }
 }
 
-pub fn cycle_zone(cfg: &AppConfig, forward: bool, cache: &mut UnsnapCache) {
+/// Cycle the foreground window to the next/previous zone. Returns
+/// `(hwnd, target_zone_id)` when a move was issued so the worker can
+/// record last-known-zone memory; `None` when nothing moved.
+pub fn cycle_zone(cfg: &AppConfig, forward: bool, cache: &mut UnsnapCache) -> Option<(isize, i32)> {
     // SAFETY: the foreground `HWND` is null-checked; `r` is a local, aligned `RECT`
     // passed by address to `GetWindowRect` and read only after a successful call.
     // `move_window`'s Win32 use is documented at its own site. No pointer escapes.
     unsafe {
         let h = GetForegroundWindow();
         if h.0.is_null() {
-            return;
+            return None;
         }
         let area = work_area();
         let zones = compute_zones(cfg.active(), area, cfg.gap);
         if zones.is_empty() {
-            return;
+            return None;
         }
         let mut r = RECT::default();
         if GetWindowRect(h, &mut r).is_err() {
-            return;
+            return None;
         }
         let cx = (r.left + r.right) / 2;
         let cy = (r.top + r.bottom) / 2;
@@ -1742,6 +1750,7 @@ pub fn cycle_zone(cfg: &AppConfig, forward: bool, cache: &mut UnsnapCache) {
         };
         cache.record(h.0 as isize);
         move_window_with_retries(h, zones[next].1, cfg.settings.dwm_snap_retries);
+        Some((h.0 as isize, zones[next].0))
     }
 }
 
@@ -1752,8 +1761,14 @@ pub fn cycle_zone(cfg: &AppConfig, forward: bool, cache: &mut UnsnapCache) {
 /// zones' percentage rectangles to find the nearest zone in the requested
 /// direction, so Up/Down change rows and Left/Right change columns. The
 /// foreground window must currently sit inside one of the computed zones;
-/// otherwise the request is ignored.
-pub fn cycle_zone_axis(cfg: &AppConfig, dx: i32, dy: i32, cache: &mut UnsnapCache) {
+/// otherwise the request is ignored. Returns `(hwnd, target_zone_id)` when
+/// a move was issued so the worker can record last-known-zone memory.
+pub fn cycle_zone_axis(
+    cfg: &AppConfig,
+    dx: i32,
+    dy: i32,
+    cache: &mut UnsnapCache,
+) -> Option<(isize, i32)> {
     // SAFETY: the foreground `HWND` is null-checked; `r` is a local, aligned
     // `RECT` passed by address to `GetWindowRect` and read only after a
     // successful call. `move_window`'s Win32 use is documented at its own site.
@@ -1761,35 +1776,35 @@ pub fn cycle_zone_axis(cfg: &AppConfig, dx: i32, dy: i32, cache: &mut UnsnapCach
     unsafe {
         let h = GetForegroundWindow();
         if h.0.is_null() {
-            return;
+            return None;
         }
         let area = work_area();
         let zones = compute_zones(cfg.active(), area, cfg.gap);
         if zones.is_empty() {
-            return;
+            return None;
         }
         let mut r = RECT::default();
         if GetWindowRect(h, &mut r).is_err() {
-            return;
+            return None;
         }
         let cx = (r.left + r.right) / 2;
         let cy = (r.top + r.bottom) / 2;
         let current = zones
             .iter()
             .position(|(_, z)| cx >= z.x && cx < z.x + z.w && cy >= z.y && cy < z.y + z.h);
-        let Some(current_idx) = current else {
-            return;
-        };
+        let current_idx = current?;
         // `compute_zones` maps over `profile.zones` in order, so indices align.
         let profile_zones = &cfg.active().zones;
         if let Some(next_idx) =
             crate::engine_core::nearest_zone_in_direction(profile_zones, current_idx, dx, dy)
         {
-            if let Some(rect) = zones.get(next_idx).map(|(_, rect)| *rect) {
+            if let Some((zone_id, rect)) = zones.get(next_idx).copied() {
                 cache.record(h.0 as isize);
                 move_window_with_retries(h, rect, cfg.settings.dwm_snap_retries);
+                return Some((h.0 as isize, zone_id));
             }
         }
+        None
     }
 }
 
@@ -2174,6 +2189,7 @@ mod tests {
         let snapped = ZoneExecution::Snapped {
             message: "snapped app.exe to 0,0 100x100".into(),
             launched: true,
+            hwnd: 42,
         };
         assert!(snapped.is_success());
         assert!(snapped.launched());

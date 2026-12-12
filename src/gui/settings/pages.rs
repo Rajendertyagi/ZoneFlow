@@ -292,6 +292,60 @@ impl SettingsForm {
         .keywords(["editor", "snap", "auto", "new", "windows", "zone"])
         .disabled(!self.synced);
 
+        // Last-known-zone memory: unassigned new windows reuse the zone
+        // their app was last snapped into (works with auto-snap above).
+        let form_last_zone = this.clone();
+        let last_known_zone_item = SettingItem::new(
+            "Move newly opened windows to their last zone",
+            SettingField::render(move |options, _window, cx| {
+                let form_inner = form_last_zone.clone();
+                Switch::new("form-last-known-zone-snap")
+                    .with_size(UiSize::XSmall)
+                    .accessibility_label("Move newly opened windows to their last zone")
+                    .disabled(options.is_disabled())
+                    .checked(form_last_zone.read(cx).last_known_zone_snap)
+                    .on_click(move |requested, _, cx| {
+                        let requested = *requested;
+                        form_inner.update(cx, |f, cx| {
+                            f.last_known_zone_snap = requested;
+                            cx.notify();
+                        });
+                    })
+            }),
+        )
+        .description(
+            "Works with auto-snap above: a new window whose app has no zone assignment opens in the last zone that app was snapped into",
+        )
+        .keywords(["editor", "snap", "auto", "new", "windows", "last", "zone", "memory"])
+        .disabled(!self.synced);
+
+        // Snap assist: live thumbnails of other windows in the empty
+        // zones after a drag-snap.
+        let form_snap_assist = this.clone();
+        let snap_assist_item = SettingItem::new(
+            "Show snap assist after snapping",
+            SettingField::render(move |options, _window, cx| {
+                let form_inner = form_snap_assist.clone();
+                Switch::new("form-snap-assist")
+                    .with_size(UiSize::XSmall)
+                    .accessibility_label("Show snap assist after snapping")
+                    .disabled(options.is_disabled())
+                    .checked(form_snap_assist.read(cx).snap_assist)
+                    .on_click(move |requested, _, cx| {
+                        let requested = *requested;
+                        form_inner.update(cx, |f, cx| {
+                            f.snap_assist = requested;
+                            cx.notify();
+                        });
+                    })
+            }),
+        )
+        .description(
+            "After you drag-snap a window, other open windows appear as thumbnails in the remaining empty zones",
+        )
+        .keywords(["editor", "drag", "snap", "assist", "thumbnails", "empty", "zones"])
+        .disabled(!self.synced);
+
         // Feature B: make the dragged window translucent during a drag.
         let form_drag_transparent = this.clone();
         let drag_transparent_item = SettingItem::new(
@@ -383,6 +437,8 @@ impl SettingsForm {
                     drag_always_item,
                     restore_unsnap_item,
                     auto_snap_item,
+                    last_known_zone_item,
+                    snap_assist_item,
                     drag_transparent_item,
                 ]));
 

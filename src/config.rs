@@ -282,6 +282,17 @@ pub struct Settings {
     /// zone (F7, Pass 3). Default false (opt-in).
     #[serde(default)]
     pub auto_snap_new_windows: bool,
+    /// When true, a newly opened window with no assignment in the applied
+    /// profile is snapped into the last zone(s) that app was snapped into
+    /// (per-profile memory in `last_zones.json`). Effective only together
+    /// with `auto_snap_new_windows`. Default false (FancyZones parity).
+    #[serde(default)]
+    pub last_known_zone_snap: bool,
+    /// When true, after a drag-snap the remaining empty zones offer the
+    /// other open windows via live DWM thumbnails (snap assist). Default
+    /// true (Windows parity).
+    #[serde(default = "default_true")]
+    pub snap_assist: bool,
     /// When true, the window being dragged (once the drag gesture begins)
     /// is made translucent (alpha 160) for the duration of the drag and
     /// restored afterwards. Default false (opt-in).
@@ -325,6 +336,8 @@ impl Default for Settings {
             drag_snap_always: false,
             restore_unsnap_size: true,
             auto_snap_new_windows: false,
+            last_known_zone_snap: false,
+            snap_assist: true,
             drag_transparent_window: false,
             resolutions: default_resolutions(),
             app_list_cap: default_app_list_cap(),
@@ -844,6 +857,11 @@ mod tests {
         // F7: old configs without the field default to false (opt-in).
         assert!(!old.settings.auto_snap_new_windows);
         assert!(!Settings::default().auto_snap_new_windows);
+        // Last-known-zone defaults off; snap assist defaults on.
+        assert!(!old.settings.last_known_zone_snap);
+        assert!(!Settings::default().last_known_zone_snap);
+        assert!(old.settings.snap_assist);
+        assert!(Settings::default().snap_assist);
         // An explicit opt-out survives a round trip.
         let mut cfg = default_config();
         cfg.settings.restore_unsnap_size = false;
@@ -851,6 +869,25 @@ mod tests {
         assert!(json.contains("\"restore_unsnap_size\":false"), "{json}");
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(!back.settings.restore_unsnap_size);
+    }
+
+    #[test]
+    fn last_zone_and_snap_assist_defaults_and_round_trip() {
+        // Old configs without the fields: last-zone off, assist on.
+        let old: AppConfig =
+            serde_json::from_str(r#"{"profiles":{},"active_profile":"","settings":{}}"#).unwrap();
+        assert!(!old.settings.last_known_zone_snap);
+        assert!(old.settings.snap_assist);
+        // Explicit non-default values survive a round trip.
+        let mut cfg = default_config();
+        cfg.settings.last_known_zone_snap = true;
+        cfg.settings.snap_assist = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"last_known_zone_snap\":true"), "{json}");
+        assert!(json.contains("\"snap_assist\":false"), "{json}");
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(back.settings.last_known_zone_snap);
+        assert!(!back.settings.snap_assist);
     }
 
     /// Task 5.10 (#54): in-app shortcut defaults are exactly the

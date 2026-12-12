@@ -188,6 +188,13 @@ pub struct SettingsDto {
     /// Default false.
     #[serde(default)]
     pub auto_snap_new_windows: bool,
+    /// Snap newly opened unassigned windows into their last-known zone
+    /// (per-profile memory). Default false.
+    #[serde(default)]
+    pub last_known_zone_snap: bool,
+    /// Show snap assist (live thumbnails) after a drag-snap. Default true.
+    #[serde(default = "crate::config::default_true")]
+    pub snap_assist: bool,
     /// Make the dragged window translucent during a drag. Default false.
     #[serde(default)]
     pub drag_transparent_window: bool,
@@ -226,6 +233,8 @@ impl From<&Settings> for SettingsDto {
             drag_snap_always: s.drag_snap_always,
             restore_unsnap_size: s.restore_unsnap_size,
             auto_snap_new_windows: s.auto_snap_new_windows,
+            last_known_zone_snap: s.last_known_zone_snap,
+            snap_assist: s.snap_assist,
             drag_transparent_window: s.drag_transparent_window,
             resolutions: s.resolutions.clone(),
             app_list_cap: s.app_list_cap,
@@ -260,6 +269,8 @@ impl From<SettingsDto> for Settings {
             drag_snap_always: d.drag_snap_always,
             restore_unsnap_size: d.restore_unsnap_size,
             auto_snap_new_windows: d.auto_snap_new_windows,
+            last_known_zone_snap: d.last_known_zone_snap,
+            snap_assist: d.snap_assist,
             drag_transparent_window: d.drag_transparent_window,
             resolutions: d.resolutions,
             app_list_cap: d.app_list_cap,
@@ -677,6 +688,8 @@ mod tests {
             drag_snap_always: true,
             restore_unsnap_size: false,
             auto_snap_new_windows: true,
+            last_known_zone_snap: true,
+            snap_assist: false,
             drag_transparent_window: true,
             ..Default::default()
         };
@@ -686,6 +699,8 @@ mod tests {
         assert!(dto.drag_snap_always);
         assert!(!dto.restore_unsnap_size);
         assert!(dto.auto_snap_new_windows);
+        assert!(dto.last_known_zone_snap);
+        assert!(!dto.snap_assist);
         assert!(dto.drag_transparent_window);
         let back = Settings::from(dto);
         assert_eq!(back.grid_cols, 9);
@@ -699,6 +714,8 @@ mod tests {
         assert!(back.drag_snap_always);
         assert!(!back.restore_unsnap_size);
         assert!(back.auto_snap_new_windows);
+        assert!(back.last_known_zone_snap);
+        assert!(!back.snap_assist);
         assert!(back.drag_transparent_window);
         assert_eq!(back.resolutions.len(), 3);
 
@@ -711,6 +728,9 @@ mod tests {
         assert!(old.restore_unsnap_size);
         // F7: old DTO JSON without the field defaults to false (opt-in).
         assert!(!old.auto_snap_new_windows);
+        assert!(!old.last_known_zone_snap);
+        // Snap assist defaults on (Windows parity) for old DTO JSON.
+        assert!(old.snap_assist);
         assert!(!old.drag_transparent_window);
         // Unknown modifier wire values fail soft to Ctrl.
         let bogus = Settings::from(SettingsDto {
