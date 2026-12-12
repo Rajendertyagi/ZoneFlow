@@ -2047,4 +2047,44 @@ mod tests {
             assert!(!form.read(app).is_settings_dirty(app, &applied));
         });
     }
+
+    /// Phase E: the last-known-zone draft value is preserved (not
+    /// cleared) while its master switch (auto-snap) is off, and still
+    /// collects into SettingsDto. The switch itself is gated disabled
+    /// in pages.rs; this pins the stored-value half of the contract.
+    #[gpui_kit::test]
+    fn last_known_zone_value_preserved_when_auto_snap_off(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let snap = snapshot(false, false);
+        window.update(|window, app| {
+            gpui_kit::init(app);
+            let store = app.new(|_| AppStore::new());
+            store.update(app, |s, _cx| s.snapshot = Some(snap.clone()));
+            let form = app.new(|cx| SettingsForm::new(window, cx, store));
+            form.update(app, |f, cx| f.sync(Some(&snap), window, cx));
+
+            // Master on + last-zone on, then master off.
+            form.update(app, |f, cx| {
+                f.auto_snap_new_windows = true;
+                f.last_known_zone_snap = true;
+                cx.notify();
+            });
+            form.update(app, |f, cx| {
+                f.auto_snap_new_windows = false;
+                cx.notify();
+            });
+            assert!(
+                form.read(app).last_known_zone_snap,
+                "stored last-zone value must survive the master switch going off"
+            );
+            let (settings, _options) = form
+                .read(app)
+                .collect_settings(app, &snap)
+                .expect("last-zone value must collect with master off");
+            assert!(settings.last_known_zone_snap);
+            assert!(!settings.auto_snap_new_windows);
+            let pending = form.read(app).pending_close_values(app).unwrap().unwrap();
+            assert!(pending.settings.as_ref().unwrap().0.last_known_zone_snap);
+        });
+    }
 }

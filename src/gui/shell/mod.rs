@@ -3675,11 +3675,12 @@ mod tests {
             .expect("settings pane wrapper must render");
         assert!(scroll.size.width > gpui_kit::px(0.0));
 
-        // Sidebar lists all five pages (Editor also matches the top
+        // Sidebar lists all six pages (Editor also matches the top
         // navigation tab, hence non-empty rather than unique).
         for label in [
             "Appearance",
             "Editor",
+            "Snapping",
             "Startup & close",
             "Overlay",
             "Advanced",
@@ -3828,9 +3829,132 @@ mod tests {
         window.run_until_parked();
         assert!(!settings_dirty(&mut window), "reverted edit must be clean");
 
+        // Phase E: Editor page holds exactly the six canvas inputs; the
+        // eight desktop-snapping toggles live on the Snapping page.
+        let canvas_labels = [
+            "Grid columns",
+            "Grid rows",
+            "Snap points (comma separated)",
+            "Minimum zone %",
+            "Boundary tolerance %",
+            "Undo depth",
+        ];
+        let snapping_labels = [
+            "Drag-snap trigger",
+            "Right-click while dragging toggles snap",
+            "Always snap while dragging (hold modifier to disable)",
+            "Restore window size when unsnapping",
+            "Snap newly opened windows into their zone",
+            "Move newly opened windows to their last zone",
+            "Show snap assist after snapping",
+            "Make dragged window transparent",
+        ];
+        let has_label = |window: &mut gpui_kit::VisualTestContext, label: &str| {
+            window.update(|window, _app| window.elements().iter().any(|e| e.value() == Some(label)))
+        };
+        for label in canvas_labels {
+            assert!(
+                has_label(&mut window, label),
+                "Editor page must show canvas input: {label}"
+            );
+        }
+        for label in snapping_labels {
+            assert!(
+                !has_label(&mut window, label),
+                "Editor page must not show snapping toggle: {label}"
+            );
+        }
+
+        // Snapping page (index 2): the eight toggles render, canvas
+        // inputs do not.
+        select_page(&mut window, 2);
+        for label in snapping_labels {
+            assert!(
+                has_label(&mut window, label),
+                "Snapping page must show toggle: {label}"
+            );
+        }
+        for label in canvas_labels {
+            assert!(
+                !has_label(&mut window, label),
+                "Snapping page must not show canvas input: {label}"
+            );
+        }
+
+        // Phase E gating: the last-zone switch is disabled while its
+        // master (auto-snap) is off, enabled when on, and its stored
+        // value survives the master going off again. Driven through
+        // real switch clicks (form fields are private to settings).
+        let click_switch = |window: &mut gpui_kit::VisualTestContext, label: &str| {
+            let bounds = window.update(|window, _app| window.find_by_label(label).bounds());
+            window.simulate_click(
+                gpui_kit::point(
+                    bounds.origin.x + bounds.size.width / 2.0,
+                    bounds.origin.y + bounds.size.height / 2.0,
+                ),
+                gpui_kit::Modifiers::default(),
+            );
+            window.run_until_parked();
+        };
+        let last_zone_disabled = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|window, _app| window.find("form-last-known-zone-snap").disabled())
+        };
+        let pending_last_zone = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|_, app| {
+                let services = app.global::<AppServices>();
+                let pending = services
+                    .settings_form
+                    .as_ref()
+                    .expect("settings form registered")
+                    .read(app)
+                    .pending_close_values(app)
+                    .expect("pending close values must collect")
+                    .expect("dirty form must yield pending values");
+                pending.settings.as_ref().unwrap().0.last_known_zone_snap
+            })
+        };
+        // Synced form, auto-snap off by default: last-zone disabled.
+        assert_eq!(
+            last_zone_disabled(&mut window),
+            Some(true),
+            "last-zone switch must be disabled while auto-snap is off"
+        );
+        // Master on: last-zone enables.
+        click_switch(&mut window, "Snap newly opened windows into their zone");
+        assert_ne!(
+            last_zone_disabled(&mut window),
+            Some(true),
+            "last-zone switch must enable when auto-snap is on"
+        );
+        // Turn last-zone on, then master off: stored value preserved.
+        click_switch(&mut window, "Move newly opened windows to their last zone");
+        assert!(
+            pending_last_zone(&mut window),
+            "last-zone toggle must collect true while master is on"
+        );
+        click_switch(&mut window, "Snap newly opened windows into their zone");
+        assert_eq!(
+            last_zone_disabled(&mut window),
+            Some(true),
+            "last-zone switch must disable again when auto-snap goes off"
+        );
+        assert!(
+            pending_last_zone(&mut window),
+            "stored last-zone value must be preserved while master is off"
+        );
+        // Restore baseline (master on, last-zone off, master off) so the
+        // form is clean for the sections below.
+        click_switch(&mut window, "Snap newly opened windows into their zone");
+        click_switch(&mut window, "Move newly opened windows to their last zone");
+        click_switch(&mut window, "Snap newly opened windows into their zone");
+        assert!(
+            !settings_dirty(&mut window),
+            "restored snapping toggles must be clean"
+        );
+
         // Overlay page: zone tints flexes to the detail edge
         // (Task 5.4 intent, two-pane widths).
-        select_page(&mut window, 3);
+        select_page(&mut window, 4);
         let tints_width = window.update(|window, _app| {
             assert!(
                 window
@@ -3853,7 +3977,7 @@ mod tests {
 
         // Startup & close page: segmented close-action sets the
         // draft value (dirty) — Task F8 behaviour preserved.
-        select_page(&mut window, 2);
+        select_page(&mut window, 3);
         let exit_tab = window
             .debug_bounds("form-close-exit-tab")
             .expect("Exit row must render on Startup & close page");
@@ -4025,7 +4149,7 @@ mod tests {
             state.update(app, |s, cx| {
                 s.set_selected_index(
                     gpui_kit::component::setting::SelectIndex {
-                        page_ix: 2,
+                        page_ix: 3,
                         group_ix: None,
                     },
                     cx,

@@ -69,8 +69,9 @@ fn input_item(
 
 impl SettingsForm {
     /// The two-pane Settings component for `View::Settings` (Task F12):
-    /// sidebar pages Appearance / Editor / Startup & close / Overlay /
-    /// Advanced, with the component's own search and detail scroll.
+    /// sidebar pages Appearance / Editor / Snapping / Startup & close /
+    /// Overlay / Advanced, with the component's own search and detail
+    /// scroll.
     /// Page selection/search state lives in `self.settings_state`, so
     /// it survives re-renders and view switches.
     pub fn render_settings_pane(
@@ -147,7 +148,9 @@ impl SettingsForm {
             .resettable(false)
             .group(SettingGroup::new().items([mode_item, preset_item]));
 
-        // --- Editor ---
+        // --- Snapping ---
+        // Desktop snapping toggles (Phase E: split off the Editor page,
+        // which now holds only the canvas inputs below).
         // F1 drag-snap trigger: segmented modifier + two XSmall switches.
         // Draft semantics unchanged (form fields -> collect_settings).
         const DRAG_MODIFIERS: [crate::config::DragSnapModifier; 3] = [
@@ -240,7 +243,7 @@ impl SettingsForm {
         .disabled(!self.synced);
 
         // F4: restore the pre-snap window size when unsnapping (drop
-        // outside a zone, or Win+Down on a snapped window).
+        // outside a zone, or Ctrl+Alt+End on a snapped window).
         let form_restore = this.clone();
         let restore_unsnap_item = SettingItem::new(
             "Restore window size when unsnapping",
@@ -261,7 +264,7 @@ impl SettingsForm {
             }),
         )
         .description(
-            "Dropping a snapped window outside the zones (or pressing Win+Down) restores its size from before it was snapped",
+            "Dropping a snapped window outside the zones (or pressing Ctrl+Alt+End) restores its size from before it was snapped",
         )
         .keywords(["editor", "drag", "snap", "unsnap", "restore", "size"])
         .disabled(!self.synced);
@@ -293,7 +296,8 @@ impl SettingsForm {
         .disabled(!self.synced);
 
         // Last-known-zone memory: unassigned new windows reuse the zone
-        // their app was last snapped into (works with auto-snap above).
+        // their app was last snapped into (requires auto-snap above;
+        // gated on it below, stored value preserved while off).
         let form_last_zone = this.clone();
         let last_known_zone_item = SettingItem::new(
             "Move newly opened windows to their last zone",
@@ -314,10 +318,10 @@ impl SettingsForm {
             }),
         )
         .description(
-            "Works with auto-snap above: a new window whose app has no zone assignment opens in the last zone that app was snapped into",
+            "Requires auto-snap above: a new window whose app has no zone assignment opens in the last zone that app was snapped into",
         )
         .keywords(["editor", "snap", "auto", "new", "windows", "last", "zone", "memory"])
-        .disabled(!self.synced);
+        .disabled(!self.synced || !self.auto_snap_new_windows);
 
         // Snap assist: live thumbnails of other windows in the empty
         // zones after a drag-snap.
@@ -372,6 +376,20 @@ impl SettingsForm {
         .keywords(["editor", "drag", "transparent", "window", "translucent"])
         .disabled(!self.synced);
 
+        let snapping_page =
+            SettingPage::new("Snapping")
+                .resettable(false)
+                .group(SettingGroup::new().items([
+                    drag_modifier_item,
+                    drag_right_item,
+                    drag_always_item,
+                    restore_unsnap_item,
+                    auto_snap_item,
+                    last_known_zone_item,
+                    snap_assist_item,
+                    drag_transparent_item,
+                ]));
+
         let editor_page =
             SettingPage::new("Editor")
                 .resettable(false)
@@ -424,14 +442,6 @@ impl SettingsForm {
                         self.fields.undo_depth.clone(),
                         true,
                     ),
-                    drag_modifier_item,
-                    drag_right_item,
-                    drag_always_item,
-                    restore_unsnap_item,
-                    auto_snap_item,
-                    last_known_zone_item,
-                    snap_assist_item,
-                    drag_transparent_item,
                 ]));
 
         // --- Startup & close (draft) ---
@@ -666,6 +676,7 @@ impl SettingsForm {
             .pages([
                 appearance_page,
                 editor_page,
+                snapping_page,
                 startup_page,
                 overlay_page,
                 advanced_page,
