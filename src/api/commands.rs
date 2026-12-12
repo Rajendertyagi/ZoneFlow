@@ -1409,15 +1409,19 @@ pub fn handle(
             let mut next_id = zones.iter().map(|z| z.id).max().unwrap_or(0) + 1;
             let mut selected = -1;
             if replace && !zones.is_empty() {
-                // Reuse the first zone in place (geometry + label only,
+                // Reuse the first zone in place (geometry + label + gap,
                 // mirroring the old GUI sequence's ZoneUpdate), delete
                 // the rest, then create the remaining template zones.
+                // Fix 3: Zone 1 takes the template gap like zones 2+
+                // (uniform "replace with template"), instead of keeping
+                // its old gap.
                 let first = &template_zones[0];
                 zones[0].x = first.x;
                 zones[0].y = first.y;
                 zones[0].w = first.w;
                 zones[0].h = first.h;
                 zones[0].label = first.label.clone();
+                zones[0].gap = crate::config::clamp_gap(first.gap);
                 selected = zones[0].id;
                 zones.drain(1..);
                 for t in template_zones.iter().skip(1) {
@@ -3864,10 +3868,71 @@ mod tests {
     }
 
     #[test]
-    fn wizard_apply_replace_preserves_existing_zone_gap() {
+    fn wizard_apply_replace_uses_template_gap_for_first_zone() {
+        // Fix 3: existing Zone 1 gap=8 + template gap=0 → all zones gap=0
+        // (Zone 1 takes the template gap like zones 2+, not its old gap).
         let (mut inner, queue, shutdown, mut cache) = setup();
         seed_two_zones(&mut inner);
-        inner.draft.active_mut().zones[0].gap = 11;
+        inner.draft.active_mut().zones[0].gap = 8;
+        inner.push_history();
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        let template = vec![
+            ZoneDto {
+                label: "Trio 1".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 34.0,
+                h: 100.0,
+                gap: 0,
+                ..Default::default()
+            },
+            ZoneDto {
+                label: "Trio 2".into(),
+                x: 34.0,
+                y: 0.0,
+                w: 33.0,
+                h: 100.0,
+                gap: 0,
+                ..Default::default()
+            },
+            ZoneDto {
+                label: "Trio 3".into(),
+                x: 67.0,
+                y: 0.0,
+                w: 33.0,
+                h: 100.0,
+                gap: 0,
+                ..Default::default()
+            },
+        ];
+        handle(
+            CommandPayload::WizardApply {
+                zones: template,
+                replace: true,
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.draft.active().zones.len(), 3);
+        assert!(
+            inner.draft.active().zones.iter().all(|z| z.gap == 0),
+            "replace with a gap=0 template must zero every zone gap, got {:?}",
+            inner
+                .draft
+                .active()
+                .zones
+                .iter()
+                .map(|z| z.gap)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(inner.draft.active().zones[0].label, "Trio 1");
+        assert_eq!(inner.draft.active().zones[0].w, 34.0);
+
+        // Template first gap non-zero (6) → Zone 1 gap=6.
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        seed_two_zones(&mut inner);
+        inner.draft.active_mut().zones[0].gap = 8;
         inner.push_history();
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
         let template = vec![ZoneDto {
@@ -3876,7 +3941,7 @@ mod tests {
             y: 0.0,
             w: 34.0,
             h: 100.0,
-            gap: 2,
+            gap: 6,
             ..Default::default()
         }];
         handle(
@@ -3890,8 +3955,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             inner.draft.active().zones[0].gap,
-            11,
-            "replace-first-slot must preserve the existing zone gap"
+            6,
+            "replace-first-slot must take the template gap"
         );
         assert_eq!(inner.draft.active().zones[0].label, "Trio 1");
         assert_eq!(inner.draft.active().zones[0].w, 34.0);
@@ -7258,17 +7323,23 @@ mod tests {
         destroy_worker_test_window(hwnd_h);
     }
 
+    // Fix 4 (deferred last-zone persistence): rename/delete mutate the
+    // in-memory sidecar immediately but must NOT touch disk until the
+    // next successful full Save. The tests below seed memory directly
+    // (existing pattern: a non-empty memory is preserved by
+    // `ensure_last_zones_loaded`) and write that seed to the seam
+    // sidecar explicitly, so "disk unchanged" assertions are meaningful.
+
     #[test]
     fn profile_rename_moves_last_zones_and_updates_sidecar() {
         let (mut inner, queue, shutdown, mut cache) = setup();
-        let dir = unique_last_zones_dir("rename");
+        let dir = unique_last_zones_dir("rename_deferred_save");
         inner.save_path = Some(dir.join("ScreenLayout.json"));
         reset_last_zones(&mut inner);
-        // Direct seed (existing pattern): a non-empty memory is preserved
-        // by `ensure_last_zones_loaded`, so the rename helper operates on
-        // the seeded entries rather than loading the (absent) sidecar.
         inner.last_zones.record("Coding", r"c:\apps\a.exe", &[1, 2]);
         inner.last_zones.record("Coding", r"c:\apps\b.exe", &[3]);
+        let sidecar = inner.last_zones_path();
+        inner.last_zones.save_to(&sidecar);
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
         handle(
             CommandPayload::ProfileRename {
@@ -7284,28 +7355,40 @@ mod tests {
         assert_eq!(
             inner.last_zones.lookup("AICoding", r"c:\apps\a.exe"),
             Some(vec![1, 2]),
-            "rename must move last-zone history to the new profile name"
+            "rename must move last-zone history to the new profile name in memory"
         );
         assert_eq!(
             inner.last_zones.lookup("AICoding", r"c:\apps\b.exe"),
             Some(vec![3])
         );
         assert_eq!(inner.last_zones.lookup("Coding", r"c:\apps\a.exe"), None);
-        let sidecar = inner.last_zones_path();
+        // Deferred: the sidecar on disk is UNCHANGED before Save.
+        let text = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(
+            text.contains("\"Coding\""),
+            "sidecar must still contain the old name before Save: {text}"
+        );
+        assert!(
+            !text.contains("\"AICoding\""),
+            "sidecar must not contain the new name before Save: {text}"
+        );
+        // Full Save flushes the deferred rename.
+        handle(CommandPayload::Save, &mut inner, &mut ctx).unwrap();
         let text = std::fs::read_to_string(&sidecar).unwrap();
         assert!(
             text.contains("\"AICoding\""),
-            "sidecar must contain the new profile name: {text}"
+            "sidecar must contain the new profile name after Save: {text}"
         );
         assert!(
             !text.contains("\"Coding\""),
-            "sidecar must not contain the old profile name as a key: {text}"
+            "sidecar must not contain the old profile name as a key after Save: {text}"
         );
         let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
         assert_eq!(
             loaded.lookup("AICoding", r"c:\apps\a.exe"),
             Some(vec![1, 2])
         );
+        assert_eq!(loaded.lookup("AICoding", r"c:\apps\b.exe"), Some(vec![3]));
         assert_eq!(loaded.lookup("Coding", r"c:\apps\a.exe"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7313,10 +7396,12 @@ mod tests {
     #[test]
     fn profile_delete_purges_last_zones_and_updates_sidecar() {
         let (mut inner, queue, shutdown, mut cache) = setup();
-        let dir = unique_last_zones_dir("delete");
+        let dir = unique_last_zones_dir("delete_deferred_save");
         inner.save_path = Some(dir.join("ScreenLayout.json"));
         reset_last_zones(&mut inner);
         inner.last_zones.record("Coding", r"c:\apps\a.exe", &[1, 2]);
+        let sidecar = inner.last_zones_path();
+        inner.last_zones.save_to(&sidecar);
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
         handle(
             CommandPayload::ProfileDelete {
@@ -7329,18 +7414,304 @@ mod tests {
         assert_eq!(
             inner.last_zones.lookup("Coding", r"c:\apps\a.exe"),
             None,
-            "delete must purge last-zone history for the deleted profile"
+            "delete must purge last-zone history for the deleted profile in memory"
         );
         assert_eq!(inner.last_zones.total_entries(), 0);
-        let sidecar = inner.last_zones_path();
+        // Deferred: disk intact before Save.
+        let text = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(
+            text.contains("\"Coding\""),
+            "sidecar must still contain the deleted profile before Save: {text}"
+        );
+        // Full Save flushes the deferred purge.
+        handle(CommandPayload::Save, &mut inner, &mut ctx).unwrap();
         let text = std::fs::read_to_string(&sidecar).unwrap();
         assert!(
             !text.contains("\"Coding\""),
-            "sidecar must not retain the deleted profile: {text}"
+            "sidecar must not retain the deleted profile after Save: {text}"
         );
         let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
         assert_eq!(loaded.lookup("Coding", r"c:\apps\a.exe"), None);
         assert_eq!(loaded.total_entries(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_then_record_under_new_name_then_save_preserves_fresh_record() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let dir = unique_last_zones_dir("rename_record_save");
+        inner.save_path = Some(dir.join("ScreenLayout.json"));
+        reset_last_zones(&mut inner);
+        inner.last_zones.record("Coding", r"c:\apps\a.exe", &[1, 2]);
+        let sidecar = inner.last_zones_path();
+        inner.last_zones.save_to(&sidecar);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ProfileRename {
+                name: "Coding".into(),
+                new_name: "AICoding".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        // Fresh snap under the new name: lands in already-renamed memory
+        // and must NOT persist while the rename persist is pending.
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        inner.record_last_zone("AICoding", hwnd, &[7]);
+        assert_eq!(
+            inner.last_zones.lookup("AICoding", &test_exe_key()),
+            Some(vec![7]),
+            "fresh record must land in memory under the new name"
+        );
+        let text = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(
+            text.contains("\"Coding\"") && !text.contains("\"AICoding\""),
+            "sidecar must be unchanged while pending: {text}"
+        );
+        destroy_worker_test_window(hwnd_h);
+        // Save: fresh record preserved (no clobber), migrated keys present.
+        handle(CommandPayload::Save, &mut inner, &mut ctx).unwrap();
+        let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
+        assert_eq!(
+            loaded.lookup("AICoding", r"c:\apps\a.exe"),
+            Some(vec![1, 2]),
+            "migrated history must survive the save"
+        );
+        assert_eq!(
+            loaded.lookup("AICoding", &test_exe_key()),
+            Some(vec![7]),
+            "fresh record under the new name must not be clobbered by the save"
+        );
+        assert_eq!(loaded.lookup("Coding", r"c:\apps\a.exe"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_then_revert_restores_last_zones_from_disk() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let dir = unique_last_zones_dir("rename_revert");
+        inner.save_path = Some(dir.join("ScreenLayout.json"));
+        reset_last_zones(&mut inner);
+        inner.last_zones.record("Coding", r"c:\apps\a.exe", &[1, 2]);
+        let sidecar = inner.last_zones_path();
+        inner.last_zones.save_to(&sidecar);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ProfileRename {
+                name: "Coding".into(),
+                new_name: "AICoding".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            inner.last_zones.lookup("AICoding", r"c:\apps\a.exe"),
+            Some(vec![1, 2])
+        );
+        handle(CommandPayload::Revert, &mut inner, &mut ctx).unwrap();
+        assert_eq!(
+            inner.last_zones.lookup("Coding", r"c:\apps\a.exe"),
+            Some(vec![1, 2]),
+            "revert must restore last-zone history under the old name from disk"
+        );
+        assert_eq!(inner.last_zones.lookup("AICoding", r"c:\apps\a.exe"), None);
+        let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
+        assert_eq!(loaded.lookup("Coding", r"c:\apps\a.exe"), Some(vec![1, 2]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_then_undo_then_save_leaves_no_orphan_sidecar_keys() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let dir = unique_last_zones_dir("rename_undo_save");
+        inner.save_path = Some(dir.join("ScreenLayout.json"));
+        reset_last_zones(&mut inner);
+        inner.last_zones.record("Coding", r"c:\apps\a.exe", &[1, 2]);
+        let sidecar = inner.last_zones_path();
+        inner.last_zones.save_to(&sidecar);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ProfileRename {
+                name: "Coding".into(),
+                new_name: "AICoding".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
+        assert!(
+            inner.draft.profiles.contains_key("Coding"),
+            "undo must restore the old profile in the draft"
+        );
+        assert!(!inner.draft.profiles.contains_key("AICoding"));
+        handle(CommandPayload::Save, &mut inner, &mut ctx).unwrap();
+        let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
+        assert!(
+            loaded
+                .map
+                .keys()
+                .all(|k| inner.draft.profiles.contains_key(k)),
+            "sidecar keys must be a subset of saved profiles, got {:?}",
+            loaded.map.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            loaded.lookup("AICoding", r"c:\apps\a.exe"),
+            None,
+            "no orphan new-name history may be persisted after undo+save"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_then_revert_restores_last_zones_from_disk() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let dir = unique_last_zones_dir("delete_revert");
+        inner.save_path = Some(dir.join("ScreenLayout.json"));
+        reset_last_zones(&mut inner);
+        inner.last_zones.record("Coding", r"c:\apps\a.exe", &[1, 2]);
+        let sidecar = inner.last_zones_path();
+        inner.last_zones.save_to(&sidecar);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ProfileDelete {
+                name: "Coding".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(inner.last_zones.lookup("Coding", r"c:\apps\a.exe"), None);
+        handle(CommandPayload::Revert, &mut inner, &mut ctx).unwrap();
+        assert_eq!(
+            inner.last_zones.lookup("Coding", r"c:\apps\a.exe"),
+            Some(vec![1, 2]),
+            "revert must restore purged history from the untouched disk sidecar"
+        );
+        let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
+        assert_eq!(loaded.lookup("Coding", r"c:\apps\a.exe"), Some(vec![1, 2]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_with_no_pending_persists_immediately() {
+        let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mut inner, _queue, _shutdown, _cache) = setup();
+        let dir = unique_last_zones_dir("record_immediate");
+        inner.save_path = Some(dir.join("ScreenLayout.json"));
+        reset_last_zones(&mut inner);
+        let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+        let hwnd = hwnd_h.0 as isize;
+        inner.record_last_zone("Coding", hwnd, &[4]);
+        destroy_worker_test_window(hwnd_h);
+        // No Save involved: the sidecar must already hold the record.
+        let sidecar = inner.last_zones_path();
+        let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
+        assert_eq!(
+            loaded.lookup("Coding", &test_exe_key()),
+            Some(vec![4]),
+            "a record with no pending rename/delete must persist immediately"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_failure_retains_pending_and_later_save_persists() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let dir = unique_last_zones_dir("save_failure_pending");
+        let config_path = dir.join("ScreenLayout.json");
+        inner.save_path = Some(config_path.clone());
+        reset_last_zones(&mut inner);
+        inner.last_zones.record("Coding", r"c:\apps\a.exe", &[1, 2]);
+        let sidecar = inner.last_zones_path();
+        inner.last_zones.save_to(&sidecar);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ProfileRename {
+                name: "Coding".into(),
+                new_name: "AICoding".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        // Point the seam at a nonexistent directory: the config write
+        // fails, so the deferred sidecar persist must be retained.
+        let missing = dir.join("missing_subdir").join("ScreenLayout.json");
+        inner.save_path = Some(missing);
+        assert!(
+            handle(CommandPayload::Save, &mut inner, &mut ctx).is_err(),
+            "save into a missing directory must fail"
+        );
+        let text = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(
+            text.contains("\"Coding\"") && !text.contains("\"AICoding\""),
+            "failed save must leave the sidecar unchanged: {text}"
+        );
+        assert_eq!(
+            inner.last_zones.lookup("AICoding", r"c:\apps\a.exe"),
+            Some(vec![1, 2]),
+            "in-memory rename must survive the failed save"
+        );
+        // Restore the seam: the retained pending persist now flushes.
+        inner.save_path = Some(config_path);
+        handle(CommandPayload::Save, &mut inner, &mut ctx).unwrap();
+        let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
+        assert_eq!(
+            loaded.lookup("AICoding", r"c:\apps\a.exe"),
+            Some(vec![1, 2]),
+            "later successful save must persist the retained pending rename"
+        );
+        assert_eq!(loaded.lookup("Coding", r"c:\apps\a.exe"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_save_does_not_flush_pending_last_zones() {
+        let (mut inner, queue, shutdown, mut cache) = setup();
+        let dir = unique_last_zones_dir("partial_save_pending");
+        inner.save_path = Some(dir.join("ScreenLayout.json"));
+        reset_last_zones(&mut inner);
+        inner.last_zones.record("Coding", r"c:\apps\a.exe", &[1, 2]);
+        let sidecar = inner.last_zones_path();
+        inner.last_zones.save_to(&sidecar);
+        let mut ctx = test_context(&queue, &shutdown, &mut cache);
+        handle(
+            CommandPayload::ProfileRename {
+                name: "Coding".into(),
+                new_name: "AICoding".into(),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .unwrap();
+        // Partial save: must neither persist the renamed memory nor
+        // clear the pending flag.
+        inner.save_custom_apps_only().unwrap();
+        let text = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(
+            text.contains("\"Coding\"") && !text.contains("\"AICoding\""),
+            "partial save must leave the sidecar unchanged: {text}"
+        );
+        // Full Save flushes (proves pending survived the partial save:
+        // with pending cleared, reconcile would find nothing to drop
+        // and the sidecar would stay under the old name).
+        handle(CommandPayload::Save, &mut inner, &mut ctx).unwrap();
+        let loaded = crate::api::last_zones::LastZoneMemory::load_from(&sidecar);
+        assert_eq!(
+            loaded.lookup("AICoding", r"c:\apps\a.exe"),
+            Some(vec![1, 2]),
+            "full save after a partial save must flush the pending rename"
+        );
+        assert_eq!(loaded.lookup("Coding", r"c:\apps\a.exe"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

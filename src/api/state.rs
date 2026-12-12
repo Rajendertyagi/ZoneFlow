@@ -113,11 +113,19 @@ pub struct Inner {
     /// Last-known-zone memory (per-profile zone sets per app), loaded
     /// lazily from the `last_zones.json` sidecar on first use (seam-aware:
     /// `Inner::new` must not touch the real user sidecar in tests) and
-    /// persisted on every recorded snap. Runtime-owned like the draft;
+    /// persisted on every recorded snap unless a rename/delete persist
+    /// is pending (Fix 4 deferral). Runtime-owned like the draft;
     /// never part of undo snapshots.
     pub last_zones: super::last_zones::LastZoneMemory,
     /// Whether `last_zones` has been loaded from disk yet (lazy, seam-aware).
     last_zones_loaded: bool,
+    /// Deferred-persistence flag (Fix 4): set when a profile rename/delete
+    /// has mutated `last_zones` in memory but the sidecar on disk must not
+    /// be touched until the next successful full Save. While set,
+    /// `record_last_zone` also defers its persist. Cleared by a successful
+    /// full Save (after reconcile + flush), by `revert_draft`, and by a
+    /// disk reload; retained across partial saves and failed saves.
+    last_zones_persist_pending: bool,
 }
 
 impl Inner {
@@ -155,6 +163,7 @@ impl Inner {
             cached_draft_json: std::cell::RefCell::new(None),
             last_zones: super::last_zones::LastZoneMemory::default(),
             last_zones_loaded: false,
+            last_zones_persist_pending: false,
         }
     }
 
@@ -192,6 +201,13 @@ impl Inner {
     /// pattern), normalize it to an app key, and persist the sidecar on
     /// change. Unresolvable windows (dead handle, unknown pid/path) are
     /// skipped silently.
+    ///
+    /// Fix 4 (defer-disk-persistence): while a rename/delete persist is
+    /// pending, the record still lands in the (already renamed/purged)
+    /// in-memory map — so a record under the new name is correct with no
+    /// save-time merge — but the sidecar write is deferred to the next
+    /// successful full Save. With no pending persist, records keep the
+    /// historical immediate persistence.
     pub fn record_last_zone(&mut self, profile: &str, hwnd: isize, zone_ids: &[i32]) {
         if zone_ids.is_empty() {
             return;
@@ -209,37 +225,94 @@ impl Inner {
             return;
         }
         let app_key = super::last_zones::app_key_for_path(&exe_path);
-        if self.last_zones.record(profile, &app_key, zone_ids) {
+        if self.last_zones.record(profile, &app_key, zone_ids) && !self.last_zones_persist_pending {
             let path = self.last_zones_path();
             self.last_zones.save_to(&path);
         }
     }
 
     /// Move last-zone entries from `old` to `new` after a successful
-    /// profile rename, persisting the sidecar iff anything changed.
-    /// Loads lazily first so an unloaded empty memory is never saved
-    /// over the sidecar.
+    /// profile rename, in memory only (Fix 4): the sidecar on disk is
+    /// NOT touched until the next successful full Save, so Undo/Revert
+    /// can still abandon the rename without losing history. Sets the
+    /// deferred-persist flag iff anything actually changed. Loads
+    /// lazily first so an unloaded empty memory is never saved over
+    /// the sidecar.
     pub fn rename_last_zone_profile(&mut self, old: &str, new: &str) -> bool {
         self.ensure_last_zones_loaded();
         let changed = self.last_zones.rename_profile(old, new);
         if changed {
-            let path = self.last_zones_path();
-            self.last_zones.save_to(&path);
+            self.last_zones_persist_pending = true;
         }
         changed
     }
 
     /// Purge last-zone entries for `name` after a successful profile
-    /// delete, persisting the sidecar iff anything changed. Loads
-    /// lazily first (see [`Self::rename_last_zone_profile`]).
+    /// delete, in memory only (Fix 4 — see
+    /// [`Self::rename_last_zone_profile`]). Loads lazily first.
     pub fn purge_last_zone_profile(&mut self, name: &str) -> bool {
         self.ensure_last_zones_loaded();
         let changed = self.last_zones.purge_profile(name);
         if changed {
-            let path = self.last_zones_path();
-            self.last_zones.save_to(&path);
+            self.last_zones_persist_pending = true;
         }
         changed
+    }
+
+    /// Fix 4 flush, called only after a successful FULL config save
+    /// (`save` / `save_to`): reconcile the in-memory sidecar against
+    /// the just-saved profiles (drop keys whose profile no longer
+    /// exists — e.g. rename → Undo → Save, where the renamed history
+    /// is dropped rather than persisted under an orphan name), persist
+    /// the sidecar iff a rename/delete persist is pending or the
+    /// reconcile dropped anything, then clear the pending flag.
+    ///
+    /// Gate: when the sidecar was never loaded and nothing is pending,
+    /// skip entirely — a plain Save must never load/persist untouched
+    /// memory (and must never touch the real user sidecar from a
+    /// default `Inner` in tests). Partial saves never call this, so
+    /// they neither persist memory nor clear pending. On save failure
+    /// this is never reached, so pending is retained and disk is
+    /// untouched.
+    fn flush_last_zones_after_full_save(&mut self, saved_config_path: &Path) {
+        if !self.last_zones_loaded && !self.last_zones_persist_pending {
+            return;
+        }
+        let valid: Vec<String> = self.draft.profiles.keys().cloned().collect();
+        let map_before = self.last_zones.map.len();
+        self.last_zones
+            .map
+            .retain(|profile, _| valid.contains(profile));
+        let order_before = self.last_zones.order.len();
+        self.last_zones
+            .order
+            .retain(|(profile, _)| valid.contains(profile));
+        let reconciled =
+            self.last_zones.map.len() != map_before || self.last_zones.order.len() != order_before;
+        if self.last_zones_persist_pending || reconciled {
+            let mut sidecar = saved_config_path.to_path_buf();
+            sidecar.pop();
+            sidecar.push("last_zones.json");
+            self.last_zones.save_to(&sidecar);
+        }
+        self.last_zones_persist_pending = false;
+    }
+
+    /// Fix 4 abandon path, shared by `revert_draft` and disk reload:
+    /// when the sidecar memory was loaded, reload it from disk via the
+    /// seam-aware `last_zones_path()` (discarding in-memory
+    /// rename/delete/record mutations since the last persist — the
+    /// disk sidecar was never touched while pending, so this is a
+    /// clean restore). When it was never loaded, leave memory
+    /// untouched and `last_zones_loaded` false, so a default `Inner`
+    /// (e.g. `save_path = None` in tests) never reads the real user
+    /// sidecar. Clears the pending flag either way.
+    fn reload_last_zones_guarded(&mut self) {
+        if self.last_zones_loaded {
+            let path = self.last_zones_path();
+            self.last_zones = super::last_zones::LastZoneMemory::load_from(&path);
+        }
+        self.last_zones_persist_pending = false;
     }
 
     /// Perf H3: invalidate the cached draft serialization. Must be called
@@ -420,6 +493,10 @@ impl Inner {
             }
             Err(e) => tracing::warn!(error = %e, "revert failed: saved baseline is invalid"),
         }
+        // Fix 4: reverting the draft also abandons any deferred
+        // last-zone rename/delete/record mutations (guarded reload +
+        // pending clear; see `reload_last_zones_guarded`).
+        self.reload_last_zones_guarded();
     }
 
     /// Re-read the authoritative config from disk (legacy "Reload config"
@@ -459,6 +536,9 @@ impl Inner {
         // start a brand-new history at this (now coherent) baseline.
         self.history = vec![self.snapshot()];
         self.hindex = 0;
+        // Fix 4: a disk reload likewise abandons deferred last-zone
+        // mutations (guarded reload + pending clear).
+        self.reload_last_zones_guarded();
     }
 
     /// Authoritative zone geometry + short labels for the selected profile.
@@ -547,6 +627,10 @@ impl Inner {
                 // serialization, so it seeds the cache at the current revision.
                 *self.cached_draft_json.borrow_mut() =
                     Some((self.draft_rev, self.last_saved_json.clone()));
+                // Fix 4: only a successful full save flushes a deferred
+                // last-zone persist (reconcile + persist + clear pending).
+                let config_path = crate::config::config_path();
+                self.flush_last_zones_after_full_save(&config_path);
                 Ok(())
             }
         }
@@ -562,6 +646,9 @@ impl Inner {
         self.last_saved_json = serde_json::to_string(&self.draft).unwrap_or_default();
         // Perf H3: see `save` — baseline serialization seeds the cache.
         *self.cached_draft_json.borrow_mut() = Some((self.draft_rev, self.last_saved_json.clone()));
+        // Fix 4: flush a deferred last-zone persist only now that the
+        // config write has succeeded (failure above retains pending).
+        self.flush_last_zones_after_full_save(path);
         Ok(())
     }
 
@@ -599,6 +686,11 @@ impl Inner {
     /// did not change in a partial save, so `refresh_loaded_settings` is
     /// intentionally not called. A failed write leaves the baseline
     /// untouched.
+    ///
+    /// Fix 4: partial saves must NOT flush deferred last-zone memory and
+    /// must NOT clear `last_zones_persist_pending` — they do not change
+    /// profile names, and flushing here would reintroduce premature
+    /// persistence. Only a successful full `save`/`save_to` flushes.
     fn persist_patched_saved(&mut self, saved: &AppConfig) -> Result<(), String> {
         match self.save_path.clone() {
             Some(path) => crate::config::save_config_to(&path, saved).map_err(|e| e.to_string())?,
