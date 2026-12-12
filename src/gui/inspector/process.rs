@@ -13,24 +13,6 @@ impl InspectorState {
         if let Some(input) = self.input(Field::Label) {
             children.push(Input::new(input).into_any_element());
         }
-        children.push(label_row("Gap (0–20 px)"));
-        if let Some(input) = self.input(Field::Gap) {
-            children.push(Input::new(input).into_any_element());
-        }
-        {
-            let gap_input = self.input(Field::Gap).cloned();
-            children.push(
-                Button::new("insp-gap-apply-all")
-                    .label("Apply to all zones")
-                    .on_click(move |_, _, cx| {
-                        let Some(gap_input) = gap_input.clone() else {
-                            return;
-                        };
-                        apply_gap_to_all(&gap_input, cx);
-                    })
-                    .into_any_element(),
-            );
-        }
         children.push(readonly_row("Executable", &zone.exe));
         children.push(readonly_row("Full path", &zone.path));
 

@@ -417,10 +417,44 @@ impl RootView {
                         .child(dropdown),
                 )
         };
+        // Toolbar Gap (Fix 2): compact selected-zone gap input + Apply
+        // to all, next to the Show gaps preview toggle. The input's
+        // pending text lives in RootView (`gap_input_text`, mirrored on
+        // every Change): Enter commits one ZoneUpdate, Apply-to-all
+        // reads pending and dispatches one ZoneGapSetAll. Both are
+        // disabled with no selection, mirroring Split/Remove above.
+        let apply_gap_button = {
+            let weak = cx.weak_entity();
+            Button::new("toolbar-gap-apply-all")
+                .label("Apply to all")
+                .small()
+                .disabled(!has_selection)
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |root, cx| root.apply_toolbar_gap_to_all(cx));
+                })
+        };
+        let gap_unit = div()
+            .h_flex()
+            .gap_2()
+            .items_center()
+            .flex_none()
+            .child(
+                div()
+                    .debug_selector(|| "toolbar-gap-label".to_string())
+                    .child(Label::new("Gap").text_color(cx.theme().muted_foreground)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .debug_selector(|| "toolbar-gap".to_string())
+                    .w(px(crate::gui::metrics::RATIO_INPUT_W))
+                    .child(Input::new(&self.gap_input).small().disabled(!has_selection)),
+            )
+            .child(apply_gap_button);
         let gap_button = {
             let s = store.clone();
             let b = Button::new("gap")
-                .label("Gap")
+                .label("Show gaps")
                 .small()
                 .selected(show_gap)
                 .toggled(show_gap);
@@ -523,6 +557,7 @@ impl RootView {
             .items_center()
             .flex_wrap()
             .min_w_0()
+            .child(gap_unit)
             .child(gap_button)
             .child(preview_button)
             .child(divider(cx))

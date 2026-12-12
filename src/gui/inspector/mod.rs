@@ -46,7 +46,6 @@ pub(crate) enum Field {
     TriggerTitle,
     MacroText,
     KeyDelay,
-    Gap,
     LauncherPath,
 }
 
@@ -80,7 +79,7 @@ pub struct InspectorState {
 /// nudge/drag alone must not reseed — and must not clobber typing.
 fn zone_signature(zone: &ZoneDto) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         zone.id,
         zone.label,
         zone.title_match,
@@ -89,8 +88,7 @@ fn zone_signature(zone: &ZoneDto) -> String {
         zone.trigger_title,
         zone.macro_text,
         zone.key_delay,
-        zone.launcher_path,
-        zone.gap
+        zone.launcher_path
     )
 }
 
@@ -104,7 +102,6 @@ fn field_value(zone: &ZoneDto, field: Field, launcher_draft: &Option<(i32, Strin
         Field::TriggerTitle => zone.trigger_title.clone(),
         Field::MacroText => zone.macro_text.clone(),
         Field::KeyDelay => zone.key_delay.to_string(),
-        Field::Gap => zone.gap.to_string(),
         Field::LauncherPath => match launcher_draft {
             Some((id, text)) if *id == zone.id => text.clone(),
             _ => zone.launcher_path.clone(),
@@ -128,7 +125,6 @@ impl InspectorState {
             (Field::TriggerTitle, "Title that activates the macro"),
             (Field::MacroText, "^t"),
             (Field::KeyDelay, "Key delay (ms)"),
-            (Field::Gap, "0"),
             (Field::LauncherPath, "C:\\Scripts\\launch.bat"),
         ] {
             let input =
@@ -250,14 +246,6 @@ impl InspectorState {
                     // Rejected text must not linger: restore last-good
                     // snapshot text on the next sync (Task 4.7).
                     self.pending_restore = Some(Field::KeyDelay);
-                    return;
-                }
-            },
-            Field::Gap => match value.trim().parse::<i32>() {
-                Ok(v) if (0..=20).contains(&v) => patch.gap = v,
-                _ => {
-                    push_error(cx, "Gap must be a whole number between 0 and 20");
-                    self.pending_restore = Some(Field::Gap);
                     return;
                 }
             },
@@ -433,24 +421,6 @@ pub(crate) fn mode_row(
     div().h_flex().gap_1().children(row).into_any_element()
 }
 
-/// "Apply to all zones" (Process tab): read the Gap input and dispatch ONE
-/// `ZoneGapSetAll` (one worker history entry). Unparseable/out-of-range
-/// input is a no-op — no command is dispatched (mirrors the KeyDelay
-/// reject); the worker clamp remains the backstop for crafted payloads.
-pub(crate) fn apply_gap_to_all(gap_input: &Entity<InputState>, cx: &mut App) {
-    let text = gap_input.read(cx).value().to_string();
-    match text.trim().parse::<i32>() {
-        Ok(v) if (0..=20).contains(&v) => {
-            run_command(
-                cx,
-                CommandPayload::ZoneGapSetAll { gap: v },
-                "apply gap to all zones",
-            );
-        }
-        _ => push_error(cx, "Gap must be a whole number between 0 and 20"),
-    }
-}
-
 /// Commit a full-zone patch from inside a non-entity callback by looking the
 /// current zone up in the shared store.
 fn commit_via_store(
@@ -510,136 +480,5 @@ mod tests {
             let _ = state.macro_tab(Some(&zone));
             let _ = state.process_tab(Some(&zone), app);
         });
-    }
-
-    /// Phase A: Gap field commits a per-zone gap (ZoneUpdate), rejects
-    /// invalid/out-of-range text without dispatching, and "Apply to all
-    /// zones" dispatches exactly one ZoneGapSetAll (the worker turns that
-    /// into a single history entry — see the commands.rs single-undo test).
-    #[gpui_kit::test]
-    fn gap_edit_and_apply_to_all_dispatch(cx: &mut gpui_kit::TestAppContext) {
-        let window = cx.add_empty_window();
-        let recorded = window.update(|window, app| {
-            gpui_kit::init(app);
-            let (cmd_requests_tx, mut cmd_requests_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
-            let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-            let pump_recorded = recorded.clone();
-            app.spawn(async move |_cx| {
-                while let Some(req) = cmd_requests_rx.recv().await {
-                    pump_recorded
-                        .lock()
-                        .unwrap()
-                        .push(format!("{:?}", req.payload));
-                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
-                }
-            })
-            .detach();
-
-            let zone = ZoneDto {
-                id: 1,
-                label: "Alpha".into(),
-                gap: 4,
-                ..Default::default()
-            };
-            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
-            inner.draft.active_mut().zones = vec![zone.clone().into()];
-            let snap = inner.state_snapshot(
-                crate::api::dto::RectDto {
-                    x: 0,
-                    y: 0,
-                    w: 1920,
-                    h: 1040,
-                },
-                &crate::system::HotkeyFailures::default(),
-                false,
-            );
-            let app_store = app.new(|_| AppStore::new());
-            app_store.update(app, |s, _cx| s.snapshot = Some(snap));
-            let editor_store = app.new(|_| EditorStore::new());
-            let dialog_service = app.new(|_| crate::gui::state::DialogService::new());
-            let canvas_store = app.new(|cx| crate::gui::state::CanvasStore::new(cx));
-            let apply_results = app.new(|_| crate::gui::state::ApplyResultsStore::default());
-            let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
-            let (to_ui_tx, _to_ui_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
-            app.set_global(crate::gui::services::AppServices {
-                app_store: app_store.clone(),
-                editor_store: editor_store.clone(),
-                dialog_service,
-                canvas_store,
-                apply_results,
-                resizable_state,
-                cmd_requests_tx,
-                to_ui_tx,
-                shutdown,
-                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                bridge_task: None,
-                shutdown_task: None,
-                exit_task: None,
-                quit_subscription: None,
-                window_closed_sub: None,
-                appearance_sub: None,
-                window_open: true,
-                window_handle: None,
-                close_in_progress: false,
-                exiting: false,
-                last_window_bounds: None,
-                settings_form: None,
-            });
-            let inspector = app.new(|cx| InspectorState::new(window, cx, app_store, editor_store));
-            inspector.update(app, |i, cx| i.sync_from_selection(Some(&zone), window, cx));
-            let gap_input = inspector
-                .read(app)
-                .input(super::Field::Gap)
-                .expect("gap input")
-                .clone();
-            assert_eq!(gap_input.read(app).value().to_string(), "4");
-
-            // Valid gap edit commits one ZoneUpdate carrying gap 12.
-            gap_input.update(app, |i, cx| i.set_value("12", window, cx));
-            inspector.update(app, |i, cx| {
-                i.commit(super::Field::Gap, "12".to_string(), cx)
-            });
-
-            // Invalid gap text is rejected UI-side: no dispatch.
-            inspector.update(app, |i, cx| {
-                i.commit(super::Field::Gap, "abc".to_string(), cx)
-            });
-            inspector.update(app, |i, cx| {
-                i.commit(super::Field::Gap, "99".to_string(), cx)
-            });
-
-            // Apply-to-all with a valid value dispatches ZoneGapSetAll;
-            // with an out-of-range value it dispatches nothing.
-            gap_input.update(app, |i, cx| i.set_value("7", window, cx));
-            super::apply_gap_to_all(&gap_input, app);
-            gap_input.update(app, |i, cx| i.set_value("99", window, cx));
-            super::apply_gap_to_all(&gap_input, app);
-            recorded
-        });
-        window.run_until_parked();
-        let recorded = recorded.lock().unwrap();
-        assert_eq!(
-            recorded.len(),
-            2,
-            "only the valid ZoneUpdate and ZoneGapSetAll may dispatch: {recorded:?}"
-        );
-        assert!(
-            recorded[0].contains("ZoneUpdate") && recorded[0].contains("gap: 12"),
-            "gap edit must dispatch ZoneUpdate with gap 12: {}",
-            recorded[0]
-        );
-        assert!(
-            recorded[1].contains("ZoneGapSetAll") && recorded[1].contains("gap: 7"),
-            "apply-to-all must dispatch ZoneGapSetAll gap 7: {}",
-            recorded[1]
-        );
     }
 }

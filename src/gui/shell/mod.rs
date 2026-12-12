@@ -17,7 +17,7 @@ use gpui_kit::InteractiveElement;
 use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
-use crate::api::dto::StateSnapshot;
+use crate::api::dto::{StateSnapshot, ZoneDto};
 use crate::gui::inspector::InspectorState;
 use crate::gui::library::LibraryState;
 use crate::gui::picker::{PickerState, PickerStores};
@@ -36,7 +36,7 @@ use crate::ui_core::geometry::{
     nudged_rect, resized_rect, ResizeEdge, SplitAxis, ZoneRect, KEYBOARD_STEP_PCT,
 };
 use crate::ui_core::templates::{template_rects, TemplateId};
-use crate::ui_core::workflow::duplicate_assignments;
+use crate::ui_core::workflow::{duplicate_assignments, merged_inspector_patch};
 use gpui_kit::base::Selectable;
 use gpui_kit::component::theme::ActiveTheme;
 
@@ -73,6 +73,25 @@ pub struct RootView {
     /// restores the last-good ratio text (set_value needs a window,
     /// which the input subscription callback does not have).
     ratio_restore_pending: bool,
+    /// Toolbar Gap input (Fix 2): the selected zone's gap editor lives
+    /// in the Editor toolbar (not the Inspector). `gap_input_text` is
+    /// the pending text mirrored on every `InputEvent::Change`; Enter
+    /// commits it (one `ZoneUpdate`), blur never dispatches or mutates
+    /// it, and "Apply to all" reads it (one `ZoneGapSetAll`) — so
+    /// type + click-Apply-to-all is exactly one dispatch regardless of
+    /// GPUI blur/click ordering.
+    gap_input: Entity<InputState>,
+    gap_input_text: String,
+    /// `(zone_id, gap)` the gap input was last seeded from: a selection
+    /// change reseeds even while focused; a same-zone snapshot change
+    /// reseeds only when unfocused (inspector focus-protection pattern).
+    /// The signature only advances on an actual reseed, so blur alone
+    /// (no snapshot change) never reseeds and pending text survives it.
+    gap_signature: Option<(i32, i32)>,
+    /// Set when a toolbar Gap Enter commit is rejected (invalid text or
+    /// worker error): the next render restores the snapshot gap in both
+    /// the input text and `gap_input_text` (mirrors `ratio_restore_pending`).
+    gap_restore_pending: bool,
     /// Retained scroll handle for the apply-results panel (Task 4.8).
     apply_scroll: ScrollHandle,
     /// In-app shortcuts currently bound in the keymap (Task 5.10):
@@ -191,6 +210,26 @@ impl RootView {
         })
         .detach();
 
+        let gap_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("0")
+                .placeholder("Gap")
+        });
+        // Toolbar Gap pending-state mechanism (Fix 2): Change mirrors the
+        // live text into `gap_input_text` synchronously (same mechanism
+        // the ratio subscription above uses); Enter commits the pending
+        // text; Blur intentionally does nothing — it never dispatches
+        // and never mutates pending text, so pending survives blur until
+        // Enter, Apply-to-all, or a selection-change reseed consumes it.
+        cx.subscribe(&gap_input, move |this, input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.gap_input_text = input.read(cx).value().to_string();
+            } else if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_toolbar_gap(cx);
+            }
+        })
+        .detach();
+
         Self {
             focus_handle,
             app_store,
@@ -213,6 +252,10 @@ impl RootView {
             custom_path_pending: None,
             custom_name_pending: None,
             ratio_restore_pending: false,
+            gap_input,
+            gap_input_text: "0".to_string(),
+            gap_signature: None,
+            gap_restore_pending: false,
             bound_app_shortcuts: std::collections::BTreeMap::new(),
             apply_scroll: ScrollHandle::new(),
             modal_scroll: ScrollHandle::new(),
@@ -340,6 +383,124 @@ impl RootView {
         }
     }
 
+    /// Toolbar Gap Enter commit (Fix 2): commit the PENDING text
+    /// (`gap_input_text`, mirrored on every Change) as one `ZoneUpdate`
+    /// for the selected zone. Invalid text restores the previous value
+    /// in both the input and the pending state on the next render
+    /// (mirrors the ratio reject-restore), and dispatches nothing.
+    fn commit_toolbar_gap(&mut self, cx: &mut Context<Self>) {
+        let Some(zone_id) = self.canvas_store.read(cx).selected_zone else {
+            return;
+        };
+        let Some(zone) = self
+            .app_store
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.zones.iter().find(|z| z.id == zone_id))
+            .cloned()
+        else {
+            return;
+        };
+        match parse_toolbar_gap(&self.gap_input_text) {
+            Some(v) => {
+                let mut patch = zone.clone();
+                patch.gap = v;
+                let merged = merged_inspector_patch(&zone, patch);
+                if merged == zone {
+                    return;
+                }
+                let this = cx.entity();
+                crate::gui::commands::run_command_capture(
+                    cx,
+                    CommandPayload::ZoneUpdate {
+                        id: zone_id,
+                        zone: merged,
+                    },
+                    move |app, result| {
+                        if let Err(e) = result {
+                            crate::gui::commands::push_error(
+                                app,
+                                &format!("update zone failed: {e}"),
+                            );
+                            this.update(app, |root, _cx| root.gap_restore_pending = true);
+                        }
+                    },
+                );
+            }
+            None => {
+                crate::gui::commands::push_error(cx, "Gap must be a whole number between 0 and 20");
+                self.gap_restore_pending = true;
+            }
+        }
+    }
+
+    /// Toolbar "Apply to all" (Fix 2): read the PENDING state (not the
+    /// live input element text) and dispatch exactly one
+    /// `ZoneGapSetAll` — never a `ZoneUpdate` — so type + click emits a
+    /// single undo step regardless of blur/click ordering. Invalid
+    /// pending text is a no-op (no dispatch).
+    fn apply_toolbar_gap_to_all(&mut self, cx: &mut App) {
+        match parse_toolbar_gap(&self.gap_input_text) {
+            Some(v) => crate::gui::commands::run_command(
+                cx,
+                CommandPayload::ZoneGapSetAll { gap: v },
+                "apply gap to all zones",
+            ),
+            None => {
+                crate::gui::commands::push_error(cx, "Gap must be a whole number between 0 and 20")
+            }
+        }
+    }
+
+    /// Seed/reseed the toolbar Gap input from the selected zone (Fix 2),
+    /// called from render (needs a window for `set_value`). Mirrors the
+    /// inspector pattern: a zone change reseeds even while focused
+    /// (uncommitted edits are discarded); a same-zone snapshot change
+    /// reseeds only when unfocused, and the signature advances only on
+    /// an actual reseed — so blur alone never reseeds and pending text
+    /// survives it until consumed/discarded.
+    fn sync_toolbar_gap(
+        &mut self,
+        zone: Option<&ZoneDto>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(zone) = zone else {
+            self.gap_signature = None;
+            self.gap_restore_pending = false;
+            return;
+        };
+        let signature = (zone.id, zone.gap);
+        if self.gap_restore_pending {
+            self.gap_restore_pending = false;
+            self.gap_input_text = zone.gap.to_string();
+            self.gap_signature = Some(signature);
+            let input = self.gap_input.clone();
+            let value = zone.gap.to_string();
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+            return;
+        }
+        let zone_changed = self
+            .gap_signature
+            .map(|(id, _)| id != zone.id)
+            .unwrap_or(true);
+        if !zone_changed && self.gap_signature == Some(signature) {
+            return;
+        }
+        if !zone_changed {
+            let focused = window.focused(cx);
+            if focused == Some(self.gap_input.read(cx).focus_handle(cx)) {
+                return;
+            }
+        }
+        self.gap_input_text = zone.gap.to_string();
+        self.gap_signature = Some(signature);
+        let input = self.gap_input.clone();
+        let value = zone.gap.to_string();
+        input.update(cx, |input, cx| input.set_value(value, window, cx));
+    }
+
     /// Apply a keyboard rect transform to the selected zone through the
     /// same optimistic commit path as a drag-end (`commit_zone_rect`).
     fn apply_keyboard_rect(
@@ -407,6 +568,15 @@ fn confirm_ok_variant(destructive: bool) -> ButtonVariant {
 /// unparsable (the commit path restores last-good text and errors).
 fn parse_split_ratio(text: &str) -> Option<f32> {
     text.trim().parse::<f32>().ok().map(|v| v.clamp(0.05, 0.95))
+}
+
+/// Parse toolbar Gap text (Fix 2): a whole number in 0–20. `None` =
+/// invalid (Enter restores the previous value; Apply-to-all no-ops).
+fn parse_toolbar_gap(text: &str) -> Option<i32> {
+    match text.trim().parse::<i32>() {
+        Ok(v) if (0..=20).contains(&v) => Some(v),
+        _ => None,
+    }
 }
 
 /// Centred capped column for form views (Task 5.2): a full-width row
@@ -479,6 +649,7 @@ impl Render for RootView {
         });
         self.inspector
             .update(cx, |i, cx| i.sync_from_selection(zone, window, cx));
+        self.sync_toolbar_gap(zone, window, cx);
         self.picker.update(cx, |p, cx| {
             p.sync(window, cx);
             p.flush_pending(window, cx);
@@ -4038,6 +4209,50 @@ mod tests {
                 .iter()
                 .any(|e| e.value() == Some("Zone tints (hex, comma separated)"))),
             "search 'overlay' must show the Overlay page"
+        );
+        // Fix 5: snapping items are found by the "snapping" keyword;
+        // searching "editor" shows the Editor canvas inputs but no
+        // longer surfaces the snapping toggles.
+        window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let state = form.read(app).settings_state().clone();
+            state.update(app, |s, cx| s.set_query("snapping", window, cx));
+        });
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("Drag-snap trigger"))),
+            "search 'snapping' must show the snapping items"
+        );
+        window.update(|window, app| {
+            let form = app
+                .global::<AppServices>()
+                .settings_form
+                .clone()
+                .expect("settings form registered");
+            let state = form.read(app).settings_state().clone();
+            state.update(app, |s, cx| s.set_query("editor", window, cx));
+        });
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("Grid columns"))),
+            "search 'editor' must show the Editor canvas inputs"
+        );
+        assert!(
+            !window.update(|window, _app| window
+                .elements()
+                .iter()
+                .any(|e| e.value() == Some("Drag-snap trigger"))),
+            "search 'editor' must not show snapping items (Fix 5 keywords)"
         );
         window.update(|window, app| {
             let form = app
@@ -7741,6 +7956,437 @@ mod tests {
         assert_eq!(split_ratio, 0.5, "rejected text must not change the ratio");
     }
 
+    // ---- Fix 2: toolbar Gap input (pending-state mechanism) ----
+
+    /// Fix 2 harness: RootView over a two-zone snapshot (zone 1 gap 8,
+    /// zone 2 gap 0) with a recording command pump. Returns the window,
+    /// the root view, and the recorded payload debug strings.
+    fn toolbar_gap_harness(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        &mut gpui_kit::VisualTestContext,
+        gpui_kit::Entity<RootView>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded_pump = recorded.clone();
+        let (cmd_requests_tx, mut cmd_requests_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+        let (root_view, window) = cx.add_window_view(move |window, cx| {
+            gpui_kit::init(cx);
+            cx.spawn(async move |_this, _cx| {
+                while let Some(req) = cmd_requests_rx.recv().await {
+                    recorded_pump
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", req.payload));
+                    let _ = req.reply.send(Ok(serde_json::json!({ "ok": true })));
+                }
+            })
+            .detach();
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            let zone1 = crate::api::dto::ZoneDto {
+                id: 1,
+                label: "Alpha".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 50.0,
+                h: 100.0,
+                gap: 8,
+                ..Default::default()
+            };
+            let zone2 = crate::api::dto::ZoneDto {
+                id: 2,
+                label: "Beta".into(),
+                x: 50.0,
+                y: 0.0,
+                w: 50.0,
+                h: 100.0,
+                gap: 0,
+                ..Default::default()
+            };
+            inner.draft.active_mut().zones = vec![zone1.into(), zone2.into()];
+            inner.push_history();
+            let snap = inner.state_snapshot(
+                crate::api::dto::RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                &crate::system::HotkeyFailures::default(),
+                false,
+            );
+            let app_store = cx.new(|_| AppStore::new());
+            app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
+            let editor_store = cx.new(|_| EditorStore::new());
+            let dialog_service = cx.new(|_| DialogService::new());
+            let canvas_store = cx.new(|cx| CanvasStore::new(cx));
+            let apply_results = cx.new(|_| ApplyResultsStore::default());
+            let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            cx.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service: dialog_service.clone(),
+                canvas_store: canvas_store.clone(),
+                apply_results,
+                resizable_state: resizable_state.clone(),
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+            });
+            RootView::new(
+                window,
+                cx,
+                app_store,
+                editor_store,
+                dialog_service,
+                resizable_state,
+                canvas_store,
+            )
+        });
+        window.simulate_resize(gpui_kit::size(gpui_kit::px(1280.0), gpui_kit::px(800.0)));
+        window.run_until_parked();
+        (window, root_view, recorded)
+    }
+
+    fn toolbar_gap_select(window: &mut gpui_kit::VisualTestContext, zone_id: Option<i32>) {
+        window.update(|_, app| {
+            let canvas = app.global::<AppServices>().canvas_store.clone();
+            canvas.update(app, |c, cx| {
+                c.selected_zone = zone_id;
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+    }
+
+    /// Focus the toolbar Gap input, clear it, then type real keystrokes
+    /// (so `InputEvent::Change` mirrors the text into pending state —
+    /// `set_value` alone emits no Change).
+    fn toolbar_gap_type(
+        window: &mut gpui_kit::VisualTestContext,
+        root: &gpui_kit::Entity<RootView>,
+        text: &str,
+    ) {
+        use gpui_kit::Focusable;
+
+        window.update(|window, app| {
+            let gap_input = root.read(app).gap_input.clone();
+            let handle = gap_input.read(app).focus_handle(app);
+            window.focus(&handle, app);
+            gap_input.update(app, |i, cx| i.set_value("".to_string(), window, cx));
+            window.input(text, app);
+        });
+        window.run_until_parked();
+    }
+
+    /// `(input text, pending text, input disabled)` for the toolbar Gap.
+    fn toolbar_gap_state(
+        window: &mut gpui_kit::VisualTestContext,
+        root: &gpui_kit::Entity<RootView>,
+    ) -> (String, String, bool) {
+        window.update(|_, app| {
+            let root = root.read(app);
+            (
+                root.gap_input.read(app).value().to_string(),
+                root.gap_input_text.clone(),
+                root.gap_input.read(app).presentation().is_disabled(),
+            )
+        })
+    }
+
+    fn toolbar_gap_drain(recorded: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        std::mem::take(&mut *recorded.lock().unwrap())
+    }
+
+    /// Fix 2: the toolbar Gap input seeds from the selected zone (8 then
+    /// 0), is disabled with no selection (mirroring Split/Remove), and
+    /// the Inspector no longer renders a Gap field or Apply-to-all button.
+    #[gpui_kit::test]
+    fn toolbar_gap_seeded_per_selected_zone_and_disabled_without_selection(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (window, root, _recorded) = toolbar_gap_harness(cx);
+
+        // No selection: input + Apply-to-all disabled.
+        let (_text, _pending, disabled) = toolbar_gap_state(window, &root);
+        assert!(disabled, "gap input must be disabled with no selection");
+        let apply_disabled =
+            window.update(|window, _app| window.find("toolbar-gap-apply-all").disabled());
+        assert_eq!(
+            apply_disabled,
+            Some(true),
+            "Apply to all must be disabled with no selection"
+        );
+
+        // Zone 1 (gap 8): seeded, enabled.
+        toolbar_gap_select(window, Some(1));
+        let (text, pending, disabled) = toolbar_gap_state(window, &root);
+        assert_eq!(text, "8", "gap input must seed from zone 1");
+        assert_eq!(pending, "8", "pending must seed from zone 1");
+        assert!(!disabled, "gap input must enable with a selection");
+        let apply_disabled =
+            window.update(|window, _app| window.find("toolbar-gap-apply-all").disabled());
+        assert_ne!(
+            apply_disabled,
+            Some(true),
+            "Apply to all must enable with a selection"
+        );
+
+        // Inspector (Process tab, zone selected) renders no Gap field
+        // and no "Apply to all zones" button; the toolbar controls do.
+        let has_value = |window: &mut gpui_kit::VisualTestContext, value: &str| {
+            window.update(|window, _app| window.elements().iter().any(|e| e.value() == Some(value)))
+        };
+        assert!(
+            !has_value(window, "Gap (0–20 px)"),
+            "Inspector must no longer render the Gap field"
+        );
+        assert!(
+            !has_value(window, "Apply to all zones"),
+            "Inspector must no longer render Apply to all zones"
+        );
+        // Positive control: the Inspector Process tab did render.
+        assert!(
+            has_value(window, "Label"),
+            "Inspector Process tab must render (positive control)"
+        );
+        let has_label = |window: &mut gpui_kit::VisualTestContext, label: &str| {
+            window.update(|window, _app| window.try_find_by_label(label).is_some())
+        };
+        assert!(
+            has_label(window, "Apply to all"),
+            "toolbar Apply to all must render"
+        );
+        assert!(
+            has_label(window, "Show gaps"),
+            "preview toggle must be labelled Show gaps"
+        );
+
+        // Zone 2 (gap 0): reseeds.
+        toolbar_gap_select(window, Some(2));
+        let (text, pending, _disabled) = toolbar_gap_state(window, &root);
+        assert_eq!(text, "0", "gap input must reseed from zone 2");
+        assert_eq!(pending, "0", "pending must reseed from zone 2");
+
+        // Deselect: disabled again.
+        toolbar_gap_select(window, None);
+        let (_text, _pending, disabled) = toolbar_gap_state(window, &root);
+        assert!(disabled, "gap input must disable again with no selection");
+    }
+
+    /// Fix 2 double-undo proof: type "5" then a REAL click on Apply to
+    /// all (mousedown blurs the input first) dispatches exactly one
+    /// ZoneGapSetAll(5) and zero ZoneUpdate; one Undo restores all gaps.
+    #[gpui_kit::test]
+    fn toolbar_gap_type_and_apply_to_all_dispatches_single_zone_gap_set_all(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (window, root, recorded) = toolbar_gap_harness(cx);
+        toolbar_gap_select(window, Some(1));
+        toolbar_gap_type(window, &root, "5");
+        let (text, pending, _disabled) = toolbar_gap_state(window, &root);
+        assert_eq!(text, "5");
+        assert_eq!(pending, "5", "Change must mirror typed text into pending");
+        let _ = toolbar_gap_drain(&recorded);
+
+        // Real click sequence (includes blur of the gap input).
+        window.update(|window, app| window.click("toolbar-gap-apply-all", app));
+        window.run_until_parked();
+        let payloads = toolbar_gap_drain(&recorded);
+        assert_eq!(
+            payloads.len(),
+            1,
+            "type + Apply to all must dispatch exactly once: {payloads:?}"
+        );
+        assert!(
+            payloads[0].contains("ZoneGapSetAll") && payloads[0].contains("gap: 5"),
+            "must dispatch ZoneGapSetAll(5): {}",
+            payloads[0]
+        );
+        assert!(
+            !payloads.iter().any(|p| p.contains("ZoneUpdate")),
+            "must dispatch zero ZoneUpdate (no double undo): {payloads:?}"
+        );
+
+        // One Undo (toolbar button) is the single undo step for the action
+        // (run_history also refreshes with a StateGet afterwards).
+        window.update(|window, app| window.click("undo", app));
+        window.run_until_parked();
+        let payloads = toolbar_gap_drain(&recorded);
+        assert_eq!(
+            payloads.iter().filter(|p| p.contains("Undo")).count(),
+            1,
+            "one Undo click must dispatch exactly one Undo: {payloads:?}"
+        );
+
+        // Worker proof: ZoneGapSetAll(5) on gaps (8, 0) is one history
+        // entry; a single Undo restores both gaps.
+        {
+            use crate::api::commands::{handle, CommandContext, CommandPayload};
+            let queue = std::sync::Arc::new(crate::native_loop::NativeQueue::new());
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                queue.clone(),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            let notifier = crate::native_loop::NativeNotifier::new(
+                queue.clone(),
+                std::sync::Arc::new(std::sync::OnceLock::new()),
+            );
+            let mut cache = None;
+            let mut ctx = CommandContext {
+                notifier: std::sync::Arc::new(notifier),
+                shutdown: shutdown.clone(),
+                running_cache: &mut cache,
+                hotkey_failures: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            };
+            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            let zone = |id: i32, gap: i32| {
+                crate::api::dto::ZoneDto {
+                    id,
+                    gap,
+                    ..Default::default()
+                }
+                .into()
+            };
+            inner.draft.active_mut().zones = vec![zone(1, 8), zone(2, 0)];
+            inner.push_history();
+            handle(
+                CommandPayload::ZoneGapSetAll { gap: 5 },
+                &mut inner,
+                &mut ctx,
+            )
+            .unwrap();
+            assert!(
+                inner.draft.active().zones.iter().all(|z| z.gap == 5),
+                "ZoneGapSetAll(5) must set every gap to 5"
+            );
+            handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
+            let gaps: Vec<i32> = inner.draft.active().zones.iter().map(|z| z.gap).collect();
+            assert_eq!(gaps, vec![8, 0], "one Undo must restore all gaps");
+        }
+    }
+
+    /// Fix 2: type + Enter commits the pending text as exactly one
+    /// ZoneUpdate for the selected zone.
+    #[gpui_kit::test]
+    fn toolbar_gap_type_and_enter_dispatches_single_zone_update(cx: &mut gpui_kit::TestAppContext) {
+        let (window, root, recorded) = toolbar_gap_harness(cx);
+        toolbar_gap_select(window, Some(1));
+        toolbar_gap_type(window, &root, "12");
+        let (_text, pending, _disabled) = toolbar_gap_state(window, &root);
+        assert_eq!(pending, "12");
+        let _ = toolbar_gap_drain(&recorded);
+
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        let payloads = toolbar_gap_drain(&recorded);
+        assert_eq!(
+            payloads.len(),
+            1,
+            "type + Enter must dispatch exactly once: {payloads:?}"
+        );
+        assert!(
+            payloads[0].contains("ZoneUpdate") && payloads[0].contains("gap: 12"),
+            "Enter must dispatch ZoneUpdate with gap 12: {}",
+            payloads[0]
+        );
+        assert!(
+            !payloads.iter().any(|p| p.contains("ZoneGapSetAll")),
+            "Enter must not dispatch ZoneGapSetAll: {payloads:?}"
+        );
+    }
+
+    /// Fix 2: type, then select another zone — zero dispatches and the
+    /// pending text reseeds to the new zone's gap (edit discarded).
+    #[gpui_kit::test]
+    fn toolbar_gap_type_and_select_other_zone_discards_pending_without_dispatch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (window, root, recorded) = toolbar_gap_harness(cx);
+        toolbar_gap_select(window, Some(1));
+        toolbar_gap_type(window, &root, "5");
+        let (_text, pending, _disabled) = toolbar_gap_state(window, &root);
+        assert_eq!(pending, "5");
+        let _ = toolbar_gap_drain(&recorded);
+
+        toolbar_gap_select(window, Some(2));
+        let payloads = toolbar_gap_drain(&recorded);
+        assert!(
+            payloads.is_empty(),
+            "selection change must dispatch nothing: {payloads:?}"
+        );
+        let (text, pending, _disabled) = toolbar_gap_state(window, &root);
+        assert_eq!(text, "0", "input must reseed to zone 2 gap");
+        assert_eq!(pending, "0", "pending must reseed to zone 2 gap");
+    }
+
+    /// Fix 2: invalid pending text + Apply to all dispatches nothing.
+    #[gpui_kit::test]
+    fn toolbar_gap_invalid_apply_to_all_dispatches_nothing(cx: &mut gpui_kit::TestAppContext) {
+        let (window, root, recorded) = toolbar_gap_harness(cx);
+        toolbar_gap_select(window, Some(1));
+        for invalid in ["99", "abc"] {
+            toolbar_gap_type(window, &root, invalid);
+            let (_text, pending, _disabled) = toolbar_gap_state(window, &root);
+            assert_eq!(pending, invalid, "pending must mirror typed text");
+            let _ = toolbar_gap_drain(&recorded);
+            window.update(|window, app| window.click("toolbar-gap-apply-all", app));
+            window.run_until_parked();
+            let payloads = toolbar_gap_drain(&recorded);
+            assert!(
+                payloads.is_empty(),
+                "invalid {invalid:?} + Apply to all must dispatch nothing: {payloads:?}"
+            );
+        }
+    }
+
+    /// Fix 2: invalid text + Enter restores the previous value in both
+    /// the input and pending state, with zero dispatches.
+    #[gpui_kit::test]
+    fn toolbar_gap_invalid_enter_restores_previous_value(cx: &mut gpui_kit::TestAppContext) {
+        let (window, root, recorded) = toolbar_gap_harness(cx);
+        toolbar_gap_select(window, Some(1));
+        for invalid in ["99", "abc"] {
+            toolbar_gap_type(window, &root, invalid);
+            let _ = toolbar_gap_drain(&recorded);
+            window.simulate_keystrokes("enter");
+            window.run_until_parked();
+            let payloads = toolbar_gap_drain(&recorded);
+            assert!(
+                payloads.is_empty(),
+                "invalid {invalid:?} + Enter must dispatch nothing: {payloads:?}"
+            );
+            let (text, pending, _disabled) = toolbar_gap_state(window, &root);
+            assert_eq!(text, "8", "invalid Enter must restore input text");
+            assert_eq!(pending, "8", "invalid Enter must restore pending text");
+        }
+    }
+
     /// Editor rail rows: with a long profile name (applied + selected),
     /// the name truncates on line 1 with the Applied pill inline, the
     /// pluralized zone count sits on line 2, no Selected pill renders
@@ -7992,7 +8638,8 @@ mod tests {
             "Split ↕",
             "Merge",
             "Remove",
-            "Gap",
+            "Apply to all",
+            "Show gaps",
             "Preview",
             "Revert",
             "Disable layout",
@@ -8043,6 +8690,18 @@ mod tests {
             ratio_label.origin.x >= gpui_kit::px(0.0)
                 && ratio_label.origin.x + ratio_label.size.width <= gpui_kit::px(960.0),
             "ratio label bounds {ratio_label:?} must be inside the 960x600 window"
+        );
+
+        // Fix 2: the toolbar Gap input renders inside the window too.
+        let gap_bounds = window
+            .debug_bounds("toolbar-gap")
+            .expect("gap input bounds must be recorded");
+        assert!(
+            gap_bounds.origin.x >= gpui_kit::px(0.0)
+                && gap_bounds.origin.y >= gpui_kit::px(0.0)
+                && gap_bounds.origin.x + gap_bounds.size.width <= gpui_kit::px(960.0)
+                && gap_bounds.origin.y + gap_bounds.size.height <= gpui_kit::px(600.0),
+            "gap input bounds {gap_bounds:?} must be inside the 960x600 window"
         );
 
         // Ratio chevron reads as attached to the input: same line,
@@ -8158,7 +8817,7 @@ mod tests {
 
         // Wide width: row 1 shares one y band, row 2 sits below it on
         // its own band, and the right groups pin to the right edge
-        // (⋯ after Launch & Arrange on row 1; Gap on row 2).
+        // (⋯ after Launch & Arrange on row 1; Show gaps on row 2).
         window.simulate_resize(gpui_kit::size(gpui_kit::px(1920.0), gpui_kit::px(1080.0)));
         window.run_until_parked();
         let spread = |values: &[f32]| {

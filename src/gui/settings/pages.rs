@@ -191,7 +191,7 @@ impl SettingsForm {
             }),
         )
         .description("Hold this key while dragging a window to show zones")
-        .keywords(["editor", "drag", "snap"])
+        .keywords(["snapping", "drag", "snap"])
         .disabled(!self.synced);
 
         let form_right = this.clone();
@@ -214,7 +214,7 @@ impl SettingsForm {
             }),
         )
         .description("Press the right mouse button during a drag to toggle snapping on or off")
-        .keywords(["editor", "drag", "snap", "right-click"])
+        .keywords(["snapping", "drag", "snap", "right-click"])
         .disabled(!self.synced);
 
         let form_always = this.clone();
@@ -239,7 +239,7 @@ impl SettingsForm {
         .description(
             "Zones appear on every drag; hold the drag-snap modifier to drag without snapping",
         )
-        .keywords(["editor", "drag", "snap", "always"])
+        .keywords(["snapping", "drag", "snap", "always"])
         .disabled(!self.synced);
 
         // F4: restore the pre-snap window size when unsnapping (drop
@@ -266,7 +266,7 @@ impl SettingsForm {
         .description(
             "Dropping a snapped window outside the zones (or pressing Ctrl+Alt+End) restores its size from before it was snapped",
         )
-        .keywords(["editor", "drag", "snap", "unsnap", "restore", "size"])
+        .keywords(["snapping", "drag", "snap", "unsnap", "restore", "size"])
         .disabled(!self.synced);
 
         // F7: auto-snap newly opened windows into their assigned zone.
@@ -292,7 +292,7 @@ impl SettingsForm {
         .description(
             "Windows whose app is assigned to a zone in the applied profile move into that zone when they open",
         )
-        .keywords(["editor", "snap", "auto", "new", "windows", "zone"])
+        .keywords(["snapping", "snap", "auto", "new", "windows", "zone"])
         .disabled(!self.synced);
 
         // Last-known-zone memory: unassigned new windows reuse the zone
@@ -320,7 +320,7 @@ impl SettingsForm {
         .description(
             "Requires auto-snap above: a new window whose app has no zone assignment opens in the last zone that app was snapped into",
         )
-        .keywords(["editor", "snap", "auto", "new", "windows", "last", "zone", "memory"])
+        .keywords(["snapping", "snap", "auto", "new", "windows", "last", "zone", "memory"])
         .disabled(!self.synced || !self.auto_snap_new_windows);
 
         // Snap assist: live thumbnails of other windows in the empty
@@ -347,7 +347,7 @@ impl SettingsForm {
         .description(
             "After you drag-snap a window, other open windows appear as thumbnails in the remaining empty zones",
         )
-        .keywords(["editor", "drag", "snap", "assist", "thumbnails", "empty", "zones"])
+        .keywords(["snapping", "drag", "snap", "assist", "thumbnails", "empty", "zones"])
         .disabled(!self.synced);
 
         // Feature B: make the dragged window translucent during a drag.
@@ -373,7 +373,7 @@ impl SettingsForm {
         .description(
             "The window being dragged turns translucent while zones are shown, and returns to opaque when dropped",
         )
-        .keywords(["editor", "drag", "transparent", "window", "translucent"])
+        .keywords(["snapping", "drag", "transparent", "window", "translucent"])
         .disabled(!self.synced);
 
         let snapping_page =
