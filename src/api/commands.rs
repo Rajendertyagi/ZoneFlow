@@ -2034,7 +2034,11 @@ pub fn handle(
                 // F4: remember the pre-snap rect (first-seen only) before
                 // the move so a later unsnap can restore this size.
                 inner.unsnap_cache.record(hwnd);
-                crate::engine::move_window_raw(hwnd, target_rect);
+                crate::engine::move_window_with_retries(
+                    windows::Win32::Foundation::HWND(hwnd as *mut _),
+                    target_rect,
+                    inner.draft.settings.dwm_snap_retries,
+                );
                 // Last-known-zone memory + snap assist at the success
                 // point (zone found + move issued), under the SELECTED
                 // profile whose geometry resolved the drop.

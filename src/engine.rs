@@ -35,9 +35,9 @@ use crate::engine_core::{
 pub use crate::engine_core::{compute_zones, zone_by_id, Rect};
 
 /// Default number of times a window position is applied to work around DWM's
-/// async snap. `move_window` keeps this default so its public signature stays
-/// unchanged for compatibility; callers that have a config can use
-/// [`move_window_with_retries`] with `settings.dwm_snap_retries` instead.
+/// async snap. Used by `execute_zone` for callers without a config; callers
+/// that have a config use [`move_window_with_retries`] with
+/// `settings.dwm_snap_retries` instead.
 const DWM_SNAP_RETRIES: u32 = 2;
 
 /// Default minimum window size (px) used when no config is available. Callers
@@ -156,10 +156,6 @@ fn invisible_borders(hwnd: HWND) -> (i32, i32, i32, i32) {
     }
 }
 
-pub fn move_window_raw(raw: isize, zone: Rect) {
-    move_window(HWND(raw as *mut _), zone);
-}
-
 /// Owning process id of `hwnd` (0 when the query fails). Used by the F7
 /// auto-snap path to resolve the window's executable path.
 pub fn window_pid(hwnd: HWND) -> u32 {
@@ -208,14 +204,23 @@ pub fn move_window_keep_size(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-pub fn move_window(hwnd: HWND, zone: Rect) {
-    move_window_with_retries(hwnd, zone, DWM_SNAP_RETRIES);
-}
-
-/// Move `hwnd` into `zone`, applying the position `retries` times to work
-/// around DWM's asynchronous snap. Pass `settings.dwm_snap_retries` here when a
-/// config is available; [`move_window`] is the fixed-default wrapper kept for
-/// API compatibility.
+/// Move `hwnd` into `zone`, verifying the landed visible frame after each
+/// placement and correcting it until it matches `zone` exactly and stably
+/// (or the iteration budget runs out). Pass `settings.dwm_snap_retries`
+/// here when a config is available. The iteration count is
+/// `max(retries, 1)` — so `retries = 0` still places the window once —
+/// raised to at least 3 for windows that were iconic/zoomed, whose frame
+/// may need extra placements to converge after restore/un-maximize.
+///
+/// A single exact read-back is not trusted: custom-frame windows (e.g.
+/// Chromium) can report a transiently exact extended frame during the
+/// restore/un-maximize + `SetWindowPos` transition that drifts a few px
+/// as the insets settle. So an exact first read is re-checked after a
+/// second settle, and only a second exact read breaks the loop; any
+/// mismatch instead delta-corrects the outer target from the actual
+/// landed frame. Worst case: iconic/zoomed ≈ pre-settle 100ms +
+/// ≤3×(place + 2×100ms) ≈ 700ms/window; visible fast path ≈ 60ms
+/// (2×30ms settles on the first placement).
 ///
 /// # Safety contract
 /// `hwnd` must be a valid window handle for the duration of the call. The
@@ -228,6 +233,7 @@ pub fn move_window_with_retries(hwnd: HWND, zone: Rect, retries: u32) {
     // pointers. All calls are synchronous and self-contained.
     unsafe {
         let was_iconic = IsIconic(hwnd).as_bool();
+        let was_zoomed = IsZoomed(hwnd).as_bool();
         let was_visible = ShowWindow(hwnd, SW_RESTORE);
         if !was_visible.as_bool() {
             tracing::debug!("ShowWindow(SW_RESTORE) reported the window was previously hidden");
@@ -241,25 +247,96 @@ pub fn move_window_with_retries(hwnd: HWND, zone: Rect, retries: u32) {
         ) {
             tracing::warn!(error = %e, "DwmSetWindowAttribute(corner preference) failed");
         }
-        if was_iconic {
-            // A just-restored minimized window needs a beat to leave the
-            // minimized state before SetWindowPos can place it reliably.
+        if was_iconic || was_zoomed {
+            // A just-restored minimized/maximized window needs a beat to
+            // leave that state (and settle its frame) before SetWindowPos
+            // can place it reliably.
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        let settle_ms = if was_iconic || was_zoomed { 100 } else { 30 };
+        let mut attempts = retries.max(1);
+        if was_iconic || was_zoomed {
+            attempts = attempts.max(3);
+        }
+        // Direct DWM read-back (not `window_frame_rect`, whose
+        // `GetWindowRect` fallback would mask a DWM failure).
+        let read_visible = || -> windows::core::Result<Rect> {
+            // SAFETY: covered by the enclosing `unsafe` block. `hwnd` is
+            // valid for the duration of the call; `dwm` is a local aligned
+            // `RECT` that lives for the whole call and matches the
+            // attribute id/size. No pointer escapes.
+            let mut dwm = RECT::default();
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut dwm as *mut _ as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )?;
+            Ok(Rect {
+                x: dwm.left,
+                y: dwm.top,
+                w: dwm.right - dwm.left,
+                h: dwm.bottom - dwm.top,
+            })
+        };
+        // Iteration 1 measures the invisible borders once; subsequent
+        // iterations delta-correct `target_outer` from the actual landed
+        // frame (authoritative) instead of re-measuring borders, which
+        // can themselves be transient right after a restore.
+        // Worst-case timing: iconic/zoomed ≈ pre-settle 100ms +
+        // ≤3×(place + 2×100ms) ≈ 700ms/window; visible fast path ≈ 60ms.
         let (l, t, r, b) = invisible_borders(hwnd);
-        let target = compensate_rect(zone, (l, t, r, b));
-        for _ in 0..retries {
+        let mut target_outer = compensate_rect(zone, (l, t, r, b));
+        for _ in 0..attempts {
             if let Err(e) = SetWindowPos(
                 hwnd,
                 None,
-                target.x,
-                target.y,
-                target.w,
-                target.h,
+                target_outer.x,
+                target_outer.y,
+                target_outer.w,
+                target_outer.h,
                 SET_WINDOW_POS_FLAGS(0),
             ) {
                 tracing::warn!(error = %e, "SetWindowPos failed while snapping window");
             }
+            // Settle before read-back: some windows (e.g. Chromium during
+            // restore/un-maximize) report a transient extended frame right
+            // after placement, so an immediate read can look exact while
+            // the frame is still moving and settles off-target afterwards.
+            std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+            let visible1 = match read_visible() {
+                Err(e) => {
+                    tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "DwmGetWindowAttribute(extended frame bounds) failed after placement; treating placement as unverifiable");
+                    break;
+                }
+                Ok(visible) => visible,
+            };
+            if visible1 != zone {
+                target_outer.x += zone.x - visible1.x;
+                target_outer.y += zone.y - visible1.y;
+                target_outer.w += zone.w - visible1.w;
+                target_outer.h += zone.h - visible1.h;
+                continue;
+            }
+            // Exact on the first read: verify stability with a second
+            // settle + read before trusting it. Only a second exact read
+            // breaks the loop; a drifted second read delta-corrects the
+            // outer target from the actual landed frame.
+            std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+            let visible2 = match read_visible() {
+                Err(e) => {
+                    tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "DwmGetWindowAttribute(extended frame bounds) failed after placement; treating placement as unverifiable");
+                    break;
+                }
+                Ok(visible) => visible,
+            };
+            if visible2 == zone {
+                break;
+            }
+            target_outer.x += zone.x - visible2.x;
+            target_outer.y += zone.y - visible2.y;
+            target_outer.w += zone.w - visible2.w;
+            target_outer.h += zone.h - visible2.h;
         }
     }
 }
@@ -1494,7 +1571,9 @@ fn arrange_and_apply(
     display_name: &str,
     cache: &mut UnsnapCache,
 ) -> ZoneExecution {
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    if launched {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     // F4: remember the pre-snap rect (first-seen only) before moving.
     cache.record(hwnd.0 as isize);
     move_window_with_retries(hwnd, rect, retries);
@@ -2912,6 +2991,30 @@ mod tests {
         r
     }
 
+    /// Visible frame of a live test window via a direct
+    /// `DWMWA_EXTENDED_FRAME_BOUNDS` read (no `GetWindowRect` fallback),
+    /// so exact-frame assertions cannot be masked by the outer rect.
+    fn test_extended_frame_rect(hwnd: HWND) -> Rect {
+        let mut dwm = RECT::default();
+        // SAFETY: `hwnd` is a live test window; `dwm` is a local out-param
+        // whose size matches the `RECT` expected for this attribute.
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut dwm as *mut _ as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .expect("extended frame bounds on test window");
+        }
+        Rect {
+            x: dwm.left,
+            y: dwm.top,
+            w: dwm.right - dwm.left,
+            h: dwm.bottom - dwm.top,
+        }
+    }
+
     fn destroy_test_window(hwnd: HWND) {
         // SAFETY: `hwnd` was created by this test on this thread.
         unsafe {
@@ -3143,6 +3246,128 @@ mod tests {
             "restored window must land in the target rect: after {after:?}, target {target:?}"
         );
         destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn mover_lands_minimized_window_visible_frame_exactly_on_zone() {
+        let _guard = REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hwnd = create_test_window(200, 200, 420, 320);
+        // SAFETY: `hwnd` is a live test window created above on this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
+        }
+        pump_test_messages();
+        assert!(
+            unsafe { IsIconic(hwnd) }.as_bool(),
+            "window must be minimized before the mover runs"
+        );
+        let target = Rect {
+            x: 300,
+            y: 250,
+            w: 500,
+            h: 400,
+        };
+        move_window_with_retries(hwnd, target, 2);
+        pump_test_messages();
+        assert!(
+            !unsafe { IsIconic(hwnd) }.as_bool(),
+            "mover must restore the minimized window"
+        );
+        assert_eq!(
+            test_extended_frame_rect(hwnd),
+            target,
+            "minimized window's visible frame must land pixel-exact on the zone"
+        );
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn mover_lands_maximized_window_visible_frame_exactly_on_zone() {
+        let _guard = REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hwnd = create_test_window(200, 200, 420, 320);
+        // SAFETY: `hwnd` is a live test window created above on this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+        pump_test_messages();
+        assert!(
+            unsafe { IsZoomed(hwnd) }.as_bool(),
+            "window must be maximized before the mover runs"
+        );
+        let target = Rect {
+            x: 300,
+            y: 250,
+            w: 500,
+            h: 400,
+        };
+        move_window_with_retries(hwnd, target, 2);
+        pump_test_messages();
+        assert!(
+            !unsafe { IsZoomed(hwnd) }.as_bool(),
+            "mover must un-maximize the window"
+        );
+        assert_eq!(
+            test_extended_frame_rect(hwnd),
+            target,
+            "maximized window's visible frame must land pixel-exact on the zone"
+        );
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn mover_lands_visible_window_visible_frame_exactly_on_zone() {
+        let _guard = REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hwnd = create_test_window(200, 200, 420, 320);
+        let target = Rect {
+            x: 300,
+            y: 250,
+            w: 500,
+            h: 400,
+        };
+        move_window_with_retries(hwnd, target, 2);
+        pump_test_messages();
+        assert_eq!(
+            test_extended_frame_rect(hwnd),
+            target,
+            "visible window's visible frame must land pixel-exact on the zone"
+        );
+        // retries=0 must still place once (iterations = max(retries, 1)).
+        let target2 = Rect {
+            x: 350,
+            y: 300,
+            w: 450,
+            h: 350,
+        };
+        move_window_with_retries(hwnd, target2, 0);
+        pump_test_messages();
+        assert_eq!(
+            test_extended_frame_rect(hwnd),
+            target2,
+            "retries=0 must still place the window exactly once"
+        );
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn mover_with_invalid_hwnd_treats_readback_failure_as_unverifiable() {
+        // Read-back failure path (harness proxy): an invalid handle makes
+        // every Win32 call fail, including the direct extended-frame read,
+        // so the mover must stop after that placement instead of looping
+        // or panicking. A live window whose DWM read fails mid-flight is
+        // not reproducible in this harness.
+        let target = Rect {
+            x: 300,
+            y: 250,
+            w: 500,
+            h: 400,
+        };
+        move_window_with_retries(HWND(std::ptr::null_mut()), target, 2);
     }
 
     #[test]
