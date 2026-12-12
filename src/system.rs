@@ -453,13 +453,13 @@ const FIXED_HOTKEY_ACTIONS: &[(&str, &str, Option<&str>, Action)] = &[
     (
         "maximize",
         "Maximize window",
-        Some("Win+Up"),
+        Some("Ctrl+Alt+Home"),
         Action::Maximize,
     ),
     (
         "restore",
         "Restore window",
-        Some("Win+Down"),
+        Some("Ctrl+Alt+End"),
         Action::Restore,
     ),
     (
@@ -566,7 +566,7 @@ pub fn combined_bindings(cfg: &AppConfig) -> BTreeMap<String, String> {
 ///
 /// `global-hotkey` accepts `Ctrl`, `Alt`, `Shift`, `Meta`/`Cmd`/`Super` and
 /// key names such as `1`, `Left`, `Up`, `R`, but not `Win`. Map `Win`/`Windows`
-/// to `Meta` so the config defaults (`"Win+Up"`, `"Win+Down"`) parse correctly.
+/// to `Meta` so user bindings such as `"Win+Up"` parse correctly.
 /// Canonical comparison key for duplicate-hotkey detection (N10):
 /// modifiers sorted into Ctrl, Alt, Shift, Win/Meta order, everything
 /// lowercased, `Win`/`Windows` folded to `meta` (via
@@ -781,9 +781,9 @@ mod tests {
         ));
     }
 
-    /// Task 5.9 (#54): registry defaults are byte-for-byte the previous
-    /// 17-entry default map (config compatibility), and every entry
-    /// with a default binding classifies Register with its action.
+    /// Task 5.9 (#54): registry defaults match the expected default map
+    /// (config compatibility), and every entry with a default binding
+    /// classifies Register with its action.
     #[test]
     fn registry_defaults_match_previous_map_and_classify() {
         let mut expected: std::collections::BTreeMap<String, String> =
@@ -796,8 +796,8 @@ mod tests {
         expected.insert("move_right".into(), "Ctrl+Alt+Right".into());
         expected.insert("move_up".into(), "Ctrl+Alt+Up".into());
         expected.insert("move_down".into(), "Ctrl+Alt+Down".into());
-        expected.insert("maximize".into(), "Win+Up".into());
-        expected.insert("restore".into(), "Win+Down".into());
+        expected.insert("maximize".into(), "Ctrl+Alt+Home".into());
+        expected.insert("restore".into(), "Ctrl+Alt+End".into());
         expected.insert("reload".into(), "Ctrl+Alt+R".into());
         // F3: zone-cycle defaults join the map (additive).
         expected.insert("next_in_zone".into(), "Ctrl+Alt+PageDown".into());
