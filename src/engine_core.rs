@@ -388,6 +388,20 @@ pub fn compensate_rect(zone: Rect, borders: (i32, i32, i32, i32)) -> Rect {
     }
 }
 
+/// Per-edge correction that moves a landed visible frame onto the zone:
+/// `(dx, dy, dw, dh)` = zone − visible for each component. Adding the
+/// result to the outer target rect delta-corrects the next placement.
+/// Pure arithmetic — safe for any rects, including the minimized-window
+/// sentinel frame (160×28 at −32000,−32000) and negative coordinates.
+pub fn mover_delta(zone: Rect, visible: Rect) -> (i32, i32, i32, i32) {
+    (
+        zone.x - visible.x,
+        zone.y - visible.y,
+        zone.w - visible.w,
+        zone.h - visible.h,
+    )
+}
+
 /// A single keyboard injection instruction, decoupled from Win32 so it can be
 /// unit-tested. `send_text`/`send_keys` in `engine.rs` turn these into SendInput.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1083,6 +1097,68 @@ mod tests {
             h: 110,
         };
         assert_eq!(border_offsets(win, dwm), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn mover_delta_table() {
+        let zone = Rect {
+            x: 100,
+            y: 100,
+            w: 400,
+            h: 300,
+        };
+        // Exact frame needs no correction.
+        assert_eq!(mover_delta(zone, zone), (0, 0, 0, 0));
+        // Per-edge drift.
+        assert_eq!(
+            mover_delta(
+                zone,
+                Rect {
+                    x: 90,
+                    y: 110,
+                    w: 380,
+                    h: 320,
+                },
+            ),
+            (10, -10, 20, -20)
+        );
+        // Minimized sentinel visible frame (160x28 at -32000,-32000):
+        // delta computed without panic.
+        assert_eq!(
+            mover_delta(
+                Rect {
+                    x: 300,
+                    y: 250,
+                    w: 500,
+                    h: 400,
+                },
+                Rect {
+                    x: -32000,
+                    y: -32000,
+                    w: 160,
+                    h: 28,
+                },
+            ),
+            (32300, 32250, 340, 372)
+        );
+        // Negative coordinates.
+        assert_eq!(
+            mover_delta(
+                Rect {
+                    x: -500,
+                    y: -400,
+                    w: 300,
+                    h: 200,
+                },
+                Rect {
+                    x: -480,
+                    y: -420,
+                    w: 280,
+                    h: 220,
+                },
+            ),
+            (-20, 20, 20, -20)
+        );
     }
 
     #[test]

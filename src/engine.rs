@@ -29,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::engine_core::{
     border_offsets, compensate_rect, decide_attribution, describe_windows,
     duplicate_app_assignments, filter_job_windows, keys_to_events, launch_spec, launch_target,
-    text_to_events, validate_script_path, AttributionDecision, CandidateWindow, KeyEvent,
-    LaunchSpec,
+    mover_delta, text_to_events, validate_script_path, AttributionDecision, CandidateWindow,
+    KeyEvent, LaunchSpec,
 };
 pub use crate::engine_core::{compute_zones, zone_by_id, Rect};
 
@@ -227,6 +227,30 @@ pub fn move_window_keep_size(hwnd: HWND, x: i32, y: i32) {
 /// function performs only synchronous Win32 calls with self-contained, local
 /// buffers (see the inline `SAFETY` notes).
 pub fn move_window_with_retries(hwnd: HWND, zone: Rect, retries: u32) {
+    move_window_with_settles(
+        hwnd,
+        zone,
+        retries,
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(30),
+        std::time::Duration::from_millis(100),
+    );
+}
+
+/// Mover implementation with explicit settle durations. Production callers
+/// go through [`move_window_with_retries`] (pre-settle 100ms for a
+/// just-restored iconic/zoomed window, then 30ms settles for a visible
+/// window or 100ms for a restored one); real-window tests call this
+/// directly with 1ms settles because standard-frame test windows settle
+/// instantly. Behavior is otherwise identical.
+fn move_window_with_settles(
+    hwnd: HWND,
+    zone: Rect,
+    retries: u32,
+    pre_settle: std::time::Duration,
+    settle_normal: std::time::Duration,
+    settle_restored: std::time::Duration,
+) {
     // SAFETY: `hwnd` is valid for the duration of the calls. `pref` is a local
     // `i32` whose address and size match the DWORD expected by
     // `DWMWA_WINDOW_CORNER_PREFERENCE`. `SetWindowPos` receives no borrowed
@@ -251,9 +275,13 @@ pub fn move_window_with_retries(hwnd: HWND, zone: Rect, retries: u32) {
             // A just-restored minimized/maximized window needs a beat to
             // leave that state (and settle its frame) before SetWindowPos
             // can place it reliably.
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(pre_settle);
         }
-        let settle_ms = if was_iconic || was_zoomed { 100 } else { 30 };
+        let settle = if was_iconic || was_zoomed {
+            settle_restored
+        } else {
+            settle_normal
+        };
         let mut attempts = retries.max(1);
         if was_iconic || was_zoomed {
             attempts = attempts.max(3);
@@ -303,7 +331,7 @@ pub fn move_window_with_retries(hwnd: HWND, zone: Rect, retries: u32) {
             // restore/un-maximize) report a transient extended frame right
             // after placement, so an immediate read can look exact while
             // the frame is still moving and settles off-target afterwards.
-            std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+            std::thread::sleep(settle);
             let visible1 = match read_visible() {
                 Err(e) => {
                     tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "DwmGetWindowAttribute(extended frame bounds) failed after placement; treating placement as unverifiable");
@@ -312,17 +340,18 @@ pub fn move_window_with_retries(hwnd: HWND, zone: Rect, retries: u32) {
                 Ok(visible) => visible,
             };
             if visible1 != zone {
-                target_outer.x += zone.x - visible1.x;
-                target_outer.y += zone.y - visible1.y;
-                target_outer.w += zone.w - visible1.w;
-                target_outer.h += zone.h - visible1.h;
+                let (dx, dy, dw, dh) = mover_delta(zone, visible1);
+                target_outer.x += dx;
+                target_outer.y += dy;
+                target_outer.w += dw;
+                target_outer.h += dh;
                 continue;
             }
             // Exact on the first read: verify stability with a second
             // settle + read before trusting it. Only a second exact read
             // breaks the loop; a drifted second read delta-corrects the
             // outer target from the actual landed frame.
-            std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+            std::thread::sleep(settle);
             let visible2 = match read_visible() {
                 Err(e) => {
                     tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "DwmGetWindowAttribute(extended frame bounds) failed after placement; treating placement as unverifiable");
@@ -333,10 +362,11 @@ pub fn move_window_with_retries(hwnd: HWND, zone: Rect, retries: u32) {
             if visible2 == zone {
                 break;
             }
-            target_outer.x += zone.x - visible2.x;
-            target_outer.y += zone.y - visible2.y;
-            target_outer.w += zone.w - visible2.w;
-            target_outer.h += zone.h - visible2.h;
+            let (dx, dy, dw, dh) = mover_delta(zone, visible2);
+            target_outer.x += dx;
+            target_outer.y += dy;
+            target_outer.w += dw;
+            target_outer.h += dh;
         }
     }
 }
@@ -350,6 +380,46 @@ const UNSNAP_CACHE_CAP: usize = 64;
 /// each other's `restore_active` foreground reads.
 #[cfg(test)]
 pub(crate) static REAL_WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The one shared test-only message pump: drains up to 20 queued messages
+/// for this thread, translating and dispatching each. Single-thread Win32
+/// tests need dispatch for window state (iconic/zoomed/foreground/rect) to
+/// progress, so polling without pumping would never observe the change.
+#[cfg(test)]
+pub(crate) fn pump_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+    for _ in 0..20 {
+        // SAFETY: `msg` is a local aligned MSG valid for the call.
+        unsafe {
+            let mut msg = MSG::default();
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Poll `pred` until it returns true or `timeout` elapses, pumping messages
+/// on every iteration (sleep-only polling is forbidden: single-thread Win32
+/// tests need dispatch to progress window state). Returns the final
+/// predicate result after a last pump + check at the deadline.
+#[cfg(test)]
+pub(crate) fn wait_until<F: FnMut() -> bool>(timeout: std::time::Duration, mut pred: F) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        pump_messages();
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    pump_messages();
+    pred()
+}
 
 /// First-seen pre-snap rects per window (F4 unsnap restore).
 ///
@@ -2183,6 +2253,7 @@ pub fn window_at(x: i32, y: i32) -> Option<HWND> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn normalize_path_is_case_insensitive_and_slash_agnostic() {
@@ -2966,20 +3037,7 @@ mod tests {
     }
 
     fn pump_test_messages() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
-        };
-        for _ in 0..20 {
-            // SAFETY: `msg` is a local aligned MSG valid for the call.
-            unsafe {
-                let mut msg = MSG::default();
-                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    break;
-                }
-                let _ = TranslateMessage(&msg);
-                let _ = DispatchMessageW(&msg);
-            }
-        }
+        pump_messages();
     }
 
     fn test_window_rect(hwnd: HWND) -> RECT {
@@ -3051,22 +3109,27 @@ mod tests {
         assert_eq!(cache.map.get(&(hwnd.0 as isize)), Some(&original));
         move_window_with_retries(hwnd, zone_rect, 2);
         pump_test_messages();
-        let snapped = test_window_rect(hwnd);
-        assert_ne!(
-            (snapped.right - snapped.left, snapped.bottom - snapped.top),
-            (
-                original.right - original.left,
-                original.bottom - original.top
-            ),
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let snapped = test_window_rect(hwnd);
+                (snapped.right - snapped.left, snapped.bottom - snapped.top)
+                    != (
+                        original.right - original.left,
+                        original.bottom - original.top,
+                    )
+            }),
             "snap must change the window size for this test to mean anything"
         );
+        let snapped = test_window_rect(hwnd);
         focus_window_attached(hwnd);
         pump_test_messages();
-        assert_eq!(
-            // SAFETY: GetForegroundWindow takes no arguments and reads no
-            // caller memory.
-            unsafe { GetForegroundWindow() },
-            hwnd,
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                // SAFETY: GetForegroundWindow takes no arguments and reads no
+                // caller memory.
+                let fg = unsafe { GetForegroundWindow() };
+                fg == hwnd
+            }),
             "test window must be foreground for restore_active"
         );
         let outcome = restore_active(&cfg, &mut cache);
@@ -3075,23 +3138,28 @@ mod tests {
             !cache.contains(hwnd.0 as isize),
             "entry consumed by restore"
         );
-        let restored = test_window_rect(hwnd);
         let (ow, oh) = (
             original.right - original.left,
             original.bottom - original.top,
         );
-        let (rw, rh) = (
-            restored.right - restored.left,
-            restored.bottom - restored.top,
-        );
         assert!(
-            (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4,
-            "restored size {rw}x{rh} must match original {ow}x{oh}"
+            wait_until(Duration::from_secs(5), || {
+                let restored = test_window_rect(hwnd);
+                let (rw, rh) = (
+                    restored.right - restored.left,
+                    restored.bottom - restored.top,
+                );
+                (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4
+            }),
+            "restored size must match original {ow}x{oh}"
         );
         // Top-left is kept from the snapped position.
         assert!(
-            (restored.left - snapped.left).abs() <= 4 && (restored.top - snapped.top).abs() <= 4,
-            "top-left must be kept: snapped {snapped:?}, restored {restored:?}"
+            wait_until(Duration::from_secs(5), || {
+                let restored = test_window_rect(hwnd);
+                (restored.left - snapped.left).abs() <= 4 && (restored.top - snapped.top).abs() <= 4
+            }),
+            "top-left must be kept: snapped {snapped:?}"
         );
         destroy_test_window(hwnd);
     }
@@ -3114,11 +3182,21 @@ mod tests {
         }
         pump_test_messages();
         assert!(
-            unsafe { IsZoomed(hwnd) }.as_bool(),
+            wait_until(Duration::from_secs(5), || unsafe { IsZoomed(hwnd) }
+                .as_bool()),
             "window must be maximized"
         );
         focus_window_attached(hwnd);
         pump_test_messages();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                // SAFETY: GetForegroundWindow takes no arguments and reads no
+                // caller memory.
+                let fg = unsafe { GetForegroundWindow() };
+                fg == hwnd
+            }),
+            "test window must be foreground for restore_active"
+        );
         let outcome = restore_active(&cfg, &mut cache);
         assert_eq!(
             outcome,
@@ -3130,14 +3208,18 @@ mod tests {
             "maximized restore must not consume the cached size"
         );
         assert!(
-            !unsafe { IsZoomed(hwnd) }.as_bool(),
+            wait_until(Duration::from_secs(5), || {
+                !unsafe { IsZoomed(hwnd) }.as_bool()
+            }),
             "zone snap must un-maximize the window"
         );
-        let after = test_window_rect(hwnd);
         assert!(
-            (after.right - after.left - zone_rect.w).abs() <= 24
-                && (after.bottom - after.top - zone_rect.h).abs() <= 24,
-            "window must land on the zone rect: after {after:?}, zone {zone_rect:?}"
+            wait_until(Duration::from_secs(5), || {
+                let after = test_window_rect(hwnd);
+                (after.right - after.left - zone_rect.w).abs() <= 24
+                    && (after.bottom - after.top - zone_rect.h).abs() <= 24
+            }),
+            "window must land on the zone rect: zone {zone_rect:?}"
         );
         destroy_test_window(hwnd);
     }
@@ -3155,6 +3237,15 @@ mod tests {
         pump_test_messages();
         focus_window_attached(hwnd);
         pump_test_messages();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                // SAFETY: GetForegroundWindow takes no arguments and reads no
+                // caller memory.
+                let fg = unsafe { GetForegroundWindow() };
+                fg == hwnd
+            }),
+            "test window must be foreground for restore_active"
+        );
         let mut cache = UnsnapCache::default();
         let outcome = restore_active(&cfg, &mut cache);
         assert_eq!(outcome, RestoreOutcome::SnappedToZone);
@@ -3178,6 +3269,15 @@ mod tests {
         pump_test_messages();
         focus_window_attached(hwnd);
         pump_test_messages();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                // SAFETY: GetForegroundWindow takes no arguments and reads no
+                // caller memory.
+                let fg = unsafe { GetForegroundWindow() };
+                fg == hwnd
+            }),
+            "test window must be foreground for restore_active"
+        );
         let outcome = restore_active(&cfg, &mut cache);
         assert_eq!(outcome, RestoreOutcome::SnappedToZone);
         assert!(
@@ -3203,7 +3303,8 @@ mod tests {
         }
         pump_test_messages();
         assert!(
-            unsafe { IsIconic(hwnd) }.as_bool(),
+            wait_until(Duration::from_secs(5), || unsafe { IsIconic(hwnd) }
+                .as_bool()),
             "window must be minimized"
         );
         assert!(
@@ -3231,54 +3332,26 @@ mod tests {
             w: 500,
             h: 400,
         };
-        move_window_with_retries(hwnd, target, 2);
-        pump_test_messages();
-        assert!(
-            !unsafe { IsIconic(hwnd) }.as_bool(),
-            "mover must restore the minimized window"
-        );
-        let after = test_window_rect(hwnd);
-        assert!(
-            (after.left - target.x).abs() <= 24
-                && (after.top - target.y).abs() <= 24
-                && ((after.right - after.left) - target.w).abs() <= 24
-                && ((after.bottom - after.top) - target.h).abs() <= 24,
-            "restored window must land in the target rect: after {after:?}, target {target:?}"
-        );
-        destroy_test_window(hwnd);
-    }
-
-    #[test]
-    fn mover_lands_minimized_window_visible_frame_exactly_on_zone() {
-        let _guard = REAL_WINDOW_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let hwnd = create_test_window(200, 200, 420, 320);
-        // SAFETY: `hwnd` is a live test window created above on this thread.
-        unsafe {
-            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
-        }
-        pump_test_messages();
-        assert!(
-            unsafe { IsIconic(hwnd) }.as_bool(),
-            "window must be minimized before the mover runs"
-        );
-        let target = Rect {
-            x: 300,
-            y: 250,
-            w: 500,
-            h: 400,
-        };
-        move_window_with_retries(hwnd, target, 2);
-        pump_test_messages();
-        assert!(
-            !unsafe { IsIconic(hwnd) }.as_bool(),
-            "mover must restore the minimized window"
-        );
-        assert_eq!(
-            test_extended_frame_rect(hwnd),
+        move_window_with_settles(
+            hwnd,
             target,
-            "minimized window's visible frame must land pixel-exact on the zone"
+            2,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        pump_test_messages();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !unsafe { IsIconic(hwnd) }.as_bool()
+            }),
+            "mover must restore the minimized window"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                test_extended_frame_rect(hwnd) == target
+            }),
+            "restored window's visible frame must land pixel-exact on the target zone {target:?}"
         );
         destroy_test_window(hwnd);
     }
@@ -3295,7 +3368,8 @@ mod tests {
         }
         pump_test_messages();
         assert!(
-            unsafe { IsZoomed(hwnd) }.as_bool(),
+            wait_until(Duration::from_secs(5), || unsafe { IsZoomed(hwnd) }
+                .as_bool()),
             "window must be maximized before the mover runs"
         );
         let target = Rect {
@@ -3304,16 +3378,26 @@ mod tests {
             w: 500,
             h: 400,
         };
-        move_window_with_retries(hwnd, target, 2);
+        move_window_with_settles(
+            hwnd,
+            target,
+            2,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
         pump_test_messages();
         assert!(
-            !unsafe { IsZoomed(hwnd) }.as_bool(),
+            wait_until(Duration::from_secs(5), || {
+                !unsafe { IsZoomed(hwnd) }.as_bool()
+            }),
             "mover must un-maximize the window"
         );
-        assert_eq!(
-            test_extended_frame_rect(hwnd),
-            target,
-            "maximized window's visible frame must land pixel-exact on the zone"
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                test_extended_frame_rect(hwnd) == target
+            }),
+            "maximized window's visible frame must land pixel-exact on the zone {target:?}"
         );
         destroy_test_window(hwnd);
     }
@@ -3330,12 +3414,20 @@ mod tests {
             w: 500,
             h: 400,
         };
-        move_window_with_retries(hwnd, target, 2);
-        pump_test_messages();
-        assert_eq!(
-            test_extended_frame_rect(hwnd),
+        move_window_with_settles(
+            hwnd,
             target,
-            "visible window's visible frame must land pixel-exact on the zone"
+            2,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        pump_test_messages();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                test_extended_frame_rect(hwnd) == target
+            }),
+            "visible window's visible frame must land pixel-exact on the zone {target:?}"
         );
         // retries=0 must still place once (iterations = max(retries, 1)).
         let target2 = Rect {
@@ -3344,12 +3436,20 @@ mod tests {
             w: 450,
             h: 350,
         };
-        move_window_with_retries(hwnd, target2, 0);
-        pump_test_messages();
-        assert_eq!(
-            test_extended_frame_rect(hwnd),
+        move_window_with_settles(
+            hwnd,
             target2,
-            "retries=0 must still place the window exactly once"
+            0,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        pump_test_messages();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                test_extended_frame_rect(hwnd) == target2
+            }),
+            "retries=0 must still place the window exactly once on {target2:?}"
         );
         destroy_test_window(hwnd);
     }
@@ -3383,6 +3483,14 @@ mod tests {
             let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
         }
         pump_test_messages();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !is_real_window_min_allow_iconic(hwnd, DEFAULT_MIN_WINDOW_PX)
+                    && find_window_by_paths_min_restoring(&candidates, DEFAULT_MIN_WINDOW_PX)
+                        != Some(hwnd)
+            }),
+            "restoring predicate and lookup must still miss a hidden window"
+        );
         assert!(
             !is_real_window_min_allow_iconic(hwnd, DEFAULT_MIN_WINDOW_PX),
             "restoring predicate must still miss a hidden window"

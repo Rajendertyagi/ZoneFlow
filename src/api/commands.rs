@@ -6035,20 +6035,7 @@ mod tests {
     }
 
     fn pump_worker_test_messages() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
-        };
-        for _ in 0..20 {
-            // SAFETY: `msg` is a local aligned MSG valid for the call.
-            unsafe {
-                let mut msg = MSG::default();
-                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    break;
-                }
-                let _ = TranslateMessage(&msg);
-                let _ = DispatchMessageW(&msg);
-            }
-        }
+        crate::engine::pump_messages();
     }
 
     fn worker_window_rect(hwnd: windows::Win32::Foundation::HWND) -> (i32, i32, i32, i32) {
@@ -6117,9 +6104,11 @@ mod tests {
             (ox, oy, ow, oh),
             "second snap must not overwrite the original rect"
         );
-        let (_, _, bw, bh) = worker_window_rect(hwnd_h);
         assert!(
-            (bw - ow).abs() > 40 || (bh - oh).abs() > 40,
+            crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+                let (_, _, bw, bh) = worker_window_rect(hwnd_h);
+                (bw - ow).abs() > 40 || (bh - oh).abs() > 40
+            }),
             "window must actually be snapped away from its original size"
         );
 
@@ -6129,13 +6118,19 @@ mod tests {
         handle(CommandPayload::RestoreUnsnap { hwnd }, &mut inner, &mut ctx).unwrap();
         pump_worker_test_messages();
         assert!(!inner.unsnap_cache.contains(hwnd), "entry consumed");
+        assert!(
+            crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+                let (_, _, rw, rh) = worker_window_rect(hwnd_h);
+                (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4
+            }),
+            "restored size must match original {ow}x{oh}"
+        );
         let (rx, ry, rw, rh) = worker_window_rect(hwnd_h);
         assert!(
-            (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4,
-            "restored size {rw}x{rh} must match original {ow}x{oh}"
-        );
-        assert!(
-            (rx - bx).abs() <= 4 && (ry - by).abs() <= 4,
+            crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+                let (rx, ry, _, _) = worker_window_rect(hwnd_h);
+                (rx - bx).abs() <= 4 && (ry - by).abs() <= 4
+            }),
             "top-left must be kept: snapped ({bx},{by}), restored ({rx},{ry})"
         );
 
@@ -6270,10 +6265,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
-        let exe_path = std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let exe_path = test_exe_path();
         seed_auto_snap_zone(&mut inner, "ignored.exe", &exe_path);
         inner.draft.settings.auto_snap_new_windows = true;
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
@@ -6300,18 +6292,16 @@ mod tests {
         // Window now sits in zone A (left half of the work area).
         let area = crate::engine::work_area();
         let zone_rect = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
-        let (x, _y, w, _h) = worker_window_rect(hwnd_h);
-        assert!(
-            (x - zone_rect.x).abs() <= 8,
-            "window x {x} must match zone x {}",
-            zone_rect.x
-        );
         // Outer width includes the invisible DWM frame borders the move
         // compensates for, so allow border-scale slack (but far less than
         // the original 420px width).
         assert!(
-            (w - zone_rect.w).abs() <= 24,
-            "window w {w} must match zone w {}",
+            crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+                let (x, _y, w, _h) = worker_window_rect(hwnd_h);
+                (x - zone_rect.x).abs() <= 8 && (w - zone_rect.w).abs() <= 24
+            }),
+            "window must land in zone A: x must match zone x {} and w must match zone w {}",
+            zone_rect.x,
             zone_rect.w
         );
         destroy_worker_test_window(hwnd_h);
@@ -6351,10 +6341,7 @@ mod tests {
     #[test]
     fn auto_snap_window_disabled_or_setting_off_reports_false() {
         let (mut inner, queue, shutdown, mut cache) = setup();
-        let exe_path = std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let exe_path = test_exe_path();
         seed_auto_snap_zone(&mut inner, "ignored.exe", &exe_path);
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
 
@@ -6456,10 +6443,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
-        let exe_path = std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let exe_path = test_exe_path();
         seed_auto_snap_zone(&mut inner, "ignored.exe", &exe_path);
         inner.draft.settings.auto_snap_new_windows = true;
         let mut ctx = test_context(&queue, &shutdown, &mut cache);
@@ -6478,14 +6462,15 @@ mod tests {
         assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, true)));
         let area = crate::engine::work_area();
         let zone_rect = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
-        let (x, y, w, h) = worker_window_rect(hwnd_h);
         assert!(
-            (x - zone_rect.x).abs() <= 8 && (y - zone_rect.y).abs() <= 8,
-            "move-only must land at the zone top-left ({zone_rect:?}), got ({x},{y})"
-        );
-        assert!(
-            (w - ow).abs() <= 4 && (h - oh).abs() <= 4,
-            "move-only must keep size {ow}x{oh}, got {w}x{h}"
+            crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+                let (x, y, w, h) = worker_window_rect(hwnd_h);
+                (x - zone_rect.x).abs() <= 8
+                    && (y - zone_rect.y).abs() <= 8
+                    && (w - ow).abs() <= 4
+                    && (h - oh).abs() <= 4
+            }),
+            "move-only must land at the zone top-left ({zone_rect:?}) keeping size {ow}x{oh}"
         );
         destroy_worker_test_window(hwnd_h);
     }
@@ -6516,11 +6501,13 @@ mod tests {
         pump_worker_test_messages();
         crate::engine::focus_window_attached(hwnd_h);
         pump_worker_test_messages();
-        assert_eq!(
-            // SAFETY: GetForegroundWindow takes no arguments and reads no
-            // caller memory.
-            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
-            hwnd_h,
+        assert!(
+            crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+                // SAFETY: GetForegroundWindow takes no arguments and reads no
+                // caller memory.
+                let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                fg == hwnd_h
+            }),
             "test window must be foreground for Action::Restore"
         );
         handle(
@@ -6531,10 +6518,12 @@ mod tests {
         .unwrap();
         pump_worker_test_messages();
         assert!(!inner.unsnap_cache.contains(hwnd), "entry consumed");
-        let (_, _, rw, rh) = worker_window_rect(hwnd_h);
         assert!(
-            (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4,
-            "Win+Down must restore original size {ow}x{oh}, got {rw}x{rh}"
+            crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+                let (_, _, rw, rh) = worker_window_rect(hwnd_h);
+                (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4
+            }),
+            "Win+Down must restore original size {ow}x{oh}"
         );
         destroy_worker_test_window(hwnd_h);
     }
@@ -6693,14 +6682,15 @@ mod tests {
         .unwrap();
         pump_worker_test_messages();
         assert!(inner.unsnap_cache.contains(hwnd));
-        let (x, y, w, h) = worker_window_rect(hwnd_h);
         assert!(
-            (w - union.w).abs() <= 24 && (h - union.h).abs() <= 24,
-            "window must land on the union: got {w}x{h} at ({x},{y}), union {union:?}"
-        );
-        assert!(
-            (x - union.x).abs() <= 24 && (y - union.y).abs() <= 24,
-            "window origin must match the union: got ({x},{y}), union {union:?}"
+            crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+                let (x, y, w, h) = worker_window_rect(hwnd_h);
+                (w - union.w).abs() <= 24
+                    && (h - union.h).abs() <= 24
+                    && (x - union.x).abs() <= 24
+                    && (y - union.y).abs() <= 24
+            }),
+            "window must land on the union origin and size: union {union:?}"
         );
         destroy_worker_test_window(hwnd_h);
     }
@@ -6725,12 +6715,15 @@ mod tests {
         })
     }
 
-    fn test_exe_key() -> String {
-        let exe_path = std::env::current_exe()
+    fn test_exe_path() -> String {
+        std::env::current_exe()
             .unwrap()
             .to_string_lossy()
-            .into_owned();
-        crate::api::last_zones::app_key_for_path(&exe_path)
+            .into_owned()
+    }
+
+    fn test_exe_key() -> String {
+        crate::api::last_zones::app_key_for_path(&test_exe_path())
     }
 
     fn reset_last_zones(inner: &mut Inner) {
@@ -7220,10 +7213,12 @@ mod tests {
         );
         let area = crate::engine::work_area();
         let zone_rect = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
-        let (x, _y, _w, _h) = worker_window_rect(hwnd_h);
         assert!(
-            (x - zone_rect.x).abs() <= 8,
-            "fallback must land in the remembered zone: x {x} vs {}",
+            crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+                let (x, _y, _w, _h) = worker_window_rect(hwnd_h);
+                (x - zone_rect.x).abs() <= 8
+            }),
+            "fallback must land in the remembered zone: x must match {}",
             zone_rect.x
         );
         assert_eq!(
@@ -7281,10 +7276,7 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         let (mut inner, queue, shutdown, mut cache) = setup();
         reset_last_zones(&mut inner);
-        let exe_path = std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let exe_path = test_exe_path();
         // Zone 1 assigned to the test exe; zone 2 unassigned. Memory
         // points at zone 2, but the assignment must win.
         seed_auto_snap_zone(&mut inner, "ignored.exe", &exe_path);
@@ -7309,10 +7301,12 @@ mod tests {
         assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, true)));
         let area = crate::engine::work_area();
         let zone1 = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
-        let (x, _y, _w, _h) = worker_window_rect(hwnd_h);
         assert!(
-            (x - zone1.x).abs() <= 8,
-            "assignment zone must win over memory: x {x} vs {}",
+            crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+                let (x, _y, _w, _h) = worker_window_rect(hwnd_h);
+                (x - zone1.x).abs() <= 8
+            }),
+            "assignment zone must win over memory: x must match {}",
             zone1.x
         );
         assert_eq!(
