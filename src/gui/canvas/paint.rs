@@ -121,6 +121,22 @@ fn text_width(window: &Window, cx: &App, text: &str, font_size: f32) -> f32 {
     )
 }
 
+/// Manual-origin alignment helpers (Item A hardening): canvas text is
+/// shaped in paint and painted left-aligned at a caller-computed origin,
+/// so center/right alignment is pure origin arithmetic on the measured
+/// text width. Extracted verbatim from the empty-state and badge paint
+/// sites so the arithmetic is unit-testable; behavior-preserving.
+fn centered_text_x(box_x: f32, box_w: f32, text_w: f32) -> Pixels {
+    px(box_x + (box_w - text_w) / 2.0)
+}
+
+/// Right-aligned origin: `box_right - text_w - right_pad`, clamped at
+/// `min_x` so a tiny box never paints the text over its left neighbour
+/// (the badge clamp).
+fn right_aligned_x(box_right: f32, text_w: f32, right_pad: f32, min_x: f32) -> Pixels {
+    px((box_right - text_w - right_pad).max(min_x))
+}
+
 /// Truncate with an ellipsis so the text fits `max_width` px (binary search
 /// on char count; one layout for the common already-fits case).
 fn fit_text(window: &Window, cx: &App, text: &str, max_width: f32, font_size: f32) -> String {
@@ -261,7 +277,7 @@ pub(crate) fn paint_canvas(
             cx,
             text,
             point(
-                px(stage.origin_x + (stage.width - tw) / 2.0),
+                centered_text_x(stage.origin_x, stage.width, tw),
                 px(stage.origin_y + stage.height / 2.0),
             ),
             m::EMPTY_STATE_FONT,
@@ -327,12 +343,13 @@ pub(crate) fn paint_canvas(
         if show_badge {
             let badge = format!("{}", index + 1);
             let badge_w = text_width(window, cx, &badge, m::BADGE_FONT);
-            let badge_x = (zx + zw - badge_w - m::BADGE_OFFSET_RIGHT).max(zx + m::TEXT_PAD);
+            let badge_x =
+                right_aligned_x(zx + zw, badge_w, m::BADGE_OFFSET_RIGHT, zx + m::TEXT_PAD);
             paint_text(
                 window,
                 cx,
                 &badge,
-                point(px(badge_x), px(zy + m::BADGE_OFFSET_TOP)),
+                point(badge_x, px(zy + m::BADGE_OFFSET_TOP)),
                 m::BADGE_FONT,
                 fg,
             );
@@ -755,7 +772,10 @@ fn paint_snap_guides(
 mod tests {
     #[cfg(feature = "gui-test")]
     use super::fit_text;
-    use super::{format_snap_hud, format_zone_info, zone_text_plan, CanvasTokensHsla};
+    use super::{
+        centered_text_x, format_snap_hud, format_zone_info, right_aligned_x, zone_text_plan,
+        CanvasTokensHsla,
+    };
     #[cfg(feature = "gui-test")]
     use gpui_kit::{div, Context, IntoElement, Render, Window};
 
@@ -798,6 +818,46 @@ mod tests {
     #[test]
     fn snap_hud_format_matches_readout() {
         assert_eq!(format_snap_hud(25.04, 25.0), "25.0% · snapped to 25%");
+    }
+
+    #[test]
+    fn centered_text_x_centers_known_width() {
+        // 10 + (200 - 40) / 2 = 90.
+        assert_eq!(f32::from(centered_text_x(10.0, 200.0, 40.0)), 90.0);
+    }
+
+    #[test]
+    fn centered_text_x_full_width_sits_at_left_edge() {
+        assert_eq!(f32::from(centered_text_x(10.0, 200.0, 200.0)), 10.0);
+    }
+
+    #[test]
+    fn centered_text_x_zero_width_sits_at_center() {
+        assert_eq!(f32::from(centered_text_x(10.0, 200.0, 0.0)), 110.0);
+    }
+
+    #[test]
+    fn centered_text_x_wider_than_box_overflows_symmetrically() {
+        // Identical arithmetic to the former inline site: 10 + (100 - 160) / 2.
+        assert_eq!(f32::from(centered_text_x(10.0, 100.0, 160.0)), -20.0);
+    }
+
+    #[test]
+    fn right_aligned_x_known_width() {
+        // 300 - 20 - 4 = 276 (above the 104 clamp).
+        assert_eq!(f32::from(right_aligned_x(300.0, 20.0, 4.0, 104.0)), 276.0);
+    }
+
+    #[test]
+    fn right_aligned_x_zero_width() {
+        assert_eq!(f32::from(right_aligned_x(300.0, 0.0, 4.0, 104.0)), 296.0);
+    }
+
+    #[test]
+    fn right_aligned_x_wider_than_box_clamps_to_min() {
+        // 120 - 200 - 4 = -84, clamped to min_x (badge never crosses the
+        // zone's left pad).
+        assert_eq!(f32::from(right_aligned_x(120.0, 200.0, 4.0, 104.0)), 104.0);
     }
 
     #[cfg(feature = "gui-test")]

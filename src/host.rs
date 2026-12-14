@@ -91,6 +91,9 @@ impl Drop for MutexGuard {
             // `acquire_single_instance` and is closed exactly once here.
             let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.handle) };
         }
+        // Clean exit: remove our pid file best-effort (a stale file from
+        // a crash is overwritten by the next first instance).
+        remove_pid_file_best_effort();
     }
 }
 
@@ -125,6 +128,11 @@ pub fn acquire_single_instance() -> Result<MutexGuard, SingleInstanceError> {
                     let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
                     Err(SingleInstanceError::AlreadyRunning)
                 } else {
+                    // First instance: publish our pid so a second
+                    // instance can grant us foreground rights (see
+                    // `allow_running_instance_foreground`). Best-effort:
+                    // failure only degrades second-instance focus.
+                    write_pid_file_best_effort();
                     Ok(MutexGuard { handle })
                 }
             }
@@ -227,6 +235,147 @@ fn signal_show_event_named(name: windows::core::PCWSTR) -> bool {
     let signalled = unsafe { SetEvent(handle) }.is_ok();
     let _ = unsafe { CloseHandle(handle) };
     signalled
+}
+
+/* ===================== second-instance foreground ====================== */
+
+/// Pid file of the first instance: `%TEMP%\zoneflow-screenlayout.pid`,
+/// content = decimal PID. Written on successful
+/// [`acquire_single_instance`], removed by `MutexGuard`'s `Drop` on clean
+/// exit; a stale file from a crash is overwritten by the next start.
+#[cfg(windows)]
+fn pid_file_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("zoneflow-screenlayout.pid")
+}
+
+/// Best-effort pid-file write (first instance). Failure is logged and
+/// startup continues; a second instance then falls back to signal-only.
+#[cfg(windows)]
+fn write_pid_file_best_effort() {
+    let path = pid_file_path();
+    if let Err(e) = std::fs::write(&path, std::process::id().to_string()) {
+        tracing::warn!(
+            error = %e,
+            path = %path.display(),
+            "failed to write single-instance pid file; second-instance foreground grant unavailable"
+        );
+    }
+}
+
+/// Best-effort pid-file removal (clean exit via `MutexGuard` drop).
+#[cfg(windows)]
+fn remove_pid_file_best_effort() {
+    let path = pid_file_path();
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "failed to remove single-instance pid file"
+            );
+        }
+    }
+}
+
+/// Parse pid-file content (decimal PID, surrounding whitespace tolerated).
+/// PID 0 (the idle process) is never a valid instance.
+pub(crate) fn parse_pid_file_content(content: &str) -> Option<u32> {
+    match content.trim().parse::<u32>() {
+        Ok(pid) if pid != 0 => Some(pid),
+        _ => None,
+    }
+}
+
+/// Pure validation of pid-file content with injected checkers: the pid
+/// must parse, the process must exist, and its exe path must match ours.
+/// Any failure yields `None` (non-grantable).
+pub(crate) fn validated_running_pid(
+    content: Option<&str>,
+    mut process_exists: impl FnMut(u32) -> bool,
+    mut exe_matches: impl FnMut(u32) -> bool,
+) -> Option<u32> {
+    let pid = parse_pid_file_content(content?)?;
+    (process_exists(pid) && exe_matches(pid)).then_some(pid)
+}
+
+/// Real existence check: `OpenProcess` with query-limited access succeeds.
+/// Any error (dead pid, access denied) reads as "does not exist".
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: on success the handle is valid and closed exactly once here.
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Real exe-match check: the target's image path (via the shared
+/// `engine::process_path` implementation) must equal our own exe path,
+/// compared case-insensitively with any `\\?\` prefix stripped. Any
+/// lookup failure (incl. access denied) reads as a mismatch.
+#[cfg(windows)]
+fn exe_matches_self(pid: u32) -> bool {
+    let Some(path) = crate::engine::process_path(pid) else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe = exe.to_string_lossy();
+    fn strip_extended_prefix(p: &str) -> &str {
+        p.strip_prefix(r"\\?\").unwrap_or(p)
+    }
+    strip_extended_prefix(&path).eq_ignore_ascii_case(strip_extended_prefix(&exe))
+}
+
+/// Second-instance path: grant the running first instance foreground
+/// rights via `AllowSetForegroundWindow` so its `activate_window`
+/// succeeds even after GPUI removes the Alt-key simulation. Call BEFORE
+/// [`signal_running_instance`]; signaling itself is unchanged.
+///
+/// MS semantics: the caller must already be able to set the foreground
+/// window (normally true for a user-launched second instance); the grant
+/// lasts until the next user input or `AllowSetForegroundWindow` call.
+/// TOCTOU pid reuse between validation and the call is benign (worst
+/// case an unrelated process briefly holds foreground rights; the
+/// exe-path match makes a collision practically impossible).
+///
+/// Best-effort: any failure (missing/stale/mismatched pid file, or an
+/// `OpenProcess`/`QueryFullProcessImageNameW` error incl. access-denied,
+/// treated as non-grantable) skips the grant, logs a warning, and the
+/// caller signals anyway (degraded focus, previous behavior). Returns
+/// whether the grant was made.
+pub fn allow_running_instance_foreground() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+        let content = std::fs::read_to_string(pid_file_path()).ok();
+        let Some(pid) = validated_running_pid(content.as_deref(), process_exists, exe_matches_self)
+        else {
+            tracing::warn!(
+                "no valid running-instance pid; skipping AllowSetForegroundWindow (second-instance focus may be degraded)"
+            );
+            return false;
+        };
+        // SAFETY: `pid` was just validated (exists + exe matches ours);
+        // AllowSetForegroundWindow takes the pid by value, no handle.
+        let granted = unsafe { AllowSetForegroundWindow(pid) }.is_ok();
+        if !granted {
+            tracing::warn!(
+                pid,
+                "AllowSetForegroundWindow refused; second-instance focus may be degraded"
+            );
+        }
+        granted
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /* ============================ fatal error ================================ */
@@ -394,5 +543,43 @@ mod tests {
             !signal_show_event_named(PCWSTR::from_raw(bogus.as_ptr())),
             "unknown name must report no listener"
         );
+    }
+
+    #[test]
+    fn pid_file_valid_content_validates() {
+        assert_eq!(
+            validated_running_pid(Some("1234\n"), |_| true, |_| true),
+            Some(1234)
+        );
+        assert_eq!(parse_pid_file_content(" 42 "), Some(42));
+    }
+
+    #[test]
+    fn pid_file_garbage_content_rejected() {
+        assert_eq!(validated_running_pid(Some("abc"), |_| true, |_| true), None);
+        assert_eq!(validated_running_pid(Some(""), |_| true, |_| true), None);
+        assert_eq!(validated_running_pid(Some("0"), |_| true, |_| true), None);
+        assert_eq!(parse_pid_file_content("-1"), None);
+    }
+
+    #[test]
+    fn pid_file_dead_pid_rejected() {
+        assert_eq!(
+            validated_running_pid(Some("1234"), |_| false, |_| true),
+            None
+        );
+    }
+
+    #[test]
+    fn pid_file_exe_mismatch_rejected() {
+        assert_eq!(
+            validated_running_pid(Some("1234"), |_| true, |_| false),
+            None
+        );
+    }
+
+    #[test]
+    fn pid_file_missing_rejected() {
+        assert_eq!(validated_running_pid(None, |_| true, |_| true), None);
     }
 }

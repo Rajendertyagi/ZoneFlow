@@ -61,6 +61,13 @@ fn main() {
     let _single = match host::acquire_single_instance() {
         Ok(guard) => guard,
         Err(host::SingleInstanceError::AlreadyRunning) => {
+            // Forward-insurance for future GPUI (activate_window loses
+            // its Alt-key simulation): grant the running instance
+            // foreground rights before signalling it, best-effort.
+            // Logging is initialized here (it normally runs after the
+            // single-instance check) so a skipped grant lands in the log.
+            init_logging();
+            host::allow_running_instance_foreground();
             // Ask the running instance to show/focus its editor (Task
             // 4.4); only when nobody is listening (startup race or a very
             // old instance) fall back to the dialog. Exit code unchanged.
