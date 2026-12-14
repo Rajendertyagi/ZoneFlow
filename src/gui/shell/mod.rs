@@ -1246,6 +1246,10 @@ mod tests {
             exiting: false,
             last_window_bounds: None,
             settings_form: None,
+            window_opening: false,
+            open_generation: 0,
+            open_task: None,
+            open_waiters: Vec::new(),
         });
         let _ = window;
         (recorded, reply_rx)
@@ -1421,6 +1425,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -1594,6 +1602,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -1947,6 +1959,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -2103,6 +2119,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -2316,6 +2336,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -2521,6 +2545,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -2660,6 +2688,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -2817,6 +2849,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -2952,6 +2988,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -3152,6 +3192,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -3390,6 +3434,10 @@ mod tests {
             exiting: false,
             last_window_bounds: None,
             settings_form: None,
+            window_opening: false,
+            open_generation: 0,
+            open_task: None,
+            open_waiters: Vec::new(),
         });
         let inspector = app.new(|cx| {
             crate::gui::inspector::InspectorState::new(
@@ -3539,6 +3587,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -3645,6 +3697,10 @@ mod tests {
                     exiting: false,
                     last_window_bounds: None,
                     settings_form: None,
+                    window_opening: false,
+                    open_generation: 0,
+                    open_task: None,
+                    open_waiters: Vec::new(),
                 });
                 let root_view = cx.new(|cx| {
                     RootView::new(
@@ -3823,6 +3879,10 @@ mod tests {
                     exiting: false,
                     last_window_bounds: None,
                     settings_form: None,
+                    window_opening: false,
+                    open_generation: 0,
+                    open_task: None,
+                    open_waiters: Vec::new(),
                 });
                 let root_view = cx.new(|cx| {
                     RootView::new(
@@ -4338,6 +4398,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -4449,6 +4513,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -4597,6 +4665,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -4749,6 +4821,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -4862,6 +4938,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -5013,6 +5093,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -5320,6 +5404,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -5467,6 +5555,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -5638,6 +5730,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -5758,6 +5854,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -5881,6 +5981,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -6104,6 +6208,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -6223,6 +6331,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -6449,6 +6561,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -6648,6 +6764,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -6811,6 +6931,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -6915,6 +7039,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -7020,6 +7148,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -7162,6 +7294,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -7814,6 +7950,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -7906,6 +8046,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             let root_view = cx.new(|cx| {
                 RootView::new(
@@ -8055,6 +8199,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -8462,6 +8610,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -8604,6 +8756,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -9059,6 +9215,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -9215,6 +9375,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -9389,6 +9553,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -9655,6 +9823,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             RootView::new(
                 window,
@@ -9831,7 +10003,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let (to_ui_tx, _to_ui_rx) = tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
-        let handle = cx.update(|app| {
+        cx.update(|app| {
             gpui_kit::init(app);
             let app_store = app.new(|_| AppStore::new());
             let editor_store = app.new(|_| EditorStore::new());
@@ -9868,8 +10040,22 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
-            crate::gui::window::open_editor_window(app).expect("window opens")
+            // Phase 1 contract: Ok = spawn started; the handle lands in
+            // AppServices when the completion task runs.
+            crate::gui::window::open_editor_window(app, crate::gui::window::OpenMode::Normal)
+                .expect("window opens")
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| {
+            let s = app.global::<AppServices>();
+            assert!(s.window_open, "completion must mark the window open");
+            assert!(!s.window_opening, "completion must clear opening");
+            s.window_handle.expect("completion must store the handle")
         });
         let opened = cx.update(|app| {
             handle

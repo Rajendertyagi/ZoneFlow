@@ -30,4 +30,4 @@ pub use close::{
     begin_exit, close_dialog_cancel, close_dialog_exit, close_dialog_minimize, minimize_current,
     register_window_closed_observer, show_dirty_confirm,
 };
-pub use options::{focus_or_open, open_editor_window};
+pub use options::{focus_or_open, open_editor_window, OpenMode};

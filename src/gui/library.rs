@@ -514,6 +514,10 @@ mod tests {
             exiting: false,
             last_window_bounds: None,
             settings_form: None,
+            window_opening: false,
+            open_generation: 0,
+            open_task: None,
+            open_waiters: Vec::new(),
         });
         // These tests only exercise the dead-channel failure path.
         drop(cmd_requests_rx);

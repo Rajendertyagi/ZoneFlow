@@ -54,6 +54,26 @@ pub struct AppServices {
 
     pub window_open: bool,
     pub window_handle: Option<AnyWindowHandle>,
+    /// Async `open_window` in flight (Phase 1 gpui-kit 1.0 migration):
+    /// set synchronously before spawn, cleared by the completion task or
+    /// by `cleanup_closed_window` / `on_app_quit`. While set (and
+    /// `window_open` false) `window_handle` holds the provisional handle
+    /// captured in the builder.
+    pub window_opening: bool,
+    /// Monotonic generation of the current open attempt; bumped on every
+    /// spawn and on every cancellation cleanup so a stale completion can
+    /// be recognized (belt-and-braces: dropping `open_task` is the sole
+    /// cancellation mechanism).
+    pub open_generation: u64,
+    /// Completion task awaiting the kit's async `open_window`; stored so
+    /// dropping it (cleanup/quit) cancels the pending open. Never
+    /// replaced mid-flight (the `window_opening` guard prevents a second
+    /// spawn).
+    pub open_task: Option<Task<()>>,
+    /// `show_dirty_confirm` waiters blocked on an in-flight open;
+    /// drained with Ok/Err by the completion task, with Err by the
+    /// window-closed cleanup and by `on_app_quit`.
+    pub open_waiters: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
     pub close_in_progress: bool,
     pub exiting: bool,
     pub last_window_bounds: Option<WindowBounds>,

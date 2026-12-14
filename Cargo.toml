@@ -34,7 +34,7 @@ tokio = { version = "1.54.1", features = ["macros", "sync"] }
 
 # Optional native desktop UI (feature `gui`). Requires Rust >= 1.100 for the
 # GPUI snapshot; the rest of the project keeps building on its pinned toolchain.
-gpui-kit = { version = "=0.12.0", optional = true }
+gpui-kit = { version = "=1.0.0", optional = true }
 # Bridges GPUI's `log` output into the tracing file logger.
 tracing-log = { version = "=0.2.0", optional = true }
 

@@ -317,7 +317,24 @@ fn bootstrap(cx: &mut App, deps: GuiDeps) {
     let quit_subscription = {
         let shutdown = deps.shutdown.clone();
         let bridge_cmd_tx = deps.cmd_tx.clone();
-        cx.on_app_quit(move |_app| {
+        cx.on_app_quit(move |app| {
+            // Phase 1 (synchronous, before the async shutdown block):
+            // cancel any in-flight async window open and answer pending
+            // dirty-confirm waiters with Err("quitting") immediately, so
+            // they reply Cancel instead of hanging until AppServices
+            // drops at final teardown.
+            if app.has_global::<AppServices>() {
+                let waiters = {
+                    let s = app.global_mut::<AppServices>();
+                    s.window_opening = false;
+                    s.open_generation = s.open_generation.wrapping_add(1);
+                    s.open_task = None;
+                    std::mem::take(&mut s.open_waiters)
+                };
+                for waiter in waiters {
+                    let _ = waiter.send(Err("quitting".to_string()));
+                }
+            }
             // Release the bridge's worker sender NOW, while the app is
             // still alive. GPUI does not guarantee foreground-task futures
             // are dropped when the app quits, and a leaked sender would
@@ -355,6 +372,10 @@ fn bootstrap(cx: &mut App, deps: GuiDeps) {
         exiting: false,
         last_window_bounds: None,
         settings_form: None,
+        window_opening: false,
+        open_generation: 0,
+        open_task: None,
+        open_waiters: Vec::new(),
     });
 
     let closed_sub = window::register_window_closed_observer(cx);
@@ -368,7 +389,7 @@ fn bootstrap(cx: &mut App, deps: GuiDeps) {
     // Shutdown may already have fired (native init failure before GPUI
     // started): do not flash a window.
     if !*deps.stop_rx.borrow() {
-        if let Err(e) = window::open_editor_window(cx) {
+        if let Err(e) = window::open_editor_window(cx, window::OpenMode::Bootstrap) {
             tracing::error!(error = %e, "failed to open editor window");
             deps.startup_failed.store(true, Ordering::SeqCst);
             deps.shutdown.trigger();
@@ -564,6 +585,10 @@ mod gui_tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             crate::gui::commands::run_command_capture(
                 app,

@@ -1,4 +1,4 @@
-use super::options::open_editor_window;
+use super::options::{open_editor_window, OpenMode};
 use super::*;
 
 use crate::gui::settings::SettingsForm;
@@ -80,7 +80,7 @@ pub fn show_dirty_confirm(
     worker_dirty: bool,
     reply: oneshot::Sender<crate::host::DirtyOutcome>,
 ) {
-    let (is_open, dialog_service, replacing_close) = {
+    let (is_open, is_opening, dialog_service, replacing_close) = {
         let Some(s) = app.try_global::<AppServices>() else {
             let _ = reply.send(crate::host::DirtyOutcome::Cancel);
             return;
@@ -89,7 +89,8 @@ pub fn show_dirty_confirm(
             s.dialog_service.read(app).current.as_ref(),
             Some(crate::gui::state::DialogState::Close)
         );
-        let (is_open, dialog_service) = (s.window_open, s.dialog_service.clone());
+        let (is_open, is_opening, dialog_service) =
+            (s.window_open, s.window_opening, s.dialog_service.clone());
         // Exit auto-proceed decision needs the form read while `s` is live.
         let form_clean_exit = intent == crate::host::DirtyIntent::Exit
             && !worker_dirty
@@ -103,56 +104,122 @@ pub fn show_dirty_confirm(
             let _ = reply.send(crate::host::DirtyOutcome::Discard);
             return;
         }
-        (is_open, dialog_service, replacing_close)
+        (is_open, is_opening, dialog_service, replacing_close)
     };
     // Replacing the close dialog dismisses the close state machine: re-arm
     // it so a later close request is not vetoed forever.
     if replacing_close {
         app.global_mut::<AppServices>().close_in_progress = false;
     }
-    if !is_open && open_editor_window(app).is_err() {
+    if is_open {
+        dialog_service.update(app, |d, cx| {
+            d.show_dirty(profile.to_string(), intent, reply, cx)
+        });
+        return;
+    }
+    if is_opening {
+        // Phase 1: an async open is in flight. Register a waiter; the
+        // completion task drains it (Ok → show, Err → Cancel). The reply
+        // is never dropped without an answer.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.global_mut::<AppServices>().open_waiters.push(tx);
+        spawn_dirty_waiter(app, rx, profile.to_string(), intent, reply, dialog_service);
+        return;
+    }
+    // Neither open nor opening: start the open FIRST. A synchronous Err
+    // (services not ready) answers Cancel immediately with no waiter ever
+    // registered. On Ok the waiter is pushed right after spawn — the
+    // completion cannot resolve before this turn returns (single GPUI
+    // thread), so the drain still reaches it.
+    if open_editor_window(app, OpenMode::Normal).is_err() {
         let _ = reply.send(crate::host::DirtyOutcome::Cancel);
         return;
     }
-    dialog_service.update(app, |d, cx| {
-        d.show_dirty(profile.to_string(), intent, reply, cx)
-    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.global_mut::<AppServices>().open_waiters.push(tx);
+    spawn_dirty_waiter(app, rx, profile.to_string(), intent, reply, dialog_service);
 }
 
-/// Register the app-level window-closed observer exactly once. Clears window
-/// bookkeeping and resolves any open dialog (answers Cancel) so no reply
-/// channel or stale handle survives a destroyed window.
-pub fn register_window_closed_observer(app: &mut App) -> Subscription {
-    app.on_window_closed(|app, _window_id| {
-        let (dialog_service, canvas_store, settings_form) = {
-            let Some(s) = app.try_global::<AppServices>() else {
-                return;
-            };
-            (
-                s.dialog_service.clone(),
-                s.canvas_store.clone(),
-                s.settings_form.clone(),
-            )
-        };
-        // Task P2: a capture active when the window dies suspended
-        // every global hotkey; resume before the form is dropped
-        // below so the tray-running app is never left hotkey-less.
-        // No Window survives here, so this is resume-only (the form
-        // is dropped right after and never renders again).
-        if let Some(form) = settings_form {
-            form.update(app, |f, cx| f.resume_hotkeys_if_capturing(cx));
+/// Await one open-completion waiter, then show the dirty dialog — but only
+/// if the window is still open and the app is not exiting when the waiter
+/// wakes (it may have closed between drain and wake). Every path answers
+/// the reply exactly once.
+fn spawn_dirty_waiter(
+    app: &mut App,
+    rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    profile: String,
+    intent: crate::host::DirtyIntent,
+    reply: oneshot::Sender<crate::host::DirtyOutcome>,
+    dialog_service: Entity<crate::gui::state::DialogService>,
+) {
+    app.spawn(async move |cx| match rx.await {
+        Ok(Ok(())) => {
+            cx.update(|app| {
+                let window_ready = app
+                    .try_global::<AppServices>()
+                    .map(|s| s.window_open && !s.exiting)
+                    .unwrap_or(false);
+                if window_ready {
+                    dialog_service.update(app, |d, cx| d.show_dirty(profile, intent, reply, cx));
+                } else {
+                    let _ = reply.send(crate::host::DirtyOutcome::Cancel);
+                }
+            });
         }
-        dialog_service.update(app, |d, _cx| d.resolve_all());
-        // A drag in flight when the window dies must not survive into the
-        // recreated window as a stuck preview.
-        canvas_store.update(app, |c, cx| {
-            c.interaction = None;
-            c.hover = None;
-            c.context_menu = None;
-            c.merge_source = None;
-            c.merge_armed = false;
-            cx.notify();
-        });
+        _ => {
+            let _ = reply.send(crate::host::DirtyOutcome::Cancel);
+        }
+    })
+    .detach();
+}
+
+/// Shared cleanup for a destroyed current/provisional window (Phase 1):
+/// the existing window-closed observer bookkeeping verbatim, PLUS opening
+/// cleanup (clear `window_opening`, bump the generation, drop `open_task`
+/// — cancelling any pending async open — and drain `open_waiters` with
+/// Err("window closed")).
+///
+/// Identity contract: `closing_id` must match the currently stored
+/// handle's id (provisional handles count — the builder stores them
+/// before any close can be dispatched). A mismatch or no stored handle
+/// is a complete no-op, so a stale window's close can neither poison a
+/// newer in-flight open nor clear live state. This helper owns ALL
+/// clearing; callers must not clear handle/open flags themselves first.
+pub(crate) fn cleanup_closed_window(app: &mut App, closing_id: WindowId) {
+    let (dialog_service, canvas_store, settings_form, current_id) = {
+        let Some(s) = app.try_global::<AppServices>() else {
+            return;
+        };
+        (
+            s.dialog_service.clone(),
+            s.canvas_store.clone(),
+            s.settings_form.clone(),
+            s.window_handle.map(|h| h.window_id()),
+        )
+    };
+    if current_id != Some(closing_id) {
+        return;
+    }
+    // Task P2: a capture active when the window dies suspended
+    // every global hotkey; resume before the form is dropped
+    // below so the tray-running app is never left hotkey-less.
+    // No Window survives here, so this is resume-only (the form
+    // is dropped right after and never renders again).
+    if let Some(form) = settings_form {
+        form.update(app, |f, cx| f.resume_hotkeys_if_capturing(cx));
+    }
+    dialog_service.update(app, |d, _cx| d.resolve_all());
+    // A drag in flight when the window dies must not survive into the
+    // recreated window as a stuck preview.
+    canvas_store.update(app, |c, cx| {
+        c.interaction = None;
+        c.hover = None;
+        c.context_menu = None;
+        c.merge_source = None;
+        c.merge_armed = false;
+        cx.notify();
+    });
+    let waiters = {
         let s = app.global_mut::<AppServices>();
         s.window_open = false;
         s.window_handle = None;
@@ -162,6 +229,27 @@ pub fn register_window_closed_observer(app: &mut App) -> Subscription {
         // a later close (e.g. tray exit while minimized); a recreated
         // window registers its fresh form in RootView::new.
         s.settings_form = None;
+        // Opening cleanup: dropping `open_task` cancels the pending
+        // async open (sole cancellation mechanism); the generation bump
+        // makes any already-resumed completion stale.
+        s.window_opening = false;
+        s.open_generation = s.open_generation.wrapping_add(1);
+        s.open_task = None;
+        std::mem::take(&mut s.open_waiters)
+    };
+    for waiter in waiters {
+        let _ = waiter.send(Err("window closed".to_string()));
+    }
+}
+
+/// Register the app-level window-closed observer exactly once. Clears window
+/// bookkeeping and resolves any open dialog (answers Cancel) so no reply
+/// channel or stale handle survives a destroyed window. Identity-match
+/// only: a stale window's close is a complete no-op (see
+/// `cleanup_closed_window`).
+pub fn register_window_closed_observer(app: &mut App) -> Subscription {
+    app.on_window_closed(|app, window_id| {
+        cleanup_closed_window(app, window_id);
     })
 }
 
@@ -422,22 +510,47 @@ pub fn minimize_current(window: &mut Window, app: &mut App) {
     // suspended in the tray.
     cancel_capture_if_any(window, app);
     let bounds = window.window_bounds();
+    let closing_id = window.window_handle().window_id();
     window.remove_window();
     if app.try_global::<AppServices>().is_some() {
-        let s = app.global_mut::<AppServices>();
-        // Persist sidecar (Task F9) only for the tracked production
-        // window (harness windows have no handle and must not write).
-        if s.window_handle.is_some() {
-            crate::gui::window_prefs::persist_window_bounds(&bounds);
+        let (handle_none, opening) = {
+            let s = app.global::<AppServices>();
+            (s.window_handle.is_none(), s.window_opening)
+        };
+        if handle_none && !opening {
+            // Harness case (gui-test windows have no tracked handle and
+            // no open in flight): keep the existing clears verbatim and
+            // do NOT call the helper (there is no closing id to match).
+            let s = app.global_mut::<AppServices>();
+            // Only keep restorable bounds in memory too (Task P3): a
+            // degenerate placement must not replace the last good one.
+            // (The sidecar persist above the old code is already skipped
+            // on handle-None.)
+            if crate::gui::window_prefs::persistable_prefs(&bounds).is_some() {
+                s.last_window_bounds = Some(bounds);
+            }
+            s.window_open = false;
+            s.window_handle = None;
+            s.close_in_progress = false;
+            return;
         }
-        // Only keep restorable bounds in memory too (Task P3): a
-        // degenerate placement must not replace the last good one.
-        if crate::gui::window_prefs::persistable_prefs(&bounds).is_some() {
-            s.last_window_bounds = Some(bounds);
+        {
+            let s = app.global_mut::<AppServices>();
+            // Persist sidecar (Task F9) only for the tracked production
+            // window (harness windows have no handle and must not write).
+            if s.window_handle.is_some() {
+                crate::gui::window_prefs::persist_window_bounds(&bounds);
+            }
+            // Only keep restorable bounds in memory too (Task P3): a
+            // degenerate placement must not replace the last good one.
+            if crate::gui::window_prefs::persistable_prefs(&bounds).is_some() {
+                s.last_window_bounds = Some(bounds);
+            }
         }
-        s.window_open = false;
-        s.window_handle = None;
-        s.close_in_progress = false;
+        // The helper owns all clearing (incl. opening cleanup) and
+        // identity-checks `closing_id` against the still-stored
+        // current/provisional handle.
+        cleanup_closed_window(app, closing_id);
     }
 }
 
@@ -450,9 +563,12 @@ fn minimize_via_handle(app: &mut App) {
     else {
         // No window to destroy, but a capture may still be active
         // (Task P2): resume so the tray app is never hotkey-less.
+        // No closing id exists, so the cleanup helper is NOT called
+        // (opening state untouched — pre-builder there is no window).
         resume_capture_if_any(app);
         return;
     };
+    let closing_id = handle.window_id();
     let form = live_settings_form(app);
     let bounds = handle.update(app, |_, window, cx| {
         // Task P2: cancel with the window before destroying it, so
@@ -464,22 +580,38 @@ fn minimize_via_handle(app: &mut App) {
         window.remove_window();
         bounds
     });
-    if bounds.is_err() {
-        // Stale handle: the window is already gone, so the observer
-        // may have dropped the form without resuming (Task P2).
-        resume_capture_if_any(app);
-    }
-    let s = app.global_mut::<AppServices>();
-    if let Ok(bounds) = bounds {
-        // Handle existed (production path): persist sidecar (Task F9).
-        crate::gui::window_prefs::persist_window_bounds(&bounds);
-        if crate::gui::window_prefs::persistable_prefs(&bounds).is_some() {
-            s.last_window_bounds = Some(bounds);
+    match bounds {
+        Ok(bounds) => {
+            // Handle existed (production path): persist sidecar (Task F9).
+            crate::gui::window_prefs::persist_window_bounds(&bounds);
+            {
+                let s = app.global_mut::<AppServices>();
+                if crate::gui::window_prefs::persistable_prefs(&bounds).is_some() {
+                    s.last_window_bounds = Some(bounds);
+                }
+            }
+            // The helper owns all clearing (incl. opening cleanup) and
+            // identity-checks `closing_id` against the still-stored
+            // current/provisional handle.
+            cleanup_closed_window(app, closing_id);
+        }
+        Err(_) => {
+            // Stale handle: the window is already gone, so the observer
+            // may have dropped the form without resuming (Task P2).
+            resume_capture_if_any(app);
+            // Full cleanup only when the stale id is still the stored
+            // handle (window gone but services still point at it);
+            // otherwise a different current window owns the state and
+            // must be left untouched.
+            let stored_id = app
+                .try_global::<AppServices>()
+                .and_then(|s| s.window_handle)
+                .map(|h| h.window_id());
+            if stored_id == Some(closing_id) {
+                cleanup_closed_window(app, closing_id);
+            }
         }
     }
-    s.window_open = false;
-    s.window_handle = None;
-    s.close_in_progress = false;
 }
 
 /* ========================= dialog actions ================================ */
@@ -626,6 +758,10 @@ mod tests {
                 exiting: true,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             finish_close(app, CloseDecision::Exit, Some(CloseAction::Exit));
             dialog_service
@@ -738,6 +874,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: Some(form),
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
             finish_close(app, CloseDecision::Minimize, Some(CloseAction::Exit));
             recorded
@@ -848,6 +988,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: Some(form.clone()),
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
 
             // Arm capture on a Hotkeys row (suspends global hotkeys).
@@ -974,6 +1118,10 @@ mod tests {
                 exiting: false,
                 last_window_bounds: None,
                 settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
             });
 
             // Both clean, window closed: proceed immediately, no dialog,
