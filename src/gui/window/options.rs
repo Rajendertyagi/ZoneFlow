@@ -141,8 +141,11 @@ pub fn open_editor_window(app: &mut App, mode: OpenMode) -> Result<(), String> {
 }
 
 /// Completion tail of the async open (runs inside `open_task` via
-/// `cx.update`). All paths clear `open_task`; see the Phase 1 plan for the
-/// exiting / Ok / stale / Err matrix.
+/// `cx.update`). Current-generation and exiting paths clear `open_task`;
+/// stale paths clear it only when the slot still belongs to this
+/// completion (generation match), leaving a newer open's task untouched
+/// on mismatch. See the Phase 1 plan for the exiting / Ok / stale / Err
+/// matrix.
 fn complete_open<E: std::fmt::Display>(
     app: &mut App,
     generation: u64,
@@ -192,15 +195,22 @@ fn complete_open<E: std::fmt::Display>(
                 // dropping `open_task` is the sole cancellation mechanism
                 // and the observer/completion cannot interleave mid-poll
                 // on the single GPUI thread, so this should never fire.
-                // Close the just-opened window and clear only our own
-                // task slot; mutate no AppServices opening state.
+                // Close the just-opened window and clear our own task
+                // slot only when the generation still matches; mutate no
+                // other AppServices opening state.
                 tracing::warn!(
                     generation,
                     current_generation,
                     "stale window-open completion; closing just-opened window"
                 );
                 let _ = handle.update(app, |_, window, _| window.remove_window());
-                app.global_mut::<AppServices>().open_task = None;
+                // Clear the slot only if it still belongs to this
+                // completion; on generation mismatch a newer open owns
+                // it and dropping it would cancel that newer task.
+                let s = app.global_mut::<AppServices>();
+                if s.open_generation == generation {
+                    s.open_task = None;
+                }
                 return;
             }
             let waiters = {
@@ -241,14 +251,21 @@ fn complete_open<E: std::fmt::Display>(
             let current_generation = app.global::<AppServices>().open_generation;
             if generation != current_generation {
                 // Stale failure (unreachable, see the Ok branch): a newer
-                // open owns the opening state now; touch only our slot.
+                // open owns the opening state now; leave its slot alone.
                 tracing::warn!(
                     generation,
                     current_generation,
                     error = %message,
                     "stale window-open failure"
                 );
-                app.global_mut::<AppServices>().open_task = None;
+                // Clear the slot only if it still belongs to this
+                // completion; here the generation mismatched, so a newer
+                // open owns the slot and it must be left untouched
+                // (dropping it would cancel the newer task).
+                let s = app.global_mut::<AppServices>();
+                if s.open_generation == generation {
+                    s.open_task = None;
+                }
                 return;
             }
             let waiters = {
@@ -335,5 +352,91 @@ pub fn focus_or_open(app: &mut App, view: View) {
     if let Err(e) = open_editor_window(app, OpenMode::Normal) {
         tracing::error!(error = %e, "failed to open editor window");
         push_error(app, &format!("failed to open editor: {e}"));
+    }
+}
+
+#[cfg(all(test, feature = "gui-test"))]
+mod tests {
+    use super::{complete_open, OpenMode};
+    use crate::gui::services::AppServices;
+    use gpui_kit::AppContext;
+
+    /// Stale Err completion (generation mismatch): the `open_task` slot
+    /// belongs to a newer open, so the stale path must leave it untouched
+    /// (dropping it would cancel the newer task). The Ok stale branch
+    /// needs a real window handle/root and shares the same guard; it is
+    /// covered by code inspection + the existing completion tests.
+    #[gpui_kit::test]
+    fn stale_err_completion_leaves_newer_open_task_untouched(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|_, app| {
+            let (cmd_requests_tx, _cmd_requests_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+            let shutdown = crate::native_loop::ShutdownHandle::new(
+                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
+                crate::native_loop::SharedEvent::new_test(),
+                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
+                tokio::sync::watch::Sender::new(false),
+            );
+            let editor_store = app.new(|_| crate::gui::state::EditorStore::new());
+            let app_store = app.new(|_| crate::gui::state::AppStore::new());
+            let dialog_service = app.new(|_| crate::gui::state::DialogService::new());
+            let canvas_store = app.new(|cx| crate::gui::state::CanvasStore::new(cx));
+            let apply_results = app.new(|_| crate::gui::state::ApplyResultsStore::default());
+            let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+            let startup_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // A newer open (generation 2) owns the slot with a pending task.
+            let newer_task = app.spawn(async move |_cx| {
+                std::future::pending::<()>().await;
+            });
+            app.set_global(AppServices {
+                app_store,
+                editor_store: editor_store.clone(),
+                dialog_service,
+                canvas_store,
+                apply_results,
+                resizable_state,
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown: shutdown.clone(),
+                startup_failed: startup_failed.clone(),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: false,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+                window_opening: true,
+                open_generation: 2,
+                open_task: Some(newer_task),
+                open_waiters: Vec::new(),
+            });
+            // Stale completion from generation 1 fails.
+            complete_open(
+                app,
+                1,
+                OpenMode::Normal,
+                Err("boom".to_string()),
+                &editor_store,
+                &startup_failed,
+                &shutdown,
+            );
+            let s = app.global::<AppServices>();
+            assert!(
+                s.open_task.is_some(),
+                "stale Err completion must not drop the newer open_task"
+            );
+            assert_eq!(s.open_generation, 2, "newer generation must be untouched");
+            // Release the pending task explicitly for harness teardown.
+            app.global_mut::<AppServices>().open_task = None;
+        });
     }
 }

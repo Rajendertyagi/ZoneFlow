@@ -887,17 +887,21 @@ fn find_window_by_paths_min_inner(
 /// that rule is unit-testable with an injected PID→windows map.
 struct JobWindowCtx {
     min_px: i32,
+    /// When true, minimized (iconic) windows are eligible via their normal
+    /// rect (see [`is_real_window_min_allow_iconic`]); launcher attribution
+    /// only — rect/iconic consumers keep the strict enumeration.
+    allow_iconic: bool,
     windows: Vec<CandidateWindow>,
 }
 
 // SAFETY: this callback is only handed to `EnumWindows` by
-// `enumerate_real_windows`, which passes the address of a live `JobWindowCtx`
-// as `lparam`. The pointer is dereferenced only while the synchronous callback
-// runs, before the caller drops the context. Returning `BOOL(1)` continues
-// enumeration.
+// `enumerate_real_windows_inner`, which passes the address of a live
+// `JobWindowCtx` as `lparam`. The pointer is dereferenced only while the
+// synchronous callback runs, before the caller drops the context. Returning
+// `BOOL(1)` continues enumeration.
 unsafe extern "system" fn enum_job_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam.0 as *mut JobWindowCtx);
-    if !is_real_window_min(hwnd, ctx.min_px) {
+    if !is_real_window_min_inner(hwnd, ctx.min_px, ctx.allow_iconic) {
         return BOOL(1);
     }
     let mut pid = 0u32;
@@ -938,9 +942,31 @@ unsafe extern "system" fn enum_job_window_proc(hwnd: HWND, lparam: LPARAM) -> BO
 /// Enumerate every eligible top-level window with the facts needed for job
 /// attribution (PID, class, process path, title). Filtering by the job's PID
 /// set is deliberately left to the pure [`filter_job_windows`] helper.
+///
+/// Strict variant: minimized (iconic) windows are missed (their
+/// `GetWindowRect` is the small minimized rect). This is the variant for
+/// rect/iconic consumers (zone cycle, snap-assist facts), which apply their
+/// own explicit iconic/cloaked filters.
 pub fn enumerate_real_windows(min_px: i32) -> Vec<CandidateWindow> {
+    enumerate_real_windows_inner(min_px, false)
+}
+
+/// Like [`enumerate_real_windows`], but minimized (iconic) windows are also
+/// eligible via their normal rect (see [`is_real_window_min_allow_iconic`]);
+/// cloaked-minimized windows remain ineligible. Launcher attribution only:
+/// the attribution path (`filter_job_windows` / `decide_attribution` /
+/// `describe_windows`) decides on PID/class/path/title only, never on the
+/// rect, so an iconic candidate's minimized `GetWindowRect` is harmless
+/// there, and the mover restores the window before placement. Rect/iconic
+/// consumers must keep using the strict [`enumerate_real_windows`].
+pub fn enumerate_real_windows_allow_iconic(min_px: i32) -> Vec<CandidateWindow> {
+    enumerate_real_windows_inner(min_px, true)
+}
+
+fn enumerate_real_windows_inner(min_px: i32, allow_iconic: bool) -> Vec<CandidateWindow> {
     let mut ctx = JobWindowCtx {
         min_px,
+        allow_iconic,
         windows: Vec::new(),
     };
     // SAFETY: `ctx` is a live stack local for the whole call. Its address is
@@ -1410,7 +1436,11 @@ fn execute_launcher_zone(
                     };
                 }
             };
-            let matched = filter_job_windows(&enumerate_real_windows(min_px), &pids, s.cmd_pid);
+            let matched = filter_job_windows(
+                &enumerate_real_windows_allow_iconic(min_px),
+                &pids,
+                s.cmd_pid,
+            );
             let before = seen.len();
             for w in matched {
                 if !seen.iter().any(|u| u.hwnd == w.hwnd) {
@@ -3352,6 +3382,40 @@ mod tests {
                 test_extended_frame_rect(hwnd) == target
             }),
             "restored window's visible frame must land pixel-exact on the target zone {target:?}"
+        );
+        destroy_test_window(hwnd);
+    }
+
+    #[test]
+    fn minimized_window_missed_by_strict_enumeration_found_by_allow_iconic() {
+        let _guard = REAL_WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let hwnd = create_test_window(200, 200, 420, 320);
+        let hwnd_id = hwnd.0 as isize;
+        // SAFETY: `hwnd` is a live test window created above on this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
+        }
+        pump_test_messages();
+        assert!(
+            wait_until(Duration::from_secs(5), || unsafe { IsIconic(hwnd) }
+                .as_bool()),
+            "window must be minimized"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                enumerate_real_windows_allow_iconic(DEFAULT_MIN_WINDOW_PX)
+                    .iter()
+                    .any(|w| w.hwnd == hwnd_id)
+            }),
+            "allow-iconic enumeration must find the minimized window"
+        );
+        assert!(
+            !enumerate_real_windows(DEFAULT_MIN_WINDOW_PX)
+                .iter()
+                .any(|w| w.hwnd == hwnd_id),
+            "strict enumeration must miss the minimized window"
         );
         destroy_test_window(hwnd);
     }

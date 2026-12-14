@@ -1417,6 +1417,35 @@ mod tests {
     }
 
     #[test]
+    fn filter_job_windows_keeps_iconic_candidate_with_minimized_rect() {
+        // A script-launched window that starts minimized reaches attribution
+        // via the allow-iconic enumeration with its minimized `GetWindowRect`
+        // (sentinel position, small rect). Attribution decides on PID/class/
+        // path only, never on the rect, so the candidate must survive
+        // filtering and attribute as the single window.
+        let mut iconic = candidate(7, 200, "AppClass", r"C:\App\app.exe");
+        iconic.rect = Rect {
+            x: -32000,
+            y: -32000,
+            w: 160,
+            h: 28,
+        };
+        let windows = vec![
+            iconic.clone(),
+            candidate(8, 999, "AppClass", r"C:\Other\unrelated.exe"),
+        ];
+        let filtered = filter_job_windows(&windows, &[200], 100);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].hwnd, 7);
+        assert_eq!(filtered[0].pid, 200);
+        assert_eq!(filtered[0].rect, iconic.rect);
+        assert_eq!(
+            decide_attribution(filtered),
+            AttributionDecision::Single(iconic)
+        );
+    }
+
+    #[test]
     fn decide_attribution_handles_one_many_none_and_dedups() {
         let a = candidate(1, 200, "AppClass", r"C:\App\a.exe");
         let b = candidate(2, 201, "AppClass", r"C:\App\b.exe");
