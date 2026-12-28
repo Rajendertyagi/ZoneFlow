@@ -480,12 +480,7 @@ mod tests {
         let _ = dead_channel;
         let (to_ui_tx, _to_ui_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::native_loop::ShutdownHandle::new(
-            std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-            crate::native_loop::SharedEvent::new_test(),
-            std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-            tokio::sync::watch::Sender::new(false),
-        );
+        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
         let app_store = app.new(|_| AppStore::new());
         let editor_store = app.new(|_| EditorStore::new());
         let dialog_service = app.new(|_| DialogService::new());

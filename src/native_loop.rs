@@ -853,6 +853,16 @@ pub struct ShutdownHandle {
     sse_stop: watch::Sender<bool>,
 }
 
+impl crate::contracts::shutdown::ShutdownSignal for ShutdownHandle {
+    fn trigger(&self) {
+        ShutdownHandle::trigger(self);
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        ShutdownHandle::is_shutting_down(self)
+    }
+}
+
 impl ShutdownHandle {
     pub fn new(
         queue: Arc<NativeQueue>,

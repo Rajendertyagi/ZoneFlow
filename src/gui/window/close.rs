@@ -721,12 +721,7 @@ mod tests {
             drop(cmd_requests_rx);
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             let dialog_service = app.new(|_| crate::gui::state::DialogService::new());
             let app_store = app.new(|_| crate::gui::state::AppStore::new());
             let editor_store = app.new(|_| crate::gui::state::EditorStore::new());
@@ -818,12 +813,7 @@ mod tests {
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let recorded_pump = recorded.clone();
             app.spawn(async move |_cx| {
@@ -935,12 +925,7 @@ mod tests {
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let recorded_pump = recorded.clone();
             app.spawn(async move |_cx| {
@@ -1078,12 +1063,7 @@ mod tests {
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             let app_store = app.new(|_| crate::gui::state::AppStore::new());
             app_store.update(app, |s, _cx| s.snapshot = Some(snap8.clone()));
             let form = app

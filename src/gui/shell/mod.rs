@@ -1190,12 +1190,7 @@ mod tests {
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let (to_ui_tx, _to_ui_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::native_loop::ShutdownHandle::new(
-            std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-            crate::native_loop::SharedEvent::new_test(),
-            std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-            tokio::sync::watch::Sender::new(false),
-        );
+        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
         let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded_pump = recorded.clone();
         app.spawn(async move |_cx| {
@@ -1406,12 +1401,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -1583,12 +1573,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -1940,12 +1925,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -2100,12 +2080,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -2317,12 +2292,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -2526,12 +2496,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -2669,12 +2634,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -2830,12 +2790,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -2969,12 +2924,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -3173,12 +3123,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -3416,12 +3361,7 @@ mod tests {
         let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::native_loop::ShutdownHandle::new(
-            std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-            crate::native_loop::SharedEvent::new_test(),
-            std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-            tokio::sync::watch::Sender::new(false),
-        );
+        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
         app.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -3569,12 +3509,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -3679,12 +3614,7 @@ mod tests {
                 let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
                 let (to_ui_tx, _to_ui_rx) =
                     tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-                let shutdown = crate::native_loop::ShutdownHandle::new(
-                    std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                    crate::native_loop::SharedEvent::new_test(),
-                    std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                    tokio::sync::watch::Sender::new(false),
-                );
+                let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
                 cx.set_global(AppServices {
                     app_store: app_store.clone(),
                     editor_store: editor_store.clone(),
@@ -3861,12 +3791,7 @@ mod tests {
                 let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
                 let (to_ui_tx, _to_ui_rx) =
                     tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-                let shutdown = crate::native_loop::ShutdownHandle::new(
-                    std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                    crate::native_loop::SharedEvent::new_test(),
-                    std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                    tokio::sync::watch::Sender::new(false),
-                );
+                let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
                 cx.set_global(AppServices {
                     app_store: app_store.clone(),
                     editor_store: editor_store.clone(),
@@ -4380,12 +4305,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -4495,12 +4415,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -4647,12 +4562,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -4803,12 +4713,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -4920,12 +4825,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -5075,12 +4975,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -5386,12 +5281,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -5537,12 +5427,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -5712,12 +5597,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -5836,12 +5716,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -5963,12 +5838,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -6190,12 +6060,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -6313,12 +6178,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -6543,12 +6403,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -6746,12 +6601,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -6913,12 +6763,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -7021,12 +6866,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -7130,12 +6970,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -7276,12 +7111,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -7932,12 +7762,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -8028,12 +7853,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -8181,12 +8001,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -8592,12 +8407,7 @@ mod tests {
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -8738,12 +8548,7 @@ mod tests {
             let apply_results = cx.new(|_| ApplyResultsStore::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -9197,12 +9002,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -9357,12 +9157,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -9535,12 +9330,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -9805,12 +9595,7 @@ mod tests {
             let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             cx.set_global(AppServices {
                 app_store: app_store.clone(),
                 editor_store: editor_store.clone(),
@@ -10023,12 +9808,7 @@ mod tests {
             let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
             let canvas_store = app.new(|cx| CanvasStore::new(cx));
             let apply_results = app.new(|_| ApplyResultsStore::default());
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             app.set_global(AppServices {
                 app_store,
                 editor_store,

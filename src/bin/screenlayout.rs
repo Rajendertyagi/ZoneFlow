@@ -276,7 +276,7 @@ fn main() {
                 cmd_requests_tx,
                 to_ui_tx: to_ui_tx.clone(),
                 stop_rx,
-                shutdown: shutdown.clone(),
+                shutdown: std::sync::Arc::new(shutdown.clone()),
                 startup_failed: startup_failed.clone(),
             });
         }))

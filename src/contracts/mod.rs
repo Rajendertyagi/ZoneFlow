@@ -7,4 +7,5 @@ pub mod app_text;
 pub mod commands;
 pub mod dto;
 pub mod hotkeys;
+pub mod shutdown;
 pub mod ui;

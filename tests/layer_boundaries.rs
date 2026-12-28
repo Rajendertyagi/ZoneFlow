@@ -30,10 +30,6 @@ enum Layer {
 const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[
     "gui/mod.rs -> crate::host",
     "gui/shell/titlebar.rs -> crate::host",
-    // S2: gui -> native_loop ShutdownHandle (Job C1)
-    "gui/mod.rs -> crate::native_loop",
-    "gui/services.rs -> crate::native_loop",
-    "gui/window/options.rs -> crate::native_loop",
 ];
 
 /// Temporary allow-list of files outside `platform/` containing `unsafe`.

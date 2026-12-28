@@ -30,10 +30,10 @@ use std::sync::Arc;
 use gpui_kit::*;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::contracts::shutdown::ShutdownSignal;
 use crate::contracts::ui::UiEvent;
 use crate::gui::bridge::{spawn_bridge, spawn_watcher, BridgeCmdTx, BridgeDeps, CommandRequest};
 use crate::gui::services::AppServices;
-use crate::native_loop::ShutdownHandle;
 
 // Keyboard actions (Task 3.3), handled on the RootView. Save is global;
 // Undo/Redo and the zone-editing actions are gated to the "Editor" key
@@ -272,7 +272,7 @@ pub struct GuiDeps {
     pub cmd_requests_tx: mpsc::UnboundedSender<CommandRequest>,
     pub to_ui_tx: mpsc::UnboundedSender<UiEvent>,
     pub stop_rx: watch::Receiver<bool>,
-    pub shutdown: ShutdownHandle,
+    pub shutdown: Arc<dyn ShutdownSignal>,
     pub startup_failed: Arc<AtomicBool>,
 }
 
@@ -529,12 +529,7 @@ mod gui_tests {
             drop(cmd_requests_rx);
             let (to_ui_tx, _to_ui_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::native_loop::ShutdownHandle::new(
-                std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
-                crate::native_loop::SharedEvent::new_test(),
-                std::sync::Arc::new(std::sync::OnceLock::<crate::native_loop::HwndSend>::new()),
-                tokio::sync::watch::Sender::new(false),
-            );
+            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
             let app_store = app.new(|_| state::AppStore::new());
             let editor_store = app.new(|_| state::EditorStore::new());
             let dialog_service = app.new(|_| state::DialogService::new());
