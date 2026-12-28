@@ -1,0 +1,560 @@
+//! Thread-safe message queue, notifier, and shutdown handle for `NativeLoop` (Layer 2).
+//!
+//! ## Thread ownership & locking
+//! - `NativeQueue::inner` (`Mutex<QueueInner>`): acquired from any producer thread
+//!   (worker, GUI, Tokio) and drained from `zoneflow-native` (`wndproc` / `finish`).
+//!   Never nested with any other lock; poison-safe via `unwrap_or_else(into_inner)`.
+//! - `WND_QUEUE` (`OnceLock<Arc<NativeQueue>>`): initialized once on `zoneflow-native`
+//!   in `NativeLoop::new()` before `CreateWindowExW`, then read-only from `wndproc`.
+//! - `NativeNotifier::hwnd` / `ShutdownHandle::hwnd` (`OnceLock<HwndSend>`): published
+//!   once on `zoneflow-native` via `NativeLoop::publish_hwnd()` before producers post.
+
+use super::{parse_tint, AssistCandidate, DragSnapOptions, OverlayZone, WM_STOP, WM_WAKE};
+use crate::contracts::commands::TrayMenuState;
+use crate::contracts::dto::RectDto;
+use crate::engine_core::Rect;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::watch;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::SetEvent;
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+pub(super) const QUEUE_CAP: usize = 256;
+
+/// Process-wide queue read by `wndproc` on `zoneflow-native`.
+/// Set once at startup in `NativeLoop::new()` before the hidden window is created.
+pub(super) static WND_QUEUE: OnceLock<Arc<NativeQueue>> = OnceLock::new();
+
+/// Messages sent from the worker (or main) to the native thread. Variants are
+/// either *replaceable state notifications* (idempotent full-state refreshes)
+/// or *must-not-drop events* (`Shutdown`). On overflow, older replaceable
+/// notifications of the same kind are coalesced; must-not-drop events are
+/// never discarded (architecture §3.4).
+#[derive(Clone, Debug)]
+pub enum NativeMessage {
+    RebuildMenu {
+        applied: String,
+        selected: String,
+        profiles: Vec<String>,
+        enabled: bool,
+    },
+    SetToggleLabel {
+        enabled: bool,
+    },
+    ReregisterHotkeys {
+        hotkeys: BTreeMap<String, String>,
+    },
+    /// Full-state refresh of the cached zone rectangles used by the overlay
+    /// and drag-release hit testing (idempotent, coalesces on overflow).
+    SetZones {
+        zones: Vec<OverlayZone>,
+    },
+    /// Full-state refresh of overlay colours/alpha from Settings (idempotent).
+    SetOverlayStyle {
+        tints: Vec<(u8, u8, u8)>,
+        inactive_alpha: u8,
+        active_alpha: u8,
+    },
+    /// Full-state refresh of the drag-snap trigger options (F1; idempotent,
+    /// kind-coalesced — latest wins). `restore_unsnap_size` rides along
+    /// (F4 Pass 3) so the drag-start restore gate tracks Settings.
+    SetDragSnapOptions {
+        modifier_vk: i32,
+        right_click: bool,
+        always: bool,
+        restore_unsnap_size: bool,
+        drag_transparent: bool,
+    },
+    /// Show the profile HUD (F5): profile name + mini zone preview
+    /// (percent rects). Full-state, kind-coalesced — latest wins.
+    ShowProfileHud {
+        name: String,
+        zones: Vec<crate::ui_core::geometry::RectPct>,
+    },
+    /// Flash the zones of the (newly applied) profile for 500 ms
+    /// (Feature A). Full-state, kind-coalesced — latest wins; a re-flash
+    /// resets the deadline on the native thread.
+    FlashZones,
+    /// Full-state auto-snap toggle (F7, Pass 3): installs/unhooks the two
+    /// WinEvent hooks on the native thread. Kind-coalesced — latest wins.
+    SetAutoSnap {
+        enabled: bool,
+    },
+    /// Per-hwnd auto-snap outcome (F7): `snapped=true` moves the hwnd from
+    /// the native `attempted` set to `snapped`; `false` drops it from
+    /// `attempted` (eligible again on the next SHOW). Keyed coalescing:
+    /// repeats for the same hwnd collapse, different hwnds never drop
+    /// each other (§12).
+    AutoSnapResult {
+        hwnd: isize,
+        snapped: bool,
+    },
+    /// Full-state unsnap-cache mirror (F4 Pass 3, approved simplification):
+    /// the worker sends its ENTIRE cache when it changes (N4 dirty-gated,
+    /// kind-coalesced, latest wins); the native loop replaces its mirror
+    /// wholesale. Used only for the drag-start size restore decision.
+    /// `applied_zones` (N1) carries the APPLIED profile's zone rects —
+    /// the geometry windows were snapped into — so drag-start validation
+    /// still passes after a Home select changed the selected profile.
+    UnsnapMirror {
+        entries: Vec<(isize, RectDto)>,
+        applied_zones: Vec<RectDto>,
+    },
+    ShowOverlay,
+    HideOverlay,
+    /// Show the snap assist (live DWM thumbnails) centered in the empty
+    /// `target_rect` zone after a drag-snap. Full-state, kind-coalesced
+    /// — latest wins. `anchor` is the handler's snap target rect (zone
+    /// rect / validated union rect); placement centers on `target_rect`.
+    ShowSnapAssist {
+        anchor: Rect,
+        target_zone: i32,
+        target_rect: Rect,
+        candidates: Vec<AssistCandidate>,
+    },
+    /// Hide the snap assist (layout disabled). Full-state,
+    /// kind-coalesced — latest wins.
+    HideSnapAssist,
+    /// Must-not-drop: latches shutdown on the native thread.
+    #[allow(dead_code)] // constructed by tests and Phase 5 native triggers
+    Shutdown,
+}
+
+impl NativeMessage {
+    pub(super) fn kind(&self) -> u8 {
+        match self {
+            Self::RebuildMenu { .. } => 0,
+            Self::SetToggleLabel { .. } => 1,
+            Self::ReregisterHotkeys { .. } => 2,
+            Self::SetZones { .. } => 3,
+            Self::SetOverlayStyle { .. } => 4,
+            Self::ShowOverlay => 5,
+            Self::HideOverlay => 6,
+            Self::SetDragSnapOptions { .. } => 7,
+            Self::ShowProfileHud { .. } => 8,
+            Self::FlashZones => 12,
+            Self::SetAutoSnap { .. } => 9,
+            Self::AutoSnapResult { .. } => 10,
+            Self::UnsnapMirror { .. } => 11,
+            Self::ShowSnapAssist { .. } => 13,
+            Self::HideSnapAssist => 14,
+            Self::Shutdown => 255,
+        }
+    }
+
+    /// Coalesce key (§12 B4-coalesce): full-state messages key on
+    /// `(kind, None)` — kind-only coalescing, latest wins. Per-hwnd
+    /// messages (`AutoSnapResult`) key on `(kind, Some(hwnd))` so repeats
+    /// for the same hwnd collapse but different hwnds never drop each
+    /// other. `Shutdown` is must-not-drop and never coalesces.
+    fn coalesce_key(&self) -> (u8, Option<isize>) {
+        match self {
+            Self::AutoSnapResult { hwnd, .. } => (self.kind(), Some(*hwnd)),
+            _ => (self.kind(), None),
+        }
+    }
+
+    fn is_replaceable(&self) -> bool {
+        !matches!(self, Self::Shutdown)
+    }
+}
+
+struct QueueInner {
+    items: VecDeque<NativeMessage>,
+    accepting: bool,
+}
+
+/// Bounded, coalescing payload queue shared between the worker and main.
+pub struct NativeQueue {
+    inner: Mutex<QueueInner>,
+}
+
+impl NativeQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(QueueInner {
+                items: VecDeque::new(),
+                accepting: true,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()) // tolerate poisoning; state stays consistent
+    }
+
+    /// Push a message. Returns `false` when the queue is no longer accepting
+    /// (shutdown step 1), so no producer can post after the window is destroyed.
+    pub fn push(&self, msg: NativeMessage) -> bool {
+        let mut g = self.lock();
+        if !g.accepting {
+            return false;
+        }
+        if msg.is_replaceable() {
+            let key = msg.coalesce_key();
+            g.items.retain(|m| m.coalesce_key() != key);
+        }
+        if g.items.len() >= QUEUE_CAP && msg.is_replaceable() {
+            if let Some(pos) = g.items.iter().position(|m| m.is_replaceable()) {
+                g.items.remove(pos);
+            }
+        }
+        if g.items.len() >= QUEUE_CAP {
+            tracing::warn!("native payload queue at capacity; must-not-drop message kept");
+        }
+        g.items.push_back(msg);
+        true
+    }
+
+    /// Drain all queued messages in FIFO order.
+    pub fn drain(&self) -> Vec<NativeMessage> {
+        self.lock().items.drain(..).collect()
+    }
+
+    pub fn set_accepting(&self, value: bool) {
+        self.lock().accepting = value;
+    }
+
+    #[allow(dead_code)] // asserted by queue tests
+    pub fn accepting(&self) -> bool {
+        self.lock().accepting
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.lock().items.len()
+    }
+}
+
+impl Default for NativeQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/* ============================ send wrappers ============================== */
+
+/// `HWND` is `!Send`/`!Sync` in windows-rs. This newtype is shared only after
+/// the hidden window exists and is published through a `OnceLock` gate; the
+/// `accepting` flag plus join-before-destroy ordering guarantee no producer
+/// posts after `DestroyWindow`. `PostMessageW` marshals by HWND on the OS side.
+#[derive(Clone, Copy)]
+pub struct HwndSend(pub *mut c_void);
+
+// SAFETY: the raw pointer is a valid HWND created on the main thread. It is
+// published only after creation (OnceLock gate) and every producer is joined
+// before the window is destroyed (§3.6 steps 7 and 10). Producers only call
+// PostMessageW, which the OS marshals safely across threads.
+unsafe impl Send for HwndSend {}
+// SAFETY: see the Send impl — the handle is immutable and read-only to all
+// producers, and its lifetime is bounded by the join-before-destroy ordering.
+unsafe impl Sync for HwndSend {}
+
+/// `HANDLE` is `!Send`/`!Sync` in windows-rs 0.62. The event is process-wide,
+/// created by main, shared read-only, and closed by main only after every
+/// producer has been joined (§3.6 step 12). Producers call only `SetEvent`.
+#[derive(Clone, Copy)]
+pub struct SharedEvent(pub HANDLE);
+
+// SAFETY: the event handle is created by main before any clone is shared, is
+// never reset or closed by a producer, and is closed exactly once by main after
+// all joins. SetEvent is thread-safe and idempotent for a valid handle.
+unsafe impl Send for SharedEvent {}
+// SAFETY: see the Send impl — the handle is immutable and all access is a
+// read-only SetEvent call.
+unsafe impl Sync for SharedEvent {}
+
+impl SharedEvent {
+    /// The raw event handle. Reading it as a whole value (rather than
+    /// capturing `.0` disjointly) keeps closures that move a `SharedEvent`
+    /// capturing the Send wrapper instead of the `!Send` field.
+    pub fn handle(&self) -> HANDLE {
+        self.0
+    }
+
+    /// Test-only handle. Tests never call SetEvent on it; `trigger()` skips a
+    /// null/invalid handle so no Win32 call is made with it.
+    #[cfg(test)]
+    pub fn new_test() -> Self {
+        Self(HANDLE::default())
+    }
+}
+
+/* ============================== notifier ================================= */
+
+/// Worker → native side-effect channel. Pushes a payload then posts `WM_WAKE`
+/// as a wake-up signal only (no pointer in LPARAM).
+#[derive(Clone)]
+pub struct NativeNotifier {
+    queue: Arc<NativeQueue>,
+    hwnd: Arc<OnceLock<HwndSend>>,
+}
+
+impl NativeNotifier {
+    pub fn new(queue: Arc<NativeQueue>, hwnd: Arc<OnceLock<HwndSend>>) -> Self {
+        Self { queue, hwnd }
+    }
+
+    fn post_wake(&self) {
+        if let Some(h) = self.hwnd.get() {
+            // SAFETY: `h` is a valid HWND published after creation; PostMessageW
+            // takes no caller pointers and the OS marshals by HWND. Failure is
+            // logged and the always-on safety timer covers the lost wake-up.
+            if let Err(e) = unsafe { PostMessageW(Some(HWND(h.0)), WM_WAKE, WPARAM(0), LPARAM(0)) }
+            {
+                tracing::warn!(error = %e, "WM_WAKE post failed; relying on safety timer");
+            }
+        }
+    }
+
+    fn send(&self, msg: NativeMessage) {
+        if self.queue.push(msg) {
+            self.post_wake();
+        }
+    }
+
+    /// Full-state tray refresh (applied checkmark, selected bullet, profile
+    /// list, Disable/Enable label). Idempotent — coalesces on overflow.
+    pub fn rebuild_menu(&self, state: TrayMenuState) {
+        self.send(NativeMessage::RebuildMenu {
+            applied: state.applied,
+            selected: state.selected,
+            profiles: state.profiles,
+            enabled: state.enabled,
+        });
+    }
+
+    pub fn set_toggle_label(&self, enabled: bool) {
+        self.send(NativeMessage::SetToggleLabel { enabled });
+    }
+
+    pub fn reregister_hotkeys(&self, hotkeys: &BTreeMap<String, String>) {
+        self.send(NativeMessage::ReregisterHotkeys {
+            hotkeys: hotkeys.clone(),
+        });
+    }
+
+    /// Push a full-state zone refresh (geometry + labels) to the native cache.
+    pub fn set_zones(&self, zones: Vec<OverlayZone>) {
+        self.send(NativeMessage::SetZones { zones });
+    }
+
+    /// Push a full-state overlay style refresh (Settings changes, §3.3 step 4).
+    pub fn set_overlay_style(
+        &self,
+        tints: Vec<(u8, u8, u8)>,
+        inactive_alpha: u8,
+        active_alpha: u8,
+    ) {
+        self.send(NativeMessage::SetOverlayStyle {
+            tints,
+            inactive_alpha,
+            active_alpha,
+        });
+    }
+
+    /// Derive and push the drag-snap trigger options from the authoritative
+    /// Settings (F1). Full-state and kind-coalesced like the overlay style.
+    pub fn sync_drag_snap_options(&self, settings: &crate::config::Settings) {
+        let opts = DragSnapOptions::from_settings(settings);
+        self.send(NativeMessage::SetDragSnapOptions {
+            modifier_vk: opts.modifier_vk,
+            right_click: opts.right_click,
+            always: opts.always,
+            restore_unsnap_size: opts.restore_unsnap_size,
+            drag_transparent: opts.drag_transparent,
+        });
+    }
+
+    /// Push the auto-snap toggle (F7) derived from Settings. Full-state
+    /// and kind-coalesced; the native thread installs/unhooks its
+    /// WinEvent hooks to match.
+    pub fn sync_auto_snap(&self, settings: &crate::config::Settings) {
+        self.send(NativeMessage::SetAutoSnap {
+            enabled: settings.auto_snap_new_windows,
+        });
+    }
+
+    /// Report one auto-snap attempt's outcome (F7) so the native thread
+    /// can move the hwnd attempted→snapped or drop it from `attempted`.
+    pub fn auto_snap_result(&self, hwnd: isize, snapped: bool) {
+        self.send(NativeMessage::AutoSnapResult { hwnd, snapped });
+    }
+
+    /// Push the worker's ENTIRE unsnap cache as the native mirror (F4
+    /// Pass 3): full-state, kind-coalesced, latest wins. The native loop
+    /// replaces its mirror wholesale on receipt. `applied_zones` (N1)
+    /// rides along so drag-start validation can match windows snapped
+    /// into the applied profile after a Home select.
+    pub fn sync_unsnap_mirror(
+        &self,
+        cache: &crate::engine::UnsnapCache,
+        applied_zones: Vec<RectDto>,
+    ) {
+        let entries: Vec<(isize, RectDto)> = cache
+            .map
+            .iter()
+            .map(|(hwnd, r)| {
+                (
+                    *hwnd,
+                    RectDto {
+                        x: r.left,
+                        y: r.top,
+                        w: r.right - r.left,
+                        h: r.bottom - r.top,
+                    },
+                )
+            })
+            .collect();
+        self.send(NativeMessage::UnsnapMirror {
+            entries,
+            applied_zones,
+        });
+    }
+
+    /// Show the profile HUD (F5) with the profile name and its zone
+    /// preview (percent rects). Full-state and kind-coalesced.
+    pub fn show_profile_hud(&self, name: &str, zones: Vec<crate::ui_core::geometry::RectPct>) {
+        self.send(NativeMessage::ShowProfileHud {
+            name: name.to_string(),
+            zones,
+        });
+    }
+
+    /// Flash the applied profile's zones for 500 ms (Feature A).
+    /// Full-state and kind-coalesced; always on, like the HUD.
+    pub fn flash_zones(&self) {
+        self.send(NativeMessage::FlashZones);
+    }
+
+    /// Derive and push the overlay style from the authoritative Settings.
+    pub fn sync_overlay_style(&self, settings: &crate::config::Settings) {
+        let tints = settings.zone_tints.iter().map(|s| parse_tint(s)).collect();
+        self.set_overlay_style(
+            tints,
+            settings.overlay_inactive_alpha,
+            settings.overlay_active_alpha,
+        );
+    }
+
+    // Reserved for producers that need to force overlay visibility; normal
+    // drag tracking drives the overlay directly from gesture state on main.
+    #[allow(dead_code)]
+    pub fn show_overlay(&self) {
+        self.send(NativeMessage::ShowOverlay);
+    }
+
+    #[allow(dead_code)]
+    pub fn hide_overlay(&self) {
+        self.send(NativeMessage::HideOverlay);
+    }
+
+    /// Show the snap assist after a successful drag-snap (worker
+    /// success point). Full-state and kind-coalesced; a re-show
+    /// replaces the previous candidate set wholesale.
+    pub fn show_snap_assist(
+        &self,
+        anchor: Rect,
+        target_zone: i32,
+        target_rect: Rect,
+        candidates: Vec<AssistCandidate>,
+    ) {
+        self.send(NativeMessage::ShowSnapAssist {
+            anchor,
+            target_zone,
+            target_rect,
+            candidates,
+        });
+    }
+
+    /// Hide the snap assist (sent on layout disable).
+    pub fn hide_snap_assist(&self) {
+        self.send(NativeMessage::HideSnapAssist);
+    }
+}
+
+/* =========================== shutdown handle ============================= */
+
+/// Idempotent shutdown coordinator. Cloned into main, the worker and the HTTP
+/// state so tray Exit and `POST /api/shutdown` converge on the same ordered
+/// sequence (architecture §3.6 steps 1–4).
+#[derive(Clone)]
+pub struct ShutdownHandle {
+    guard: Arc<AtomicBool>,
+    queue: Arc<NativeQueue>,
+    event: SharedEvent,
+    hwnd: Arc<OnceLock<HwndSend>>,
+    sse_stop: watch::Sender<bool>,
+}
+
+impl crate::contracts::shutdown::ShutdownSignal for ShutdownHandle {
+    fn trigger(&self) {
+        ShutdownHandle::trigger(self);
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        ShutdownHandle::is_shutting_down(self)
+    }
+}
+
+impl ShutdownHandle {
+    pub fn new(
+        queue: Arc<NativeQueue>,
+        event: SharedEvent,
+        hwnd: Arc<OnceLock<HwndSend>>,
+        sse_stop: watch::Sender<bool>,
+    ) -> Self {
+        Self {
+            guard: Arc::new(AtomicBool::new(false)),
+            queue,
+            event,
+            hwnd,
+            sse_stop,
+        }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.guard.load(Ordering::SeqCst)
+    }
+
+    /// Steps 1–4 of §3.6. Safe to call from any thread; only the first caller
+    /// performs the work.
+    pub fn trigger(&self) {
+        if self.guard.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tracing::info!("shutdown requested");
+
+        // 1) Stop accepting new native payloads (under the queue lock).
+        self.queue.set_accepting(false);
+
+        // 2) Close the UI event stream before anything waits on it.
+        self.sse_stop.send_replace(true);
+
+        // 3) Guaranteed wake-up: manual-reset event, not subject to the
+        // 10,000-message queue limit. Skipped for the null test handle.
+        if !self.event.0.is_invalid() {
+            // SAFETY: the event handle is valid until main closes it after all
+            // joins; SetEvent is cross-thread, idempotent and takes no pointers.
+            if let Err(e) = unsafe { SetEvent(self.event.0) } {
+                tracing::warn!(error = %e, "SetEvent failed during shutdown");
+            }
+        }
+
+        // 4b) Best-effort wake-up for the modal MessageBoxW case. Failure is
+        // expected when the queue is full; the event path already covers it.
+        if let Some(h) = self.hwnd.get() {
+            // SAFETY: valid published HWND; PostMessageW marshals by HWND and
+            // takes no caller pointers. WM_STOP only posts WM_QUIT on main.
+            if let Err(e) = unsafe { PostMessageW(Some(HWND(h.0)), WM_STOP, WPARAM(0), LPARAM(0)) }
+            {
+                tracing::debug!(error = %e, "WM_STOP post failed (event path still active)");
+            }
+        }
+    }
+}
+
+/* ============================ D2 confirmation ============================ */
