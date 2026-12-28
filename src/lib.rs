@@ -17,6 +17,7 @@ pub mod api;
 pub mod apps;
 pub mod autostart;
 pub mod config;
+pub mod contracts;
 pub mod engine;
 pub mod engine_core;
 #[cfg(feature = "gui")]

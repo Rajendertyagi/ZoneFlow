@@ -32,9 +32,9 @@ impl PickerState {
                         .file_name()
                         .map(|f| f.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    let label = crate::apps::clean_label(&exe);
+                    let label = crate::contracts::app_text::clean_label(&exe);
                     let entry = AppEntryDto {
-                        id: crate::apps::identity_key(&exe, &display_path),
+                        id: crate::contracts::app_text::identity_key(&exe, &display_path),
                         label: label.clone(),
                         exe: exe.clone(),
                         path: display_path.clone(),

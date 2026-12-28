@@ -55,8 +55,6 @@ const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[
     // S3: gui -> system hotkey defs/grammar (Job B5)
     "gui/settings/hotkeys.rs -> crate::system",
     "gui/settings/mod.rs -> crate::system",
-    // S4: gui/picker/form.rs -> apps pure string helpers (Job B4)
-    "gui/picker/form.rs -> crate::apps",
 ];
 
 /// Temporary allow-list of files outside `platform/` containing `unsafe`.
