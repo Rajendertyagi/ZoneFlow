@@ -6,3 +6,4 @@
 pub mod app_text;
 pub mod dto;
 pub mod hotkeys;
+pub mod ui;

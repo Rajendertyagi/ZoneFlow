@@ -527,7 +527,7 @@ impl RootView {
                                 .on_click(move |_, _, cx| {
                                     save_svc.update(cx, |d, cx| {
                                         d.resolve_dirty_outcome(
-                                            crate::host::DirtyOutcome::Save,
+                                            crate::contracts::ui::DirtyOutcome::Save,
                                             cx,
                                         )
                                     });
@@ -539,7 +539,7 @@ impl RootView {
                                 .on_click(move |_, _, cx| {
                                     discard_svc.update(cx, |d, cx| {
                                         d.resolve_dirty_outcome(
-                                            crate::host::DirtyOutcome::Discard,
+                                            crate::contracts::ui::DirtyOutcome::Discard,
                                             cx,
                                         )
                                     });
@@ -576,7 +576,10 @@ impl RootView {
                                 .label("Save & switch")
                                 .on_click(move |_, _, cx| {
                                     save_svc.update(cx, |d, cx| {
-                                        d.resolve_dirty_outcome(crate::host::DirtyOutcome::Save, cx)
+                                        d.resolve_dirty_outcome(
+                                            crate::contracts::ui::DirtyOutcome::Save,
+                                            cx,
+                                        )
                                     });
                                 }),
                         )
@@ -586,7 +589,7 @@ impl RootView {
                                 .on_click(move |_, _, cx| {
                                     discard_svc.update(cx, |d, cx| {
                                         d.resolve_dirty_outcome(
-                                            crate::host::DirtyOutcome::Discard,
+                                            crate::contracts::ui::DirtyOutcome::Discard,
                                             cx,
                                         )
                                     });

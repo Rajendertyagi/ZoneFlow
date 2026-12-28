@@ -10,8 +10,8 @@ use tokio::sync::oneshot;
 
 use crate::api::dto::{ApplyResultDto, PreviewDto, StateSnapshot};
 use crate::config::CloseAction;
+use crate::contracts::ui::{DirtyIntent, View};
 use crate::engine_core::SharedBoundary;
-use crate::host::{DirtyIntent, View};
 use crate::ui_core::geometry::{Axis2, Edge, RectPct, ZoneRect};
 use crate::ui_core::templates::TemplateId;
 

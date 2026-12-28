@@ -11,11 +11,11 @@ use tokio::sync::oneshot;
 use crate::api::commands::CommandPayload;
 use crate::api::dto::AppOptionsDto;
 use crate::config::CloseAction;
+use crate::contracts::ui::View;
 use crate::gui::bridge::CommandRequest;
 use crate::gui::commands::push_error;
 use crate::gui::services::AppServices;
 use crate::gui::shell::RootView;
-use crate::host::View;
 
 mod close;
 mod options;

@@ -76,13 +76,13 @@ pub(crate) fn cancel_capture_for_close(app: &mut App) {
 pub fn show_dirty_confirm(
     app: &mut App,
     profile: &str,
-    intent: crate::host::DirtyIntent,
+    intent: crate::contracts::ui::DirtyIntent,
     worker_dirty: bool,
-    reply: oneshot::Sender<crate::host::DirtyOutcome>,
+    reply: oneshot::Sender<crate::contracts::ui::DirtyOutcome>,
 ) {
     let (is_open, is_opening, dialog_service, replacing_close) = {
         let Some(s) = app.try_global::<AppServices>() else {
-            let _ = reply.send(crate::host::DirtyOutcome::Cancel);
+            let _ = reply.send(crate::contracts::ui::DirtyOutcome::Cancel);
             return;
         };
         let replacing_close = matches!(
@@ -92,7 +92,7 @@ pub fn show_dirty_confirm(
         let (is_open, is_opening, dialog_service) =
             (s.window_open, s.window_opening, s.dialog_service.clone());
         // Exit auto-proceed decision needs the form read while `s` is live.
-        let form_clean_exit = intent == crate::host::DirtyIntent::Exit
+        let form_clean_exit = intent == crate::contracts::ui::DirtyIntent::Exit
             && !worker_dirty
             && match &s.settings_form {
                 Some(form) => {
@@ -101,7 +101,7 @@ pub fn show_dirty_confirm(
                 None => true,
             };
         if form_clean_exit {
-            let _ = reply.send(crate::host::DirtyOutcome::Discard);
+            let _ = reply.send(crate::contracts::ui::DirtyOutcome::Discard);
             return;
         }
         (is_open, is_opening, dialog_service, replacing_close)
@@ -132,7 +132,7 @@ pub fn show_dirty_confirm(
     // completion cannot resolve before this turn returns (single GPUI
     // thread), so the drain still reaches it.
     if open_editor_window(app, OpenMode::Normal).is_err() {
-        let _ = reply.send(crate::host::DirtyOutcome::Cancel);
+        let _ = reply.send(crate::contracts::ui::DirtyOutcome::Cancel);
         return;
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -148,8 +148,8 @@ fn spawn_dirty_waiter(
     app: &mut App,
     rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
     profile: String,
-    intent: crate::host::DirtyIntent,
-    reply: oneshot::Sender<crate::host::DirtyOutcome>,
+    intent: crate::contracts::ui::DirtyIntent,
+    reply: oneshot::Sender<crate::contracts::ui::DirtyOutcome>,
     dialog_service: Entity<crate::gui::state::DialogService>,
 ) {
     app.spawn(async move |cx| match rx.await {
@@ -162,12 +162,12 @@ fn spawn_dirty_waiter(
                 if window_ready {
                     dialog_service.update(app, |d, cx| d.show_dirty(profile, intent, reply, cx));
                 } else {
-                    let _ = reply.send(crate::host::DirtyOutcome::Cancel);
+                    let _ = reply.send(crate::contracts::ui::DirtyOutcome::Cancel);
                 }
             });
         }
         _ => {
-            let _ = reply.send(crate::host::DirtyOutcome::Cancel);
+            let _ = reply.send(crate::contracts::ui::DirtyOutcome::Cancel);
         }
     })
     .detach();
@@ -696,9 +696,9 @@ pub fn close_dialog_exit(app: &mut App) {
 mod tests {
     use super::{finish_close, show_dirty_confirm, CloseDecision};
     use crate::config::CloseAction;
+    use crate::contracts::ui::DirtyIntent;
     use crate::gui::services::AppServices;
     use crate::gui::state::DialogState;
-    use crate::host::DirtyIntent;
     use gpui_kit::AppContext;
     use tokio::sync::oneshot;
 
@@ -720,7 +720,7 @@ mod tests {
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             drop(cmd_requests_rx);
             let (to_ui_tx, _to_ui_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+                tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
             let shutdown = crate::native_loop::ShutdownHandle::new(
                 std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
                 crate::native_loop::SharedEvent::new_test(),
@@ -817,7 +817,7 @@ mod tests {
             let (cmd_requests_tx, mut cmd_requests_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             let (to_ui_tx, _to_ui_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+                tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
             let shutdown = crate::native_loop::ShutdownHandle::new(
                 std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
                 crate::native_loop::SharedEvent::new_test(),
@@ -934,7 +934,7 @@ mod tests {
             let (cmd_requests_tx, mut cmd_requests_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             let (to_ui_tx, _to_ui_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+                tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
             let shutdown = crate::native_loop::ShutdownHandle::new(
                 std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
                 crate::native_loop::SharedEvent::new_test(),
@@ -1077,7 +1077,7 @@ mod tests {
             let (cmd_requests_tx, _cmd_requests_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             let (to_ui_tx, _to_ui_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+                tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
             let shutdown = crate::native_loop::ShutdownHandle::new(
                 std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
                 crate::native_loop::SharedEvent::new_test(),
@@ -1128,7 +1128,10 @@ mod tests {
             // and the window must not be opened.
             let (tx, mut rx) = oneshot::channel();
             show_dirty_confirm(app, "", DirtyIntent::Exit, false, tx);
-            assert_eq!(rx.try_recv(), Ok(crate::host::DirtyOutcome::Discard));
+            assert_eq!(
+                rx.try_recv(),
+                Ok(crate::contracts::ui::DirtyOutcome::Discard)
+            );
             assert!(dialog_service.read(app).current.is_none());
             assert!(
                 !app.global::<AppServices>().window_open,
@@ -1139,7 +1142,10 @@ mod tests {
             app.global_mut::<AppServices>().settings_form = Some(form.clone());
             let (tx, mut rx) = oneshot::channel();
             show_dirty_confirm(app, "", DirtyIntent::Exit, false, tx);
-            assert_eq!(rx.try_recv(), Ok(crate::host::DirtyOutcome::Discard));
+            assert_eq!(
+                rx.try_recv(),
+                Ok(crate::contracts::ui::DirtyOutcome::Discard)
+            );
             assert!(dialog_service.read(app).current.is_none());
 
             // From here the dialog cases run with the window "open" so the

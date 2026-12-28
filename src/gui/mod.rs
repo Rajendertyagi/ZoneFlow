@@ -30,9 +30,9 @@ use std::sync::Arc;
 use gpui_kit::*;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::contracts::ui::UiEvent;
 use crate::gui::bridge::{spawn_bridge, spawn_watcher, BridgeCmdTx, BridgeDeps, CommandRequest};
 use crate::gui::services::AppServices;
-use crate::host::UiEvent;
 use crate::native_loop::ShutdownHandle;
 
 // Keyboard actions (Task 3.3), handled on the RootView. Save is global;
@@ -528,7 +528,7 @@ mod gui_tests {
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             drop(cmd_requests_rx);
             let (to_ui_tx, _to_ui_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+                tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
             let shutdown = crate::native_loop::ShutdownHandle::new(
                 std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
                 crate::native_loop::SharedEvent::new_test(),

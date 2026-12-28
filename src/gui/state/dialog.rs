@@ -12,7 +12,7 @@ pub enum DialogState {
     DirtyConfirm {
         profile: String,
         intent: DirtyIntent,
-        reply: oneshot::Sender<crate::host::DirtyOutcome>,
+        reply: oneshot::Sender<crate::contracts::ui::DirtyOutcome>,
     },
     /// D3: assigning resets this zone's non-default rules (Replace / Cancel).
     ReplaceApp {
@@ -53,7 +53,7 @@ impl DialogService {
     pub fn resolve_all(&mut self) {
         match self.current.take() {
             Some(DialogState::DirtyConfirm { reply, .. }) => {
-                let _ = reply.send(crate::host::DirtyOutcome::Cancel);
+                let _ = reply.send(crate::contracts::ui::DirtyOutcome::Cancel);
             }
             Some(DialogState::ReplaceApp { reply, .. })
             | Some(DialogState::Confirm { reply, .. }) => {
@@ -78,7 +78,7 @@ impl DialogService {
         &mut self,
         profile: String,
         intent: DirtyIntent,
-        reply: oneshot::Sender<crate::host::DirtyOutcome>,
+        reply: oneshot::Sender<crate::contracts::ui::DirtyOutcome>,
         cx: &mut Context<Self>,
     ) {
         self.resolve_all();
@@ -154,9 +154,9 @@ impl DialogService {
         match self.current.take() {
             Some(DialogState::DirtyConfirm { reply, .. }) => {
                 let _ = reply.send(if accept {
-                    crate::host::DirtyOutcome::Discard
+                    crate::contracts::ui::DirtyOutcome::Discard
                 } else {
-                    crate::host::DirtyOutcome::Cancel
+                    crate::contracts::ui::DirtyOutcome::Cancel
                 });
             }
             Some(DialogState::ReplaceApp { reply, .. })
@@ -181,7 +181,7 @@ impl DialogService {
     /// retries differently per choice.
     pub fn resolve_dirty_outcome(
         &mut self,
-        outcome: crate::host::DirtyOutcome,
+        outcome: crate::contracts::ui::DirtyOutcome,
         cx: &mut Context<Self>,
     ) {
         match self.current.take() {

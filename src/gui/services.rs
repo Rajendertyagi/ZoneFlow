@@ -12,10 +12,10 @@ use std::sync::Arc;
 use gpui_kit::*;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::contracts::ui::UiEvent;
 use crate::gui::bridge::CommandRequest;
 use crate::gui::settings::SettingsForm;
 use crate::gui::state::{AppStore, ApplyResultsStore, CanvasStore, DialogService, EditorStore};
-use crate::host::UiEvent;
 use crate::native_loop::ShutdownHandle;
 
 pub struct AppServices {

@@ -7,6 +7,8 @@
 //! `system::Action`) are always mapped explicitly — never serialized directly.
 
 use crate::config::{AppConfig, Profile, Settings};
+#[cfg(test)]
+use crate::config::{LaunchMode, TabBehavior, Zone};
 use serde::{Deserialize, Serialize};
 
 pub use crate::contracts::dto::{RectDto, ZoneDto};

@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(all(test, feature = "gui-test"))]
-use crate::host::{is_minimized_restore_target, is_restore_target};
+use crate::contracts::ui::{is_minimized_restore_target, is_restore_target};
 
 fn restore_from_maximized() {
     crate::host::restore_own_maximized_window();

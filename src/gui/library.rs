@@ -478,7 +478,8 @@ mod tests {
         let (cmd_requests_tx, cmd_requests_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let _ = dead_channel;
-        let (to_ui_tx, _to_ui_rx) = tokio::sync::mpsc::unbounded_channel::<crate::host::UiEvent>();
+        let (to_ui_tx, _to_ui_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
         let shutdown = crate::native_loop::ShutdownHandle::new(
             std::sync::Arc::new(crate::native_loop::NativeQueue::new()),
             crate::native_loop::SharedEvent::new_test(),

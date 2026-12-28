@@ -30,18 +30,8 @@ enum Layer {
 const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[
     // C3: native_loop <-> api (Job C1)
     "native_loop.rs -> crate::api",
-    // S1: gui -> host pure enums (Job B7)
-    "gui/bridge.rs -> crate::host",
-    "gui/commands.rs -> crate::host",
     "gui/mod.rs -> crate::host",
-    "gui/services.rs -> crate::host",
-    "gui/shell/mod.rs -> crate::host",
     "gui/shell/titlebar.rs -> crate::host",
-    "gui/shell/modal.rs -> crate::host",
-    "gui/state/dialog.rs -> crate::host",
-    "gui/state/mod.rs -> crate::host",
-    "gui/window/close.rs -> crate::host",
-    "gui/window/mod.rs -> crate::host",
     // S2: gui -> native_loop ShutdownHandle (Job C1)
     "gui/mod.rs -> crate::native_loop",
     "gui/services.rs -> crate::native_loop",
