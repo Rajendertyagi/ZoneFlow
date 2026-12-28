@@ -16,14 +16,14 @@
 pub mod api;
 pub mod apps;
 pub mod autostart;
-pub mod config;
-pub mod contracts;
+pub mod core;
 pub mod engine;
-pub mod engine_core;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod host;
 pub mod launcher;
 pub mod native_loop;
 pub mod system;
-pub mod ui_core;
+
+// Temporary path-compatibility re-exports during staged modular restructure.
+pub use crate::core::{config, contracts, engine_core, ui_core};
