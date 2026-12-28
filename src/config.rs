@@ -534,7 +534,7 @@ pub fn default_config() -> AppConfig {
 /// the defaults list exists exactly once; entries without a default
 /// binding (exit, show_settings, …) are omitted (unbound).
 pub fn default_hotkeys() -> BTreeMap<String, String> {
-    crate::system::hotkey_defs(9)
+    crate::contracts::hotkeys::hotkey_defs(9)
         .into_iter()
         .filter_map(|def| def.default_binding.map(|b| (def.name, b)))
         .collect()

@@ -406,7 +406,7 @@ impl SettingsForm {
             // actions + profile slots up to the snapshot's profile
             // count, plus any unknown snapshot keys as extra rows
             // (raw name shown) so hand-edited configs stay fixable.
-            let defs = crate::system::hotkey_defs(snap.profiles.len());
+            let defs = crate::contracts::hotkeys::hotkey_defs(snap.profiles.len());
             let mut desired: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
             for dto in &snap.hotkeys {
                 if !desired.contains(&dto.name) {
@@ -1015,8 +1015,9 @@ impl SettingsForm {
                 if self.synced && self.hotkey_rows.is_empty() {
                     rows.push(Label::new("No hotkeys configured.").into_any_element());
                 }
-                let defs =
-                    crate::system::hotkey_defs(snapshot.map(|s| s.profiles.len()).unwrap_or(9));
+                let defs = crate::contracts::hotkeys::hotkey_defs(
+                    snapshot.map(|s| s.profiles.len()).unwrap_or(9),
+                );
                 for (name, input) in &self.hotkey_rows {
                     let capturing_this =
                         self.capturing == Some(CaptureTarget::Global(name.clone()));

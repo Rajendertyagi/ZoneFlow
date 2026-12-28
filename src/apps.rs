@@ -58,6 +58,8 @@ const JUNK_WORDS: &[&str] = &[
     "support",
 ];
 
+#[cfg(test)]
+use crate::contracts::app_text::dedup_path_key;
 pub use crate::contracts::app_text::{clean_label, identity_key};
 
 fn is_junk(label: &str) -> bool {

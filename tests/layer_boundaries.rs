@@ -28,8 +28,6 @@ enum Layer {
 /// Format: "<relative_path_from_src> -> crate::<top_level_module>"
 /// Delete entries as each job (B4–B7, C1) completes; must be empty at Phase 7.
 const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[
-    // C1: config <-> system (Job B5)
-    "config.rs -> crate::system",
     // C2: ui_core -> api::dto (Job B6)
     "ui_core/geometry.rs -> crate::api",
     "ui_core/templates.rs -> crate::api",
@@ -52,9 +50,6 @@ const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[
     "gui/mod.rs -> crate::native_loop",
     "gui/services.rs -> crate::native_loop",
     "gui/window/options.rs -> crate::native_loop",
-    // S3: gui -> system hotkey defs/grammar (Job B5)
-    "gui/settings/hotkeys.rs -> crate::system",
-    "gui/settings/mod.rs -> crate::system",
 ];
 
 /// Temporary allow-list of files outside `platform/` containing `unsafe`.
