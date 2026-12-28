@@ -132,12 +132,47 @@ fn find_crate_imports(code: &str) -> BTreeSet<String> {
     let mut rest = code;
     while let Some(pos) = rest.find(needle) {
         let after = &rest[pos + needle.len()..];
-        let ident: String = after
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if !ident.is_empty() {
-            mods.insert(ident);
+        if let Some(group) = after.strip_prefix('{') {
+            // Parse top-level comma-separated entries inside `crate::{...}`.
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            for (idx, ch) in group.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' if depth > 0 => depth -= 1,
+                    '}' => {
+                        let entry = group[start..idx].trim();
+                        let ident: String = entry
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !ident.is_empty() {
+                            mods.insert(ident);
+                        }
+                        break;
+                    }
+                    ',' if depth == 0 => {
+                        let entry = group[start..idx].trim();
+                        let ident: String = entry
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !ident.is_empty() {
+                            mods.insert(ident);
+                        }
+                        start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            let ident: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                mods.insert(ident);
+            }
         }
         rest = after;
     }
