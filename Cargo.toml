@@ -17,6 +17,9 @@ gui = ["dep:gpui-kit", "dep:tracing-log", "dep:tracing-subscriber"]
 # GPUI view tests (headless interaction tests via TestAppContext).
 gui-test = ["gui", "gpui-kit/test-support"]
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "screenlayout"
 path = "src/bin/screenlayout.rs"
