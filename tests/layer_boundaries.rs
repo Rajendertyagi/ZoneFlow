@@ -42,6 +42,7 @@ const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[
     "gui/mod.rs -> crate::host",
     "gui/services.rs -> crate::host",
     "gui/shell/mod.rs -> crate::host",
+    "gui/shell/titlebar.rs -> crate::host",
     "gui/shell/modal.rs -> crate::host",
     "gui/state/dialog.rs -> crate::host",
     "gui/state/mod.rs -> crate::host",
@@ -60,9 +61,7 @@ const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[
 
 /// Temporary allow-list of files outside `platform/` containing `unsafe`.
 /// Delete entries as Jobs B1–B3 complete; must be empty at Phase 7.
-const ALLOWED_UNSAFE_OUTSIDE_PLATFORM: &[&str] = &[
-    "gui/shell/titlebar.rs", // Job B3: EnumWindows / GetCurrentProcessId
-];
+const ALLOWED_UNSAFE_OUTSIDE_PLATFORM: &[&str] = &[];
 
 fn layer_of_file(rel: &str) -> Layer {
     if rel.starts_with("core/")

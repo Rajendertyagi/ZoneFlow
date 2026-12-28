@@ -499,6 +499,148 @@ pub fn prefers_reduced_motion() -> Option<bool> {
     }
 }
 
+/// Pure selection rule for the caption Restore target (Task P4):
+/// a window is the target iff it is ours (`pid == current_pid`),
+/// visible, and zoomed (maximized).
+pub fn is_restore_target(pid: u32, current_pid: u32, visible: bool, zoomed: bool) -> bool {
+    pid == current_pid && visible && zoomed
+}
+
+/// Pure selection rule for the tray-focus minimized-restore target:
+/// a window is the target iff it is ours (`pid == current_pid`),
+/// visible, and iconic (minimized).
+pub fn is_minimized_restore_target(
+    pid: u32,
+    current_pid: u32,
+    visible: bool,
+    iconic: bool,
+) -> bool {
+    pid == current_pid && visible && iconic
+}
+
+/// Restore our own maximized window via `EnumWindows` scoped to our own PID.
+#[cfg(windows)]
+pub fn restore_own_maximized_window() {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, IsZoomed, ShowWindow, SW_RESTORE,
+    };
+
+    struct RestoreCtx {
+        current_pid: u32,
+        found: Option<HWND>,
+    }
+
+    // SAFETY: `lparam` points to live stack-local `RestoreCtx` for synchronous `EnumWindows`.
+    // Allocation-free and panic-free across the `extern "system"` boundary.
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut RestoreCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if is_restore_target(
+            pid,
+            ctx.current_pid,
+            IsWindowVisible(hwnd).as_bool(),
+            IsZoomed(hwnd).as_bool(),
+        ) {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    // SAFETY: `GetCurrentProcessId` takes no arguments and cannot fail.
+    let current_pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = RestoreCtx {
+        current_pid,
+        found: None,
+    };
+    // SAFETY: `ctx` is live for the full synchronous `EnumWindows` call.
+    unsafe {
+        if let Err(e) = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)) {
+            if ctx.found.is_none() {
+                tracing::warn!(error = %e, "EnumWindows failed during caption Restore lookup");
+                return;
+            }
+        }
+    }
+    if let Some(hwnd) = ctx.found {
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn restore_own_maximized_window() {}
+
+/// Restore our own minimized window via `EnumWindows` scoped to our own PID.
+#[cfg(windows)]
+pub fn restore_own_minimized_window() {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindow, SW_RESTORE,
+    };
+
+    struct RestoreCtx {
+        current_pid: u32,
+        found: Option<HWND>,
+    }
+
+    // SAFETY: `lparam` points to live stack-local `RestoreCtx` for synchronous `EnumWindows`.
+    // Allocation-free and panic-free across the `extern "system"` boundary.
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut RestoreCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if is_minimized_restore_target(
+            pid,
+            ctx.current_pid,
+            IsWindowVisible(hwnd).as_bool(),
+            IsIconic(hwnd).as_bool(),
+        ) {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    // SAFETY: `GetCurrentProcessId` takes no arguments and cannot fail.
+    let current_pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = RestoreCtx {
+        current_pid,
+        found: None,
+    };
+    // SAFETY: `ctx` is live for the full synchronous `EnumWindows` call.
+    unsafe {
+        if let Err(e) = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)) {
+            if ctx.found.is_none() {
+                tracing::warn!(
+                    error = %e,
+                    "EnumWindows failed during minimized-window restore lookup"
+                );
+                return;
+            }
+        }
+    }
+    if let Some(hwnd) = ctx.found {
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn restore_own_minimized_window() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
