@@ -1,0 +1,664 @@
+use super::io::load_config_from;
+use super::migrate::migrate;
+use super::*;
+use std::collections::BTreeMap;
+use std::fs;
+
+#[test]
+fn default_has_empty_starter_profiles() {
+    let cfg = default_config();
+    assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+    assert_eq!(cfg.profiles.len(), 3);
+    assert!(cfg.profiles.values().all(|p| p.zones.is_empty()));
+    assert!(cfg.profiles.values().all(|p| p.hotkey.is_empty()));
+    assert_eq!(cfg.active_profile, "Website");
+}
+
+#[test]
+fn round_trip_preserves_data() {
+    let mut cfg = default_config();
+    cfg.gap = 12;
+    cfg.active_mut()
+        .zones
+        .push(Zone::new(1, "App", "app.exe", 0.0, 0.0, 50.0, 100.0));
+    let json = serde_json::to_string(&cfg).unwrap();
+    let back: AppConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.gap, 12);
+    assert_eq!(back.active().zones.len(), 1);
+    assert_eq!(back.active().zones[0].exe, "app.exe");
+}
+
+#[test]
+fn missing_fields_use_defaults() {
+    // A minimal v0-style config with only a few fields.
+    let json = r#"{"profiles":{},"active_profile":"","gap":5}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(cfg.schema_version, 0);
+    assert_eq!(cfg.gap, 5);
+    assert_eq!(cfg.settings.grid_cols, 12);
+    assert_eq!(cfg.settings.snap_points, vec![25.0, 50.0, 75.0]);
+}
+
+#[test]
+fn v0_migrates_and_repairs() {
+    let json = r#"{"profiles":{},"active_profile":"","gap":5}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    let migrated = migrate(cfg);
+    assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+    assert!(!migrated.profiles.is_empty());
+    assert!(migrated.profiles.contains_key(&migrated.active_profile));
+}
+
+#[test]
+fn active_helpers_are_panic_free() {
+    let mut cfg: AppConfig =
+        serde_json::from_str(r#"{"profiles":{},"active_profile":"missing"}"#).unwrap();
+    assert!(cfg.active().zones.is_empty()); // fallback, no panic
+    cfg.active_mut().zones.push(Zone::default()); // self-heals, no panic
+    assert_eq!(cfg.active().zones.len(), 1);
+}
+
+#[test]
+fn auto_launch_on_startup_defaults_to_false() {
+    // New installs are safe by default: no surprise app launches.
+    assert!(!default_config().settings.auto_launch_on_startup);
+    // Older configs that lack the field also default to false.
+    let old: AppConfig = serde_json::from_str(r#"{"profiles":{},"active_profile":""}"#).unwrap();
+    assert!(!old.settings.auto_launch_on_startup);
+    // An explicitly enabled value survives a round trip.
+    let mut cfg = default_config();
+    cfg.settings.auto_launch_on_startup = true;
+    let json = serde_json::to_string(&cfg).unwrap();
+    let back: AppConfig = serde_json::from_str(&json).unwrap();
+    assert!(back.settings.auto_launch_on_startup);
+}
+
+#[test]
+fn drag_snap_defaults_reproduce_ctrl_behaviour_from_old_json() {
+    // F1: old configs without the fields load as Ctrl / false / false —
+    // exactly today's behaviour.
+    let old: AppConfig =
+        serde_json::from_str(r#"{"profiles":{},"active_profile":"","settings":{}}"#).unwrap();
+    assert_eq!(old.settings.drag_snap_modifier, DragSnapModifier::Ctrl);
+    assert!(!old.settings.drag_snap_right_click);
+    assert!(!old.settings.drag_snap_always);
+    assert!(!old.settings.drag_transparent_window);
+    assert!(!Settings::default().drag_transparent_window);
+    assert_eq!(
+        Settings::default().drag_snap_modifier,
+        DragSnapModifier::Ctrl
+    );
+
+    // Non-default values survive a round trip, wire names are snake_case.
+    let mut cfg = default_config();
+    cfg.settings.drag_snap_modifier = DragSnapModifier::Shift;
+    cfg.settings.drag_snap_right_click = true;
+    cfg.settings.drag_snap_always = true;
+    cfg.settings.drag_transparent_window = true;
+    let json = serde_json::to_string(&cfg).unwrap();
+    assert!(json.contains("\"drag_snap_modifier\":\"shift\""), "{json}");
+    let back: AppConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.settings.drag_snap_modifier, DragSnapModifier::Shift);
+    assert!(back.settings.drag_snap_right_click);
+    assert!(back.settings.drag_snap_always);
+    assert!(back.settings.drag_transparent_window);
+
+    // Wire-name parsing is fail-soft to Ctrl.
+    assert_eq!(
+        DragSnapModifier::from_wire_name("alt"),
+        DragSnapModifier::Alt
+    );
+    assert_eq!(
+        DragSnapModifier::from_wire_name("bogus"),
+        DragSnapModifier::Ctrl
+    );
+    assert_eq!(DragSnapModifier::Alt.wire_name(), "alt");
+}
+
+#[test]
+fn restore_unsnap_size_defaults_true_from_old_json_and_round_trips() {
+    // F4: old configs without the field default to true (restore on).
+    let old: AppConfig =
+        serde_json::from_str(r#"{"profiles":{},"active_profile":"","settings":{}}"#).unwrap();
+    assert!(old.settings.restore_unsnap_size);
+    assert!(Settings::default().restore_unsnap_size);
+    // F7: old configs without the field default to false (opt-in).
+    assert!(!old.settings.auto_snap_new_windows);
+    assert!(!Settings::default().auto_snap_new_windows);
+    // Last-known-zone defaults off; snap assist defaults on.
+    assert!(!old.settings.last_known_zone_snap);
+    assert!(!Settings::default().last_known_zone_snap);
+    assert!(old.settings.snap_assist);
+    assert!(Settings::default().snap_assist);
+    // An explicit opt-out survives a round trip.
+    let mut cfg = default_config();
+    cfg.settings.restore_unsnap_size = false;
+    let json = serde_json::to_string(&cfg).unwrap();
+    assert!(json.contains("\"restore_unsnap_size\":false"), "{json}");
+    let back: AppConfig = serde_json::from_str(&json).unwrap();
+    assert!(!back.settings.restore_unsnap_size);
+}
+
+#[test]
+fn last_zone_and_snap_assist_defaults_and_round_trip() {
+    // Old configs without the fields: last-zone off, assist on.
+    let old: AppConfig =
+        serde_json::from_str(r#"{"profiles":{},"active_profile":"","settings":{}}"#).unwrap();
+    assert!(!old.settings.last_known_zone_snap);
+    assert!(old.settings.snap_assist);
+    // Explicit non-default values survive a round trip.
+    let mut cfg = default_config();
+    cfg.settings.last_known_zone_snap = true;
+    cfg.settings.snap_assist = false;
+    let json = serde_json::to_string(&cfg).unwrap();
+    assert!(json.contains("\"last_known_zone_snap\":true"), "{json}");
+    assert!(json.contains("\"snap_assist\":false"), "{json}");
+    let back: AppConfig = serde_json::from_str(&json).unwrap();
+    assert!(back.settings.last_known_zone_snap);
+    assert!(!back.settings.snap_assist);
+}
+
+/// Task 5.10 (#54): in-app shortcut defaults are exactly the
+/// previously hardcoded bindings, and old configs without the
+/// field deserialize to those defaults (additive, no bump).
+#[test]
+fn app_shortcuts_defaults_and_old_config_round_trip() {
+    let mut expected: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut insert = |name: &str, keys: &[&str]| {
+        expected.insert(
+            name.to_string(),
+            keys.iter().map(|s| s.to_string()).collect(),
+        );
+    };
+    insert("undo", &["ctrl-z"]);
+    insert("redo", &["ctrl-shift-z", "ctrl-y"]);
+    insert("save", &["ctrl-s"]);
+    insert("delete_zone", &["backspace", "delete"]);
+    insert("nudge_left", &["left"]);
+    insert("nudge_right", &["right"]);
+    insert("nudge_up", &["up"]);
+    insert("nudge_down", &["down"]);
+    insert("resize_left", &["shift-left"]);
+    insert("resize_right", &["shift-right"]);
+    insert("resize_up", &["shift-up"]);
+    insert("resize_down", &["shift-down"]);
+    assert_eq!(default_app_shortcuts(), expected);
+    assert_eq!(default_config().app_shortcuts, expected);
+
+    // Old config without the field → defaults via serde default.
+    let old: AppConfig = serde_json::from_str(r#"{"profiles":{},"active_profile":""}"#).unwrap();
+    assert_eq!(old.app_shortcuts, expected);
+    // Round trip preserves a customized map.
+    let mut cfg = default_config();
+    cfg.app_shortcuts
+        .insert("undo".to_string(), vec!["ctrl-x".to_string()]);
+    let json = serde_json::to_string(&cfg).unwrap();
+    let back: AppConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.app_shortcuts["undo"], vec!["ctrl-x".to_string()]);
+}
+
+#[test]
+fn zone_notes_default_to_empty_and_round_trip() {
+    // Old configs have no `notes` field — it must default to empty.
+    let old = r#"{"id":1,"label":"A","exe":"a.exe","macro_text":"{LEFT}"}"#;
+    let z: Zone = serde_json::from_str(old).unwrap();
+    assert_eq!(z.notes, "");
+    assert_eq!(z.macro_text, "{LEFT}");
+
+    // New field survives a serialize/deserialize round trip.
+    let mut z = Zone::new(2, "B", "b.exe", 0.0, 0.0, 50.0, 100.0);
+    z.notes = "merged app: C [c.exe]".into();
+    let json = serde_json::to_string(&z).unwrap();
+    let back: Zone = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.notes, "merged app: C [c.exe]");
+    assert_eq!(back.macro_text, "");
+}
+
+#[test]
+fn launcher_fields_default_and_round_trip() {
+    // Old zones have no launcher fields — they must load unchanged with an
+    // empty path and a visible console (no schema version bump).
+    let old = r#"{"id":1,"label":"A","exe":"a.exe","path":"C:\\A\\a.exe"}"#;
+    let z: Zone = serde_json::from_str(old).unwrap();
+    assert_eq!(z.launcher_path, "");
+    assert!(z.launcher_show_console);
+    assert_eq!(z.exe, "a.exe");
+    assert_eq!(z.path, r"C:\A\a.exe");
+
+    // New fields survive a serialize/deserialize round trip.
+    let mut z = Zone::new(2, "B", "b.exe", 0.0, 0.0, 50.0, 100.0);
+    z.launcher_path = r"C:\Scripts\run.bat".into();
+    z.launcher_show_console = false;
+    let json = serde_json::to_string(&z).unwrap();
+    let back: Zone = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.launcher_path, r"C:\Scripts\run.bat");
+    assert!(!back.launcher_show_console);
+}
+
+#[test]
+fn old_config_without_launcher_fields_loads_unchanged() {
+    // A full v1 config predating launchers must deserialize with the
+    // documented defaults and keep every existing value.
+    let json = r#"{"schema_version":1,"profiles":{"P":{"name":"P","zones":[{"id":3,"label":"App","exe":"app.exe","path":"C:\\App\\app.exe"}]}},"active_profile":"P"}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    let z = &cfg.active().zones[0];
+    assert_eq!(z.launcher_path, "");
+    assert!(z.launcher_show_console);
+    assert_eq!(z.exe, "app.exe");
+    assert_eq!(z.path, r"C:\App\app.exe");
+}
+
+#[test]
+fn new_settings_defaults_match_legacy_constants() {
+    let s = Settings::default();
+    assert_eq!(s.resolutions.len(), 3);
+    assert_eq!(s.resolutions[0].label, "3840 x 2160 - 4K");
+    assert_eq!(s.resolutions[0].width, 3840);
+    assert_eq!(s.resolutions[0].work_height, 2112);
+    assert_eq!(s.resolutions[1].label, "2560 x 1440 - QHD");
+    assert_eq!(s.resolutions[1].width, 2560);
+    assert_eq!(s.resolutions[1].work_height, 1392);
+    assert_eq!(s.resolutions[2].label, "1920 x 1080 - FHD");
+    assert_eq!(s.resolutions[2].width, 1920);
+    assert_eq!(s.resolutions[2].work_height, 1032);
+    assert_eq!(s.app_list_cap, 200);
+    assert_eq!(s.running_apps_ttl_secs, 2);
+    assert_eq!(s.taskbar_h, 16.0);
+    assert_eq!(s.stage_lower_h, 200.0);
+}
+
+#[test]
+fn old_config_gets_new_setting_defaults() {
+    // `settings` is present but predates the new fields.
+    let json = r#"{"profiles":{},"active_profile":"","settings":{"grid_cols":12}}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(cfg.settings.grid_cols, 12);
+    assert_eq!(cfg.settings.app_list_cap, 200);
+    assert_eq!(cfg.settings.running_apps_ttl_secs, 2);
+    assert_eq!(cfg.settings.taskbar_h, 16.0);
+    assert_eq!(cfg.settings.stage_lower_h, 200.0);
+    assert_eq!(cfg.settings.resolutions.len(), 3);
+    assert_eq!(cfg.settings.resolutions[2].width, 1920);
+    assert_eq!(cfg.settings.resolutions[2].work_height, 1032);
+}
+
+#[test]
+fn refresh_loaded_settings_propagates_runtime_edits() {
+    let _loaded_guard = LOADED_SETTINGS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // Bug B7: the snapshot must reflect a changed setting after refresh.
+    let s = Settings {
+        app_list_cap: 999,
+        grid_cols: 7,
+        ..Default::default()
+    };
+    refresh_loaded_settings(&s);
+    let snap = loaded_settings();
+    assert_eq!(snap.app_list_cap, 999);
+    assert_eq!(snap.grid_cols, 7);
+    // Restore defaults so this test does not leak state into others.
+    refresh_loaded_settings(&Settings::default());
+}
+
+#[test]
+fn save_config_to_replaces_existing_file_atomically() {
+    // Bug B11: an existing destination must be replaced with new content
+    // and no .tmp file left behind (no remove-first crash window).
+    let dir = std::env::temp_dir().join(format!("zoneflow_atomic_test_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("ScreenLayout.json");
+    let mut cfg = default_config();
+    cfg.gap = 3;
+    save_config_to(&path, &cfg).unwrap();
+    // Second write over an existing destination must succeed (rename replaces).
+    cfg.gap = 42;
+    save_config_to(&path, &cfg).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    let back: AppConfig = serde_json::from_str(&text).unwrap();
+    assert_eq!(back.gap, 42);
+    assert!(!path.with_extension("json.tmp").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_config_from_creates_defaults_at_given_path_when_missing() {
+    // The extracted loader must be fully path-isolated: for a nonexistent
+    // path it writes the default config to THAT path, not to the global
+    // config_path(). If it still called save_config(), the temp file below
+    // would never appear and this test would fail. We deliberately do not
+    // inspect the real config path; the temp file's existence is the signal.
+    let dir = std::env::temp_dir().join(format!("zoneflow_missing_cfg_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ScreenLayout.json");
+    assert!(!path.exists(), "precondition: temp config must not exist");
+
+    let cfg = load_config_from(&path);
+
+    // Defaults are returned to the caller.
+    assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+    assert_eq!(cfg.gap, 8);
+    assert_eq!(cfg.active_profile, "Website");
+
+    // The defaults were written to the GIVEN path as valid JSON with the
+    // same values, and the atomic write left no .tmp file behind.
+    assert!(path.exists(), "defaults must be written to the given path");
+    let text = fs::read_to_string(&path).unwrap();
+    let written: AppConfig = serde_json::from_str(&text).unwrap();
+    assert_eq!(written.schema_version, SCHEMA_VERSION);
+    assert_eq!(written.gap, 8);
+    assert_eq!(written.active_profile, "Website");
+    assert!(!path.with_extension("json.tmp").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_config_is_preserved_as_bad_and_defaults_returned() {
+    // R-05: an unreadable config must be renamed to `.json.bad` for
+    // recovery and the loader must fall back to defaults. Uses a temp path
+    // so the real config location is never touched.
+    let dir = std::env::temp_dir().join(format!("zoneflow_bad_cfg_a_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ScreenLayout.json");
+    let bad = path.with_extension("json.bad");
+    let invalid = "{ this is not valid json";
+    fs::write(&path, invalid).unwrap();
+
+    let cfg = load_config_from(&path);
+
+    // Defaults are returned, not a partial/garbage config.
+    assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+    assert_eq!(cfg.gap, 8);
+    assert_eq!(cfg.active_profile, "Website");
+    // The unreadable original is gone and preserved verbatim as `.bad`.
+    assert!(!path.exists(), "unreadable config must be moved away");
+    assert!(bad.exists(), "unreadable config must be preserved as .bad");
+    assert_eq!(fs::read_to_string(&bad).unwrap(), invalid);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_config_with_existing_bad_file_still_returns_defaults() {
+    // R-05: when `.json.bad` already exists, the rename may fail (or replace
+    // it, depending on platform). The loader must still return defaults
+    // without panicking and without losing the unreadable config content.
+    let dir = std::env::temp_dir().join(format!("zoneflow_bad_cfg_b_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ScreenLayout.json");
+    let bad = path.with_extension("json.bad");
+    let invalid = "{ still not json";
+    fs::write(&path, invalid).unwrap();
+    fs::write(&bad, "previous bad content").unwrap();
+
+    let cfg = load_config_from(&path);
+
+    // No panic, defaults returned.
+    assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+    assert_eq!(cfg.gap, 8);
+    assert_eq!(cfg.active_profile, "Website");
+    // The unreadable config must survive somewhere: at its original path
+    // (rename failed) or in the `.bad` file (rename replaced it).
+    let in_original = fs::read_to_string(&path).unwrap_or_default();
+    let in_bad = fs::read_to_string(&bad).unwrap_or_default();
+    assert!(
+        in_original == invalid || in_bad == invalid,
+        "unreadable config content must not be lost"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_config_read_error_is_preserved_and_defaults_returned() {
+    // B2: a config that exists but cannot be read must be preserved under a
+    // distinct `.json.bad.read` suffix (not silently dropped, and not
+    // colliding with the JSON-parse branch's `.json.bad`). A directory at
+    // the config path is a portable way to force `read_to_string` to fail.
+    let dir = std::env::temp_dir().join(format!("zoneflow_unreadable_cfg_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ScreenLayout.json");
+    fs::create_dir(&path).unwrap();
+    let preserved = path.with_extension("json.bad.read");
+
+    let cfg = load_config_from(&path);
+
+    assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+    assert_eq!(cfg.gap, 8);
+    assert_eq!(cfg.active_profile, "Website");
+    assert!(!path.exists(), "unreadable config must be moved away");
+    assert!(preserved.exists(), "unreadable config must be preserved");
+    assert!(
+        !path.with_extension("json.bad").exists(),
+        "read-error recovery must not collide with the parse-error suffix"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_validate_clamps_every_out_of_range_field() {
+    let mut s = Settings {
+        grid_cols: 999,
+        grid_rows: 0,
+        min_zone_pct: -5.0,
+        boundary_tolerance_pct: 99.0,
+        undo_depth: 9999,
+        display_debounce_ms: 99_999,
+        dwm_snap_retries: 999,
+        min_window_px: -50,
+        app_list_cap: 99_999,
+        running_apps_ttl_secs: 99_999,
+        resize_step_pct: 999.0,
+        taskbar_h: -1.0,
+        stage_lower_h: 999.0,
+        ..Default::default()
+    };
+    s.validate();
+    assert_eq!(s.grid_cols, 24);
+    assert_eq!(s.grid_rows, 1);
+    assert_eq!(s.min_zone_pct, 1.0);
+    assert_eq!(s.boundary_tolerance_pct, 10.0);
+    assert_eq!(s.undo_depth, 200);
+    assert_eq!(s.display_debounce_ms, 5000);
+    assert_eq!(s.dwm_snap_retries, 20);
+    assert_eq!(s.min_window_px, 0);
+    assert_eq!(s.app_list_cap, 2000);
+    assert_eq!(s.running_apps_ttl_secs, 600);
+    assert_eq!(s.resize_step_pct, 25.0);
+    assert_eq!(s.taskbar_h, 0.0);
+    assert_eq!(s.stage_lower_h, 200.0);
+}
+
+#[test]
+fn settings_validate_filters_snap_points_and_repairs_empty() {
+    let mut s = Settings {
+        snap_points: vec![f32::NAN, f32::INFINITY, -1.0, 101.0, 25.0, 50.0],
+        ..Default::default()
+    };
+    s.validate();
+    assert_eq!(s.snap_points, vec![25.0, 50.0]);
+
+    s.snap_points.clear();
+    s.validate();
+    assert_eq!(s.snap_points, vec![25.0, 50.0, 75.0]);
+}
+
+#[test]
+fn settings_validate_leaves_valid_values_unchanged() {
+    let mut s = Settings {
+        grid_cols: 9,
+        grid_rows: 6,
+        min_zone_pct: 12.5,
+        boundary_tolerance_pct: 2.0,
+        undo_depth: 42,
+        display_debounce_ms: 150,
+        dwm_snap_retries: 3,
+        min_window_px: 120,
+        app_list_cap: 500,
+        running_apps_ttl_secs: 5,
+        resize_step_pct: 2.5,
+        taskbar_h: 32.0,
+        stage_lower_h: 180.0,
+        snap_points: vec![10.0, 33.3, 90.0],
+        zone_tints: vec!["#123456".into()],
+        ..Default::default()
+    };
+    let before = serde_json::to_value(&s).unwrap();
+    s.validate();
+    let after = serde_json::to_value(&s).unwrap();
+    assert_eq!(before, after, "valid settings must not be modified");
+}
+
+#[test]
+fn migrate_repairs_corrupt_settings_on_load() {
+    // A crafted/legacy config with out-of-range values must be repaired by
+    // the same path `load_config` uses, without dropping any other data.
+    let json = r#"{"profiles":{},"active_profile":"","gap":5,"settings":{"grid_cols":999,"min_zone_pct":-5,"snap_points":[],"app_list_cap":1}}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    let migrated = migrate(cfg);
+    assert_eq!(migrated.gap, 5, "unrelated data must survive");
+    assert_eq!(migrated.settings.grid_cols, 24);
+    assert_eq!(migrated.settings.min_zone_pct, 1.0);
+    assert_eq!(migrated.settings.app_list_cap, 10);
+    assert_eq!(migrated.settings.snap_points, vec![25.0, 50.0, 75.0]);
+}
+
+#[test]
+fn migrate_clamps_out_of_range_gap_on_load() {
+    let json = r#"{"profiles":{},"active_profile":"","gap":999}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(migrate(cfg).gap, 20);
+
+    let json = r#"{"profiles":{},"active_profile":"","gap":-5}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(migrate(cfg).gap, 0);
+}
+
+#[test]
+fn migrate_v1_global_gap_fills_every_zone_and_renders_identical() {
+    // v1 JSON: global gap=8, zones have no per-zone gap field.
+    let json = r#"{"schema_version":1,"profiles":{"P":{"name":"P","zones":[{"id":1,"label":"A","exe":"a.exe","x":0,"y":0,"w":50,"h":100},{"id":2,"label":"B","exe":"b.exe","x":50,"y":0,"w":50,"h":100}]}},"active_profile":"P","gap":8}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(cfg.schema_version, 1);
+    assert_eq!(cfg.active().zones[0].gap, 0, "pre-migration serde default");
+    // Pre-migration placement used the global gap for every zone.
+    let area = crate::engine_core::Rect {
+        x: 0,
+        y: 0,
+        w: 3840,
+        h: 2160,
+    };
+    let pre: Vec<crate::engine_core::Rect> = cfg
+        .active()
+        .zones
+        .iter()
+        .map(|z| {
+            // Reproduce the old global-gap math via a zone carrying gap 8.
+            let mut zz = z.clone();
+            zz.gap = 8;
+            crate::engine_core::zone_pixels(&zz, area)
+        })
+        .collect();
+    let migrated = migrate(cfg);
+    assert_eq!(migrated.schema_version, 2);
+    assert!(migrated.active().zones.iter().all(|z| z.gap == 8));
+    let post = crate::engine_core::compute_zones(migrated.active(), area);
+    assert_eq!(post.len(), 2);
+    assert_eq!(
+        post[0].1, pre[0],
+        "migrated zone must render pixel-identical"
+    );
+    assert_eq!(
+        post[1].1, pre[1],
+        "migrated zone must render pixel-identical"
+    );
+    // Idempotent: a second migrate leaves gaps untouched.
+    let again = migrate(migrated.clone());
+    assert!(again.active().zones.iter().all(|z| z.gap == 8));
+}
+
+#[test]
+fn migrate_v0_global_gap_fills_zones_via_lt2_block() {
+    let json = r#"{"profiles":{"P":{"name":"P","zones":[{"id":1,"label":"A","exe":"a.exe","x":0,"y":0,"w":100,"h":100}]}},"active_profile":"P","gap":6}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(cfg.schema_version, 0);
+    let migrated = migrate(cfg);
+    assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+    assert_eq!(migrated.active().zones[0].gap, 6);
+}
+
+#[test]
+fn migrate_remaps_only_exact_default_hotkeys() {
+    // Exact defaults remap; customized bindings untouched; missing keys
+    // must not panic (safe get).
+    let json = r#"{"schema_version":1,"profiles":{},"active_profile":"","gap":8,"hotkeys":{"maximize":"Win+Up","restore":"Win+Down"}}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    let migrated = migrate(cfg);
+    assert_eq!(
+        migrated.hotkeys.get("maximize").map(String::as_str),
+        Some("Ctrl+Alt+Home")
+    );
+    assert_eq!(
+        migrated.hotkeys.get("restore").map(String::as_str),
+        Some("Ctrl+Alt+End")
+    );
+
+    let json = r#"{"schema_version":1,"profiles":{},"active_profile":"","gap":8,"hotkeys":{"maximize":"Ctrl+Q","restore":"Win+Down"}}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    let migrated = migrate(cfg);
+    assert_eq!(
+        migrated.hotkeys.get("maximize").map(String::as_str),
+        Some("Ctrl+Q"),
+        "customized binding untouched"
+    );
+    assert_eq!(
+        migrated.hotkeys.get("restore").map(String::as_str),
+        Some("Ctrl+Alt+End")
+    );
+
+    let json = r#"{"schema_version":1,"profiles":{},"active_profile":"","gap":8,"hotkeys":{}}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    let migrated = migrate(cfg);
+    assert!(!migrated.hotkeys.contains_key("maximize"));
+    assert!(!migrated.hotkeys.contains_key("restore"));
+}
+
+#[test]
+fn migrate_clamps_zone_gaps_from_global() {
+    let json = r#"{"schema_version":1,"profiles":{"P":{"name":"P","zones":[{"id":1,"label":"A","exe":"a.exe","x":0,"y":0,"w":100,"h":100}]}},"active_profile":"P","gap":999}"#;
+    let cfg: AppConfig = serde_json::from_str(json).unwrap();
+    let migrated = migrate(cfg);
+    assert_eq!(migrated.active().zones[0].gap, 20);
+    assert_eq!(clamp_gap(-3), 0);
+    assert_eq!(clamp_gap(25), 20);
+    assert_eq!(clamp_gap(7), 7);
+}
+
+#[test]
+fn validate_clamps_every_zone_gap() {
+    let mut cfg = default_config();
+    cfg.active_mut()
+        .zones
+        .push(Zone::new(1, "A", "a.exe", 0.0, 0.0, 50.0, 100.0));
+    cfg.active_mut().zones[0].gap = 999;
+    cfg.validate();
+    assert_eq!(cfg.active().zones[0].gap, 20);
+    cfg.active_mut().zones[0].gap = -4;
+    cfg.validate();
+    assert_eq!(cfg.active().zones[0].gap, 0);
+}
+
+#[test]
+fn new_zone_defaults_gap_zero() {
+    assert_eq!(Zone::default().gap, 0);
+    assert_eq!(Zone::new(1, "A", "a.exe", 0.0, 0.0, 50.0, 100.0).gap, 0);
+    // Old zone JSON without the field defaults to 0.
+    let z: Zone = serde_json::from_str(r#"{"id":1,"label":"A","exe":"a.exe"}"#).unwrap();
+    assert_eq!(z.gap, 0);
+}
