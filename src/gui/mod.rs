@@ -401,29 +401,8 @@ fn bootstrap(cx: &mut App, deps: GuiDeps) {
 /// Honour the OS animation preference: GPUI defaults to animations on, so
 /// query `SPI_GETCLIENTAREAANIMATION` (inverted) at startup.
 fn apply_reduced_motion(cx: &mut App) {
-    #[cfg(windows)]
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-        };
-        let mut animations_enabled = windows::core::BOOL(0);
-        // SAFETY: `pv_param` points to a writable BOOL for this action;
-        // `ui_param` is unused (0) and no update flags are requested.
-        let ok = unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some(&mut animations_enabled as *mut _ as *mut std::ffi::c_void),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-        };
-        if ok.is_ok() {
-            cx.set_reduce_motion(!animations_enabled.as_bool());
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = cx;
+    if let Some(reduce) = crate::host::prefers_reduced_motion() {
+        cx.set_reduce_motion(reduce);
     }
 }
 

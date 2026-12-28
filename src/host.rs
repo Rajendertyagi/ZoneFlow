@@ -471,6 +471,34 @@ pub fn join_with_timeout(
     }
 }
 
+/// Query the OS reduced-motion preference (`SPI_GETCLIENTAREAANIMATION`, inverted).
+/// Returns `Some(true)` if animations should be reduced, `Some(false)` if enabled,
+/// or `None` if the query fails or is unavailable on this platform.
+pub fn prefers_reduced_motion() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+        let mut animations_enabled = windows::core::BOOL(0);
+        // SAFETY: `pv_param` points to a writable BOOL for this action;
+        // `ui_param` is unused (0) and no update flags are requested.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some(&mut animations_enabled as *mut _ as *mut std::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        ok.is_ok().then(|| !animations_enabled.as_bool())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
