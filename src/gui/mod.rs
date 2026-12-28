@@ -30,6 +30,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::contracts::host_ops::HostWindowOps;
 use crate::contracts::shutdown::ShutdownSignal;
 use crate::contracts::ui::UiEvent;
 use crate::gui::bridge::{spawn_bridge, spawn_watcher, BridgeCmdTx, BridgeDeps, CommandRequest};
@@ -273,8 +274,13 @@ pub struct GuiDeps {
     pub to_ui_tx: mpsc::UnboundedSender<UiEvent>,
     pub stop_rx: watch::Receiver<bool>,
     pub shutdown: Arc<dyn ShutdownSignal>,
+    pub host_ops: Arc<dyn HostWindowOps>,
     pub startup_failed: Arc<AtomicBool>,
 }
+
+/// App-global holder for OS window/accessibility hooks injected via [`GuiDeps`].
+pub(crate) struct HostWindowOpsGlobal(pub Arc<dyn HostWindowOps>);
+impl Global for HostWindowOpsGlobal {}
 
 /// Run the GPUI application. Blocks until the app quits (explicit quit via
 /// the shutdown watcher, window close → exit, or tray exit propagated
@@ -289,7 +295,8 @@ pub fn run_gui_application(deps: GuiDeps) {
 fn bootstrap(cx: &mut App, deps: GuiDeps) {
     gpui_kit::init(cx);
     bind_editor_keys(cx, &deps.app_shortcuts);
-    apply_reduced_motion(cx);
+    apply_reduced_motion(cx, deps.host_ops.as_ref());
+    cx.set_global(HostWindowOpsGlobal(deps.host_ops));
 
     // Entities first: the bridge captures clones before `AppServices`
     // exists, and only touches the global after `set_global` below (the
@@ -400,8 +407,8 @@ fn bootstrap(cx: &mut App, deps: GuiDeps) {
 
 /// Honour the OS animation preference: GPUI defaults to animations on, so
 /// query `SPI_GETCLIENTAREAANIMATION` (inverted) at startup.
-fn apply_reduced_motion(cx: &mut App) {
-    if let Some(reduce) = crate::host::prefers_reduced_motion() {
+fn apply_reduced_motion(cx: &mut App, host_ops: &dyn HostWindowOps) {
+    if let Some(reduce) = host_ops.prefers_reduced_motion() {
         cx.set_reduce_motion(reduce);
     }
 }

@@ -1,14 +1,15 @@
 use super::*;
 
-#[cfg(test)]
-use crate::host::{is_minimized_restore_target, is_restore_target};
-
-fn restore_from_maximized() {
-    crate::host::restore_own_maximized_window();
+fn restore_from_maximized(cx: &App) {
+    if let Some(ops) = cx.try_global::<crate::gui::HostWindowOpsGlobal>() {
+        ops.0.restore_own_maximized_window();
+    }
 }
 
-pub(crate) fn restore_own_minimized_window() {
-    crate::host::restore_own_minimized_window();
+pub(crate) fn restore_own_minimized_window(cx: &App) {
+    if let Some(ops) = cx.try_global::<crate::gui::HostWindowOpsGlobal>() {
+        ops.0.restore_own_minimized_window();
+    }
 }
 
 /// One caption-bar window button (Task 7.4 #52): ghost icon button with
@@ -204,9 +205,9 @@ impl RootView {
                 .text_color(fg)
                 .into_any_element(),
                 cx.theme().muted,
-                |_, window, _cx| {
+                |_, window, cx| {
                     if window.is_maximized() {
-                        restore_from_maximized();
+                        restore_from_maximized(cx);
                     } else {
                         window.zoom_window();
                     }
@@ -232,7 +233,7 @@ impl RootView {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_minimized_restore_target, is_restore_target};
+    use crate::host::{is_minimized_restore_target, is_restore_target};
 
     const OUR_PID: u32 = 42;
     const OTHER_PID: u32 = 999;

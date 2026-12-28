@@ -6,6 +6,7 @@
 pub mod app_text;
 pub mod commands;
 pub mod dto;
+pub mod host_ops;
 pub mod hotkeys;
 pub mod shutdown;
 pub mod ui;

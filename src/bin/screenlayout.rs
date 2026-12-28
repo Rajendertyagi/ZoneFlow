@@ -277,6 +277,7 @@ fn main() {
                 to_ui_tx: to_ui_tx.clone(),
                 stop_rx,
                 shutdown: std::sync::Arc::new(shutdown.clone()),
+                host_ops: screenlayout::host::Win32HostWindowOps::arc(),
                 startup_failed: startup_failed.clone(),
             });
         }))

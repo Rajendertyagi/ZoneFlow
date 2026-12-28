@@ -27,10 +27,7 @@ enum Layer {
 /// Temporary allow-list of known upward / skipped-layer imports.
 /// Format: "<relative_path_from_src> -> crate::<top_level_module>"
 /// Delete entries as each job (B4–B7, C1) completes; must be empty at Phase 7.
-const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[
-    "gui/mod.rs -> crate::host",
-    "gui/shell/titlebar.rs -> crate::host",
-];
+const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[];
 
 /// Temporary allow-list of files outside `platform/` containing `unsafe`.
 /// Delete entries as Jobs B1–B3 complete; must be empty at Phase 7.

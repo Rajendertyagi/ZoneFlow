@@ -573,6 +573,30 @@ pub fn restore_own_minimized_window() {
 #[cfg(not(windows))]
 pub fn restore_own_minimized_window() {}
 
+/// Production [`crate::contracts::host_ops::HostWindowOps`] backed by Win32.
+#[derive(Debug, Default)]
+pub struct Win32HostWindowOps;
+
+impl Win32HostWindowOps {
+    pub fn arc() -> std::sync::Arc<dyn crate::contracts::host_ops::HostWindowOps> {
+        std::sync::Arc::new(Self)
+    }
+}
+
+impl crate::contracts::host_ops::HostWindowOps for Win32HostWindowOps {
+    fn prefers_reduced_motion(&self) -> Option<bool> {
+        prefers_reduced_motion()
+    }
+
+    fn restore_own_maximized_window(&self) {
+        restore_own_maximized_window();
+    }
+
+    fn restore_own_minimized_window(&self) {
+        restore_own_minimized_window();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
