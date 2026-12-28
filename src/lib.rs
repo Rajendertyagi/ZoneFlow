@@ -14,16 +14,13 @@
 #![allow(clippy::len_without_is_empty)]
 
 pub mod api;
-pub mod apps;
-pub mod autostart;
 pub mod core;
-pub mod engine;
 #[cfg(feature = "gui")]
 pub mod gui;
-pub mod host;
-pub mod launcher;
 pub mod native_loop;
-pub mod system;
+pub mod platform;
 
 // Temporary path-compatibility re-exports during staged modular restructure.
 pub use crate::core::{config, contracts, engine_core, ui_core};
+pub use crate::platform::win32 as engine;
+pub use crate::platform::{apps, autostart, host, launcher, system};
