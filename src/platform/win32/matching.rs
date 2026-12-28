@@ -1,0 +1,423 @@
+//! Window enumeration, path matching, and zone-to-process resolution.
+
+use super::window::{is_real_window_min_inner, process_path, window_title};
+use crate::config::Zone;
+use crate::engine_core::{CandidateWindow, Rect};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId,
+};
+
+/// Normalize a Windows path for case-insensitive comparison: trim surrounding
+/// whitespace, convert `/` separators to `\`, and lowercase. Used for the AHK
+/// `matchType: path` parity (§2c / T3).
+pub(super) fn normalize_path(path: &str) -> String {
+    path.trim().replace('/', "\\").to_lowercase()
+}
+
+/// Context for `EnumWindows`: strict full-path candidates only. There is no
+/// exe-name or title comparison here — window identity is established solely
+/// by the owning process's full image path (Decision 4).
+struct FindCtx {
+    /// Normalized candidate full paths (case/separator normalized once).
+    candidates: Vec<String>,
+    /// Minimum real-window size in pixels (from `settings.min_window_px`).
+    min_px: i32,
+    /// When true, minimized (iconic) windows are eligible via their normal
+    /// rect (see [`is_real_window_min_allow_iconic`]); arrange sites only.
+    allow_iconic: bool,
+    /// First matching window handle.
+    found: Option<HWND>,
+}
+
+// SAFETY: this callback is only ever handed to `EnumWindows` by
+// `find_window_by_paths_min`, which invokes it on the calling thread with a valid
+// `HWND` and with `lparam` set to the address of a live `FindCtx`. We dereference
+// that pointer only while the callback runs, before the caller returns and drops
+// the context. Returning `BOOL(1)` continues enumeration; `BOOL(0)` stops it.
+// Any other caller must uphold the same `lparam` contract.
+unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut FindCtx);
+    if !is_real_window_min_inner(hwnd, ctx.min_px, ctx.allow_iconic) {
+        return BOOL(1);
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let Some(path) = process_path(pid) else {
+        return BOOL(1);
+    };
+    if path_matches(&path, &ctx.candidates) {
+        ctx.found = Some(hwnd);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+/// Pure strict-path predicate: does `process_path` equal any normalized
+/// candidate? No exe-name or title fallback exists by design (Decision 4).
+pub(super) fn path_matches(process_path: &str, normalized_candidates: &[String]) -> bool {
+    let normalized = normalize_path(process_path);
+    normalized_candidates.iter().any(|c| c == &normalized)
+}
+
+/// Find a window whose owning process image path exactly matches one of
+/// `candidates` (case-insensitive, `/` and `\` normalized). `min_px` is the
+/// minimum real-window size from `settings.min_window_px`.
+pub fn find_window_by_paths_min(candidates: &[String], min_px: i32) -> Option<HWND> {
+    find_window_by_paths_min_inner(candidates, min_px, false)
+}
+
+/// Like [`find_window_by_paths_min`], but minimized (iconic) windows are
+/// also eligible via their normal rect (see
+/// [`is_real_window_min_allow_iconic`]). Arrange sites only: a minimized
+/// window found here is restored by the mover before placement.
+pub fn find_window_by_paths_min_restoring(candidates: &[String], min_px: i32) -> Option<HWND> {
+    find_window_by_paths_min_inner(candidates, min_px, true)
+}
+
+fn find_window_by_paths_min_inner(
+    candidates: &[String],
+    min_px: i32,
+    allow_iconic: bool,
+) -> Option<HWND> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let normalized: Vec<String> = candidates.iter().map(|c| normalize_path(c)).collect();
+    let mut ctx = FindCtx {
+        candidates: normalized,
+        min_px,
+        allow_iconic,
+        found: None,
+    };
+    // SAFETY: `ctx` is a live stack local for the whole call. Its address is
+    // passed as `LPARAM` to `EnumWindows`, whose callback casts it back to
+    // `&mut FindCtx`. `EnumWindows` is synchronous, so the pointer is valid for
+    // every callback invocation and `ctx` is not moved or dropped until it returns.
+    unsafe {
+        if let Err(e) = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)) {
+            tracing::warn!(error = %e, "EnumWindows failed during window lookup");
+        }
+    }
+    ctx.found
+}
+
+/// Context for `EnumWindows` when collecting every eligible top-level window
+/// for launcher attribution. No job filtering happens in the callback — the
+/// pure [`filter_job_windows`] applies the authoritative PID set afterwards so
+/// that rule is unit-testable with an injected PID→windows map.
+struct JobWindowCtx {
+    min_px: i32,
+    /// When true, minimized (iconic) windows are eligible via their normal
+    /// rect (see [`is_real_window_min_allow_iconic`]); launcher attribution
+    /// only — rect/iconic consumers keep the strict enumeration.
+    allow_iconic: bool,
+    windows: Vec<CandidateWindow>,
+}
+
+// SAFETY: this callback is only handed to `EnumWindows` by
+// `enumerate_real_windows_inner`, which passes the address of a live
+// `JobWindowCtx` as `lparam`. The pointer is dereferenced only while the
+// synchronous callback runs, before the caller drops the context. Returning
+// `BOOL(1)` continues enumeration.
+unsafe extern "system" fn enum_job_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut JobWindowCtx);
+    if !is_real_window_min_inner(hwnd, ctx.min_px, ctx.allow_iconic) {
+        return BOOL(1);
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+
+    let mut class_buf = [0u16; 256];
+    let n = GetClassNameW(hwnd, &mut class_buf);
+    let class = String::from_utf16_lossy(&class_buf[..(n as usize).min(class_buf.len())]);
+    let process_path = process_path(pid).unwrap_or_default();
+
+    // F3: capture the outer rect so zone-stack membership can be decided
+    // without a second enumeration. Failure leaves a zero rect (the
+    // centre test then uses the top-left point; the window still passed
+    // the real-window size filter above, so this is only a race guard).
+    let mut wr = RECT::default();
+    let rect = if GetWindowRect(hwnd, &mut wr).is_ok() {
+        Rect {
+            x: wr.left,
+            y: wr.top,
+            w: wr.right - wr.left,
+            h: wr.bottom - wr.top,
+        }
+    } else {
+        Rect::default()
+    };
+
+    ctx.windows.push(CandidateWindow {
+        hwnd: hwnd.0 as isize,
+        pid,
+        class,
+        process_path,
+        title: window_title(hwnd),
+        rect,
+    });
+    BOOL(1)
+}
+
+/// Enumerate every eligible top-level window with the facts needed for job
+/// attribution (PID, class, process path, title). Filtering by the job's PID
+/// set is deliberately left to the pure [`filter_job_windows`] helper.
+///
+/// Strict variant: minimized (iconic) windows are missed (their
+/// `GetWindowRect` is the small minimized rect). This is the variant for
+/// rect/iconic consumers (zone cycle, snap-assist facts), which apply their
+/// own explicit iconic/cloaked filters.
+pub fn enumerate_real_windows(min_px: i32) -> Vec<CandidateWindow> {
+    enumerate_real_windows_inner(min_px, false)
+}
+
+/// Like [`enumerate_real_windows`], but minimized (iconic) windows are also
+/// eligible via their normal rect (see [`is_real_window_min_allow_iconic`]);
+/// cloaked-minimized windows remain ineligible. Launcher attribution only:
+/// the attribution path (`filter_job_windows` / `decide_attribution` /
+/// `describe_windows`) decides on PID/class/path/title only, never on the
+/// rect, so an iconic candidate's minimized `GetWindowRect` is harmless
+/// there, and the mover restores the window before placement. Rect/iconic
+/// consumers must keep using the strict [`enumerate_real_windows`].
+pub fn enumerate_real_windows_allow_iconic(min_px: i32) -> Vec<CandidateWindow> {
+    enumerate_real_windows_inner(min_px, true)
+}
+
+fn enumerate_real_windows_inner(min_px: i32, allow_iconic: bool) -> Vec<CandidateWindow> {
+    let mut ctx = JobWindowCtx {
+        min_px,
+        allow_iconic,
+        windows: Vec::new(),
+    };
+    // SAFETY: `ctx` is a live stack local for the whole call. Its address is
+    // passed as `LPARAM` to `EnumWindows`, whose callback casts it back to
+    // `&mut JobWindowCtx`. `EnumWindows` is synchronous, so the pointer is valid
+    // for every callback invocation and `ctx` is not dropped until it returns.
+    unsafe {
+        if let Err(e) = EnumWindows(
+            Some(enum_job_window_proc),
+            LPARAM(&mut ctx as *mut _ as isize),
+        ) {
+            tracing::warn!(error = %e, "EnumWindows failed during launcher attribution");
+        }
+    }
+    ctx.windows
+}
+
+/// Where a resolved candidate path came from. Recorded for diagnostics and
+/// tests; it never affects window matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolutionSource {
+    ExactConfig,
+    RunningProcess,
+    LaunchedProcess,
+}
+
+/// Resolution of a zone's assignment to candidate full paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZoneResolution {
+    /// Both `exe` and `path` are empty — nothing assigned.
+    Unassigned,
+    /// `exe` is set but no full path could be obtained in attach mode.
+    Unresolved,
+    /// A pathless legacy assignment matched MORE THAN ONE distinct full path.
+    /// We refuse to pick an arbitrary installation (Finding 2). This is a
+    /// resolution-time ambiguity, not a window-matching fallback: strict
+    /// full-path matching is unchanged.
+    Ambiguous { paths: Vec<String> },
+    /// One or more candidate full paths, with the source they came from.
+    Resolved {
+        candidates: Vec<String>,
+        source: ResolutionSource,
+    },
+}
+
+/// Why a zone could not be arranged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoneFailure {
+    Unassigned,
+    Unresolved,
+    /// A pathless legacy assignment resolved to multiple distinct installations.
+    AmbiguousPath,
+    /// A launcher script produced more than one eligible application window.
+    AmbiguousWindow,
+    NotRunning,
+    NoEligibleWindow,
+    LaunchFailed,
+    /// Invalid launcher script path / command interpreter / job setup.
+    LauncherFailed,
+}
+
+/// Outcome of executing one zone. `launched` is true only when this call
+/// actually spawned a process — never a statement of intent. It is carried on
+/// **both** variants so a launch that produced no eligible window is still
+/// recorded as having launched (Decision 6/7: accurate per-zone outcomes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZoneExecution {
+    Snapped {
+        message: String,
+        launched: bool,
+        /// The window that was snapped (raw HWND value), set at the sole
+        /// construction site in `arrange_and_apply` so callers can record
+        /// last-known-zone memory for the window's actual exe.
+        hwnd: isize,
+    },
+    Failed {
+        failure: ZoneFailure,
+        message: String,
+        launched: bool,
+    },
+}
+
+impl ZoneExecution {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Snapped { message, .. } | Self::Failed { message, .. } => message,
+        }
+    }
+
+    pub fn is_success(&self) -> bool {
+        matches!(self, Self::Snapped { .. })
+    }
+
+    /// Whether this zone's execution actually spawned a process, regardless of
+    /// whether it ended in success or failure.
+    pub fn launched(&self) -> bool {
+        match self {
+            Self::Snapped { launched, .. } | Self::Failed { launched, .. } => *launched,
+        }
+    }
+
+    /// Test-only accessor so outcome assertions can name the failure variant
+    /// without destructuring the whole enum in every test.
+    #[cfg(test)]
+    pub fn failure_for_test(&self) -> Option<ZoneFailure> {
+        match self {
+            Self::Failed { failure, .. } => Some(*failure),
+            Self::Snapped { .. } => None,
+        }
+    }
+}
+
+/// Build the failure outcome for "no eligible window found". Pure so the
+/// `launched` flag can be pinned down by a test without spawning a real process.
+pub(super) fn no_window_execution(
+    failure: ZoneFailure,
+    message: String,
+    launched: bool,
+) -> ZoneExecution {
+    ZoneExecution::Failed {
+        failure,
+        message,
+        launched,
+    }
+}
+
+/// Resolve a zone's assignment to candidate full paths from config and the
+/// supplied running-process paths. **This is resolution, not window matching:**
+/// the exe basename is compared only to obtain candidate full paths from
+/// process identity. Window identity is always established by strict full-path
+/// comparison in [`find_window_by_paths_min`]. No `SearchPathW` is used — its
+/// registry-dependent search order can disagree with `CreateProcess`.
+pub fn resolve_zone_paths(zone: &Zone, running_paths: &[String]) -> ZoneResolution {
+    if !zone.path.trim().is_empty() {
+        return ZoneResolution::Resolved {
+            candidates: vec![zone.path.trim().to_string()],
+            source: ResolutionSource::ExactConfig,
+        };
+    }
+    if zone.exe.trim().is_empty() {
+        return ZoneResolution::Unassigned;
+    }
+    let target = zone.exe.trim();
+    // Collect distinct full paths (case/separator normalized) whose exe
+    // basename matches. The basename comparison is only used to obtain
+    // candidate paths from process identity — window identity is still decided
+    // by strict full-path comparison in `find_window_by_paths_min`.
+    let mut seen: Vec<String> = Vec::new();
+    let mut candidates: Vec<String> = Vec::new();
+    for path in running_paths.iter().filter(|p| {
+        p.rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(target))
+    }) {
+        let normalized = normalize_path(path);
+        if !seen.contains(&normalized) {
+            seen.push(normalized);
+            candidates.push(path.clone());
+        }
+    }
+    match candidates.len() {
+        0 => ZoneResolution::Unresolved,
+        // A pathless legacy assignment with several distinct installations is
+        // ambiguous. Do NOT silently pick the first one — report the paths so
+        // the user can re-assign with an exact path (Finding 2).
+        _ if candidates.len() > 1 => ZoneResolution::Ambiguous { paths: candidates },
+        _ => ZoneResolution::Resolved {
+            candidates,
+            source: ResolutionSource::RunningProcess,
+        },
+    }
+}
+
+/// Build a `LaunchedProcess` resolution from a spawned child's PID. The path
+/// returned by `QueryFullProcessImageNameW` is the exact image `CreateProcess`
+/// launched, by construction (Decision 3).
+pub fn resolution_from_pid(pid: u32) -> Option<ZoneResolution> {
+    process_path(pid).map(|path| ZoneResolution::Resolved {
+        candidates: vec![path],
+        source: ResolutionSource::LaunchedProcess,
+    })
+}
+
+/// Decide the failure when no eligible window was found for resolved paths.
+pub(super) fn no_window_failure(process_still_running: bool) -> ZoneFailure {
+    if process_still_running {
+        ZoneFailure::NoEligibleWindow
+    } else {
+        ZoneFailure::NotRunning
+    }
+}
+
+/// Pure launch gate for one zone, given the current running-path snapshot.
+///
+/// Launch mode spawns only when there is no running candidate. A zone explicitly
+/// configured as Attach never launches (the UI promises exactly this), even
+/// during Launch & Arrange. An ambiguous pathless assignment is never launched —
+/// it is reported so the user can re-assign with an exact path.
+///
+/// Kept pure so the "two zones, one launch" behavior (Finding 1) is testable
+/// without spawning a real process: callers simulate a spawn by feeding the
+/// recorded path back into the snapshot via [`record_launched_path`].
+pub(super) fn zone_needs_launch(
+    zone: &Zone,
+    resolution: &ZoneResolution,
+    launch: bool,
+    running_paths: &[String],
+) -> bool {
+    if !launch || matches!(zone.launch_mode, crate::config::LaunchMode::Attach) {
+        return false;
+    }
+    match resolution {
+        ZoneResolution::Unassigned | ZoneResolution::Ambiguous { .. } => false,
+        ZoneResolution::Unresolved => true,
+        ZoneResolution::Resolved { candidates, .. } => {
+            let normalized: Vec<String> = candidates.iter().map(|c| normalize_path(c)).collect();
+            !running_paths
+                .iter()
+                .any(|p| normalized.contains(&normalize_path(p)))
+        }
+    }
+}
+
+/// Record a successfully launched process path in the running snapshot so
+/// later zones in the same Launch & Arrange operation see it as running and do
+/// not spawn a duplicate. Pure and idempotent (dedup by normalized path).
+pub(super) fn record_launched_path(snapshot: &mut Vec<String>, path: String) {
+    let normalized = normalize_path(&path);
+    if !snapshot.iter().any(|p| normalize_path(p) == normalized) {
+        snapshot.push(path);
+    }
+}
