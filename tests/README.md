@@ -2,10 +2,12 @@
 
 ## Library target
 
-`screenlayout` now exposes a **library target** (`src/lib.rs`) that re-exports
-the implementation modules (`config`, `engine_core`, `engine`, `api`, `apps`,
-`autostart`, `browser`, `clipboard`, `native_loop`, `system`, `web`). The binary
-(`src/main.rs`) consumes that library, so integration tests in `tests/` can do:
+`screenlayout` exposes a **library target** (`src/lib.rs`) organized into four
+strict layers (`core`, `platform`, `api`, `gui` behind `feature = "gui"`), with
+compatibility re-exports for the original top-level module names (`config`,
+`engine_core`, `engine`, `apps`, `autostart`, `launcher`, `host`, `native_loop`,
+`system`, `contracts`). The binary (`src/bin/screenlayout.rs`) consumes that
+library, so integration tests in `tests/` can do:
 
 ```rust
 use screenlayout::config::AppConfig; // real type, not a mirror
@@ -13,7 +15,7 @@ use screenlayout::config::AppConfig; // real type, not a mirror
 
 This replaced the old arrangement where the crate was binary-only and
 `tests/*.rs` could not import its modules. The refactor is behaviour-preserving:
-`main.rs` still drives the same threads and code paths, just linked through the
+`src/bin/screenlayout.rs` still drives the same threads and code paths, just linked through the
 library target.
 
 ## What lives in this directory
@@ -37,11 +39,19 @@ from the schema or changing its serde name/default fails this test (compile
 error or assertion failure) instead of being silently ignored by serde's
 "unknown fields are skipped" behaviour.
 
-## Inline unit tests
+## Unit tests & layer-boundary guard
 
-The authoritative tests for crate internals remain `#[cfg(test)]` modules inside
-the source files (e.g. `src/config.rs`, `src/engine_core.rs`, `src/api/dto.rs`).
-Run everything with `cargo test`.
+The authoritative tests for crate internals are `#[cfg(test)]` modules placed
+either inline in smaller files (e.g. `src/api/dto.rs`) or in sibling `tests.rs`
+/ `tests/` files next to the code they test (e.g. `src/core/config/tests.rs`,
+`src/platform/native/tests/`, `src/api/commands/tests/`, `src/gui/shell/tests/`).
+
+`tests/layer_boundaries.rs` enforces the downward-only 4-layer dependency rules
+(`core` ← `platform` ← `api` ← `gui`) and keeps `unsafe` isolated to `platform/`.
+Both allow-lists are empty (`0` violations).
+
+Run headless checks with `cargo test --no-default-features`, or the full test
+suite (including default-feature GUI tests) with `cargo test`.
 
 ## BAT/CMD launcher — manual Windows acceptance criteria
 
