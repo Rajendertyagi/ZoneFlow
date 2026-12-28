@@ -63,11 +63,11 @@ impl SettingsForm {
                 errors.insert(error_key.to_string(), "Unknown action".to_string());
                 return;
             }
-            if crate::contracts::hotkeys::validate_binding(text).is_err() {
+            if crate::core::contracts::hotkeys::validate_binding(text).is_err() {
                 errors.insert(error_key.to_string(), "Invalid binding syntax".to_string());
                 return;
             }
-            let normalized = crate::contracts::hotkeys::normalize_binding(text);
+            let normalized = crate::core::contracts::hotkeys::normalize_binding(text);
             let has_modifier = normalized.split('+').any(|part| {
                 matches!(
                     part.trim().to_ascii_lowercase().as_str(),
@@ -83,7 +83,7 @@ impl SettingsForm {
             }
             // N10: canonical key sorts modifiers (Ctrl, Alt, Shift,
             // Win/Meta) so `Shift+Ctrl+1` duplicates `Ctrl+Shift+1`.
-            let key = crate::contracts::hotkeys::canonical_binding_key(text);
+            let key = crate::core::contracts::hotkeys::canonical_binding_key(text);
             if let Some((other_key, other_display)) = seen.get(&key) {
                 errors.insert(
                     error_key.to_string(),
@@ -96,7 +96,7 @@ impl SettingsForm {
         };
         for (name, input) in &self.hotkey_rows {
             let text = input.read(cx).value().trim().to_string();
-            let known = crate::contracts::hotkeys::action_for_name(name).is_some();
+            let known = crate::core::contracts::hotkeys::action_for_name(name).is_some();
             check(name, name, &text, known, &mut errors, &mut seen);
         }
         // F5: profile rows share the duplicate space with global rows
@@ -104,7 +104,7 @@ impl SettingsForm {
         for (name, input) in &self.profile_hotkey_rows {
             let text = input.read(cx).value().trim().to_string();
             let known =
-                crate::contracts::hotkeys::action_for_name(&format!("profile_switch:{name}"))
+                crate::core::contracts::hotkeys::action_for_name(&format!("profile_switch:{name}"))
                     .is_some();
             check(
                 &profile_error_key(name),
@@ -298,7 +298,7 @@ impl SettingsForm {
             self.set_hotkeys_suspended(cx, false);
         }
         self.hotkey_errors.clear();
-        self.hotkey_rows = crate::contracts::hotkeys::hotkey_defs(profile_count)
+        self.hotkey_rows = crate::core::contracts::hotkeys::hotkey_defs(profile_count)
             .iter()
             .map(|def| {
                 let input = make_input(window, cx, "Not bound");
@@ -315,7 +315,7 @@ impl SettingsForm {
             input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
         }
         // In-app rows reset to config defaults too (Task 5.10).
-        let app_defaults = crate::config::default_app_shortcuts();
+        let app_defaults = crate::core::config::default_app_shortcuts();
         for def in crate::gui::APP_SHORTCUT_DEFS {
             self.field_errors.remove(def.name);
         }

@@ -67,7 +67,7 @@ pub struct LastZoneMemory {
 impl LastZoneMemory {
     /// Sidecar path next to the production config file.
     pub fn default_path() -> PathBuf {
-        let mut p = crate::config::config_path();
+        let mut p = crate::core::config::config_path();
         p.pop();
         p.push("last_zones.json");
         p

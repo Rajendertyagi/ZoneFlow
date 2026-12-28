@@ -32,7 +32,7 @@ impl SettingsForm {
             }
             let mut valid = true;
             for key in &keys {
-                if !crate::config::validate_app_shortstroke(key) {
+                if !crate::core::config::validate_app_shortstroke(key) {
                     errors.insert(name.clone(), format!("Invalid shortcut '{key}'"));
                     valid = false;
                     break;

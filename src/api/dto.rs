@@ -6,12 +6,12 @@
 //! that do **not** derive Serde (`engine_core::Rect`, `engine_core::KeyEvent`,
 //! `system::Action`) are always mapped explicitly — never serialized directly.
 
-use crate::config::{AppConfig, Profile};
+use crate::core::config::{AppConfig, Profile};
 #[cfg(test)]
-use crate::config::{LaunchMode, Settings, TabBehavior, Zone};
+use crate::core::config::{LaunchMode, Settings, TabBehavior, Zone};
 use serde::{Deserialize, Serialize};
 
-pub use crate::contracts::dto::{
+pub use crate::core::contracts::dto::{
     AppOptionsDto, AssignDto, MergeDto, RectDto, SettingsDto, SplitDto, ZoneDto,
     ZoneGeometryUpdateDto,
 };
@@ -285,7 +285,7 @@ impl ApplyResultDto {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CloseAction;
+    use crate::core::config::CloseAction;
 
     #[test]
     fn zone_dto_round_trips_every_field() {
@@ -382,7 +382,7 @@ mod tests {
             grid_cols: 9,
             overlay_active_alpha: 222,
             auto_launch_on_startup: true,
-            drag_snap_modifier: crate::config::DragSnapModifier::Alt,
+            drag_snap_modifier: crate::core::config::DragSnapModifier::Alt,
             drag_snap_right_click: true,
             drag_snap_always: true,
             restore_unsnap_size: false,
@@ -407,7 +407,7 @@ mod tests {
         assert!(back.auto_launch_on_startup);
         assert_eq!(
             back.drag_snap_modifier,
-            crate::config::DragSnapModifier::Alt
+            crate::core::config::DragSnapModifier::Alt
         );
         assert!(back.drag_snap_right_click);
         assert!(back.drag_snap_always);
@@ -438,13 +438,13 @@ mod tests {
         });
         assert_eq!(
             bogus.drag_snap_modifier,
-            crate::config::DragSnapModifier::Ctrl
+            crate::core::config::DragSnapModifier::Ctrl
         );
     }
 
     #[test]
     fn rect_dto_maps_engine_rect() {
-        let r = crate::engine_core::Rect {
+        let r = crate::core::engine_core::Rect {
             x: 1,
             y: 2,
             w: 3,

@@ -1,7 +1,7 @@
 //! Window movement, DWM border compensation, and pre-snap unsnap restore cache.
 
 use super::window::invisible_borders;
-use crate::engine_core::{compensate_rect, mover_delta, Rect};
+use crate::core::engine_core::{compensate_rect, mover_delta, Rect};
 use std::collections::{BTreeMap, VecDeque};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{

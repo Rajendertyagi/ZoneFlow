@@ -6,7 +6,7 @@
 //!   released in `NativeLoop::finish()` (with a `Drop` backstop).
 
 use super::{cursor_pos, next_span_anchor, span_union_for, NativeLoop, ACTIVE_MS, IDLE_MS};
-use crate::engine_core::Rect;
+use crate::core::engine_core::Rect;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -531,7 +531,7 @@ impl NativeLoop {
 /// independently against authoritative state before any `MoveWindow`.
 pub(super) fn overlay_zone_at(zones: &[OverlayZone], x: i32, y: i32) -> Option<i32> {
     let pairs: Vec<(i32, Rect)> = zones.iter().map(|z| (z.id, z.rect)).collect();
-    crate::engine_core::zone_at(&pairs, x, y)
+    crate::core::engine_core::zone_at(&pairs, x, y)
 }
 
 /// Truncate a zone label to `max` characters, appending an ellipsis when cut.

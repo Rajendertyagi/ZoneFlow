@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-pub use crate::contracts::ui::{DirtyIntent, DirtyOutcome, UiEvent, View};
+pub use crate::core::contracts::ui::{DirtyIntent, DirtyOutcome, UiEvent, View};
 
 /* ========================= single instance =============================== */
 
@@ -251,7 +251,7 @@ fn process_exists(pid: u32) -> bool {
 /// lookup failure (incl. access denied) reads as a mismatch.
 #[cfg(windows)]
 fn exe_matches_self(pid: u32) -> bool {
-    let Some(path) = crate::engine::process_path(pid) else {
+    let Some(path) = crate::platform::win32::process_path(pid) else {
         return false;
     };
     let Ok(exe) = std::env::current_exe() else {
@@ -573,17 +573,17 @@ pub fn restore_own_minimized_window() {
 #[cfg(not(windows))]
 pub fn restore_own_minimized_window() {}
 
-/// Production [`crate::contracts::host_ops::HostWindowOps`] backed by Win32.
+/// Production [`crate::core::contracts::host_ops::HostWindowOps`] backed by Win32.
 #[derive(Debug, Default)]
 pub struct Win32HostWindowOps;
 
 impl Win32HostWindowOps {
-    pub fn arc() -> std::sync::Arc<dyn crate::contracts::host_ops::HostWindowOps> {
+    pub fn arc() -> std::sync::Arc<dyn crate::core::contracts::host_ops::HostWindowOps> {
         std::sync::Arc::new(Self)
     }
 }
 
-impl crate::contracts::host_ops::HostWindowOps for Win32HostWindowOps {
+impl crate::core::contracts::host_ops::HostWindowOps for Win32HostWindowOps {
     fn prefers_reduced_motion(&self) -> Option<bool> {
         prefers_reduced_motion()
     }

@@ -17,14 +17,14 @@ use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
 use crate::api::dto::{AppEntryDto, StateSnapshot, ZoneDto, ZoneGeometryUpdateDto};
-use crate::engine_core::SharedBoundary;
+use crate::core::engine_core::SharedBoundary;
+use crate::core::ui_core::geometry::*;
 use crate::gui::bridge::CommandRequest;
 use crate::gui::commands::push_error;
 use crate::gui::metrics as m;
 use crate::gui::services::AppServices;
 use crate::gui::state::{CanvasMode, CanvasStore, ContextMenuState, Interaction};
 use crate::gui::theme::CanvasTokens;
-use crate::ui_core::geometry::*;
 use gpui_kit::component::theme::ActiveTheme;
 
 mod interact;
@@ -350,8 +350,8 @@ pub(crate) fn stage_of(bounds: Bounds<Pixels>, frame: &CanvasFrame) -> StageGeom
 #[cfg(test)]
 mod tests {
     use super::{stage_of, CanvasFrame, CANVAS_PADDING_PX};
+    use crate::core::ui_core::geometry::ZoneRect;
     use crate::gui::state::CanvasMode;
-    use crate::ui_core::geometry::ZoneRect;
     use gpui_kit::{point, px, size, Bounds};
 
     fn frame_with_two_zones() -> CanvasFrame {

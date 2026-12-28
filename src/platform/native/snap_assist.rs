@@ -7,8 +7,8 @@
 //!   `zoneflow-native` before `CreateWindowExW`.
 
 use super::{cursor_pos, escape_down, truncate_label, NativeLoop, VK_LBUTTON};
-use crate::contracts::commands::{Command, CommandPayload};
-use crate::engine_core::Rect;
+use crate::core::contracts::commands::{Command, CommandPayload};
+use crate::core::engine_core::Rect;
 use std::cell::RefCell;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};

@@ -11,4 +11,4 @@ pub mod sidecar;
 pub mod state;
 pub mod worker;
 
-pub use crate::contracts::commands::ApiError;
+pub use crate::core::contracts::commands::ApiError;

@@ -1,13 +1,13 @@
 //! Integration tests for the on-disk config JSON contract (§10.1).
 //!
-//! These tests import the REAL `screenlayout::config` types through the library
+//! These tests import the REAL `screenlayout::core::config` types through the library
 //! target (`src/lib.rs`). Unlike the old hand-written mirror, every persisted
 //! field is asserted explicitly, so dropping a field from the real schema (or
 //! changing its serde name/default) fails here instead of being silently
 //! ignored by serde's "unknown fields are skipped" behaviour. See
 //! `tests/README.md` for the rationale.
 
-use screenlayout::config::{
+use screenlayout::core::config::{
     AppConfig, CloseAction, LaunchMode, Profile, ResolutionPreset, Settings, TabBehavior, Zone,
     SCHEMA_VERSION,
 };
@@ -254,7 +254,7 @@ fn v1_config_round_trips_every_persisted_field() {
         min_window_px: 120,
         zone_tints: vec!["#123456".into(), "#ABCDEF".into()],
         auto_launch_on_startup: true,
-        drag_snap_modifier: screenlayout::config::DragSnapModifier::Alt,
+        drag_snap_modifier: screenlayout::core::config::DragSnapModifier::Alt,
         drag_snap_right_click: true,
         drag_snap_always: true,
         restore_unsnap_size: false,

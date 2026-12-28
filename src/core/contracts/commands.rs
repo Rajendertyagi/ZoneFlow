@@ -3,11 +3,11 @@
 //! Shared across `native_loop`, `api`, and `gui` so lower layers never import
 //! upward into `api/`.
 
-use crate::contracts::dto::{
+use crate::core::contracts::dto::{
     AppOptionsDto, AssignDto, MergeDto, RectDto, SettingsDto, SplitDto, ZoneDto,
     ZoneGeometryUpdateDto,
 };
-use crate::contracts::hotkeys::Action;
+use crate::core::contracts::hotkeys::Action;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use tokio::sync::oneshot;

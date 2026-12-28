@@ -26,7 +26,7 @@ pub struct PanelWidths {
 }
 
 fn panels_path() -> PathBuf {
-    let mut p = crate::config::config_path();
+    let mut p = crate::core::config::config_path();
     p.pop();
     p.push("panels.json");
     p

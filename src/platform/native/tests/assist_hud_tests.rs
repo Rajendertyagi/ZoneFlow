@@ -190,7 +190,7 @@ fn hud_window_pos_is_bottom_centre() {
 
 #[test]
 fn hud_preview_rects_scale_percent_zones() {
-    use crate::ui_core::geometry::RectPct;
+    use crate::core::ui_core::geometry::RectPct;
     let zones = vec![
         RectPct {
             x: 0.0,
@@ -220,7 +220,7 @@ fn hud_preview_rects_scale_percent_zones() {
 
 #[test]
 fn f5_notifier_show_profile_hud_pushes_message() {
-    use crate::ui_core::geometry::RectPct;
+    use crate::core::ui_core::geometry::RectPct;
     let queue = Arc::new(NativeQueue::new());
     let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
     notifier.show_profile_hud(

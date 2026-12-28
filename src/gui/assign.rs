@@ -9,10 +9,10 @@ use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
 use crate::api::dto::AssignDto;
+use crate::core::ui_core::workflow::needs_replace_confirmation;
 use crate::gui::bridge::CommandRequest;
 use crate::gui::commands::{push_error, push_info};
 use crate::gui::services::AppServices;
-use crate::ui_core::workflow::needs_replace_confirmation;
 
 /// Assign an app without a completion callback.
 pub fn assign_app_guarded(app: &mut App, zone_id: i32, spec: AssignDto) {

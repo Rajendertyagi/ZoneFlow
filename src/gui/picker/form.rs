@@ -32,9 +32,9 @@ impl PickerState {
                         .file_name()
                         .map(|f| f.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    let label = crate::contracts::app_text::clean_label(&exe);
+                    let label = crate::core::contracts::app_text::clean_label(&exe);
                     let entry = AppEntryDto {
-                        id: crate::contracts::app_text::identity_key(&exe, &display_path),
+                        id: crate::core::contracts::app_text::identity_key(&exe, &display_path),
                         label: label.clone(),
                         exe: exe.clone(),
                         path: display_path.clone(),
@@ -48,7 +48,7 @@ impl PickerState {
                     cx.notify();
                 }
                 BrowseTarget::Launcher => {
-                    if crate::engine_core::validate_script_path(&display_path).is_err() {
+                    if crate::core::engine_core::validate_script_path(&display_path).is_err() {
                         this.browse_error =
                             Some("Launcher must be an existing .bat/.cmd".to_string());
                     } else {

@@ -18,9 +18,9 @@ use crate::api::commands::CommandPayload;
 use crate::api::dto::StateSnapshot;
 use crate::api::worker::Command;
 use crate::api::ApiError;
-use crate::contracts::ui::UiEvent;
+use crate::core::contracts::ui::UiEvent;
+use crate::core::ui_core::geometry::RectPct;
 use crate::gui::state::{AppStore, ApplyDtoOrInactive, CanvasStore};
-use crate::ui_core::geometry::RectPct;
 
 /// A view-originated command plus its answer channel. The bridge forwards
 /// this oneshot sender straight into the worker `Command`, so the view's

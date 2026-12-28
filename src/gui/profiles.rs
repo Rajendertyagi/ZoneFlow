@@ -5,7 +5,7 @@ use gpui_kit::*;
 use tokio::sync::oneshot;
 
 use crate::api::commands::CommandPayload;
-use crate::config::Profile;
+use crate::core::config::Profile;
 use crate::gui::commands::{run_command, run_discardable};
 use crate::gui::services::AppServices;
 

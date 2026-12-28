@@ -6,9 +6,9 @@
 //!   initialized once on first poll on `zoneflow-native` and are read-only thereafter.
 
 use super::{overlay_zone_at, NativeLoop};
-use crate::contracts::commands::{Command, CommandPayload};
-use crate::contracts::dto::RectDto;
-use crate::engine_core::Rect;
+use crate::core::contracts::commands::{Command, CommandPayload};
+use crate::core::contracts::dto::RectDto;
+use crate::core::engine_core::Rect;
 use std::sync::{mpsc, OnceLock};
 use tokio::sync::oneshot;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT};
@@ -62,11 +62,11 @@ impl Default for DragSnapOptions {
 impl DragSnapOptions {
     /// Derive from authoritative Settings (Ctrl=VK_CONTROL, Shift=VK_SHIFT,
     /// Alt=VK_MENU).
-    pub fn from_settings(settings: &crate::config::Settings) -> Self {
+    pub fn from_settings(settings: &crate::core::config::Settings) -> Self {
         let modifier_vk = match settings.drag_snap_modifier {
-            crate::config::DragSnapModifier::Ctrl => VK_CONTROL,
-            crate::config::DragSnapModifier::Shift => VK_SHIFT,
-            crate::config::DragSnapModifier::Alt => VK_MENU,
+            crate::core::config::DragSnapModifier::Ctrl => VK_CONTROL,
+            crate::core::config::DragSnapModifier::Shift => VK_SHIFT,
+            crate::core::config::DragSnapModifier::Alt => VK_MENU,
         };
         Self {
             modifier_vk,
@@ -183,12 +183,12 @@ impl NativeLoop {
             return;
         }
         let (x, y) = cursor_pos();
-        let Some(hwnd) = crate::engine::window_at(x, y) else {
+        let Some(hwnd) = crate::platform::win32::window_at(x, y) else {
             return;
         };
-        let window_pid = crate::engine::window_pid(hwnd);
+        let window_pid = crate::platform::win32::window_pid(hwnd);
         let own = is_own_pid(window_pid, std::process::id());
-        let blocked = crate::engine::elevation_blocks(hwnd);
+        let blocked = crate::platform::win32::elevation_blocks(hwnd);
         if !should_make_transparent(self.drag_snap.drag_transparent, own, blocked) {
             if self.drag_snap.drag_transparent {
                 tracing::debug!(
@@ -333,7 +333,7 @@ impl NativeLoop {
         let hover = overlay_zone_at(&self.zones, x, y);
         // `window_at` wraps its own Win32 calls with documented SAFETY notes;
         // the overlay is click-through so the underlying app is returned.
-        let hwnd = crate::engine::window_at(x, y).map(|h| h.0 as isize);
+        let hwnd = crate::platform::win32::window_at(x, y).map(|h| h.0 as isize);
         let Some(hwnd) = hwnd else {
             return;
         };
@@ -341,7 +341,7 @@ impl NativeLoop {
         // over our own editor/tray-host window is not a drop target.
         // Covers MoveWindow, MoveWindowUnion and RestoreUnsnap alike.
         let window_pid =
-            crate::engine::window_pid(windows::Win32::Foundation::HWND(hwnd as *mut _));
+            crate::platform::win32::window_pid(windows::Win32::Foundation::HWND(hwnd as *mut _));
         if is_own_pid(window_pid, std::process::id()) {
             tracing::debug!(hwnd, "drag release over own window ignored");
             return;
@@ -773,7 +773,7 @@ pub(super) fn next_span_anchor(
 /// hovered zones; `None` (single-zone path) when either is missing.
 pub(super) fn span_union_for(anchor: Option<Rect>, hover: Option<Rect>) -> Option<Rect> {
     match (anchor, hover) {
-        (Some(a), Some(h)) => Some(crate::engine_core::zones_span_union(a, h)),
+        (Some(a), Some(h)) => Some(crate::core::engine_core::zones_span_union(a, h)),
         _ => None,
     }
 }

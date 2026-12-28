@@ -588,7 +588,7 @@ fn profile_delete_active_while_dirty_succeeds_and_undoes() {
 
 #[test]
 fn undo_rename_restores_profile_dimensions_and_apply_succeeds() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -640,7 +640,7 @@ fn undo_rename_restores_profile_dimensions_and_apply_succeeds() {
 
 #[test]
 fn undo_delete_restores_deleted_profile_dimensions() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -681,7 +681,7 @@ fn undo_delete_restores_deleted_profile_dimensions() {
 
 #[test]
 fn undo_create_reverts_selected_and_applied_and_removes_new_profile() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -720,7 +720,7 @@ fn undo_create_reverts_selected_and_applied_and_removes_new_profile() {
 
 #[test]
 fn undo_after_profile_load_and_select_keeps_selected_coherent() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -784,7 +784,7 @@ fn undo_after_profile_load_and_select_keeps_selected_coherent() {
 
 #[test]
 fn undo_after_apply_keeps_applied_and_selected_profiles() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -826,7 +826,7 @@ fn undo_after_apply_keeps_applied_and_selected_profiles() {
 
 #[test]
 fn undo_after_profile_select_keeps_valid_selection() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -1124,7 +1124,7 @@ fn unassigned_zone_is_skipped_even_in_launch_mode() {
 
 #[test]
 fn every_zone_failure_maps_to_a_defined_status() {
-    use crate::engine::ZoneFailure;
+    use crate::platform::win32::ZoneFailure;
     assert_eq!(
         outcome_status(ZoneFailure::Unassigned),
         ZoneOutcomeStatus::Unassigned
@@ -1379,7 +1379,7 @@ fn profile_delete_purges_last_zones_and_updates_sidecar() {
 
 #[test]
 fn rename_then_record_under_new_name_then_save_preserves_fresh_record() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -1542,7 +1542,7 @@ fn delete_then_revert_restores_last_zones_from_disk() {
 
 #[test]
 fn record_with_no_pending_persists_immediately() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, _queue, _shutdown, _cache) = setup();

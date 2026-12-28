@@ -9,12 +9,14 @@ use gpui_kit::*;
 use crate::api::commands::CommandPayload;
 use crate::api::dto::ZoneDto;
 use crate::api::ApiError;
+use crate::core::ui_core::geometry::blank_zone;
+use crate::core::ui_core::templates::{
+    count_assigned_zones_to_remove, template_label, template_rects,
+};
 use crate::gui::bridge::CommandRequest;
 use crate::gui::commands::{push_error, push_info, refresh_state};
 use crate::gui::profiles::confirm_then;
 use crate::gui::services::AppServices;
-use crate::ui_core::geometry::blank_zone;
-use crate::ui_core::templates::{count_assigned_zones_to_remove, template_label, template_rects};
 
 /// Apply the wizard's current template. Reads the selections from
 /// `EditorStore` and the zones from `AppStore`, confirms an

@@ -5,7 +5,7 @@
 //! only a fallback consulted after undo/redo. There is no command to set
 //! the backend selection directly.
 
-use crate::ui_core::geometry::ZoneRect;
+use crate::core::ui_core::geometry::ZoneRect;
 
 /// Reconcile the local selection against a fresh snapshot after undo/redo:
 /// keep a still-valid local id, otherwise fall back to the backend's
@@ -30,7 +30,7 @@ pub fn reconcile_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui_core::geometry::ZoneRect;
+    use crate::core::ui_core::geometry::ZoneRect;
 
     fn zones(ids: &[i32]) -> Vec<ZoneRect> {
         ids.iter()

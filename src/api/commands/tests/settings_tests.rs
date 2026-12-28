@@ -12,7 +12,7 @@ fn app_options_update_autostart_and_close_action() {
         CommandPayload::AppOptionsSet {
             options: crate::api::dto::AppOptionsDto {
                 auto_start: false,
-                close_action: crate::config::CloseAction::Exit,
+                close_action: crate::core::config::CloseAction::Exit,
                 ..Default::default()
             },
         },
@@ -21,7 +21,10 @@ fn app_options_update_autostart_and_close_action() {
     )
     .unwrap();
     assert!(!inner.draft.auto_start);
-    assert_eq!(inner.draft.close_action, crate::config::CloseAction::Exit);
+    assert_eq!(
+        inner.draft.close_action,
+        crate::core::config::CloseAction::Exit
+    );
     assert_eq!(
         inner.draft.gap, 8,
         "global gap is retained/deprecated, untouched by options"
@@ -38,7 +41,7 @@ fn app_options_set_leaves_global_gap_untouched() {
         CommandPayload::AppOptionsSet {
             options: AppOptionsDto {
                 auto_start: false,
-                close_action: crate::config::CloseAction::Ask,
+                close_action: crate::core::config::CloseAction::Ask,
                 ..Default::default()
             },
         },
@@ -51,7 +54,7 @@ fn app_options_set_leaves_global_gap_untouched() {
 
 #[test]
 fn settings_set_clamps_out_of_range_values() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -75,7 +78,7 @@ fn settings_set_clamps_out_of_range_values() {
 
 #[test]
 fn settings_apply_creates_exactly_one_history_entry() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -88,8 +91,8 @@ fn settings_apply_creates_exactly_one_history_entry() {
     let options = AppOptionsDto {
         // Match the registered truth so the deferred registry commit is
         // a no-op on any machine (never write the real registry in tests).
-        auto_start: crate::autostart::is_auto_start(),
-        close_action: crate::config::CloseAction::Exit,
+        auto_start: crate::platform::autostart::is_auto_start(),
+        close_action: crate::core::config::CloseAction::Exit,
         ..Default::default()
     };
     handle(
@@ -104,7 +107,10 @@ fn settings_apply_creates_exactly_one_history_entry() {
         "one Apply must create exactly one undo point"
     );
     assert_eq!(inner.draft.settings.grid_cols, 9);
-    assert_eq!(inner.draft.close_action, crate::config::CloseAction::Exit);
+    assert_eq!(
+        inner.draft.close_action,
+        crate::core::config::CloseAction::Exit
+    );
     assert_eq!(
         inner.draft.gap, 8,
         "retained global gap untouched by options"
@@ -113,13 +119,16 @@ fn settings_apply_creates_exactly_one_history_entry() {
     // A single undo reverts settings and options together.
     handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
     assert_eq!(inner.draft.settings.grid_cols, 12);
-    assert_eq!(inner.draft.close_action, crate::config::CloseAction::Ask);
+    assert_eq!(
+        inner.draft.close_action,
+        crate::core::config::CloseAction::Ask
+    );
     assert_eq!(inner.draft.gap, 8);
 }
 
 #[test]
 fn settings_apply_persists_to_disk_and_clears_dirty() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -132,8 +141,8 @@ fn settings_apply_persists_to_disk_and_clears_dirty() {
     let options = AppOptionsDto {
         // Match the registered truth so the deferred registry commit is
         // a no-op on any machine (never write the real registry in tests).
-        auto_start: crate::autostart::is_auto_start(),
-        close_action: crate::config::CloseAction::Exit,
+        auto_start: crate::platform::autostart::is_auto_start(),
+        close_action: crate::core::config::CloseAction::Exit,
         ..Default::default()
     };
     handle(
@@ -143,29 +152,29 @@ fn settings_apply_persists_to_disk_and_clears_dirty() {
     )
     .unwrap();
     assert!(!inner.is_dirty(), "persisted settings become the baseline");
-    let written: crate::config::AppConfig =
+    let written: crate::core::config::AppConfig =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(written.settings.grid_cols, 9);
     assert_eq!(written.gap, 8, "retained global gap persists unchanged");
-    assert_eq!(written.close_action, crate::config::CloseAction::Exit);
+    assert_eq!(written.close_action, crate::core::config::CloseAction::Exit);
     let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn settings_apply_save_failure_returns_error_without_overlay_sync() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     // `loaded_settings()` is process-global: restore the prior snapshot
     // on drop (including assertion panic) so this test cannot leak its
     // mutated settings into parallel tests.
-    struct RestoreLoadedSettings(crate::config::Settings);
+    struct RestoreLoadedSettings(crate::core::config::Settings);
     impl Drop for RestoreLoadedSettings {
         fn drop(&mut self) {
-            crate::config::refresh_loaded_settings(&self.0);
+            crate::core::config::refresh_loaded_settings(&self.0);
         }
     }
-    let _restore = RestoreLoadedSettings(crate::config::loaded_settings());
+    let _restore = RestoreLoadedSettings(crate::core::config::loaded_settings());
     let (mut inner, queue, shutdown, mut cache) = setup();
     inner.save_path = Some(failing_save_path());
     let mut ctx = test_context(&queue, &shutdown, &mut cache);
@@ -177,7 +186,7 @@ fn settings_apply_save_failure_returns_error_without_overlay_sync() {
             },
             options: AppOptionsDto {
                 auto_start: false,
-                close_action: crate::config::CloseAction::Ask,
+                close_action: crate::core::config::CloseAction::Ask,
                 ..Default::default()
             },
         },
@@ -201,7 +210,7 @@ fn settings_apply_save_failure_returns_error_without_overlay_sync() {
         "the native overlay must not sync settings that failed to persist"
     );
     assert_eq!(
-        crate::config::loaded_settings().grid_cols,
+        crate::core::config::loaded_settings().grid_cols,
         9,
         "the loaded snapshot must mirror the mutated draft even though \
          the save failed (eager refresh, like SettingsSet)"
@@ -251,11 +260,11 @@ fn autostart_needs_write_only_when_registry_differs_from_target() {
 /// the new code: the commit is never reached.)
 #[test]
 fn settings_apply_save_failure_leaves_registry_untouched() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
-    let registered_before = crate::autostart::is_auto_start();
+    let registered_before = crate::platform::autostart::is_auto_start();
     inner.draft.auto_start = registered_before;
     inner.save_path = Some(failing_save_path());
     let mut ctx = test_context(&queue, &shutdown, &mut cache);
@@ -264,7 +273,7 @@ fn settings_apply_save_failure_leaves_registry_untouched() {
             settings: SettingsDto::default(),
             options: AppOptionsDto {
                 auto_start: !registered_before,
-                close_action: crate::config::CloseAction::Ask,
+                close_action: crate::core::config::CloseAction::Ask,
                 ..Default::default()
             },
         },
@@ -277,7 +286,7 @@ fn settings_apply_save_failure_leaves_registry_untouched() {
         "expected Internal, got {err:?}"
     );
     assert_eq!(
-        crate::autostart::is_auto_start(),
+        crate::platform::autostart::is_auto_start(),
         registered_before,
         "the registry must not move when the save failed"
     );
@@ -294,14 +303,14 @@ fn settings_apply_save_failure_leaves_registry_untouched() {
 /// the shared global snapshot is never raced by a second assert here.
 #[test]
 fn settings_mutations_refresh_loaded_settings_snapshot() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
     let mut ctx = test_context(&queue, &shutdown, &mut cache);
     let options = AppOptionsDto {
-        auto_start: crate::autostart::is_auto_start(),
-        close_action: crate::config::CloseAction::Ask,
+        auto_start: crate::platform::autostart::is_auto_start(),
+        close_action: crate::core::config::CloseAction::Ask,
         ..Default::default()
     };
     let grid = |cols: u32| SettingsDto {
@@ -319,7 +328,7 @@ fn settings_mutations_refresh_loaded_settings_snapshot() {
     )
     .unwrap();
     assert_eq!(
-        crate::config::loaded_settings().grid_cols,
+        crate::core::config::loaded_settings().grid_cols,
         9,
         "SettingsApply's save must refresh the loaded snapshot"
     );
@@ -331,7 +340,7 @@ fn settings_mutations_refresh_loaded_settings_snapshot() {
     )
     .unwrap();
     assert_eq!(
-        crate::config::loaded_settings().grid_cols,
+        crate::core::config::loaded_settings().grid_cols,
         7,
         "SettingsSet must refresh the loaded snapshot without a save"
     );
@@ -339,32 +348,32 @@ fn settings_mutations_refresh_loaded_settings_snapshot() {
 
     handle(CommandPayload::Undo, &mut inner, &mut ctx).unwrap();
     assert_eq!(
-        crate::config::loaded_settings().grid_cols,
+        crate::core::config::loaded_settings().grid_cols,
         9,
         "Undo restores the applied settings into the loaded snapshot"
     );
 
     handle(CommandPayload::Redo, &mut inner, &mut ctx).unwrap();
     assert_eq!(
-        crate::config::loaded_settings().grid_cols,
+        crate::core::config::loaded_settings().grid_cols,
         7,
         "Redo restores the edited settings into the loaded snapshot"
     );
 
     handle(CommandPayload::Revert, &mut inner, &mut ctx).unwrap();
     assert_eq!(
-        crate::config::loaded_settings().grid_cols,
+        crate::core::config::loaded_settings().grid_cols,
         9,
         "Revert restores the last saved settings into the loaded snapshot"
     );
 
     // Restore defaults so this test does not leak state into others.
-    crate::config::refresh_loaded_settings(&crate::config::Settings::default());
+    crate::core::config::refresh_loaded_settings(&crate::core::config::Settings::default());
 }
 
 #[test]
 fn hotkeys_set_persists_to_disk_and_reregisters() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -374,7 +383,7 @@ fn hotkeys_set_persists_to_disk_and_reregisters() {
     hotkeys.insert("clear_layout".into(), "Ctrl+Alt+F9".into());
     handle(CommandPayload::HotkeysSet { hotkeys }, &mut inner, &mut ctx).unwrap();
     assert!(!inner.is_dirty(), "persisted hotkeys become the baseline");
-    let written: crate::config::AppConfig =
+    let written: crate::core::config::AppConfig =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
         written.hotkeys.get("clear_layout").map(String::as_str),
@@ -392,7 +401,7 @@ fn hotkeys_set_persists_to_disk_and_reregisters() {
 
 #[test]
 fn hotkeys_set_with_unsaved_gap_edit_keeps_gap_unsaved_and_stays_dirty() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -409,14 +418,15 @@ fn hotkeys_set_with_unsaved_gap_edit_keeps_gap_unsaved_and_stays_dirty() {
         inner.is_dirty(),
         "the unsaved gap edit must stay dirty after a hotkey-only save"
     );
-    let written: crate::config::AppConfig =
+    let written: crate::core::config::AppConfig =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(written.gap, 8, "on-disk gap must be the OLD saved value");
     assert_eq!(
         written.hotkeys.get("clear_layout").map(String::as_str),
         Some("Ctrl+Alt+F9")
     );
-    let baseline: crate::config::AppConfig = serde_json::from_str(&inner.last_saved_json).unwrap();
+    let baseline: crate::core::config::AppConfig =
+        serde_json::from_str(&inner.last_saved_json).unwrap();
     assert_eq!(baseline.gap, 8, "baseline gap must be unchanged");
     assert_eq!(
         baseline.hotkeys.get("clear_layout").map(String::as_str),
@@ -427,7 +437,7 @@ fn hotkeys_set_with_unsaved_gap_edit_keeps_gap_unsaved_and_stays_dirty() {
 
 #[test]
 fn set_profile_hotkey_with_unsaved_gap_edit_keeps_gap_unsaved_and_stays_dirty() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -449,11 +459,12 @@ fn set_profile_hotkey_with_unsaved_gap_edit_keeps_gap_unsaved_and_stays_dirty() 
         inner.is_dirty(),
         "the unsaved gap edit must stay dirty after a profile-hotkey save"
     );
-    let written: crate::config::AppConfig =
+    let written: crate::core::config::AppConfig =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(written.gap, 8, "on-disk gap must be the OLD saved value");
     assert_eq!(written.profiles["Coding"].hotkey, "Ctrl+Alt+F9");
-    let baseline: crate::config::AppConfig = serde_json::from_str(&inner.last_saved_json).unwrap();
+    let baseline: crate::core::config::AppConfig =
+        serde_json::from_str(&inner.last_saved_json).unwrap();
     assert_eq!(baseline.gap, 8, "baseline gap must be unchanged");
     assert_eq!(baseline.profiles["Coding"].hotkey, "Ctrl+Alt+F9");
     let _ = std::fs::remove_file(&path);
@@ -614,7 +625,7 @@ fn state_get_surfaces_hotkey_failures_from_shared_slot() {
 
 #[test]
 fn set_profile_hotkey_sets_clears_and_reregisters_combined() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -635,7 +646,7 @@ fn set_profile_hotkey_sets_clears_and_reregisters_combined() {
         !inner.is_dirty(),
         "persisted profile hotkey is the baseline"
     );
-    let written: crate::config::AppConfig =
+    let written: crate::core::config::AppConfig =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(written.profiles["Coding"].hotkey, "Ctrl+Alt+F9");
     let maps = reregistered_maps(&queue);
@@ -726,7 +737,7 @@ fn hotkeys_resume_reregisters_combined_map_regression() {
     );
     handle(CommandPayload::HotkeysResume, &mut inner, &mut ctx).unwrap();
     let maps = reregistered_maps(&queue);
-    let expected = crate::system::combined_bindings(&inner.draft);
+    let expected = crate::platform::system::combined_bindings(&inner.draft);
     assert!(
         maps.contains(&expected),
         "resume must re-register the combined map: {maps:?} vs {expected:?}"
@@ -736,7 +747,7 @@ fn hotkeys_resume_reregisters_combined_map_regression() {
 
 #[test]
 fn hotkeys_set_and_profile_rename_delete_reregister_combined() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();

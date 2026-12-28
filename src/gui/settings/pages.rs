@@ -153,10 +153,10 @@ impl SettingsForm {
         // which now holds only the canvas inputs below).
         // F1 drag-snap trigger: segmented modifier + two XSmall switches.
         // Draft semantics unchanged (form fields -> collect_settings).
-        const DRAG_MODIFIERS: [crate::config::DragSnapModifier; 3] = [
-            crate::config::DragSnapModifier::Ctrl,
-            crate::config::DragSnapModifier::Shift,
-            crate::config::DragSnapModifier::Alt,
+        const DRAG_MODIFIERS: [crate::core::config::DragSnapModifier; 3] = [
+            crate::core::config::DragSnapModifier::Ctrl,
+            crate::core::config::DragSnapModifier::Shift,
+            crate::core::config::DragSnapModifier::Alt,
         ];
         let drag_form = this.clone();
         let drag_modifier_item = SettingItem::new(

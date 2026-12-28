@@ -17,7 +17,7 @@
 //! - All handles are closed on every path (`ScriptLaunch` owns the job handle
 //!   via `Drop`; process/thread handles are closed immediately after resume).
 
-use crate::engine_core::is_cmd_executable;
+use crate::core::engine_core::is_cmd_executable;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;

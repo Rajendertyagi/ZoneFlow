@@ -24,7 +24,7 @@ pub struct WindowPrefs {
 }
 
 pub fn window_prefs_path() -> PathBuf {
-    let mut p = crate::config::config_path();
+    let mut p = crate::core::config::config_path();
     p.pop();
     p.push("window.json");
     p

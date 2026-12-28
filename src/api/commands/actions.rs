@@ -7,7 +7,7 @@ use super::{
 };
 use crate::api::state::Inner;
 use crate::api::ApiError;
-use crate::system::Action;
+use crate::platform::system::Action;
 use serde_json::Value;
 
 /// Handle an `Action` produced by `System::poll()` on the native thread.
@@ -70,14 +70,14 @@ pub(super) fn handle_action(
             // loop routes tray clicks and profile hotkeys through the
             // guarded ProfileApply command and shows the HUD itself on
             // the Ok reply; GUI Apply never shows it.)
-            let hud_zones: Vec<crate::ui_core::geometry::RectPct> = inner
+            let hud_zones: Vec<crate::core::ui_core::geometry::RectPct> = inner
                 .draft
                 .profiles
                 .get(&name)
                 .map(|p| {
                     p.zones
                         .iter()
-                        .map(|z| crate::ui_core::geometry::RectPct {
+                        .map(|z| crate::core::ui_core::geometry::RectPct {
                             x: z.x,
                             y: z.y,
                             w: z.w,
@@ -108,9 +108,9 @@ pub(super) fn handle_action(
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
             if let Some(z) = cfg.active().zones.get(i).cloned() {
-                let area = crate::engine::work_area();
-                let rect = crate::engine_core::zone_pixels(&z, area);
-                let execution = crate::engine::execute_zone_with_config(
+                let area = crate::platform::win32::work_area();
+                let rect = crate::core::engine_core::zone_pixels(&z, area);
+                let execution = crate::platform::win32::execute_zone_with_config(
                     &z,
                     rect,
                     &cfg,
@@ -119,7 +119,7 @@ pub(super) fn handle_action(
                 );
                 // Last-known-zone memory on success, under the SELECTED
                 // profile (the one whose zone geometry was used).
-                if let crate::engine::ZoneExecution::Snapped { hwnd, .. } = &execution {
+                if let crate::platform::win32::ZoneExecution::Snapped { hwnd, .. } = &execution {
                     let snapped_hwnd = *hwnd;
                     let selected = inner.selected_profile.clone();
                     inner.record_last_zone(&selected, snapped_hwnd, &[z.id]);
@@ -144,7 +144,7 @@ pub(super) fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            crate::engine::retile(&cfg, &mut inner.unsnap_cache);
+            crate::platform::win32::retile(&cfg, &mut inner.unsnap_cache);
             ok()
         }
         Action::CycleNext => {
@@ -155,7 +155,7 @@ pub(super) fn handle_action(
             cfg.active_profile = inner.selected_profile.clone();
             let selected = inner.selected_profile.clone();
             if let Some((hwnd, zone_id)) =
-                crate::engine::cycle_zone(&cfg, true, &mut inner.unsnap_cache)
+                crate::platform::win32::cycle_zone(&cfg, true, &mut inner.unsnap_cache)
             {
                 inner.record_last_zone(&selected, hwnd, &[zone_id]);
             }
@@ -169,7 +169,7 @@ pub(super) fn handle_action(
             cfg.active_profile = inner.selected_profile.clone();
             let selected = inner.selected_profile.clone();
             if let Some((hwnd, zone_id)) =
-                crate::engine::cycle_zone(&cfg, false, &mut inner.unsnap_cache)
+                crate::platform::win32::cycle_zone(&cfg, false, &mut inner.unsnap_cache)
             {
                 inner.record_last_zone(&selected, hwnd, &[zone_id]);
             }
@@ -183,7 +183,7 @@ pub(super) fn handle_action(
             cfg.active_profile = inner.selected_profile.clone();
             let selected = inner.selected_profile.clone();
             if let Some((hwnd, zone_id)) =
-                crate::engine::cycle_zone_axis(&cfg, dx, dy, &mut inner.unsnap_cache)
+                crate::platform::win32::cycle_zone_axis(&cfg, dx, dy, &mut inner.unsnap_cache)
             {
                 inner.record_last_zone(&selected, hwnd, &[zone_id]);
             }
@@ -220,12 +220,12 @@ pub(super) fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            crate::engine::cycle_window_in_zone(&cfg, delta);
+            crate::platform::win32::cycle_window_in_zone(&cfg, delta);
             ok()
         }
         Action::Maximize => {
             if inner.layout_enabled {
-                crate::engine::maximize_active();
+                crate::platform::win32::maximize_active();
             }
             ok()
         }
@@ -233,10 +233,10 @@ pub(super) fn handle_action(
             if inner.layout_enabled {
                 let mut cfg = inner.draft.clone();
                 cfg.active_profile = inner.selected_profile.clone();
-                let outcome = crate::engine::restore_active(&cfg, &mut inner.unsnap_cache);
-                if outcome == crate::engine::RestoreOutcome::UnsnapRestored {
+                let outcome = crate::platform::win32::restore_active(&cfg, &mut inner.unsnap_cache);
+                if outcome == crate::platform::win32::RestoreOutcome::UnsnapRestored {
                     inner.log("info", "Restored window to pre-snap size");
-                } else if outcome == crate::engine::RestoreOutcome::UnsnapBlockedElevated {
+                } else if outcome == crate::platform::win32::RestoreOutcome::UnsnapBlockedElevated {
                     inner.log("warn", "Skipped unsnap restore for elevated window");
                 }
             }

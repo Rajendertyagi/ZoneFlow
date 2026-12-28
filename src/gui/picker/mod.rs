@@ -350,7 +350,7 @@ impl PickerState {
 
         let launcher_value = self.launcher.read(cx).value().to_string();
         let launcher_error = !launcher_value.trim().is_empty()
-            && crate::engine_core::validate_script_path(&launcher_value).is_err();
+            && crate::core::engine_core::validate_script_path(&launcher_value).is_err();
         let can_assign = !self.loading
             && !launcher_error
             && (!launcher_value.trim().is_empty() || self.selected.is_some());
@@ -511,8 +511,8 @@ mod tests {
             let (cmd_requests_tx, cmd_requests_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             let (to_ui_tx, _to_ui_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+                tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+            let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
             let app_store = app.new(|_| AppStore::new());
             let editor_store = app.new(|_| EditorStore::new());
             let dialog_service = app.new(|_| DialogService::new());

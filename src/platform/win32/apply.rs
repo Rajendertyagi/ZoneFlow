@@ -15,8 +15,8 @@ use super::window::{
     is_real_window_min, own_is_elevated, window_frame_rect, window_title, work_area,
     DEFAULT_MIN_WINDOW_PX, DWM_SNAP_RETRIES,
 };
-use crate::config::{AppConfig, TabBehavior, Zone};
-use crate::engine_core::{
+use crate::core::config::{AppConfig, TabBehavior, Zone};
+use crate::core::engine_core::{
     compute_zones, decide_attribution, describe_windows, duplicate_app_assignments,
     filter_job_windows, launch_spec, launch_target, validate_script_path, zone_by_id,
     AttributionDecision, CandidateWindow, LaunchSpec, Rect,
@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Public compatibility wrapper; UI callers use [`execute_zone_with_config`].
 #[allow(dead_code)]
 pub fn execute_zone(zone: &Zone, rect: Rect, cache: &mut UnsnapCache) -> ZoneExecution {
-    let mut running = crate::apps::running_process_image_paths();
+    let mut running = crate::platform::apps::running_process_image_paths();
     execute_zone_inner(
         zone,
         rect,
@@ -57,7 +57,7 @@ pub fn execute_zone_with_config(
     launch: bool,
     cache: &mut UnsnapCache,
 ) -> ZoneExecution {
-    let running = crate::apps::running_process_image_paths();
+    let running = crate::platform::apps::running_process_image_paths();
     execute_zone_with_context(zone, rect, cfg, launch, &running, cache)
 }
 
@@ -214,10 +214,10 @@ pub(super) fn execute_launcher_zone(
 
     // D1/D3: Apply and Attach mode never launch. With a launcher configured
     // that means we can only arrange via the explicit EXE override below.
-    let may_launch = launch && !matches!(zone.launch_mode, crate::config::LaunchMode::Attach);
+    let may_launch = launch && !matches!(zone.launch_mode, crate::core::config::LaunchMode::Attach);
 
     let spawn = if may_launch {
-        match crate::launcher::spawn_script(launcher, zone.launcher_show_console) {
+        match crate::platform::launcher::spawn_script(launcher, zone.launcher_show_console) {
             Ok(s) => Some(s),
             Err(e) => {
                 return ZoneExecution::Failed {
@@ -243,9 +243,9 @@ pub(super) fn execute_launcher_zone(
             std::time::Instant::now() + std::time::Duration::from_secs(LAUNCH_WINDOW_POLL_SECS);
         let mut tracker = AttributionTracker::new(AMBIGUITY_SETTLE_MS);
         while std::time::Instant::now() < deadline {
-            let pids = match JobQueryOutcome::from_query_result(crate::launcher::query_job_pids(
-                s.job_handle(),
-            )) {
+            let pids = match JobQueryOutcome::from_query_result(
+                crate::platform::launcher::query_job_pids(s.job_handle()),
+            ) {
                 JobQueryOutcome::Proceed(pids) => pids,
                 JobQueryOutcome::Failed(e) => {
                     return ZoneExecution::Failed {
@@ -458,7 +458,7 @@ pub(super) fn execute_zone_inner(
         // Distinguish "process not running" from "running but no arrangeable
         // window" with a fresh enumeration (the earlier snapshot may be stale
         // after a launch).
-        let fresh = crate::apps::running_process_image_paths();
+        let fresh = crate::platform::apps::running_process_image_paths();
         let still_running = fresh
             .iter()
             .any(|p| normalized.contains(&normalize_path(p)));
@@ -545,7 +545,7 @@ pub fn retile(cfg: &AppConfig, cache: &mut UnsnapCache) {
             "app assigned to multiple zones in one profile; only one window can be placed, last zone wins"
         );
     }
-    let running = crate::apps::running_process_image_paths();
+    let running = crate::platform::apps::running_process_image_paths();
     for z in cfg.active().zones.iter() {
         match resolve_zone_paths(z, &running) {
             ZoneResolution::Resolved { candidates, .. } => {
@@ -619,7 +619,7 @@ pub fn restore_active(cfg: &AppConfig, cache: &mut UnsnapCache) -> RestoreOutcom
                     // check uses the DWM frame rect (N9), not the outer
                     // rect whose invisible borders would skew the size.
                     let current = window_frame_rect(h);
-                    if crate::engine_core::window_matches_zone(current, &zones) {
+                    if crate::core::engine_core::window_matches_zone(current, &zones) {
                         // Peek first: only consume the entry after a
                         // successful restore, so a failed placement
                         // keeps it for a later retry (audit Pass 2 fix 1).
@@ -637,7 +637,7 @@ pub fn restore_active(cfg: &AppConfig, cache: &mut UnsnapCache) -> RestoreOutcom
                 }
             }
         }
-        let running = crate::apps::running_process_image_paths();
+        let running = crate::platform::apps::running_process_image_paths();
         for z in cfg.active().zones.iter() {
             match resolve_zone_paths(z, &running) {
                 ZoneResolution::Resolved { candidates, .. } => {
@@ -758,7 +758,7 @@ pub fn cycle_zone_axis(
         // `compute_zones` maps over `profile.zones` in order, so indices align.
         let profile_zones = &cfg.active().zones;
         if let Some(next_idx) =
-            crate::engine_core::nearest_zone_in_direction(profile_zones, current_idx, dx, dy)
+            crate::core::engine_core::nearest_zone_in_direction(profile_zones, current_idx, dx, dy)
         {
             if let Some((zone_id, rect)) = zones.get(next_idx).copied() {
                 cache.record(h.0 as isize);
@@ -776,7 +776,7 @@ pub fn cycle_zone_axis(
 /// (mirroring [`cycle_zone_axis`]); candidates come from
 /// [`enumerate_real_windows`] filtered to visible, non-cloaked,
 /// non-iconic, ownerless, non-own, non-elevated windows, ordered by
-/// [`crate::engine_core::zone_stack_order`]. No-op when the foreground
+/// [`crate::core::engine_core::zone_stack_order`]. No-op when the foreground
 /// window is in no zone or fewer than two windows share its zone.
 pub fn cycle_window_in_zone(cfg: &AppConfig, delta: i32) {
     // SAFETY: the foreground `HWND` is null-checked; `r` is a local,
@@ -843,7 +843,7 @@ pub fn cycle_window_in_zone(cfg: &AppConfig, delta: i32) {
             eligible.push((w.hwnd, w.rect));
         }
 
-        let order = crate::engine_core::zone_stack_order(&eligible, zone_rect);
+        let order = crate::core::engine_core::zone_stack_order(&eligible, zone_rect);
         if order.len() < 2 {
             return;
         }

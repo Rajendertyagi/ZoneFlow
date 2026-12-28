@@ -84,7 +84,7 @@ pub struct CanvasStore {
     pub merge_source: Option<i32>,
     pub merge_armed: bool,
     /// Last hit-test target under the pointer (cursor + context menu).
-    pub hover: Option<crate::ui_core::geometry::HitTarget>,
+    pub hover: Option<crate::core::ui_core::geometry::HitTarget>,
     /// Open context menu (mouse or keyboard), if any.
     pub context_menu: Option<ContextMenuState>,
     pub split_ratio: f32,

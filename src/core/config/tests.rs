@@ -548,13 +548,13 @@ fn migrate_v1_global_gap_fills_every_zone_and_renders_identical() {
     assert_eq!(cfg.schema_version, 1);
     assert_eq!(cfg.active().zones[0].gap, 0, "pre-migration serde default");
     // Pre-migration placement used the global gap for every zone.
-    let area = crate::engine_core::Rect {
+    let area = crate::core::engine_core::Rect {
         x: 0,
         y: 0,
         w: 3840,
         h: 2160,
     };
-    let pre: Vec<crate::engine_core::Rect> = cfg
+    let pre: Vec<crate::core::engine_core::Rect> = cfg
         .active()
         .zones
         .iter()
@@ -562,13 +562,13 @@ fn migrate_v1_global_gap_fills_every_zone_and_renders_identical() {
             // Reproduce the old global-gap math via a zone carrying gap 8.
             let mut zz = z.clone();
             zz.gap = 8;
-            crate::engine_core::zone_pixels(&zz, area)
+            crate::core::engine_core::zone_pixels(&zz, area)
         })
         .collect();
     let migrated = migrate(cfg);
     assert_eq!(migrated.schema_version, 2);
     assert!(migrated.active().zones.iter().all(|z| z.gap == 8));
-    let post = crate::engine_core::compute_zones(migrated.active(), area);
+    let post = crate::core::engine_core::compute_zones(migrated.active(), area);
     assert_eq!(post.len(), 2);
     assert_eq!(
         post[0].1, pre[0],

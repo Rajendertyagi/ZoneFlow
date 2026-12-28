@@ -108,8 +108,9 @@ impl SettingsForm {
             self.close_action = snap.draft.close_action;
             // F1/F2 draft values seed from the snapshot settings (the
             // signature above already includes them via `snap.settings`).
-            self.drag_snap_modifier =
-                crate::config::DragSnapModifier::from_wire_name(&snap.settings.drag_snap_modifier);
+            self.drag_snap_modifier = crate::core::config::DragSnapModifier::from_wire_name(
+                &snap.settings.drag_snap_modifier,
+            );
             self.drag_snap_right_click = snap.settings.drag_snap_right_click;
             self.drag_snap_always = snap.settings.drag_snap_always;
             self.auto_launch_on_startup = snap.settings.auto_launch_on_startup;
@@ -167,7 +168,7 @@ impl SettingsForm {
             // actions + profile slots up to the snapshot's profile
             // count, plus any unknown snapshot keys as extra rows
             // (raw name shown) so hand-edited configs stay fixable.
-            let defs = crate::contracts::hotkeys::hotkey_defs(snap.profiles.len());
+            let defs = crate::core::contracts::hotkeys::hotkey_defs(snap.profiles.len());
             let mut desired: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
             for dto in &snap.hotkeys {
                 if !desired.contains(&dto.name) {

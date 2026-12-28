@@ -1,4 +1,4 @@
-use crate::config::{Profile, Zone};
+use crate::core::config::{Profile, Zone};
 
 /// Default snap guides from the design spec (§2d): 25 / 50 / 75 percent.
 pub const DEFAULT_SNAP_POINTS: [f32; 3] = [25.0, 50.0, 75.0];

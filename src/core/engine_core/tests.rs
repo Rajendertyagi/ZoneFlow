@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{Profile, Zone};
+use crate::core::config::{Profile, Zone};
 
 fn zone(id: i32, x: f32, y: f32, w: f32, h: f32) -> Zone {
     Zone::new(id, "", "", x, y, w, h)

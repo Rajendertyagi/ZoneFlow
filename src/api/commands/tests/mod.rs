@@ -3,9 +3,9 @@ use crate::api::dto::{
     AppOptionsDto, ApplyResultDto, AssignDto, MergeDto, RectDto, SettingsDto, SplitDto, ZoneDto,
     ZoneGeometryUpdateDto,
 };
-use crate::config::{default_config, Zone};
-use crate::native_loop::{HwndSend, NativeMessage, NativeQueue, SharedEvent};
-use crate::system::Action;
+use crate::core::config::{default_config, Zone};
+use crate::platform::native::{HwndSend, NativeMessage, NativeQueue, SharedEvent};
+use crate::platform::system::Action;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -174,7 +174,7 @@ fn emits_state_change_classifies_every_variant() {
         CommandPayload::HotkeysSet {
             hotkeys: BTreeMap::new(),
         },
-        CommandPayload::Action(crate::system::Action::Retile),
+        CommandPayload::Action(crate::platform::system::Action::Retile),
         CommandPayload::MoveWindow {
             hwnd: 1,
             zone_id: 1,
@@ -264,7 +264,7 @@ fn seed_zone(inner: &mut Inner, exe: &str, path: &str, attach: bool) {
     let mut zone = Zone::new(1, "Zone 1", exe, 0.0, 0.0, 100.0, 100.0);
     zone.path = path.to_string();
     if attach {
-        zone.launch_mode = crate::config::LaunchMode::Attach;
+        zone.launch_mode = crate::core::config::LaunchMode::Attach;
     }
     inner.draft.active_mut().zones.push(zone);
     inner.last_saved_json = serde_json::to_string(&inner.draft).unwrap();
@@ -435,5 +435,5 @@ fn destroy_worker_test_window(hwnd: windows::Win32::Foundation::HWND) {
 }
 
 fn pump_worker_test_messages() {
-    crate::engine::pump_messages();
+    crate::platform::win32::pump_messages();
 }

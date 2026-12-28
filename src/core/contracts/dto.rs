@@ -3,7 +3,7 @@
 //! Kept in `contracts` so `ui_core`, `native_loop`, `api`, and `gui` share
 //! wire/UI shapes without upward imports into `api/`.
 
-use crate::config::{LaunchMode, Settings, TabBehavior, Zone};
+use crate::core::config::{LaunchMode, Settings, TabBehavior, Zone};
 use serde::{Deserialize, Serialize};
 
 /* ------------------------------- geometry -------------------------------- */
@@ -17,8 +17,8 @@ pub struct RectDto {
     pub h: i32,
 }
 
-impl From<&crate::engine_core::Rect> for RectDto {
-    fn from(r: &crate::engine_core::Rect) -> Self {
+impl From<&crate::core::engine_core::Rect> for RectDto {
+    fn from(r: &crate::core::engine_core::Rect) -> Self {
         Self {
             x: r.x,
             y: r.y,
@@ -45,7 +45,7 @@ pub struct ZoneDto {
     #[serde(default)]
     pub launcher_path: String,
     /// Whether the script's console is visible (default true).
-    #[serde(default = "crate::config::default_launcher_show_console")]
+    #[serde(default = "crate::core::config::default_launcher_show_console")]
     pub launcher_show_console: bool,
     pub launch_mode: LaunchMode,
     pub title_match: String,
@@ -151,7 +151,7 @@ pub struct SettingsDto {
     pub drag_snap_right_click: bool,
     pub drag_snap_always: bool,
     /// Restore pre-snap window size on unsnap (F4). Default true.
-    #[serde(default = "crate::config::default_true")]
+    #[serde(default = "crate::core::config::default_true")]
     pub restore_unsnap_size: bool,
     /// Auto-snap newly opened windows into their assigned zone (F7).
     /// Default false.
@@ -162,12 +162,12 @@ pub struct SettingsDto {
     #[serde(default)]
     pub last_known_zone_snap: bool,
     /// Show snap assist (live thumbnails) after a drag-snap. Default true.
-    #[serde(default = "crate::config::default_true")]
+    #[serde(default = "crate::core::config::default_true")]
     pub snap_assist: bool,
     /// Make the dragged window translucent during a drag. Default false.
     #[serde(default)]
     pub drag_transparent_window: bool,
-    pub resolutions: Vec<crate::config::ResolutionPreset>,
+    pub resolutions: Vec<crate::core::config::ResolutionPreset>,
     pub app_list_cap: usize,
     pub running_apps_ttl_secs: u64,
     pub taskbar_h: f32,
@@ -231,7 +231,7 @@ impl From<SettingsDto> for Settings {
             min_window_px: d.min_window_px,
             zone_tints: d.zone_tints,
             auto_launch_on_startup: d.auto_launch_on_startup,
-            drag_snap_modifier: crate::config::DragSnapModifier::from_wire_name(
+            drag_snap_modifier: crate::core::config::DragSnapModifier::from_wire_name(
                 &d.drag_snap_modifier,
             ),
             drag_snap_right_click: d.drag_snap_right_click,
@@ -257,7 +257,7 @@ impl From<SettingsDto> for Settings {
 #[serde(default)]
 pub struct AppOptionsDto {
     pub auto_start: bool,
-    pub close_action: crate::config::CloseAction,
+    pub close_action: crate::core::config::CloseAction,
     /// In-app shortcuts (action name -> GPUI keystroke strings), also
     /// on `AppConfig` (Task 5.10). Not `Copy` anymore (map field).
     pub app_shortcuts: std::collections::BTreeMap<String, Vec<String>>,
@@ -267,8 +267,8 @@ impl Default for AppOptionsDto {
     fn default() -> Self {
         Self {
             auto_start: false,
-            close_action: crate::config::CloseAction::Ask,
-            app_shortcuts: crate::config::default_app_shortcuts(),
+            close_action: crate::core::config::CloseAction::Ask,
+            app_shortcuts: crate::core::config::default_app_shortcuts(),
         }
     }
 }
@@ -316,6 +316,6 @@ pub struct AssignDto {
     #[serde(default)]
     pub launcher_path: String,
     /// Whether the script's console is visible (default true).
-    #[serde(default = "crate::config::default_launcher_show_console")]
+    #[serde(default = "crate::core::config::default_launcher_show_console")]
     pub launcher_show_console: bool,
 }

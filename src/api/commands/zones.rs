@@ -4,7 +4,7 @@ use super::{bad_request, not_found, ok, sync_native_after_draft_restore, Command
 use crate::api::dto::{AssignDto, MergeDto, SplitDto, ZoneDto, ZoneGeometryUpdateDto};
 use crate::api::state::Inner;
 use crate::api::ApiError;
-use crate::config::Zone;
+use crate::core::config::Zone;
 use serde_json::{json, Value};
 
 /// Percent-rect overlap test for the wizard's non-replace guard (Task
@@ -29,7 +29,7 @@ pub(super) fn zones_list(inner: &Inner) -> Result<Value, ApiError> {
 
 pub(super) fn zone_create(zone: ZoneDto, inner: &mut Inner) -> Result<Value, ApiError> {
     let mut z: Zone = zone.into();
-    z.gap = crate::config::clamp_gap(z.gap);
+    z.gap = crate::core::config::clamp_gap(z.gap);
     let next = inner
         .draft
         .active()
@@ -49,7 +49,7 @@ pub(super) fn zone_create(zone: ZoneDto, inner: &mut Inner) -> Result<Value, Api
 
 pub(super) fn zone_update(id: i32, zone: ZoneDto, inner: &mut Inner) -> Result<Value, ApiError> {
     let mut z: Zone = zone.into();
-    z.gap = crate::config::clamp_gap(z.gap);
+    z.gap = crate::core::config::clamp_gap(z.gap);
     z.id = id;
     let zones = &mut inner.draft.active_mut().zones;
     let slot = zones
@@ -62,7 +62,7 @@ pub(super) fn zone_update(id: i32, zone: ZoneDto, inner: &mut Inner) -> Result<V
 }
 
 pub(super) fn zone_gap_set_all(gap: i32, inner: &mut Inner) -> Result<Value, ApiError> {
-    let gap = crate::config::clamp_gap(gap);
+    let gap = crate::core::config::clamp_gap(gap);
     for zone in &mut inner.draft.active_mut().zones {
         zone.gap = gap;
     }
@@ -161,12 +161,12 @@ pub(super) fn wizard_apply(
         zones[0].w = first.w;
         zones[0].h = first.h;
         zones[0].label = first.label.clone();
-        zones[0].gap = crate::config::clamp_gap(first.gap);
+        zones[0].gap = crate::core::config::clamp_gap(first.gap);
         selected = zones[0].id;
         zones.drain(1..);
         for t in template_zones.iter().skip(1) {
             let mut z: Zone = t.clone().into();
-            z.gap = crate::config::clamp_gap(z.gap);
+            z.gap = crate::core::config::clamp_gap(z.gap);
             z.id = next_id;
             next_id += 1;
             selected = z.id;
@@ -175,7 +175,7 @@ pub(super) fn wizard_apply(
     } else {
         for t in &template_zones {
             let mut z: Zone = t.clone().into();
-            z.gap = crate::config::clamp_gap(z.gap);
+            z.gap = crate::core::config::clamp_gap(z.gap);
             z.id = next_id;
             next_id += 1;
             selected = z.id;
@@ -307,15 +307,15 @@ pub(super) fn zone_assign(id: i32, spec: AssignDto, inner: &mut Inner) -> Result
     z.path = spec.path;
     z.launcher_path = spec.launcher_path;
     z.launcher_show_console = spec.launcher_show_console;
-    z.launch_mode = crate::config::LaunchMode::default();
+    z.launch_mode = crate::core::config::LaunchMode::default();
     z.url.clear();
     z.title_match.clear();
-    z.tab_behavior = crate::config::TabBehavior::default();
+    z.tab_behavior = crate::core::config::TabBehavior::default();
     z.macro_enabled = false;
     z.trigger_title.clear();
     z.macro_text.clear();
     z.notes.clear();
-    z.key_delay = crate::config::Zone::default().key_delay;
+    z.key_delay = crate::core::config::Zone::default().key_delay;
     let dto = ZoneDto::from(&*z);
     inner.push_history();
     inner.log("info", format!("Assigned {} to zone {id}", dto.exe));
@@ -334,16 +334,16 @@ pub(super) fn zone_unassign(id: i32, inner: &mut Inner) -> Result<Value, ApiErro
     // `engine_core::launch_spec` return `LaunchSpec::Script` and could
     // execute that script on Apply/hotkey even though the zone shows as
     // unassigned.
-    let defaults = crate::config::Zone::default();
+    let defaults = crate::core::config::Zone::default();
     z.label.clear();
     z.exe.clear();
     z.path.clear();
     z.launcher_path = defaults.launcher_path;
     z.launcher_show_console = defaults.launcher_show_console;
-    z.launch_mode = crate::config::LaunchMode::default();
+    z.launch_mode = crate::core::config::LaunchMode::default();
     z.url.clear();
     z.title_match.clear();
-    z.tab_behavior = crate::config::TabBehavior::default();
+    z.tab_behavior = crate::core::config::TabBehavior::default();
     z.macro_enabled = false;
     z.trigger_title.clear();
     z.macro_text.clear();
@@ -360,7 +360,7 @@ pub(super) fn undo(inner: &mut Inner, ctx: &mut CommandContext<'_>) -> Result<Va
     }
     // Undo restores a whole draft (settings included) without a
     // save; keep the free-function snapshot mirroring the draft.
-    crate::config::refresh_loaded_settings(&inner.draft.settings);
+    crate::core::config::refresh_loaded_settings(&inner.draft.settings);
     // N2: re-sync native state exactly like Reload.
     sync_native_after_draft_restore(inner, &ctx.notifier);
     inner.log("info", "Undo");
@@ -371,7 +371,7 @@ pub(super) fn redo(inner: &mut Inner, ctx: &mut CommandContext<'_>) -> Result<Va
     if !inner.redo() {
         return Err(bad_request("nothing to redo"));
     }
-    crate::config::refresh_loaded_settings(&inner.draft.settings);
+    crate::core::config::refresh_loaded_settings(&inner.draft.settings);
     sync_native_after_draft_restore(inner, &ctx.notifier);
     inner.log("info", "Redo");
     ok()

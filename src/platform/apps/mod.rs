@@ -59,8 +59,8 @@ const JUNK_WORDS: &[&str] = &[
 ];
 
 #[cfg(test)]
-use crate::contracts::app_text::dedup_path_key;
-pub use crate::contracts::app_text::{clean_label, identity_key};
+use crate::core::contracts::app_text::dedup_path_key;
+pub use crate::core::contracts::app_text::{clean_label, identity_key};
 
 pub(super) fn is_junk(label: &str) -> bool {
     let low = label.to_lowercase();
@@ -333,7 +333,7 @@ pub fn enumerate_installed_apps() -> Vec<AppEntry> {
         ] {
             scan_uninstall_key(key, &mut candidates);
         }
-        let cap = crate::config::loaded_settings().app_list_cap;
+        let cap = crate::core::config::loaded_settings().app_list_cap;
         finalize_installed_apps(candidates, cap)
     }
     #[cfg(not(windows))]
@@ -377,7 +377,7 @@ fn enumerate_running_processes() -> Vec<RunningProcess> {
             continue;
         };
         // Reuse the engine's single Win32 implementation (Decision 1).
-        let path = crate::engine::process_path(pid).unwrap_or_default();
+        let path = crate::platform::win32::process_path(pid).unwrap_or_default();
         out.push(RunningProcess {
             pid,
             name: name.to_string(),
@@ -416,7 +416,7 @@ fn pids_with_real_windows() -> Option<HashSet<u32>> {
     // every invocation and the context is not dropped until it returns.
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut WindowPidCtx);
-        if crate::engine::is_real_window_min_allow_iconic(hwnd, ctx.min_px) {
+        if crate::platform::win32::is_real_window_min_allow_iconic(hwnd, ctx.min_px) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid != 0 {
@@ -428,7 +428,7 @@ fn pids_with_real_windows() -> Option<HashSet<u32>> {
 
     let mut ctx = WindowPidCtx {
         pids: HashSet::new(),
-        min_px: crate::config::loaded_settings().min_window_px,
+        min_px: crate::core::config::loaded_settings().min_window_px,
     };
     // SAFETY: `ctx` is a live stack local for the whole call; its address is
     // passed as `LPARAM` and cast back by `enum_proc` while `EnumWindows` runs.

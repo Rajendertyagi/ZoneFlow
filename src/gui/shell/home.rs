@@ -389,7 +389,7 @@ impl RootView {
                 } else {
                     snap.applied.clone()
                 };
-                let empty_profile = crate::config::Profile {
+                let empty_profile = crate::core::config::Profile {
                     name: active_name.clone(),
                     hotkey: String::new(),
                     zones: Vec::new(),

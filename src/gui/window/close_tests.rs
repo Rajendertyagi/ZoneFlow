@@ -1,6 +1,6 @@
 use super::{finish_close, show_dirty_confirm, CloseDecision};
-use crate::config::CloseAction;
-use crate::contracts::ui::DirtyIntent;
+use crate::core::config::CloseAction;
+use crate::core::contracts::ui::DirtyIntent;
 use crate::gui::services::AppServices;
 use crate::gui::state::DialogState;
 use gpui_kit::AppContext;
@@ -24,8 +24,8 @@ fn finish_close_abort_reopens_close_dialog(cx: &mut gpui_kit::TestAppContext) {
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         drop(cmd_requests_rx);
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         let dialog_service = app.new(|_| crate::gui::state::DialogService::new());
         let app_store = app.new(|_| crate::gui::state::AppStore::new());
         let editor_store = app.new(|_| crate::gui::state::EditorStore::new());
@@ -95,7 +95,7 @@ fn finish_close_applies_pending_form_values_before_persist(cx: &mut gpui_kit::Te
     let window = cx.add_empty_window();
     let recorded = window.update(|window, app| {
         let snap = |grid_cols: u32| {
-            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
             inner.draft.settings.grid_cols = grid_cols;
             inner.state_snapshot(
                 crate::api::dto::RectDto {
@@ -104,7 +104,7 @@ fn finish_close_applies_pending_form_values_before_persist(cx: &mut gpui_kit::Te
                     w: 1,
                     h: 1,
                 },
-                &crate::system::HotkeyFailures::default(),
+                &crate::platform::system::HotkeyFailures::default(),
                 false,
             )
         };
@@ -116,8 +116,8 @@ fn finish_close_applies_pending_form_values_before_persist(cx: &mut gpui_kit::Te
         let (cmd_requests_tx, mut cmd_requests_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded_pump = recorded.clone();
         app.spawn(async move |_cx| {
@@ -213,7 +213,7 @@ fn finish_close_minimize_resumes_hotkeys_when_capturing(cx: &mut gpui_kit::TestA
     let window = cx.add_empty_window();
     let (recorded, form) = window.update(|window, app| {
         gpui_kit::init(app);
-        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let inner = crate::api::state::Inner::new(crate::core::config::default_config());
         let snap = inner.state_snapshot(
             crate::api::dto::RectDto {
                 x: 0,
@@ -221,15 +221,15 @@ fn finish_close_minimize_resumes_hotkeys_when_capturing(cx: &mut gpui_kit::TestA
                 w: 1920,
                 h: 1040,
             },
-            &crate::system::HotkeyFailures::default(),
+            &crate::platform::system::HotkeyFailures::default(),
             false,
         );
 
         let (cmd_requests_tx, mut cmd_requests_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded_pump = recorded.clone();
         app.spawn(async move |_cx| {
@@ -345,7 +345,7 @@ fn exit_confirm_decides_without_dialog_only_when_both_clean(cx: &mut gpui_kit::T
     window.update(|window, app| {
         gpui_kit::init(app);
         let snap = |grid_cols: u32, snap_points: Vec<f32>| {
-            let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+            let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
             inner.draft.settings.grid_cols = grid_cols;
             inner.draft.settings.snap_points = snap_points;
             inner.state_snapshot(
@@ -355,7 +355,7 @@ fn exit_confirm_decides_without_dialog_only_when_both_clean(cx: &mut gpui_kit::T
                     w: 1,
                     h: 1,
                 },
-                &crate::system::HotkeyFailures::default(),
+                &crate::platform::system::HotkeyFailures::default(),
                 false,
             )
         };
@@ -366,8 +366,8 @@ fn exit_confirm_decides_without_dialog_only_when_both_clean(cx: &mut gpui_kit::T
         let (cmd_requests_tx, _cmd_requests_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         let app_store = app.new(|_| crate::gui::state::AppStore::new());
         app_store.update(app, |s, _cx| s.snapshot = Some(snap8.clone()));
         let form =
@@ -414,7 +414,7 @@ fn exit_confirm_decides_without_dialog_only_when_both_clean(cx: &mut gpui_kit::T
         show_dirty_confirm(app, "", DirtyIntent::Exit, false, tx);
         assert_eq!(
             rx.try_recv(),
-            Ok(crate::contracts::ui::DirtyOutcome::Discard)
+            Ok(crate::core::contracts::ui::DirtyOutcome::Discard)
         );
         assert!(dialog_service.read(app).current.is_none());
         assert!(
@@ -428,7 +428,7 @@ fn exit_confirm_decides_without_dialog_only_when_both_clean(cx: &mut gpui_kit::T
         show_dirty_confirm(app, "", DirtyIntent::Exit, false, tx);
         assert_eq!(
             rx.try_recv(),
-            Ok(crate::contracts::ui::DirtyOutcome::Discard)
+            Ok(crate::core::contracts::ui::DirtyOutcome::Discard)
         );
         assert!(dialog_service.read(app).current.is_none());
 

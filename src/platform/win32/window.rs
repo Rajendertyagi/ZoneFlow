@@ -1,6 +1,6 @@
 //! Win32 window queries, work-area metrics, elevation checks, and focus helpers.
 
-use crate::engine_core::{border_offsets, Rect};
+use crate::core::engine_core::{border_offsets, Rect};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use windows::Win32::Foundation::{HWND, POINT, RECT};

@@ -1,6 +1,6 @@
 //! Synthetic keyboard input helpers (macros and browser tab shortcuts).
 
-use crate::engine_core::{keys_to_events, text_to_events, KeyEvent};
+use crate::core::engine_core::{keys_to_events, text_to_events, KeyEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, KEYEVENTF_UNICODE};
 
 pub(super) fn send_keys(keys: &str) {

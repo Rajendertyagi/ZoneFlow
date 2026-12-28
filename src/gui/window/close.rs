@@ -76,13 +76,13 @@ pub(crate) fn cancel_capture_for_close(app: &mut App) {
 pub fn show_dirty_confirm(
     app: &mut App,
     profile: &str,
-    intent: crate::contracts::ui::DirtyIntent,
+    intent: crate::core::contracts::ui::DirtyIntent,
     worker_dirty: bool,
-    reply: oneshot::Sender<crate::contracts::ui::DirtyOutcome>,
+    reply: oneshot::Sender<crate::core::contracts::ui::DirtyOutcome>,
 ) {
     let (is_open, is_opening, dialog_service, replacing_close) = {
         let Some(s) = app.try_global::<AppServices>() else {
-            let _ = reply.send(crate::contracts::ui::DirtyOutcome::Cancel);
+            let _ = reply.send(crate::core::contracts::ui::DirtyOutcome::Cancel);
             return;
         };
         let replacing_close = matches!(
@@ -92,7 +92,7 @@ pub fn show_dirty_confirm(
         let (is_open, is_opening, dialog_service) =
             (s.window_open, s.window_opening, s.dialog_service.clone());
         // Exit auto-proceed decision needs the form read while `s` is live.
-        let form_clean_exit = intent == crate::contracts::ui::DirtyIntent::Exit
+        let form_clean_exit = intent == crate::core::contracts::ui::DirtyIntent::Exit
             && !worker_dirty
             && match &s.settings_form {
                 Some(form) => {
@@ -101,7 +101,7 @@ pub fn show_dirty_confirm(
                 None => true,
             };
         if form_clean_exit {
-            let _ = reply.send(crate::contracts::ui::DirtyOutcome::Discard);
+            let _ = reply.send(crate::core::contracts::ui::DirtyOutcome::Discard);
             return;
         }
         (is_open, is_opening, dialog_service, replacing_close)
@@ -132,7 +132,7 @@ pub fn show_dirty_confirm(
     // completion cannot resolve before this turn returns (single GPUI
     // thread), so the drain still reaches it.
     if open_editor_window(app, OpenMode::Normal).is_err() {
-        let _ = reply.send(crate::contracts::ui::DirtyOutcome::Cancel);
+        let _ = reply.send(crate::core::contracts::ui::DirtyOutcome::Cancel);
         return;
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -148,8 +148,8 @@ fn spawn_dirty_waiter(
     app: &mut App,
     rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
     profile: String,
-    intent: crate::contracts::ui::DirtyIntent,
-    reply: oneshot::Sender<crate::contracts::ui::DirtyOutcome>,
+    intent: crate::core::contracts::ui::DirtyIntent,
+    reply: oneshot::Sender<crate::core::contracts::ui::DirtyOutcome>,
     dialog_service: Entity<crate::gui::state::DialogService>,
 ) {
     app.spawn(async move |cx| match rx.await {
@@ -162,12 +162,12 @@ fn spawn_dirty_waiter(
                 if window_ready {
                     dialog_service.update(app, |d, cx| d.show_dirty(profile, intent, reply, cx));
                 } else {
-                    let _ = reply.send(crate::contracts::ui::DirtyOutcome::Cancel);
+                    let _ = reply.send(crate::core::contracts::ui::DirtyOutcome::Cancel);
                 }
             });
         }
         _ => {
-            let _ = reply.send(crate::contracts::ui::DirtyOutcome::Cancel);
+            let _ = reply.send(crate::core::contracts::ui::DirtyOutcome::Cancel);
         }
     })
     .detach();

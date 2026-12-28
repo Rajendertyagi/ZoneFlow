@@ -1,9 +1,9 @@
 use super::super::{CaptureTarget, SettingsForm};
 use crate::api::dto::{RectDto, StateSnapshot};
 use crate::api::state::Inner;
-use crate::config::default_config;
+use crate::core::config::default_config;
 use crate::gui::state::AppStore;
-use crate::system::HotkeyFailures;
+use crate::platform::system::HotkeyFailures;
 use gpui_kit::AppContext;
 
 use super::super::tests::snapshot;
@@ -130,7 +130,7 @@ fn snapshot_with_profiles(count: usize, extra_hotkeys: &[(&str, &str)]) -> State
         let name = format!("Extra{n}");
         inner.draft.profiles.insert(
             name.clone(),
-            crate::config::Profile {
+            crate::core::config::Profile {
                 name,
                 hotkey: String::new(),
                 zones: vec![],
@@ -302,8 +302,8 @@ fn resume_hotkeys_if_capturing_resumes_exactly_once(cx: &mut gpui_kit::TestAppCo
         let (cmd_requests_tx, mut cmd_requests_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded_pump = recorded.clone();
         app.spawn(async move |_cx| {
@@ -457,8 +457,8 @@ fn profile_hotkey_rows_sync_capture_validate_and_save(cx: &mut gpui_kit::TestApp
         let (cmd_requests_tx, mut cmd_requests_rx) =
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded_pump = recorded.clone();
         app.spawn(async move |_cx| {

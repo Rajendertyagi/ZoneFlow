@@ -16,14 +16,14 @@ mod tests;
 use super::dto::RectDto;
 use super::state::Inner;
 use super::ApiError;
-use crate::apps::AppEntry;
-use crate::native_loop::{NativeNotifier, ShutdownHandle};
-use crate::system::HotkeyFailures;
+use crate::platform::apps::AppEntry;
+use crate::platform::native::{NativeNotifier, ShutdownHandle};
+use crate::platform::system::HotkeyFailures;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub use crate::contracts::commands::CommandPayload;
+pub use crate::core::contracts::commands::CommandPayload;
 
 /// Non-authoritative context passed to the handler: side-effect channels and
 /// short-lived caches that do not belong in the persisted draft.
@@ -79,7 +79,7 @@ pub(super) fn inactive_result(inner: &Inner) -> Value {
 pub(super) fn sync_native_after_draft_restore(inner: &Inner, notifier: &NativeNotifier) {
     notifier.rebuild_menu(inner.tray_menu_state());
     notifier.set_toggle_label(inner.layout_enabled);
-    notifier.reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+    notifier.reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
     notifier.sync_overlay_style(&inner.draft.settings);
     notifier.sync_drag_snap_options(&inner.draft.settings);
     notifier.sync_auto_snap(&inner.draft.settings);
@@ -126,10 +126,10 @@ pub fn handle(
 ) -> Result<Value, ApiError> {
     match payload {
         CommandPayload::StateGet => {
-            let area = RectDto::from(&crate::engine::work_area());
+            let area = RectDto::from(&crate::platform::win32::work_area());
             // Read the real registry state so the Settings toggle can be seeded
             // from what Windows actually has, not from the config draft.
-            let auto_start_registered = crate::autostart::is_auto_start();
+            let auto_start_registered = crate::platform::autostart::is_auto_start();
             Ok(serde_json::to_value(inner.state_snapshot(
                 area,
                 &ctx.hotkey_failures,
@@ -138,7 +138,7 @@ pub fn handle(
             .map_err(|e| ApiError::Internal(e.to_string()))?)
         }
         CommandPayload::StatusGet => {
-            let area = RectDto::from(&crate::engine::work_area());
+            let area = RectDto::from(&crate::platform::win32::work_area());
             // Status-only response discards every other snapshot field, so no
             // registry read is needed here.
             let status = inner

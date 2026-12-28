@@ -22,7 +22,7 @@ fn wizard_steppers_preview_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
         })
         .detach();
         let app_store = cx.new(|_| AppStore::new());
-        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let inner = crate::api::state::Inner::new(crate::core::config::default_config());
         let snap = inner.state_snapshot(
             crate::api::dto::RectDto {
                 x: 0,
@@ -30,14 +30,14 @@ fn wizard_steppers_preview_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
                 w: 1920,
                 h: 1040,
             },
-            &crate::system::HotkeyFailures::default(),
+            &crate::platform::system::HotkeyFailures::default(),
             false,
         );
         app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
         let editor_store = cx.new(|_| EditorStore::new());
         editor_store.update(cx, |e, cx| {
             e.wizard_open = true;
-            e.wizard_template = crate::ui_core::templates::TemplateId::Grid;
+            e.wizard_template = crate::core::ui_core::templates::TemplateId::Grid;
             e.wizard_cols = 2;
             e.wizard_rows = 2;
             cx.notify();
@@ -47,8 +47,8 @@ fn wizard_steppers_preview_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -115,7 +115,7 @@ fn wizard_steppers_preview_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
     window.update(|_, app| {
         let store = app.global::<AppServices>().editor_store.clone();
         store.update(app, |e, cx| {
-            e.wizard_template = crate::ui_core::templates::TemplateId::Duo;
+            e.wizard_template = crate::core::ui_core::templates::TemplateId::Duo;
             cx.notify();
         });
     });
@@ -136,7 +136,7 @@ fn wizard_steppers_preview_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
     window.update(|_, app| {
         let store = app.global::<AppServices>().editor_store.clone();
         store.update(app, |e, cx| {
-            e.wizard_template = crate::ui_core::templates::TemplateId::Grid;
+            e.wizard_template = crate::core::ui_core::templates::TemplateId::Grid;
             cx.notify();
         });
     });
@@ -184,12 +184,12 @@ fn wizard_steppers_preview_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
 /// not on clicks inside the card.
 #[gpui_kit::test]
 fn picker_esc_and_scrim_dismiss(cx: &mut gpui_kit::TestAppContext) {
-    let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+    let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
     inner
         .draft
         .active_mut()
         .zones
-        .push(crate::config::Zone::new(
+        .push(crate::core::config::Zone::new(
             1, "Zone 1", "", 0.0, 0.0, 100.0, 100.0,
         ));
     let snap = inner.state_snapshot(
@@ -199,7 +199,7 @@ fn picker_esc_and_scrim_dismiss(cx: &mut gpui_kit::TestAppContext) {
             w: 1920,
             h: 1040,
         },
-        &crate::system::HotkeyFailures::default(),
+        &crate::platform::system::HotkeyFailures::default(),
         false,
     );
     let zone_id = snap.zones.first().expect("seeded zone must snapshot").id;
@@ -233,8 +233,8 @@ fn picker_esc_and_scrim_dismiss(cx: &mut gpui_kit::TestAppContext) {
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -349,7 +349,7 @@ fn picker_esc_and_scrim_dismiss(cx: &mut gpui_kit::TestAppContext) {
 /// shared edge previews and commits a ZoneUpdate on release.
 #[gpui_kit::test]
 fn canvas_mouse_menu_and_edge_drag(cx: &mut gpui_kit::TestAppContext) {
-    let inner = crate::api::state::Inner::new(crate::config::default_config());
+    let inner = crate::api::state::Inner::new(crate::core::config::default_config());
     let mut snap = inner.state_snapshot(
         crate::api::dto::RectDto {
             x: 0,
@@ -357,7 +357,7 @@ fn canvas_mouse_menu_and_edge_drag(cx: &mut gpui_kit::TestAppContext) {
             w: 1920,
             h: 1040,
         },
-        &crate::system::HotkeyFailures::default(),
+        &crate::platform::system::HotkeyFailures::default(),
         false,
     );
     snap.zones = vec![
@@ -393,8 +393,8 @@ fn canvas_mouse_menu_and_edge_drag(cx: &mut gpui_kit::TestAppContext) {
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -578,7 +578,7 @@ fn canvas_mouse_menu_and_edge_drag(cx: &mut gpui_kit::TestAppContext) {
 fn ratio_input_unparsable_restores_last_good(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::Focusable;
 
-    let inner = crate::api::state::Inner::new(crate::config::default_config());
+    let inner = crate::api::state::Inner::new(crate::core::config::default_config());
     let snap = inner.state_snapshot(
         crate::api::dto::RectDto {
             x: 0,
@@ -586,7 +586,7 @@ fn ratio_input_unparsable_restores_last_good(cx: &mut gpui_kit::TestAppContext) 
             w: 1920,
             h: 1040,
         },
-        &crate::system::HotkeyFailures::default(),
+        &crate::platform::system::HotkeyFailures::default(),
         false,
     );
     let captured: std::sync::Arc<std::sync::Mutex<Option<gpui_kit::Entity<RootView>>>> =
@@ -610,8 +610,8 @@ fn ratio_input_unparsable_restores_last_good(cx: &mut gpui_kit::TestAppContext) 
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -717,7 +717,7 @@ fn toolbar_gap_harness(
             }
         })
         .detach();
-        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
         let zone1 = crate::api::dto::ZoneDto {
             id: 1,
             label: "Alpha".into(),
@@ -747,7 +747,7 @@ fn toolbar_gap_harness(
                 w: 1920,
                 h: 1040,
             },
-            &crate::system::HotkeyFailures::default(),
+            &crate::platform::system::HotkeyFailures::default(),
             false,
         );
         let app_store = cx.new(|_| AppStore::new());
@@ -758,8 +758,8 @@ fn toolbar_gap_harness(
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -978,14 +978,14 @@ fn toolbar_gap_type_and_apply_to_all_dispatches_single_zone_gap_set_all(
     // entry; a single Undo restores both gaps.
     {
         use crate::api::commands::{handle, CommandContext, CommandPayload};
-        let queue = std::sync::Arc::new(crate::native_loop::NativeQueue::new());
-        let shutdown = crate::native_loop::ShutdownHandle::new(
+        let queue = std::sync::Arc::new(crate::platform::native::NativeQueue::new());
+        let shutdown = crate::platform::native::ShutdownHandle::new(
             queue.clone(),
-            crate::native_loop::SharedEvent::new_test(),
+            crate::platform::native::SharedEvent::new_test(),
             std::sync::Arc::new(std::sync::OnceLock::new()),
             tokio::sync::watch::Sender::new(false),
         );
-        let notifier = crate::native_loop::NativeNotifier::new(
+        let notifier = crate::platform::native::NativeNotifier::new(
             queue.clone(),
             std::sync::Arc::new(std::sync::OnceLock::new()),
         );
@@ -996,7 +996,7 @@ fn toolbar_gap_type_and_apply_to_all_dispatches_single_zone_gap_set_all(
             running_cache: &mut cache,
             hotkey_failures: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         };
-        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
         let zone = |id: i32, gap: i32| {
             crate::api::dto::ZoneDto {
                 id,
@@ -1132,7 +1132,7 @@ fn toolbar_controls_visible_and_wrap(cx: &mut gpui_kit::TestAppContext) {
     let (_root, window) = cx.add_window_view(move |window, cx| {
         gpui_kit::init(cx);
         let app_store = cx.new(|_| AppStore::new());
-        let inner = crate::api::state::Inner::new(crate::config::default_config());
+        let inner = crate::api::state::Inner::new(crate::core::config::default_config());
         let snap = inner.state_snapshot(
             crate::api::dto::RectDto {
                 x: 0,
@@ -1140,7 +1140,7 @@ fn toolbar_controls_visible_and_wrap(cx: &mut gpui_kit::TestAppContext) {
                 w: 1920,
                 h: 1040,
             },
-            &crate::system::HotkeyFailures::default(),
+            &crate::platform::system::HotkeyFailures::default(),
             false,
         );
         app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
@@ -1150,8 +1150,8 @@ fn toolbar_controls_visible_and_wrap(cx: &mut gpui_kit::TestAppContext) {
         let canvas_store = cx.new(|cx| CanvasStore::new(cx));
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -1579,12 +1579,12 @@ fn context_menu_outside_click_and_escape_dismiss(cx: &mut gpui_kit::TestAppConte
     let (_root, window) = cx.add_window_view(move |window, cx| {
         gpui_kit::init(cx);
         let app_store = cx.new(|_| AppStore::new());
-        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
         inner
             .draft
             .active_mut()
             .zones
-            .push(crate::config::Zone::new(
+            .push(crate::core::config::Zone::new(
                 1, "Edge", "edge.exe", 90.0, 0.0, 10.0, 100.0,
             ));
         let snap = inner.state_snapshot(
@@ -1594,7 +1594,7 @@ fn context_menu_outside_click_and_escape_dismiss(cx: &mut gpui_kit::TestAppConte
                 w: 1920,
                 h: 1040,
             },
-            &crate::system::HotkeyFailures::default(),
+            &crate::platform::system::HotkeyFailures::default(),
             false,
         );
         app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
@@ -1604,8 +1604,8 @@ fn context_menu_outside_click_and_escape_dismiss(cx: &mut gpui_kit::TestAppConte
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -1736,10 +1736,10 @@ fn context_menu_remove_all_zones_dispatches_zone_clear(cx: &mut gpui_kit::TestAp
         })
         .detach();
         let app_store = cx.new(|_| AppStore::new());
-        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
         inner.draft.active_mut().zones = vec![
-            crate::config::Zone::new(1, "One", "one.exe", 0.0, 0.0, 50.0, 100.0),
-            crate::config::Zone::new(2, "Two", "two.exe", 50.0, 0.0, 50.0, 100.0),
+            crate::core::config::Zone::new(1, "One", "one.exe", 0.0, 0.0, 50.0, 100.0),
+            crate::core::config::Zone::new(2, "Two", "two.exe", 50.0, 0.0, 50.0, 100.0),
         ];
         let snap = inner.state_snapshot(
             crate::api::dto::RectDto {
@@ -1748,7 +1748,7 @@ fn context_menu_remove_all_zones_dispatches_zone_clear(cx: &mut gpui_kit::TestAp
                 w: 1920,
                 h: 1040,
             },
-            &crate::system::HotkeyFailures::default(),
+            &crate::platform::system::HotkeyFailures::default(),
             false,
         );
         app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
@@ -1758,8 +1758,8 @@ fn context_menu_remove_all_zones_dispatches_zone_clear(cx: &mut gpui_kit::TestAp
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -1907,7 +1907,7 @@ fn context_menu_remove_all_zones_dispatches_zone_clear(cx: &mut gpui_kit::TestAp
 #[gpui_kit::test]
 fn editor_panel_drag_persists_on_drag_end_only(cx: &mut gpui_kit::TestAppContext) {
     let panels_path = {
-        let mut p = crate::config::config_path();
+        let mut p = crate::core::config::config_path();
         p.pop();
         p.push("panels.json");
         p
@@ -1949,12 +1949,12 @@ fn editor_panel_drag_persists_on_drag_end_only(cx: &mut gpui_kit::TestAppContext
     let (_root, window) = cx.add_window_view(move |window, cx| {
         gpui_kit::init(cx);
         let app_store = cx.new(|_| AppStore::new());
-        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
         inner
             .draft
             .active_mut()
             .zones
-            .push(crate::config::Zone::new(
+            .push(crate::core::config::Zone::new(
                 1, "Z1", "z.exe", 0.0, 0.0, 50.0, 100.0,
             ));
         let snap = inner.state_snapshot(
@@ -1964,7 +1964,7 @@ fn editor_panel_drag_persists_on_drag_end_only(cx: &mut gpui_kit::TestAppContext
                 w: 1920,
                 h: 1040,
             },
-            &crate::system::HotkeyFailures::default(),
+            &crate::platform::system::HotkeyFailures::default(),
             false,
         );
         app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
@@ -1974,8 +1974,8 @@ fn editor_panel_drag_persists_on_drag_end_only(cx: &mut gpui_kit::TestAppContext
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),

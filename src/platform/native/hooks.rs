@@ -8,9 +8,9 @@
 //!   `set_movesize_hook`, `set_auto_snap`, and `unhook_win_events` (also called from `Drop`).
 
 use super::{is_resize_cursor, NativeLoop};
-use crate::contracts::commands::{Command, CommandPayload};
-use crate::contracts::dto::RectDto;
-use crate::engine_core::Rect;
+use crate::core::contracts::commands::{Command, CommandPayload};
+use crate::core::contracts::dto::RectDto;
+use crate::core::engine_core::Rect;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -235,8 +235,8 @@ pub(super) fn drag_start_action(
     let Some(rect) = mirror.remove(&hwnd) else {
         return DragStartAction::None;
     };
-    if crate::engine_core::window_matches_zone(current, zones)
-        || crate::engine_core::window_matches_zone(current, applied_zones)
+    if crate::core::engine_core::window_matches_zone(current, zones)
+        || crate::core::engine_core::window_matches_zone(current, applied_zones)
     {
         DragStartAction::Restore(rect)
     } else {
@@ -293,7 +293,7 @@ fn gather_auto_snap_facts(
         let tool_window = (ex as u32 & WS_EX_TOOLWINDOW.0) != 0;
         let style = GetWindowLongPtrW(h, GWL_STYLE);
         let child = (style as u32 & WS_CHILD.0) != 0;
-        let cloaked = crate::engine::is_cloaked(h);
+        let cloaked = crate::platform::win32::is_cloaked(h);
         let mut r = windows::Win32::Foundation::RECT::default();
         let (width, height) = if GetWindowRect(h, &mut r).is_ok() {
             (r.right - r.left, r.bottom - r.top)
@@ -314,7 +314,7 @@ fn gather_auto_snap_facts(
             height,
             pid,
             own_pid: std::process::id(),
-            elevation_blocked: crate::engine::elevation_blocks(h),
+            elevation_blocked: crate::platform::win32::elevation_blocks(h),
             in_attempted: attempted.contains_key(&hwnd),
             in_snapped: snapped.contains(&hwnd),
             min_window_px,
@@ -475,7 +475,7 @@ impl NativeLoop {
         if ready.is_empty() {
             return;
         }
-        let min_window_px = crate::config::loaded_settings().min_window_px;
+        let min_window_px = crate::core::config::loaded_settings().min_window_px;
         for hwnd in ready {
             if self.attempted.contains_key(&hwnd) || self.snapped.contains(&hwnd) {
                 continue;
@@ -547,7 +547,7 @@ impl NativeLoop {
         // and misclassify every snapped window as stale. A failed read
         // yields a zero rect, which matches no zone (→ Stale for a dead
         // window).
-        let current = crate::engine::window_frame_rect(HWND(hwnd as *mut _));
+        let current = crate::platform::win32::window_frame_rect(HWND(hwnd as *mut _));
         let zones: Vec<(i32, Rect)> = self.zones.iter().map(|z| (z.id, z.rect)).collect();
         match drag_start_action(
             &mut self.unsnap_mirror,
@@ -560,8 +560,10 @@ impl NativeLoop {
         ) {
             DragStartAction::None => {}
             DragStartAction::Restore(rect) => {
-                let restored =
-                    crate::engine::restore_window_size_keep_top_left(HWND(hwnd as *mut _), rect);
+                let restored = crate::platform::win32::restore_window_size_keep_top_left(
+                    HWND(hwnd as *mut _),
+                    rect,
+                );
                 tracing::info!(hwnd, restored, "drag-start unsnap restore");
             }
             DragStartAction::Stale => {

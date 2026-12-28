@@ -10,9 +10,9 @@
 //!   once on `zoneflow-native` via `NativeLoop::publish_hwnd()` before producers post.
 
 use super::{parse_tint, AssistCandidate, DragSnapOptions, OverlayZone, WM_STOP, WM_WAKE};
-use crate::contracts::commands::TrayMenuState;
-use crate::contracts::dto::RectDto;
-use crate::engine_core::Rect;
+use crate::core::contracts::commands::TrayMenuState;
+use crate::core::contracts::dto::RectDto;
+use crate::core::engine_core::Rect;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,7 +72,7 @@ pub enum NativeMessage {
     /// (percent rects). Full-state, kind-coalesced — latest wins.
     ShowProfileHud {
         name: String,
-        zones: Vec<crate::ui_core::geometry::RectPct>,
+        zones: Vec<crate::core::ui_core::geometry::RectPct>,
     },
     /// Flash the zones of the (newly applied) profile for 500 ms
     /// (Feature A). Full-state, kind-coalesced — latest wins; a re-flash
@@ -358,7 +358,7 @@ impl NativeNotifier {
 
     /// Derive and push the drag-snap trigger options from the authoritative
     /// Settings (F1). Full-state and kind-coalesced like the overlay style.
-    pub fn sync_drag_snap_options(&self, settings: &crate::config::Settings) {
+    pub fn sync_drag_snap_options(&self, settings: &crate::core::config::Settings) {
         let opts = DragSnapOptions::from_settings(settings);
         self.send(NativeMessage::SetDragSnapOptions {
             modifier_vk: opts.modifier_vk,
@@ -372,7 +372,7 @@ impl NativeNotifier {
     /// Push the auto-snap toggle (F7) derived from Settings. Full-state
     /// and kind-coalesced; the native thread installs/unhooks its
     /// WinEvent hooks to match.
-    pub fn sync_auto_snap(&self, settings: &crate::config::Settings) {
+    pub fn sync_auto_snap(&self, settings: &crate::core::config::Settings) {
         self.send(NativeMessage::SetAutoSnap {
             enabled: settings.auto_snap_new_windows,
         });
@@ -391,7 +391,7 @@ impl NativeNotifier {
     /// into the applied profile after a Home select.
     pub fn sync_unsnap_mirror(
         &self,
-        cache: &crate::engine::UnsnapCache,
+        cache: &crate::platform::win32::UnsnapCache,
         applied_zones: Vec<RectDto>,
     ) {
         let entries: Vec<(isize, RectDto)> = cache
@@ -417,7 +417,11 @@ impl NativeNotifier {
 
     /// Show the profile HUD (F5) with the profile name and its zone
     /// preview (percent rects). Full-state and kind-coalesced.
-    pub fn show_profile_hud(&self, name: &str, zones: Vec<crate::ui_core::geometry::RectPct>) {
+    pub fn show_profile_hud(
+        &self,
+        name: &str,
+        zones: Vec<crate::core::ui_core::geometry::RectPct>,
+    ) {
         self.send(NativeMessage::ShowProfileHud {
             name: name.to_string(),
             zones,
@@ -431,7 +435,7 @@ impl NativeNotifier {
     }
 
     /// Derive and push the overlay style from the authoritative Settings.
-    pub fn sync_overlay_style(&self, settings: &crate::config::Settings) {
+    pub fn sync_overlay_style(&self, settings: &crate::core::config::Settings) {
         let tints = settings.zone_tints.iter().map(|s| parse_tint(s)).collect();
         self.set_overlay_style(
             tints,
@@ -490,7 +494,7 @@ pub struct ShutdownHandle {
     sse_stop: watch::Sender<bool>,
 }
 
-impl crate::contracts::shutdown::ShutdownSignal for ShutdownHandle {
+impl crate::core::contracts::shutdown::ShutdownSignal for ShutdownHandle {
     fn trigger(&self) {
         ShutdownHandle::trigger(self);
     }

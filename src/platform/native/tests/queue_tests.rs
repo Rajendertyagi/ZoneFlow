@@ -1,8 +1,8 @@
 use super::super::gesture::VK_CONTROL;
 use super::super::queue::QUEUE_CAP;
 use super::super::*;
-use crate::contracts::commands::TrayMenuState;
-use crate::contracts::dto::RectDto;
+use crate::core::contracts::commands::TrayMenuState;
+use crate::core::contracts::dto::RectDto;
 use std::collections::BTreeMap;
 use tokio::sync::watch;
 
@@ -216,7 +216,7 @@ fn message_kinds_are_distinct() {
 fn notifier_rebuild_menu_pushes_full_state() {
     let queue = Arc::new(NativeQueue::new());
     let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
-    let cfg = crate::config::default_config();
+    let cfg = crate::core::config::default_config();
     notifier.rebuild_menu(TrayMenuState {
         applied: "Coding".into(),
         selected: "Trading".into(),
@@ -262,7 +262,7 @@ fn notifier_reregister_hotkeys_pushes_bindings() {
 fn notifier_sync_overlay_style_pushes_tints_and_alpha() {
     let queue = Arc::new(NativeQueue::new());
     let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
-    let mut settings = crate::config::default_config().settings;
+    let mut settings = crate::core::config::default_config().settings;
     settings.zone_tints = vec!["#010203".into()];
     settings.overlay_inactive_alpha = 111;
     settings.overlay_active_alpha = 222;
@@ -288,7 +288,7 @@ fn notifier_sync_overlay_style_pushes_tints_and_alpha() {
 /// Answer the pending dirty-confirm the way the GPUI dialog would.
 fn answer_confirm(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiEvent>,
-    outcome: crate::host::DirtyOutcome,
+    outcome: crate::platform::host::DirtyOutcome,
 ) -> bool {
     match rx.try_recv() {
         Ok(UiEvent::DirtyConfirm { reply, .. }) => {
@@ -306,7 +306,7 @@ fn d2_discard_resends_profile_apply_with_discard_flag() {
     let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
     assert!(pending.is_some(), "DirtyState must start a confirmation");
     assert!(
-        answer_confirm(&mut ui_rx, crate::host::DirtyOutcome::Discard),
+        answer_confirm(&mut ui_rx, crate::platform::host::DirtyOutcome::Discard),
         "the dialog must be shown once"
     );
     let mut pending_applies = Vec::new();
@@ -338,7 +338,7 @@ fn d2_cancel_sends_no_command() {
     let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
     assert!(answer_confirm(
         &mut ui_rx,
-        crate::host::DirtyOutcome::Cancel
+        crate::platform::host::DirtyOutcome::Cancel
     ));
     let mut pending_applies = Vec::new();
     let mut pending_save = None;
@@ -358,7 +358,10 @@ fn d2_save_dispatches_save_then_clean_apply_after_save_success() {
     let (tx, rx) = mpsc::channel::<Command>();
     let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
     let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
-    assert!(answer_confirm(&mut ui_rx, crate::host::DirtyOutcome::Save));
+    assert!(answer_confirm(
+        &mut ui_rx,
+        crate::platform::host::DirtyOutcome::Save
+    ));
     let mut pending_applies = Vec::new();
     let mut pending_save = None;
     poll_pending_confirm(&mut pending, &tx, &mut pending_applies, &mut pending_save);
@@ -422,7 +425,10 @@ fn d2_save_failure_dispatches_no_apply() {
     let (tx, rx) = mpsc::channel::<Command>();
     let (to_ui, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
     let mut pending = handle_tray_apply_reply(Err(ApiError::DirtyState), "Coding", &to_ui);
-    assert!(answer_confirm(&mut ui_rx, crate::host::DirtyOutcome::Save));
+    assert!(answer_confirm(
+        &mut ui_rx,
+        crate::platform::host::DirtyOutcome::Save
+    ));
     let mut pending_applies = Vec::new();
     let mut pending_save = None;
     poll_pending_confirm(&mut pending, &tx, &mut pending_applies, &mut pending_save);
@@ -503,9 +509,9 @@ fn answer_exit_confirm(
             ..
         }) => {
             let _ = reply.send(if proceed {
-                crate::host::DirtyOutcome::Discard
+                crate::platform::host::DirtyOutcome::Discard
             } else {
-                crate::host::DirtyOutcome::Cancel
+                crate::platform::host::DirtyOutcome::Cancel
             });
             true
         }
@@ -548,7 +554,9 @@ fn clean_exit_probe_waits_for_gui_answer_before_exit() {
             reply,
             ..
         }) => {
-            reply.send(crate::host::DirtyOutcome::Discard).unwrap();
+            reply
+                .send(crate::platform::host::DirtyOutcome::Discard)
+                .unwrap();
         }
         _ => panic!("expected clean exit confirm request"),
     }
@@ -578,7 +586,9 @@ fn dirty_exit_proceed_sends_exit_after_confirm() {
             reply,
             ..
         }) => {
-            reply.send(crate::host::DirtyOutcome::Discard).unwrap();
+            reply
+                .send(crate::platform::host::DirtyOutcome::Discard)
+                .unwrap();
         }
         _ => panic!("expected dirty exit confirm request"),
     }

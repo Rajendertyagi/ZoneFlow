@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{default_config, CustomApp, Profile, Zone};
+use crate::core::config::{default_config, CustomApp, Profile, Zone};
 use std::sync::{Arc, Mutex};
 
 fn cfg() -> AppConfig {
@@ -140,7 +140,7 @@ fn failing_save_path() -> std::path::PathBuf {
 
 #[test]
 fn save_to_writes_config_file_and_clears_dirty() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let path = temp_save_path("save");
@@ -274,7 +274,7 @@ fn save_custom_apps_only_falls_back_to_config_file_when_baseline_invalid() {
     // On-disk saved config: old gap, no custom apps.
     let mut on_disk = cfg();
     on_disk.gap = 8;
-    crate::config::save_config_to(&path, &on_disk).unwrap();
+    crate::core::config::save_config_to(&path, &on_disk).unwrap();
 
     let mut s = Inner::new(cfg());
     s.save_path = Some(path.clone());
@@ -432,7 +432,7 @@ fn save_hotkey_bindings_only_falls_back_to_config_file_when_baseline_invalid() {
     // On-disk saved config: old gap, old hotkeys.
     let mut on_disk = cfg();
     on_disk.gap = 8;
-    crate::config::save_config_to(&path, &on_disk).unwrap();
+    crate::core::config::save_config_to(&path, &on_disk).unwrap();
 
     let mut s = Inner::new(cfg());
     s.save_path = Some(path.clone());
@@ -787,7 +787,7 @@ fn applied_zone_rects_follow_applied_not_selected_profile() {
     let applied = s.applied_zone_rects();
     assert_eq!(applied.len(), 1);
     // Website zone covers the whole work area; Coding's is a quarter.
-    let area = crate::engine::work_area();
+    let area = crate::platform::win32::work_area();
     let zone_gap = s.draft.profiles.get("Website").unwrap().zones[0].gap;
     assert_eq!(applied[0].w, area.w - 2 * zone_gap);
     assert_ne!(applied[0].w, s.drag_zones()[0].rect.w);

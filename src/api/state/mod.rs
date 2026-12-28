@@ -8,9 +8,9 @@ use super::dto::{
     AppEntryDto, EngineStatusDto, HotkeyDto, LogLineDto, ProfileSummary, RectDto, StateSnapshot,
     ZoneDto,
 };
-use crate::config::AppConfig;
-use crate::native_loop::OverlayZone;
-use crate::system::HotkeyFailures;
+use crate::core::config::AppConfig;
+use crate::platform::native::OverlayZone;
+use crate::platform::system::HotkeyFailures;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
@@ -90,7 +90,11 @@ pub struct Inner {
     /// the cap is part of the validity key so a live cap change cannot
     /// serve a stale-capped list. See `INSTALLED_APPS_TTL_SECS` in
     /// `commands.rs`.
-    pub installed_cache: Option<(std::time::Instant, usize, Vec<crate::apps::AppEntry>)>,
+    pub installed_cache: Option<(
+        std::time::Instant,
+        usize,
+        Vec<crate::platform::apps::AppEntry>,
+    )>,
     /// Most recent apply outcome + monotonic sequence (Task 4.1), mirrored
     /// into every snapshot so tray-originated applies surface in the GUI
     /// results panel exactly like toolbar applies.
@@ -100,7 +104,7 @@ pub struct Inner {
     /// First-seen pre-snap window rects for unsnap restore (F4). Runtime
     /// only (never persisted, not part of snapshots); threaded through
     /// every engine snap entry point by the worker handlers.
-    pub unsnap_cache: crate::engine::UnsnapCache,
+    pub unsnap_cache: crate::platform::win32::UnsnapCache,
     /// Perf H3: draft-serialization cache revision. Bumped at every
     /// production mutation site (see [`Inner::bump_draft_rev`]); the cached
     /// JSON is trusted only while its revision matches this counter.
@@ -158,7 +162,7 @@ impl Inner {
             last_apply: None,
             last_apply_inactive: false,
             last_apply_seq: 0,
-            unsnap_cache: crate::engine::UnsnapCache::default(),
+            unsnap_cache: crate::platform::win32::UnsnapCache::default(),
             draft_rev: 0,
             cached_draft_json: std::cell::RefCell::new(None),
             last_zones: super::last_zones::LastZoneMemory::default(),
@@ -214,11 +218,11 @@ impl Inner {
         }
         self.ensure_last_zones_loaded();
         let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-        let pid = crate::engine::window_pid(h);
+        let pid = crate::platform::win32::window_pid(h);
         if pid == 0 {
             return;
         }
-        let Some(exe_path) = crate::engine::process_path(pid) else {
+        let Some(exe_path) = crate::platform::win32::process_path(pid) else {
             return;
         };
         if exe_path.is_empty() {
@@ -505,7 +509,7 @@ impl Inner {
     /// behaviour. Applied/selected names are repaired if the reloaded config no
     /// longer contains them.
     pub fn reload_from_disk(&mut self) {
-        self.apply_reloaded_config(crate::config::load_config());
+        self.apply_reloaded_config(crate::core::config::load_config());
     }
 
     /// Apply an already-loaded config as the new authoritative baseline.
@@ -557,9 +561,9 @@ impl Inner {
     pub fn drag_zones(&self) -> Vec<OverlayZone> {
         let mut cfg = self.draft.clone();
         cfg.active_profile = self.selected_profile.clone();
-        let area = crate::engine::work_area();
+        let area = crate::platform::win32::work_area();
         let profile = cfg.active();
-        let geometry = crate::engine_core::compute_zones(profile, area);
+        let geometry = crate::core::engine_core::compute_zones(profile, area);
         // `compute_zones` maps 1:1 over `profile.zones` in order, so zipping
         // preserves the id → label association without a second lookup.
         geometry
@@ -581,8 +585,8 @@ impl Inner {
     }
 
     /// Snapshot of the fields needed to rebuild the native tray menu.
-    pub fn tray_menu_state(&self) -> crate::contracts::commands::TrayMenuState {
-        crate::contracts::commands::TrayMenuState {
+    pub fn tray_menu_state(&self) -> crate::core::contracts::commands::TrayMenuState {
+        crate::core::contracts::commands::TrayMenuState {
             applied: self.applied_profile.clone(),
             selected: self.selected_profile.clone(),
             profiles: self.draft.profiles.keys().cloned().collect(),
@@ -601,8 +605,8 @@ impl Inner {
     pub fn applied_zone_rects(&self) -> Vec<RectDto> {
         let mut cfg = self.draft.clone();
         cfg.active_profile = self.applied_profile.clone();
-        let area = crate::engine::work_area();
-        crate::engine_core::compute_zones(cfg.active(), area)
+        let area = crate::platform::win32::work_area();
+        crate::core::engine_core::compute_zones(cfg.active(), area)
             .iter()
             .map(|(_, r)| RectDto::from(r))
             .collect()
@@ -631,7 +635,7 @@ impl Inner {
         match self.save_path.clone() {
             Some(path) => self.save_to(&path),
             None => {
-                crate::config::save_config(&self.draft).map_err(|e| e.to_string())?;
+                crate::core::config::save_config(&self.draft).map_err(|e| e.to_string())?;
                 self.last_saved_json = serde_json::to_string(&self.draft).unwrap_or_default();
                 // Perf H3: draft unchanged by a save; the new baseline is its
                 // serialization, so it seeds the cache at the current revision.
@@ -639,7 +643,7 @@ impl Inner {
                     Some((self.draft_rev, self.last_saved_json.clone()));
                 // Fix 4: only a successful full save flushes a deferred
                 // last-zone persist (reconcile + persist + clear pending).
-                let config_path = crate::config::config_path();
+                let config_path = crate::core::config::config_path();
                 self.flush_last_zones_after_full_save(&config_path);
                 Ok(())
             }
@@ -651,8 +655,8 @@ impl Inner {
     /// loaded-settings refresh — via the single `save_config_to`
     /// implementation; on success the path becomes the dirty baseline.
     pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
-        crate::config::save_config_to(path, &self.draft).map_err(|e| e.to_string())?;
-        crate::config::refresh_loaded_settings(&self.draft.settings);
+        crate::core::config::save_config_to(path, &self.draft).map_err(|e| e.to_string())?;
+        crate::core::config::refresh_loaded_settings(&self.draft.settings);
         self.last_saved_json = serde_json::to_string(&self.draft).unwrap_or_default();
         // Perf H3: see `save` — baseline serialization seeds the cache.
         *self.cached_draft_json.borrow_mut() = Some((self.draft_rev, self.last_saved_json.clone()));
@@ -674,7 +678,7 @@ impl Inner {
                 let path = self
                     .save_path
                     .clone()
-                    .unwrap_or_else(crate::config::config_path);
+                    .unwrap_or_else(crate::core::config::config_path);
                 let text = std::fs::read_to_string(&path).map_err(|e| {
                     format!(
                         "saved baseline is invalid ({baseline_err}) and config file {} could not be read: {e}",
@@ -703,8 +707,10 @@ impl Inner {
     /// persistence. Only a successful full `save`/`save_to` flushes.
     fn persist_patched_saved(&mut self, saved: &AppConfig) -> Result<(), String> {
         match self.save_path.clone() {
-            Some(path) => crate::config::save_config_to(&path, saved).map_err(|e| e.to_string())?,
-            None => crate::config::save_config_to(&crate::config::config_path(), saved)
+            Some(path) => {
+                crate::core::config::save_config_to(&path, saved).map_err(|e| e.to_string())?
+            }
+            None => crate::core::config::save_config_to(&crate::core::config::config_path(), saved)
                 .map_err(|e| e.to_string())?,
         }
         self.last_saved_json = serde_json::to_string(saved).unwrap_or_default();
@@ -819,7 +825,7 @@ impl Inner {
     }
 
     /// Build a lightweight app list DTO from discovered entries.
-    pub fn app_dtos(apps: &[crate::apps::AppEntry]) -> Vec<AppEntryDto> {
+    pub fn app_dtos(apps: &[crate::platform::apps::AppEntry]) -> Vec<AppEntryDto> {
         apps.iter()
             .map(|a| AppEntryDto {
                 id: a.id.clone(),

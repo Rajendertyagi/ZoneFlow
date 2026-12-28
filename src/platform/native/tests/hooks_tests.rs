@@ -1,6 +1,6 @@
 use super::super::hooks::*;
 use super::super::*;
-use crate::contracts::dto::RectDto;
+use crate::core::contracts::dto::RectDto;
 use std::time::Duration;
 
 /* --------------------- F7: pure filter matrix --------------------- */
@@ -262,7 +262,7 @@ fn f7_notifier_syncs() {
     let queue = Arc::new(NativeQueue::new());
     let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
     // sync_auto_snap derives from Settings.
-    let mut settings = crate::config::default_config().settings;
+    let mut settings = crate::core::config::default_config().settings;
     settings.auto_snap_new_windows = true;
     notifier.sync_auto_snap(&settings);
     let drained = queue.drain();
@@ -282,7 +282,7 @@ fn f7_notifier_syncs() {
         other => panic!("unexpected message: {other:?}"),
     }
     // sync_unsnap_mirror converts the whole cache.
-    let mut cache = crate::engine::UnsnapCache::default();
+    let mut cache = crate::platform::win32::UnsnapCache::default();
     cache.map.insert(
         77,
         windows::Win32::Foundation::RECT {

@@ -1,7 +1,7 @@
 //! Windows Start Menu `.lnk` shortcut and Registry Uninstall enumeration.
 
 use super::{verified_exe, AppCandidate};
-use crate::contracts::app_text::clean_label;
+use crate::core::contracts::app_text::clean_label;
 use std::collections::HashMap;
 
 #[cfg(windows)]

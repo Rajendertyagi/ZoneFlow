@@ -17,7 +17,7 @@ use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
 use crate::api::dto::{AppOptionsDto, SettingsDto, StateSnapshot};
-use crate::config::CloseAction;
+use crate::core::config::CloseAction;
 use crate::gui::commands::push_error;
 use crate::gui::services::AppServices;
 use crate::gui::state::AppStore;
@@ -151,7 +151,7 @@ pub struct SettingsForm {
     auto_start: bool,
     close_action: CloseAction,
     /// F1 drag-snap trigger draft values (Editor page).
-    drag_snap_modifier: crate::config::DragSnapModifier,
+    drag_snap_modifier: crate::core::config::DragSnapModifier,
     drag_snap_right_click: bool,
     drag_snap_always: bool,
     /// F2 startup auto-apply draft value (Startup & close page); mirrors
@@ -205,7 +205,9 @@ impl SettingsForm {
             min_window_px: f("150"),
             app_list_cap: f("200"),
             running_ttl: f("2"),
-            zone_tints: f(&crate::config::Settings::default().zone_tints.join(", ")),
+            zone_tints: f(&crate::core::config::Settings::default()
+                .zone_tints
+                .join(", ")),
         };
         let settings_state = cx.new(|cx| SettingsState::new(window, cx));
         Self {
@@ -227,7 +229,7 @@ impl SettingsForm {
             signature_hotkey_bindings: String::new(),
             auto_start: false,
             close_action: CloseAction::Ask,
-            drag_snap_modifier: crate::config::DragSnapModifier::Ctrl,
+            drag_snap_modifier: crate::core::config::DragSnapModifier::Ctrl,
             drag_snap_right_click: false,
             drag_snap_always: false,
             auto_launch_on_startup: false,
@@ -297,7 +299,7 @@ impl SettingsForm {
                 if self.synced && self.hotkey_rows.is_empty() {
                     rows.push(Label::new("No hotkeys configured.").into_any_element());
                 }
-                let defs = crate::contracts::hotkeys::hotkey_defs(
+                let defs = crate::core::contracts::hotkeys::hotkey_defs(
                     snapshot.map(|s| s.profiles.len()).unwrap_or(9),
                 );
                 for (name, input) in &self.hotkey_rows {

@@ -5,10 +5,10 @@
 //! worker stays authoritative. There is no HTTP server in this binary.
 
 use screenlayout::api;
-use screenlayout::config;
+use screenlayout::core::config;
 use screenlayout::gui::{run_gui_application, GuiDeps};
-use screenlayout::host::{self, UiEvent};
-use screenlayout::native_loop::{
+use screenlayout::platform::host::{self, UiEvent};
+use screenlayout::platform::native::{
     HwndSend, NativeLoop, NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle,
 };
 
@@ -129,7 +129,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let hotkey_failures: screenlayout::system::HotkeyFailures = Arc::new(Mutex::new(Vec::new()));
+    let hotkey_failures: screenlayout::platform::system::HotkeyFailures =
+        Arc::new(Mutex::new(Vec::new()));
     let hwnd_slot = Arc::new(OnceLock::<HwndSend>::new());
     let notifier = NativeNotifier::new(queue.clone(), hwnd_slot.clone());
     let shutdown = ShutdownHandle::new(
@@ -182,7 +183,7 @@ fn main() {
                 let (reply, _rx) = tokio::sync::oneshot::channel();
                 let _ = startup_cmd_tx.send(api::worker::Command {
                     payload: api::commands::CommandPayload::Action(
-                        screenlayout::system::Action::StartupAutoApply,
+                        screenlayout::platform::system::Action::StartupAutoApply,
                     ),
                     reply,
                 });
@@ -277,7 +278,7 @@ fn main() {
                 to_ui_tx: to_ui_tx.clone(),
                 stop_rx,
                 shutdown: std::sync::Arc::new(shutdown.clone()),
-                host_ops: screenlayout::host::Win32HostWindowOps::arc(),
+                host_ops: screenlayout::platform::host::Win32HostWindowOps::arc(),
                 startup_failed: startup_failed.clone(),
             });
         }))

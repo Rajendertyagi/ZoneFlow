@@ -1,5 +1,5 @@
 // Explicit imports only (see `tests/mod.rs`).
-use crate::contracts::ui::View;
+use crate::core::contracts::ui::View;
 use crate::gui::services::AppServices;
 use crate::gui::shell::RootView;
 use crate::gui::state::{AppStore, ApplyResultsStore, CanvasStore, DialogService, EditorStore};
@@ -25,10 +25,10 @@ fn keyboard_actions_focus_independence_and_guards(cx: &mut gpui_kit::TestAppCont
         };
     let (_root, window) = cx.add_window_view(move |window, cx| {
         gpui_kit::init(cx);
-        crate::gui::bind_editor_keys(cx, &crate::config::default_app_shortcuts());
+        crate::gui::bind_editor_keys(cx, &crate::core::config::default_app_shortcuts());
         let app_store = cx.new(|_| AppStore::new());
         // Snapshot with undo available.
-        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+        let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
         inner.draft.gap = 12;
         inner.push_history();
         let snap = inner.state_snapshot(
@@ -38,7 +38,7 @@ fn keyboard_actions_focus_independence_and_guards(cx: &mut gpui_kit::TestAppCont
                 w: 1920,
                 h: 1040,
             },
-            &crate::system::HotkeyFailures::default(),
+            &crate::platform::system::HotkeyFailures::default(),
             false,
         );
         app_store.update(cx, |s, _cx| s.snapshot = Some(snap));
@@ -48,8 +48,8 @@ fn keyboard_actions_focus_independence_and_guards(cx: &mut gpui_kit::TestAppCont
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -194,8 +194,8 @@ fn refresh_and_add_failures_toast_instead_of_silent_noop(cx: &mut gpui_kit::Test
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -292,7 +292,7 @@ fn refresh_and_add_failures_toast_instead_of_silent_noop(cx: &mut gpui_kit::Test
 /// bounded scroll region (Refresh header stays reachable).
 #[gpui_kit::test]
 fn console_tab_renders_many_logs_in_bounded_region(cx: &mut gpui_kit::TestAppContext) {
-    let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+    let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
     for i in 0..50 {
         inner.log("info", format!("line {i}"));
     }
@@ -303,7 +303,7 @@ fn console_tab_renders_many_logs_in_bounded_region(cx: &mut gpui_kit::TestAppCon
             w: 1920,
             h: 1040,
         },
-        &crate::system::HotkeyFailures::default(),
+        &crate::platform::system::HotkeyFailures::default(),
         false,
     );
     assert_eq!(snap.logs.len(), 50);
@@ -325,8 +325,8 @@ fn console_tab_renders_many_logs_in_bounded_region(cx: &mut gpui_kit::TestAppCon
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -398,21 +398,21 @@ fn console_tab_renders_many_logs_in_bounded_region(cx: &mut gpui_kit::TestAppCon
 /// button); selectors, texts, and order are unchanged.
 #[gpui_kit::test]
 fn status_bar_segments_message_and_lost(cx: &mut gpui_kit::TestAppContext) {
-    let mut inner = crate::api::state::Inner::new(crate::config::default_config());
+    let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
     // Applied/Selected differ from the draft's active profile
     // (Website, 3 zones): Coding (applied) has 2 zones, so the
     // Zones segment must show 2, not snap.zones.len() (3).
     if let Some(website) = inner.draft.profiles.get_mut("Website") {
         website.zones = vec![
-            crate::config::Zone::new(1, "W1", "w1.exe", 0.0, 0.0, 34.0, 100.0),
-            crate::config::Zone::new(2, "W2", "w2.exe", 34.0, 0.0, 33.0, 100.0),
-            crate::config::Zone::new(3, "W3", "w3.exe", 67.0, 0.0, 33.0, 100.0),
+            crate::core::config::Zone::new(1, "W1", "w1.exe", 0.0, 0.0, 34.0, 100.0),
+            crate::core::config::Zone::new(2, "W2", "w2.exe", 34.0, 0.0, 33.0, 100.0),
+            crate::core::config::Zone::new(3, "W3", "w3.exe", 67.0, 0.0, 33.0, 100.0),
         ];
     }
     if let Some(coding) = inner.draft.profiles.get_mut("Coding") {
         coding.zones = vec![
-            crate::config::Zone::new(1, "C1", "c1.exe", 0.0, 0.0, 50.0, 100.0),
-            crate::config::Zone::new(2, "C2", "c2.exe", 50.0, 0.0, 50.0, 100.0),
+            crate::core::config::Zone::new(1, "C1", "c1.exe", 0.0, 0.0, 50.0, 100.0),
+            crate::core::config::Zone::new(2, "C2", "c2.exe", 50.0, 0.0, 50.0, 100.0),
         ];
     }
     let mut snap = inner.state_snapshot(
@@ -422,7 +422,7 @@ fn status_bar_segments_message_and_lost(cx: &mut gpui_kit::TestAppContext) {
             w: 1920,
             h: 1040,
         },
-        &crate::system::HotkeyFailures::default(),
+        &crate::platform::system::HotkeyFailures::default(),
         false,
     );
     assert_eq!(snap.zones.len(), 3, "draft active profile is Website");
@@ -455,8 +455,8 @@ fn status_bar_segments_message_and_lost(cx: &mut gpui_kit::TestAppContext) {
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -732,7 +732,7 @@ fn status_bar_segments_message_and_lost(cx: &mut gpui_kit::TestAppContext) {
 /// draft + Ask → Close dialog, window survives).
 #[gpui_kit::test]
 fn caption_bar_buttons_and_close_flow(cx: &mut gpui_kit::TestAppContext) {
-    let inner = crate::api::state::Inner::new(crate::config::default_config());
+    let inner = crate::api::state::Inner::new(crate::core::config::default_config());
     let mut snap = inner.state_snapshot(
         crate::api::dto::RectDto {
             x: 0,
@@ -740,7 +740,7 @@ fn caption_bar_buttons_and_close_flow(cx: &mut gpui_kit::TestAppContext) {
             w: 1920,
             h: 1040,
         },
-        &crate::system::HotkeyFailures::default(),
+        &crate::platform::system::HotkeyFailures::default(),
         false,
     );
     snap.dirty = true;
@@ -761,8 +761,8 @@ fn caption_bar_buttons_and_close_flow(cx: &mut gpui_kit::TestAppContext) {
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -879,7 +879,7 @@ fn caption_bar_buttons_and_close_flow(cx: &mut gpui_kit::TestAppContext) {
 /// programmatic view changes re-derive the selected tab.
 #[gpui_kit::test]
 fn caption_tabs_navigate_views(cx: &mut gpui_kit::TestAppContext) {
-    let inner = crate::api::state::Inner::new(crate::config::default_config());
+    let inner = crate::api::state::Inner::new(crate::core::config::default_config());
     let snap = inner.state_snapshot(
         crate::api::dto::RectDto {
             x: 0,
@@ -887,7 +887,7 @@ fn caption_tabs_navigate_views(cx: &mut gpui_kit::TestAppContext) {
             w: 1920,
             h: 1040,
         },
-        &crate::system::HotkeyFailures::default(),
+        &crate::platform::system::HotkeyFailures::default(),
         false,
     );
     let (cmd_requests_tx, mut cmd_requests_rx) =
@@ -907,8 +907,8 @@ fn caption_tabs_navigate_views(cx: &mut gpui_kit::TestAppContext) {
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -1037,7 +1037,7 @@ fn caption_tabs_navigate_views(cx: &mut gpui_kit::TestAppContext) {
 /// the entity root's flex_1).
 #[gpui_kit::test]
 fn library_rows_visible_at_realistic_sizes(cx: &mut gpui_kit::TestAppContext) {
-    let inner = crate::api::state::Inner::new(crate::config::default_config());
+    let inner = crate::api::state::Inner::new(crate::core::config::default_config());
     let snap = inner.state_snapshot(
         crate::api::dto::RectDto {
             x: 0,
@@ -1045,7 +1045,7 @@ fn library_rows_visible_at_realistic_sizes(cx: &mut gpui_kit::TestAppContext) {
             w: 1920,
             h: 1040,
         },
-        &crate::system::HotkeyFailures::default(),
+        &crate::platform::system::HotkeyFailures::default(),
         false,
     );
     let (cmd_requests_tx, mut cmd_requests_rx) =
@@ -1077,8 +1077,8 @@ fn library_rows_visible_at_realistic_sizes(cx: &mut gpui_kit::TestAppContext) {
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),
@@ -1162,7 +1162,7 @@ fn library_rows_visible_at_realistic_sizes(cx: &mut gpui_kit::TestAppContext) {
 /// visible bounds inside the library root.
 #[gpui_kit::test]
 fn library_empty_state_visible(cx: &mut gpui_kit::TestAppContext) {
-    let inner = crate::api::state::Inner::new(crate::config::default_config());
+    let inner = crate::api::state::Inner::new(crate::core::config::default_config());
     let snap = inner.state_snapshot(
         crate::api::dto::RectDto {
             x: 0,
@@ -1170,7 +1170,7 @@ fn library_empty_state_visible(cx: &mut gpui_kit::TestAppContext) {
             w: 1920,
             h: 1040,
         },
-        &crate::system::HotkeyFailures::default(),
+        &crate::platform::system::HotkeyFailures::default(),
         false,
     );
     let (cmd_requests_tx, mut cmd_requests_rx) =
@@ -1196,8 +1196,8 @@ fn library_empty_state_visible(cx: &mut gpui_kit::TestAppContext) {
         let apply_results = cx.new(|_| ApplyResultsStore::default());
         let resizable_state = cx.new(|_| gpui_kit::component::ResizableState::default());
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         cx.set_global(AppServices {
             app_store: app_store.clone(),
             editor_store: editor_store.clone(),

@@ -1,9 +1,9 @@
 use super::SettingsForm;
 use crate::api::dto::{RectDto, StateSnapshot};
 use crate::api::state::Inner;
-use crate::config::default_config;
+use crate::core::config::default_config;
 use crate::gui::state::AppStore;
-use crate::system::HotkeyFailures;
+use crate::platform::system::HotkeyFailures;
 use gpui_kit::AppContext;
 
 /// A snapshot whose draft target and registry truth disagree on request.
@@ -237,7 +237,7 @@ fn drag_snap_controls_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
         // Seeded defaults: Ctrl / off / off, clean.
         assert_eq!(
             form.read(app).drag_snap_modifier,
-            crate::config::DragSnapModifier::Ctrl
+            crate::core::config::DragSnapModifier::Ctrl
         );
         assert!(!form.read(app).drag_snap_right_click);
         assert!(!form.read(app).drag_snap_always);
@@ -245,7 +245,7 @@ fn drag_snap_controls_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
 
         // Segmented + switches (what the Editor page controls write).
         form.update(app, |f, cx| {
-            f.drag_snap_modifier = crate::config::DragSnapModifier::Shift;
+            f.drag_snap_modifier = crate::core::config::DragSnapModifier::Shift;
             f.drag_snap_right_click = true;
             f.drag_snap_always = true;
             cx.notify();
@@ -269,7 +269,7 @@ fn drag_snap_controls_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
 
         // Reverting to the baseline cleans the form again.
         form.update(app, |f, cx| {
-            f.drag_snap_modifier = crate::config::DragSnapModifier::Ctrl;
+            f.drag_snap_modifier = crate::core::config::DragSnapModifier::Ctrl;
             f.drag_snap_right_click = false;
             f.drag_snap_always = false;
             cx.notify();
@@ -284,7 +284,7 @@ fn drag_snap_controls_dirty_and_collect(cx: &mut gpui_kit::TestAppContext) {
         form.update(app, |f, cx| f.sync(Some(&applied), window, cx));
         assert_eq!(
             form.read(app).drag_snap_modifier,
-            crate::config::DragSnapModifier::Alt
+            crate::core::config::DragSnapModifier::Alt
         );
         assert!(form.read(app).drag_snap_right_click);
         assert!(form.read(app).drag_snap_always);

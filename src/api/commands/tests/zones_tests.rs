@@ -7,7 +7,7 @@ fn d3_assignment_preserves_geometry_and_resets_rules() {
     {
         let z = &mut inner.draft.active_mut().zones;
         let mut zone = Zone::new(1, "Old", "old.exe", 10.0, 20.0, 30.0, 40.0);
-        zone.launch_mode = crate::config::LaunchMode::Attach;
+        zone.launch_mode = crate::core::config::LaunchMode::Attach;
         zone.url = "https://old".into();
         zone.macro_enabled = true;
         zone.macro_text = "^t".into();
@@ -35,12 +35,12 @@ fn d3_assignment_preserves_geometry_and_resets_rules() {
     assert_eq!(z.id, 1);
     assert_eq!((z.x, z.y, z.w, z.h), (10.0, 20.0, 30.0, 40.0));
     assert_eq!(z.exe, "new.exe");
-    assert_eq!(z.launch_mode, crate::config::LaunchMode::Launch);
+    assert_eq!(z.launch_mode, crate::core::config::LaunchMode::Launch);
     assert!(z.url.is_empty());
     assert!(!z.macro_enabled);
     assert!(z.macro_text.is_empty());
     assert!(z.notes.is_empty());
-    assert_eq!(z.key_delay, crate::config::Zone::default().key_delay);
+    assert_eq!(z.key_delay, crate::core::config::Zone::default().key_delay);
 }
 
 #[test]
@@ -102,11 +102,11 @@ fn zone_unassign_clears_all_automation_fields_including_launcher() {
     {
         let z = &mut inner.draft.active_mut().zones[0];
         assert!(matches!(
-            crate::engine_core::launch_spec(z),
-            crate::engine_core::LaunchSpec::Script(_)
+            crate::core::engine_core::launch_spec(z),
+            crate::core::engine_core::LaunchSpec::Script(_)
         ));
-        z.launch_mode = crate::config::LaunchMode::Attach;
-        z.tab_behavior = crate::config::TabBehavior::Ignore;
+        z.launch_mode = crate::core::config::LaunchMode::Attach;
+        z.tab_behavior = crate::core::config::TabBehavior::Ignore;
         z.key_delay = 999;
         z.url = "https://old".into();
         z.title_match = "Old title".into();
@@ -117,7 +117,7 @@ fn zone_unassign_clears_all_automation_fields_including_launcher() {
     }
     handle(CommandPayload::ZoneUnassign { id: 1 }, &mut inner, &mut ctx).unwrap();
     let z = &inner.draft.active().zones[0];
-    let defaults = crate::config::Zone::default();
+    let defaults = crate::core::config::Zone::default();
     assert_eq!(z.label, "");
     assert_eq!(z.exe, "");
     assert_eq!(z.path, "");
@@ -136,14 +136,14 @@ fn zone_unassign_clears_all_automation_fields_including_launcher() {
     assert_eq!((z.id, z.x, z.y, z.w, z.h), (1, 0.0, 0.0, 50.0, 100.0));
     // The decisive regression: no leftover script can execute on Apply.
     assert!(!matches!(
-        crate::engine_core::launch_spec(z),
-        crate::engine_core::LaunchSpec::Script(_)
+        crate::core::engine_core::launch_spec(z),
+        crate::core::engine_core::LaunchSpec::Script(_)
     ));
 }
 
 #[test]
 fn custom_app_add_merge_remove_and_persist() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -261,7 +261,7 @@ fn custom_app_add_merge_remove_and_persist() {
 
 #[test]
 fn custom_app_add_with_unsaved_gap_does_not_persist_gap() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -294,13 +294,14 @@ fn custom_app_add_with_unsaved_gap_does_not_persist_gap() {
         inner.is_dirty(),
         "draft must remain dirty after a custom-app add"
     );
-    let written: crate::config::AppConfig =
+    let written: crate::core::config::AppConfig =
         serde_json::from_str(&std::fs::read_to_string(&save_path).unwrap()).unwrap();
     assert_eq!(written.gap, 8, "on-disk config must keep the OLD gap");
     assert_eq!(written.custom_apps.len(), 1);
     assert_eq!(written.custom_apps[0].name, "DirtyAdd");
     assert_eq!(written.custom_apps[0].path, exe_str);
-    let baseline: crate::config::AppConfig = serde_json::from_str(&inner.last_saved_json).unwrap();
+    let baseline: crate::core::config::AppConfig =
+        serde_json::from_str(&inner.last_saved_json).unwrap();
     assert_eq!(
         baseline.gap, 8,
         "baseline reflects only the custom_apps change"
@@ -312,7 +313,7 @@ fn custom_app_add_with_unsaved_gap_does_not_persist_gap() {
 
 #[test]
 fn custom_app_remove_with_unsaved_gap_does_not_persist_gap() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -358,14 +359,15 @@ fn custom_app_remove_with_unsaved_gap_does_not_persist_gap() {
         inner.is_dirty(),
         "draft must remain dirty after a custom-app remove"
     );
-    let written: crate::config::AppConfig =
+    let written: crate::core::config::AppConfig =
         serde_json::from_str(&std::fs::read_to_string(&save_path).unwrap()).unwrap();
     assert_eq!(written.gap, 8, "on-disk config must keep the OLD gap");
     assert!(
         written.custom_apps.is_empty(),
         "on-disk config must reflect the removal"
     );
-    let baseline: crate::config::AppConfig = serde_json::from_str(&inner.last_saved_json).unwrap();
+    let baseline: crate::core::config::AppConfig =
+        serde_json::from_str(&inner.last_saved_json).unwrap();
     assert_eq!(
         baseline.gap, 8,
         "baseline reflects only the custom_apps change"
@@ -377,7 +379,7 @@ fn custom_app_remove_with_unsaved_gap_does_not_persist_gap() {
 
 #[test]
 fn custom_app_add_remove_on_clean_draft_stays_clean() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -410,7 +412,7 @@ fn custom_app_add_remove_on_clean_draft_stays_clean() {
     )
     .unwrap();
     assert!(!inner.is_dirty(), "remove on a clean draft stays clean");
-    let written: crate::config::AppConfig =
+    let written: crate::core::config::AppConfig =
         serde_json::from_str(&std::fs::read_to_string(&save_path).unwrap()).unwrap();
     assert!(written.custom_apps.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -419,7 +421,7 @@ fn custom_app_add_remove_on_clean_draft_stays_clean() {
 
 #[test]
 fn custom_app_add_save_failure_rolls_back() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -461,7 +463,7 @@ fn custom_app_add_save_failure_rolls_back() {
 
 #[test]
 fn custom_app_remove_save_failure_rolls_back() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -575,7 +577,7 @@ fn undo_redo_revert_resync_native_state_like_reload() {
 
 #[test]
 fn zone_crud_split_merge_and_last_zone_deletion() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -599,7 +601,7 @@ fn zone_crud_split_merge_and_last_zone_deletion() {
 
     // An empty profile still serializes and applies safely.
     let json = serde_json::to_string(&inner.draft).unwrap();
-    let back: crate::config::AppConfig = serde_json::from_str(&json).unwrap();
+    let back: crate::core::config::AppConfig = serde_json::from_str(&json).unwrap();
     assert!(
         back.active().zones.is_empty(),
         "empty profile must round-trip"
@@ -1150,7 +1152,7 @@ fn wizard_apply_non_replace_overlap_rejected_without_mutation() {
 
 #[test]
 fn undo_after_batch_restores_all_zones_atomically() {
-    let _loaded_guard = crate::config::LOADED_SETTINGS_TEST_LOCK
+    let _loaded_guard = crate::core::config::LOADED_SETTINGS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();

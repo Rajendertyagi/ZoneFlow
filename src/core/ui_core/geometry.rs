@@ -6,8 +6,8 @@
 //! `SharedBoundary` type are reused from `engine_core`; everything else is
 //! ported from the TS originals with their tests.
 
-use crate::contracts::dto::ZoneDto;
-use crate::engine_core::{snap_percent, SharedBoundary};
+use crate::core::contracts::dto::ZoneDto;
+use crate::core::engine_core::{snap_percent, SharedBoundary};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RectPct {

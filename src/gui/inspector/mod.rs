@@ -17,10 +17,10 @@ use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
 use crate::api::dto::ZoneDto;
-use crate::config::{LaunchMode, TabBehavior};
+use crate::core::config::{LaunchMode, TabBehavior};
+use crate::core::ui_core::workflow::merged_inspector_patch;
 use crate::gui::commands::{push_error, run_command, run_command_capture};
 use crate::gui::state::{AppStore, EditorStore};
-use crate::ui_core::workflow::merged_inspector_patch;
 
 mod browser;
 mod console;
@@ -253,7 +253,7 @@ impl InspectorState {
                 // Invalid launcher paths stay local: the last valid value
                 // remains authoritative until the text validates.
                 if !value.trim().is_empty()
-                    && crate::engine_core::validate_script_path(&value).is_err()
+                    && crate::core::engine_core::validate_script_path(&value).is_err()
                 {
                     self.launcher_draft = Some((zone_id, value));
                     push_error(cx, "Invalid launcher path (.bat/.cmd required)");

@@ -5,16 +5,16 @@ use super::{inactive_result, ok, CommandContext};
 use crate::api::dto::RectDto;
 use crate::api::state::Inner;
 use crate::api::ApiError;
-use crate::config::AppConfig;
-use crate::native_loop::NativeNotifier;
+use crate::core::config::AppConfig;
+use crate::platform::native::NativeNotifier;
 use serde_json::Value;
 
 /// Ids of the zones intersecting `rect` (strict overlap on both axes),
 /// in zone order. Extracted from the span validation so `MoveWindowUnion`
 /// recording and the snap-assist exclusion share the exact same set.
 pub(super) fn intersecting_zone_ids(
-    rect: crate::engine_core::Rect,
-    zones: &[crate::native_loop::OverlayZone],
+    rect: crate::core::engine_core::Rect,
+    zones: &[crate::platform::native::OverlayZone],
 ) -> Vec<i32> {
     zones
         .iter()
@@ -32,15 +32,15 @@ pub(super) fn intersecting_zone_ids(
 /// Bounding-box union of the zones whose ids are in `ids`; `None` when
 /// no listed zone exists in `zones`.
 pub(super) fn zones_bbox(
-    zones: &[crate::native_loop::OverlayZone],
+    zones: &[crate::platform::native::OverlayZone],
     ids: &[i32],
-) -> Option<crate::engine_core::Rect> {
-    let mut bbox: Option<crate::engine_core::Rect> = None;
+) -> Option<crate::core::engine_core::Rect> {
+    let mut bbox: Option<crate::core::engine_core::Rect> = None;
     for zone in zones {
         if ids.contains(&zone.id) {
             bbox = Some(match bbox {
                 None => zone.rect,
-                Some(b) => crate::engine_core::zones_span_union(b, zone.rect),
+                Some(b) => crate::core::engine_core::zones_span_union(b, zone.rect),
             });
         }
     }
@@ -50,15 +50,15 @@ pub(super) fn zones_bbox(
 /// Bounding-box union over `(id, rect)` pairs (the `compute_zones`
 /// shape) — the applied-profile counterpart of [`zones_bbox`].
 pub(super) fn rects_bbox_for_ids(
-    zones: &[(i32, crate::engine_core::Rect)],
+    zones: &[(i32, crate::core::engine_core::Rect)],
     ids: &[i32],
-) -> Option<crate::engine_core::Rect> {
-    let mut bbox: Option<crate::engine_core::Rect> = None;
+) -> Option<crate::core::engine_core::Rect> {
+    let mut bbox: Option<crate::core::engine_core::Rect> = None;
     for (id, rect) in zones {
         if ids.contains(id) {
             bbox = Some(match bbox {
                 None => *rect,
-                Some(b) => crate::engine_core::zones_span_union(b, *rect),
+                Some(b) => crate::core::engine_core::zones_span_union(b, *rect),
             });
         }
     }
@@ -70,8 +70,8 @@ pub(super) fn rects_bbox_for_ids(
 /// reject decision is testable without moving a real window. The ±2px
 /// per-edge tolerance is normative — not literal equality.
 pub(super) fn union_rect_matches_zones(
-    target: crate::engine_core::Rect,
-    zones: &[crate::native_loop::OverlayZone],
+    target: crate::core::engine_core::Rect,
+    zones: &[crate::platform::native::OverlayZone],
 ) -> bool {
     let ids = intersecting_zone_ids(target, zones);
     let Some(bbox) = zones_bbox(zones, &ids) else {
@@ -91,20 +91,20 @@ pub(super) fn union_rect_matches_zones(
 pub(super) fn auto_snap_zone_for_path(
     cfg: &AppConfig,
     exe_path: &str,
-    area: crate::engine_core::Rect,
-) -> Option<(String, crate::engine_core::Rect, i32)> {
+    area: crate::core::engine_core::Rect,
+) -> Option<(String, crate::core::engine_core::Rect, i32)> {
     let running = [exe_path.to_string()];
     let normalized_exe = normalize_path_key(exe_path);
     for zone in &cfg.active().zones {
-        let candidates = match crate::engine::resolve_zone_paths(zone, &running) {
-            crate::engine::ZoneResolution::Resolved { candidates, .. } => candidates,
+        let candidates = match crate::platform::win32::resolve_zone_paths(zone, &running) {
+            crate::platform::win32::ZoneResolution::Resolved { candidates, .. } => candidates,
             _ => continue,
         };
         if candidates
             .iter()
             .any(|c| normalize_path_key(c) == normalized_exe)
         {
-            let rect = crate::engine_core::zone_pixels(zone, area);
+            let rect = crate::core::engine_core::zone_pixels(zone, area);
             return Some((zone.label.clone(), rect, zone.id));
         }
     }
@@ -121,22 +121,22 @@ pub(super) fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
         return false;
     }
     let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-    if crate::engine::elevation_blocks(h) {
+    if crate::platform::win32::elevation_blocks(h) {
         inner.log(
             "warn",
             format!("Skipped auto-snap for elevated window {hwnd}"),
         );
         return false;
     }
-    let pid = crate::engine::window_pid(h);
-    let Some(exe_path) = crate::engine::process_path(pid) else {
+    let pid = crate::platform::win32::window_pid(h);
+    let Some(exe_path) = crate::platform::win32::process_path(pid) else {
         return false;
     };
     // Resolve against the APPLIED profile, not the draft's active one.
     let applied = inner.applied_profile.clone();
     let mut cfg = inner.draft.clone();
     cfg.active_profile = applied.clone();
-    let area = crate::engine::work_area();
+    let area = crate::platform::win32::work_area();
     let (label, rect, zone_ids) = match auto_snap_zone_for_path(&cfg, &exe_path, area) {
         Some((label, rect, zone_id)) => (label, rect, vec![zone_id]),
         None => {
@@ -159,7 +159,7 @@ pub(super) fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
             {
                 return false;
             }
-            let computed = crate::engine_core::compute_zones(cfg.active(), area);
+            let computed = crate::core::engine_core::compute_zones(cfg.active(), area);
             let Some(bbox) = rects_bbox_for_ids(&computed, &remembered) else {
                 return false;
             };
@@ -168,11 +168,15 @@ pub(super) fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
     };
     // F4: remember the pre-snap rect (first-seen only) before the move.
     inner.unsnap_cache.record(hwnd);
-    if crate::engine::window_has_sizebox(h) {
-        crate::engine::move_window_with_retries(h, rect, inner.draft.settings.dwm_snap_retries);
+    if crate::platform::win32::window_has_sizebox(h) {
+        crate::platform::win32::move_window_with_retries(
+            h,
+            rect,
+            inner.draft.settings.dwm_snap_retries,
+        );
     } else {
         // Non-resizable window: move-only, keep size (F7).
-        crate::engine::move_window_keep_size(h, rect.x, rect.y);
+        crate::platform::win32::move_window_keep_size(h, rect.x, rect.y);
     }
     inner.log(
         "info",
@@ -195,7 +199,7 @@ pub(super) fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
 pub(super) struct AssistWindowFact {
     pub(super) hwnd: isize,
     pub(super) pid: u32,
-    pub(super) rect: crate::engine_core::Rect,
+    pub(super) rect: crate::core::engine_core::Rect,
     pub(super) title: String,
     pub(super) exe_name: String,
     pub(super) cloaked: bool,
@@ -219,7 +223,7 @@ pub(super) fn assist_candidates(
     facts: &[AssistWindowFact],
     just_snapped: isize,
     own_pid: u32,
-) -> Vec<crate::native_loop::AssistCandidate> {
+) -> Vec<crate::platform::native::AssistCandidate> {
     facts
         .iter()
         .filter(|f| {
@@ -231,7 +235,7 @@ pub(super) fn assist_candidates(
                 && f.hwnd != just_snapped
         })
         .take(6)
-        .map(|f| crate::native_loop::AssistCandidate {
+        .map(|f| crate::platform::native::AssistCandidate {
             hwnd: f.hwnd,
             exe_name: f.exe_name.clone(),
             title: f.title.clone(),
@@ -246,7 +250,7 @@ pub(super) fn assist_candidates(
 /// enumerated visible real window except cloaked, iconic/minimized,
 /// own-pid and the just-snapped window; elevated windows count.
 pub(super) fn assist_zone_occupied(
-    zone_rect: crate::engine_core::Rect,
+    zone_rect: crate::core::engine_core::Rect,
     facts: &[AssistWindowFact],
     just_snapped: isize,
     own_pid: u32,
@@ -281,12 +285,12 @@ pub(super) fn assist_zone_occupied(
 /// intersecting span set — defense in depth on top of occupancy) nor
 /// occupied, in zone order.
 pub(super) fn empty_assist_zones(
-    zones: &[crate::native_loop::OverlayZone],
+    zones: &[crate::platform::native::OverlayZone],
     facts: &[AssistWindowFact],
     just_snapped: isize,
     own_pid: u32,
     excluded_ids: &[i32],
-) -> Vec<crate::native_loop::OverlayZone> {
+) -> Vec<crate::platform::native::OverlayZone> {
     zones
         .iter()
         .filter(|z| !excluded_ids.contains(&z.id))
@@ -302,15 +306,15 @@ pub(super) fn empty_assist_zones(
 pub(super) fn compute_assist_payload(
     snap_assist_on: bool,
     layout_enabled: bool,
-    zones: &[crate::native_loop::OverlayZone],
+    zones: &[crate::platform::native::OverlayZone],
     facts: &[AssistWindowFact],
     just_snapped: isize,
     own_pid: u32,
     excluded_ids: &[i32],
 ) -> Option<(
     i32,
-    crate::engine_core::Rect,
-    Vec<crate::native_loop::AssistCandidate>,
+    crate::core::engine_core::Rect,
+    Vec<crate::platform::native::AssistCandidate>,
 )> {
     if !snap_assist_on || !layout_enabled {
         return None;
@@ -336,7 +340,7 @@ pub(super) fn assist_shell_class_excluded(class: &str) -> bool {
 
 /// Gather assist facts from the live desktop (worker thread).
 pub(super) fn gather_assist_facts(min_px: i32) -> Vec<AssistWindowFact> {
-    crate::engine::enumerate_real_windows(min_px)
+    crate::platform::win32::enumerate_real_windows(min_px)
         .into_iter()
         .filter(|w| !assist_shell_class_excluded(&w.class))
         .map(|w| {
@@ -353,9 +357,9 @@ pub(super) fn gather_assist_facts(min_px: i32) -> Vec<AssistWindowFact> {
                 rect: w.rect,
                 title: w.title,
                 exe_name,
-                cloaked: crate::engine::is_cloaked(h),
-                iconic: crate::engine::is_iconic(h),
-                elevation_blocked: crate::engine::elevation_blocks(h),
+                cloaked: crate::platform::win32::is_cloaked(h),
+                iconic: crate::platform::win32::is_iconic(h),
+                elevation_blocked: crate::platform::win32::elevation_blocks(h),
             }
         })
         .collect()
@@ -367,8 +371,8 @@ pub(super) fn gather_assist_facts(min_px: i32) -> Vec<AssistWindowFact> {
 pub(super) fn maybe_show_snap_assist(
     inner: &Inner,
     notifier: &NativeNotifier,
-    zones: &[crate::native_loop::OverlayZone],
-    anchor: crate::engine_core::Rect,
+    zones: &[crate::platform::native::OverlayZone],
+    anchor: crate::core::engine_core::Rect,
     excluded_ids: &[i32],
     just_snapped: isize,
 ) {
@@ -414,7 +418,7 @@ pub(super) fn move_window(
         // F4: remember the pre-snap rect (first-seen only) before
         // the move so a later unsnap can restore this size.
         inner.unsnap_cache.record(hwnd);
-        crate::engine::move_window_with_retries(
+        crate::platform::win32::move_window_with_retries(
             windows::Win32::Foundation::HWND(hwnd as *mut _),
             target_rect,
             inner.draft.settings.dwm_snap_retries,
@@ -440,7 +444,7 @@ pub(super) fn restore_unsnap(hwnd: isize, inner: &mut Inner) -> Result<Value, Ap
     // is a no-op (entry retained).
     if inner.draft.settings.restore_unsnap_size && inner.unsnap_cache.contains(hwnd) {
         let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-        if crate::engine::elevation_blocks(h) {
+        if crate::platform::win32::elevation_blocks(h) {
             tracing::warn!(
                 hwnd,
                 "skipping unsnap restore for elevated window; cached size kept"
@@ -452,7 +456,7 @@ pub(super) fn restore_unsnap(hwnd: isize, inner: &mut Inner) -> Result<Value, Ap
         } else if let Some(cached) = inner.unsnap_cache.peek(hwnd) {
             // Peek first: only consume the entry after a successful
             // restore, so a failed placement keeps it for a retry.
-            if crate::engine::restore_window_size_keep_top_left(h, cached) {
+            if crate::platform::win32::restore_window_size_keep_top_left(h, cached) {
                 inner.unsnap_cache.remove(hwnd);
                 inner.log("info", format!("Restored unsnapped window {hwnd} size"));
             } else {
@@ -486,7 +490,7 @@ pub(super) fn move_window_union(
     }
     // F6: validate against the same authoritative geometry the
     // overlay displayed (selected profile via drag_zones).
-    let target = crate::engine_core::Rect {
+    let target = crate::core::engine_core::Rect {
         x: rect.x,
         y: rect.y,
         w: rect.w,
@@ -506,7 +510,7 @@ pub(super) fn move_window_union(
         return ok();
     }
     inner.unsnap_cache.record(hwnd);
-    crate::engine::move_window_with_retries(
+    crate::platform::win32::move_window_with_retries(
         windows::Win32::Foundation::HWND(hwnd as *mut _),
         target,
         inner.draft.settings.dwm_snap_retries,

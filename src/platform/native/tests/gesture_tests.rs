@@ -763,8 +763,8 @@ fn f1_escape_wins_over_toggle_and_disabled_mid_gesture() {
 fn f1_notifier_sync_drag_snap_options_maps_modifier_vk() {
     let queue = Arc::new(NativeQueue::new());
     let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
-    let mut settings = crate::config::default_config().settings;
-    settings.drag_snap_modifier = crate::config::DragSnapModifier::Alt;
+    let mut settings = crate::core::config::default_config().settings;
+    settings.drag_snap_modifier = crate::core::config::DragSnapModifier::Alt;
     settings.drag_snap_right_click = true;
     settings.drag_snap_always = true;
     settings.drag_transparent_window = true;
@@ -790,7 +790,7 @@ fn f1_notifier_sync_drag_snap_options_maps_modifier_vk() {
     // Defaults map to Ctrl/false/false.
     let queue2 = Arc::new(NativeQueue::new());
     let notifier2 = NativeNotifier::new(queue2.clone(), Arc::new(OnceLock::new()));
-    notifier2.sync_drag_snap_options(&crate::config::Settings::default());
+    notifier2.sync_drag_snap_options(&crate::core::config::Settings::default());
     let drained = queue2.drain();
     match &drained[0] {
         NativeMessage::SetDragSnapOptions {

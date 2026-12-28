@@ -5,7 +5,7 @@
 //!   live exclusively on `zoneflow-native` with zero shared mutable state.
 
 use super::{blit_rect, truncate_label, NativeLoop};
-use crate::engine_core::Rect;
+use crate::core::engine_core::Rect;
 use std::ffi::c_void;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
@@ -109,7 +109,7 @@ impl NativeLoop {
     pub(super) fn show_profile_hud(
         &mut self,
         name: &str,
-        zones: &[crate::ui_core::geometry::RectPct],
+        zones: &[crate::core::ui_core::geometry::RectPct],
     ) {
         tracing::info!(profile = %name, zones = zones.len(), "showing profile HUD");
         if !self.ensure_hud_window() {
@@ -144,7 +144,7 @@ impl NativeLoop {
     /// Paint the HUD once per show (F5): dark card, profile name, and a
     /// mini zone preview scaled into the card. Same DIB/GDI pattern as the
     /// overlay; handles are local and released before returning.
-    fn paint_hud(&self, name: &str, zones: &[crate::ui_core::geometry::RectPct]) {
+    fn paint_hud(&self, name: &str, zones: &[crate::core::ui_core::geometry::RectPct]) {
         if self.hud.is_invalid() {
             return;
         }
@@ -298,10 +298,10 @@ impl NativeLoop {
 
     /// Cached overlay zones converted to percent rects of the work area
     /// (F5 tray HUD preview source).
-    pub(super) fn cached_zones_pct(&self) -> Vec<crate::ui_core::geometry::RectPct> {
+    pub(super) fn cached_zones_pct(&self) -> Vec<crate::core::ui_core::geometry::RectPct> {
         self.zones
             .iter()
-            .map(|z| crate::ui_core::geometry::RectPct {
+            .map(|z| crate::core::ui_core::geometry::RectPct {
                 x: if self.work.w > 0 {
                     (z.rect.x - self.work.x) as f32 / self.work.w as f32 * 100.0
                 } else {
@@ -338,7 +338,7 @@ pub(super) fn hud_window_pos(work: Rect, hud_w: i32, hud_h: i32) -> (i32, i32) {
 /// Scale percent zone rects into HUD preview pixel rects (F5). Pure so the
 /// preview math is unit-testable. `preview` is (x, y, w, h) in HUD pixels.
 pub(super) fn hud_preview_rects(
-    zones: &[crate::ui_core::geometry::RectPct],
+    zones: &[crate::core::ui_core::geometry::RectPct],
     preview: (i32, i32, i32, i32),
 ) -> Vec<(i32, i32, i32, i32)> {
     let (px, py, pw, ph) = preview;

@@ -1,15 +1,15 @@
 //! Workflow rules ported from `frontend/src/lib/state/workflow.ts` that the
 //! backend does not own. GPUI-free so the default suite tests them.
 
-use crate::contracts::dto::ZoneDto;
+use crate::core::contracts::dto::ZoneDto;
 
 /// True when a zone carries any application-specific rule that `ZoneAssign`
 /// resets (D3). Mirrors the TS predicate field for field.
 pub fn has_non_default_rules(zone: &ZoneDto) -> bool {
-    zone.launch_mode != crate::config::LaunchMode::Launch
+    zone.launch_mode != crate::core::config::LaunchMode::Launch
         || !zone.url.trim().is_empty()
         || !zone.title_match.trim().is_empty()
-        || zone.tab_behavior != crate::config::TabBehavior::FocusOrNew
+        || zone.tab_behavior != crate::core::config::TabBehavior::FocusOrNew
         || zone.macro_enabled
         || !zone.trigger_title.trim().is_empty()
         || !zone.macro_text.trim().is_empty()
@@ -109,10 +109,10 @@ mod tests {
     fn each_non_default_rule_triggers_confirmation() {
         type Mutation = Box<dyn Fn(&mut ZoneDto)>;
         let cases: Vec<Mutation> = vec![
-            Box::new(|z| z.launch_mode = crate::config::LaunchMode::Attach),
+            Box::new(|z| z.launch_mode = crate::core::config::LaunchMode::Attach),
             Box::new(|z| z.url = "https://x".into()),
             Box::new(|z| z.title_match = "Editor".into()),
-            Box::new(|z| z.tab_behavior = crate::config::TabBehavior::ReuseBlank),
+            Box::new(|z| z.tab_behavior = crate::core::config::TabBehavior::ReuseBlank),
             Box::new(|z| z.macro_enabled = true),
             Box::new(|z| z.trigger_title = "T".into()),
             Box::new(|z| z.macro_text = "^t".into()),

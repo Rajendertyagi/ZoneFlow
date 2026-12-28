@@ -479,8 +479,8 @@ mod tests {
             tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
         let _ = dead_channel;
         let (to_ui_tx, _to_ui_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+            tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         let app_store = app.new(|_| AppStore::new());
         let editor_store = app.new(|_| EditorStore::new());
         let dialog_service = app.new(|_| DialogService::new());

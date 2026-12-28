@@ -312,7 +312,7 @@ fn blank_zone_matches_backend_defaults() {
     // `Zone::default().key_delay` must round-trip through the DTO default.
     assert_eq!(
         zone.key_delay,
-        ZoneDto::from(&crate::config::Zone::default()).key_delay
+        ZoneDto::from(&crate::core::config::Zone::default()).key_delay
     );
     assert!(zone.launcher_show_console);
 }

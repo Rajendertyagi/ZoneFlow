@@ -600,9 +600,9 @@ pub(crate) fn add_zone_at_first_free(cx: &mut App, canvas_store: &Entity<CanvasS
 #[cfg(test)]
 mod tests {
     use super::{clamped_split_ratio_in, drag_hover_zone};
+    use crate::core::ui_core::geometry::ZoneRect;
     use crate::gui::canvas::CanvasFrame;
     use crate::gui::state::CanvasMode;
-    use crate::ui_core::geometry::ZoneRect;
     use gpui_kit::{point, px, size, Bounds};
 
     fn frame_with_two_zones() -> CanvasFrame {
@@ -667,10 +667,10 @@ mod tests {
 
     fn clamped_split_ratio_in_respects_min_zone_for_both_paths() {
         use crate::api::dto::RectDto;
-        use crate::ui_core::geometry::SplitAxis;
+        use crate::core::ui_core::geometry::SplitAxis;
 
-        let mut inner = crate::api::state::Inner::new(crate::config::default_config());
-        inner.draft.active_mut().zones = vec![crate::config::Zone::new(
+        let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
+        inner.draft.active_mut().zones = vec![crate::core::config::Zone::new(
             7, "Narrow", "", 0.0, 0.0, 10.0, 100.0,
         )];
         inner.draft.settings.min_zone_pct = 5.0;
@@ -681,7 +681,7 @@ mod tests {
                 w: 1920,
                 h: 1040,
             },
-            &crate::system::HotkeyFailures::default(),
+            &crate::platform::system::HotkeyFailures::default(),
             false,
         );
         // 10%-wide zone, ratio 0.9: lo=hi=0.5 (both halves exactly min).

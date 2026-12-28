@@ -54,7 +54,7 @@ fn parse_csv_fields_handles_commas_and_doubled_quotes_in_names() {
 #[test]
 fn pid_resolves_to_full_image_path() {
     let pid = std::process::id();
-    let path = crate::engine::process_path(pid).expect("own process path must resolve");
+    let path = crate::platform::win32::process_path(pid).expect("own process path must resolve");
     assert!(!path.is_empty());
     assert!(
         exe_from_path(&path)

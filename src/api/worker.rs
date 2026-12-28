@@ -10,9 +10,9 @@ use super::commands::{handle, CommandContext};
 use super::state::Inner;
 #[cfg(test)]
 use super::ApiError;
-use crate::config::AppConfig;
-use crate::native_loop::{NativeNotifier, ShutdownHandle};
-use crate::system::HotkeyFailures;
+use crate::core::config::AppConfig;
+use crate::platform::native::{NativeNotifier, ShutdownHandle};
+use crate::platform::system::HotkeyFailures;
 #[cfg(test)]
 use serde_json::Value;
 use std::sync::mpsc;
@@ -21,7 +21,7 @@ use tokio::sync::broadcast;
 #[cfg(test)]
 use tokio::sync::oneshot;
 
-pub use crate::contracts::commands::Command;
+pub use crate::core::contracts::commands::Command;
 
 /// Spawn the worker. It exits when every `Command` sender is dropped (main
 /// drops its clone at shutdown step 7, after all HTTP handlers have finished).
@@ -120,8 +120,8 @@ pub fn spawn_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::default_config;
-    use crate::native_loop::{HwndSend, NativeQueue, SharedEvent};
+    use crate::core::config::default_config;
+    use crate::platform::native::{HwndSend, NativeQueue, SharedEvent};
 
     #[test]
     fn worker_replies_and_exits_when_senders_drop() {
@@ -255,7 +255,7 @@ mod tests {
     /// command's post-success syncs have been queued.
     #[test]
     fn unsnap_mirror_syncs_at_startup_then_only_when_dirty() {
-        use crate::native_loop::NativeMessage;
+        use crate::platform::native::NativeMessage;
         let (tx, rx) = mpsc::channel::<Command>();
         let (sse_tx, _sse_rx) = broadcast::channel(16);
         let queue = Arc::new(NativeQueue::new());
@@ -323,7 +323,7 @@ mod tests {
     /// are barriers proving the preceding command's post-success syncs ran.
     #[test]
     fn zones_sync_only_after_mutating_commands() {
-        use crate::native_loop::NativeMessage;
+        use crate::platform::native::NativeMessage;
         let (tx, rx) = mpsc::channel::<Command>();
         let (sse_tx, _sse_rx) = broadcast::channel(16);
         let queue = Arc::new(NativeQueue::new());

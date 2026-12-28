@@ -3,8 +3,8 @@ use super::matching::*;
 use super::mover::*;
 use super::window::*;
 use super::*;
-use crate::config::Zone;
-use crate::engine_core::{decide_attribution, AttributionDecision, CandidateWindow};
+use crate::core::config::Zone;
+use crate::core::engine_core::{decide_attribution, AttributionDecision, CandidateWindow};
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -156,8 +156,8 @@ fn attach_zone_never_spawns_even_during_launch_arrange() {
         50.0,
         100.0,
     );
-    zone.launch_mode = crate::config::LaunchMode::Attach;
-    let cfg = crate::config::AppConfig::default();
+    zone.launch_mode = crate::core::config::LaunchMode::Attach;
+    let cfg = crate::core::config::AppConfig::default();
     let execution = execute_zone_with_context(
         &zone,
         Rect {
@@ -317,7 +317,7 @@ fn pathless_zone_with_two_distinct_paths_is_ambiguous_and_never_launches() {
 #[test]
 fn ambiguous_zone_reports_failure_with_both_paths_without_spawning() {
     let zone = Zone::new(1, "Chrome", "chrome.exe", 0.0, 0.0, 50.0, 100.0);
-    let cfg = crate::config::AppConfig::default();
+    let cfg = crate::core::config::AppConfig::default();
     let a = r"C:\Program Files\Google\Chrome\chrome.exe".to_string();
     let b = r"D:\Portable\chrome.exe".to_string();
     let execution = execute_zone_with_context(
@@ -504,7 +504,7 @@ fn launcher_zone_with_metacharacter_reports_launcher_failed_and_never_launches()
     // A metacharacter in the script path is rejected BEFORE any process is
     // created. The configured EXE must not be launched as a substitute.
     let zone = launcher_zone(r"C:\Scripts\run&evil.bat");
-    let cfg = crate::config::AppConfig::default();
+    let cfg = crate::core::config::AppConfig::default();
     let execution = execute_zone_with_context(
         &zone,
         Rect {
@@ -534,7 +534,7 @@ fn launcher_zone_with_metacharacter_reports_launcher_failed_and_never_launches()
 #[test]
 fn launcher_zone_with_bad_extension_reports_launcher_failed() {
     let zone = launcher_zone(r"C:\Scripts\run.exe");
-    let cfg = crate::config::AppConfig::default();
+    let cfg = crate::core::config::AppConfig::default();
     let execution = execute_zone_with_context(
         &zone,
         Rect {
@@ -563,7 +563,7 @@ fn launcher_zone_in_apply_mode_never_runs_the_script() {
     // running the script or launching the EXE.
     let mut zone = launcher_zone(r"C:\Scripts\run.bat");
     zone.path.clear();
-    let cfg = crate::config::AppConfig::default();
+    let cfg = crate::core::config::AppConfig::default();
     let execution = execute_zone_with_context(
         &zone,
         Rect {
@@ -589,8 +589,8 @@ fn launcher_zone_in_apply_mode_never_runs_the_script() {
 fn launcher_zone_in_attach_mode_never_runs_the_script() {
     let mut zone = launcher_zone(r"C:\Scripts\run.bat");
     zone.path.clear();
-    zone.launch_mode = crate::config::LaunchMode::Attach;
-    let cfg = crate::config::AppConfig::default();
+    zone.launch_mode = crate::core::config::LaunchMode::Attach;
+    let cfg = crate::core::config::AppConfig::default();
     let execution = execute_zone_with_context(
         &zone,
         Rect {
@@ -841,8 +841,8 @@ fn destroy_test_window(hwnd: HWND) {
 /// Config whose single zone covers the whole work area and whose exact
 /// path is this test binary, so `restore_active`'s zone matching finds
 /// the test window by process path.
-fn restore_test_cfg() -> crate::config::AppConfig {
-    let mut cfg = crate::config::default_config();
+fn restore_test_cfg() -> crate::core::config::AppConfig {
+    let mut cfg = crate::core::config::default_config();
     let exe = std::env::current_exe().expect("current exe");
     let mut zone = Zone::new(1, "Test", "test.exe", 0.0, 0.0, 100.0, 100.0);
     zone.path = exe.to_string_lossy().into_owned();

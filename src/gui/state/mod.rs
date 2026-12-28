@@ -9,11 +9,11 @@ use gpui_kit::*;
 use tokio::sync::oneshot;
 
 use crate::api::dto::{ApplyResultDto, PreviewDto, StateSnapshot};
-use crate::config::CloseAction;
-use crate::contracts::ui::{DirtyIntent, View};
-use crate::engine_core::SharedBoundary;
-use crate::ui_core::geometry::{Axis2, Edge, RectPct, ZoneRect};
-use crate::ui_core::templates::TemplateId;
+use crate::core::config::CloseAction;
+use crate::core::contracts::ui::{DirtyIntent, View};
+use crate::core::engine_core::SharedBoundary;
+use crate::core::ui_core::geometry::{Axis2, Edge, RectPct, ZoneRect};
+use crate::core::ui_core::templates::TemplateId;
 
 mod app_store;
 mod canvas_store;

@@ -18,7 +18,12 @@ use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
 use crate::api::dto::{StateSnapshot, ZoneDto};
-use crate::contracts::ui::{DirtyIntent, View};
+use crate::core::contracts::ui::{DirtyIntent, View};
+use crate::core::ui_core::geometry::{
+    nudged_rect, resized_rect, ResizeEdge, SplitAxis, ZoneRect, KEYBOARD_STEP_PCT,
+};
+use crate::core::ui_core::templates::{template_rects, TemplateId};
+use crate::core::ui_core::workflow::{duplicate_assignments, merged_inspector_patch};
 use crate::gui::inspector::InspectorState;
 use crate::gui::library::LibraryState;
 use crate::gui::picker::{PickerState, PickerStores};
@@ -32,11 +37,6 @@ use crate::gui::{
     DeleteZone, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, Redo, ResizeDown, ResizeLeft,
     ResizeRight, ResizeUp, Save, Undo,
 };
-use crate::ui_core::geometry::{
-    nudged_rect, resized_rect, ResizeEdge, SplitAxis, ZoneRect, KEYBOARD_STEP_PCT,
-};
-use crate::ui_core::templates::{template_rects, TemplateId};
-use crate::ui_core::workflow::{duplicate_assignments, merged_inspector_patch};
 use gpui_kit::base::Selectable;
 use gpui_kit::component::theme::ActiveTheme;
 
@@ -506,7 +506,10 @@ impl RootView {
     fn apply_keyboard_rect(
         &mut self,
         cx: &mut App,
-        transform: impl Fn(crate::ui_core::geometry::RectPct, f32) -> crate::ui_core::geometry::RectPct,
+        transform: impl Fn(
+            crate::core::ui_core::geometry::RectPct,
+            f32,
+        ) -> crate::core::ui_core::geometry::RectPct,
     ) {
         if !self.editor_action_guard(cx) {
             return;

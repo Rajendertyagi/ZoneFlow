@@ -7,13 +7,13 @@ use super::{
 use crate::api::dto::{ApplyIntent, ApplyResultDto, PreviewDto, ZoneOutcomeDto, ZoneOutcomeStatus};
 use crate::api::state::Inner;
 use crate::api::ApiError;
-use crate::config::Profile;
+use crate::core::config::Profile;
 use serde_json::{json, Value};
 
 /// Map an engine failure to its wire status. Kept as a pure function so every
 /// edge case in Decision 7 is pinned down by a test.
-pub(super) fn outcome_status(failure: crate::engine::ZoneFailure) -> ZoneOutcomeStatus {
-    use crate::engine::ZoneFailure;
+pub(super) fn outcome_status(failure: crate::platform::win32::ZoneFailure) -> ZoneOutcomeStatus {
+    use crate::platform::win32::ZoneFailure;
     match failure {
         ZoneFailure::Unassigned => ZoneOutcomeStatus::Unassigned,
         ZoneFailure::Unresolved => ZoneOutcomeStatus::Unresolved,
@@ -40,13 +40,13 @@ pub(super) fn apply_profile(
     }
     let mut cfg = inner.draft.clone();
     cfg.active_profile = name.to_string();
-    let area = crate::engine::work_area();
-    let zones = crate::engine_core::compute_zones(cfg.active(), area);
+    let area = crate::platform::win32::work_area();
+    let zones = crate::core::engine_core::compute_zones(cfg.active(), area);
     // One process snapshot for the whole profile — resolution is per zone but
     // enumeration is not (Decision 5). The snapshot is mutable: when a zone
     // launches an app, its resolved path is added so later zones targeting the
     // same exe/path see it as running and do not spawn a duplicate (Finding 1).
-    let mut running_paths = crate::apps::running_process_image_paths();
+    let mut running_paths = crate::platform::apps::running_process_image_paths();
     let intent = if launch {
         ApplyIntent::LaunchArrange
     } else {
@@ -55,7 +55,7 @@ pub(super) fn apply_profile(
 
     let mut outcomes = Vec::new();
     for z in &cfg.active().zones {
-        let Some(rect) = crate::engine_core::zone_by_id(&zones, z.id) else {
+        let Some(rect) = crate::core::engine_core::zone_by_id(&zones, z.id) else {
             outcomes.push(ZoneOutcomeDto {
                 zone_id: z.id,
                 label: z.label.clone(),
@@ -66,7 +66,7 @@ pub(super) fn apply_profile(
             });
             continue;
         };
-        let execution = crate::engine::execute_zone_with_mutable_context(
+        let execution = crate::platform::win32::execute_zone_with_mutable_context(
             z,
             rect,
             &cfg,
@@ -75,18 +75,20 @@ pub(super) fn apply_profile(
             &mut inner.unsnap_cache,
         );
         let status = match &execution {
-            crate::engine::ZoneExecution::Snapped { launched, .. } => {
+            crate::platform::win32::ZoneExecution::Snapped { launched, .. } => {
                 if *launched {
                     ZoneOutcomeStatus::LaunchedAndSnapped
                 } else {
                     ZoneOutcomeStatus::Snapped
                 }
             }
-            crate::engine::ZoneExecution::Failed { failure, .. } => outcome_status(*failure),
+            crate::platform::win32::ZoneExecution::Failed { failure, .. } => {
+                outcome_status(*failure)
+            }
         };
         // Last-known-zone memory: record per-zone successes under the
         // applied profile name (the window's actual exe via pid).
-        if let crate::engine::ZoneExecution::Snapped { hwnd, .. } = &execution {
+        if let crate::platform::win32::ZoneExecution::Snapped { hwnd, .. } = &execution {
             let snapped_hwnd = *hwnd;
             inner.record_last_zone(name, snapped_hwnd, &[z.id]);
         }
@@ -203,7 +205,7 @@ pub(super) fn profile_rename(
     // F5: the profile_switch key embeds the profile name, so a
     // rename must re-register the combined map.
     ctx.notifier
-        .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+        .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
     inner.log("info", format!("Renamed profile {name} to {new_name}"));
     ok()
 }
@@ -245,7 +247,7 @@ pub(super) fn profile_delete(
     // F5: the deleted profile's switch binding must leave the
     // combined map.
     ctx.notifier
-        .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+        .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
     inner.log("info", format!("Deleted profile {name}"));
     ok()
 }
@@ -278,7 +280,7 @@ pub(super) fn profile_duplicate(
     inner.push_history();
     ctx.notifier.rebuild_menu(inner.tray_menu_state());
     ctx.notifier
-        .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+        .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
     inner.log("info", format!("Duplicated profile {name} as {new_name}"));
     ok()
 }
@@ -401,12 +403,12 @@ pub(super) fn preview(inner: &Inner) -> Result<Value, ApiError> {
     let name = inner.selected_profile.clone();
     let mut cfg = inner.draft.clone();
     cfg.active_profile = name.clone();
-    let area = crate::engine::work_area();
-    let zones = crate::engine_core::compute_zones(cfg.active(), area);
+    let area = crate::platform::win32::work_area();
+    let zones = crate::core::engine_core::compute_zones(cfg.active(), area);
     let mut steps: Vec<String> = Vec::new();
     let mut placements: Vec<crate::api::dto::PreviewPlacement> = Vec::new();
     for z in cfg.active().zones.iter() {
-        let r = crate::engine_core::zone_by_id(&zones, z.id)
+        let r = crate::core::engine_core::zone_by_id(&zones, z.id)
             .map(|r| format!("{},{} {}x{}", r.x, r.y, r.w, r.h))
             .unwrap_or_else(|| "?".into());
         // D5: describe what would actually run. A launcher script
@@ -438,7 +440,7 @@ pub(super) fn preview(inner: &Inner) -> Result<Value, ApiError> {
 
 pub(super) fn revert(inner: &mut Inner, ctx: &mut CommandContext<'_>) -> Result<Value, ApiError> {
     inner.revert_draft();
-    crate::config::refresh_loaded_settings(&inner.draft.settings);
+    crate::core::config::refresh_loaded_settings(&inner.draft.settings);
     // N2: re-sync native state exactly like Reload.
     sync_native_after_draft_restore(inner, &ctx.notifier);
     inner.log("info", "Reverted draft to saved state");

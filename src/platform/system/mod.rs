@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::core::config::AppConfig;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::{BTreeMap, HashMap};
@@ -16,10 +16,10 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 /// conflicts persistently (Finding U-03).
 pub type HotkeyFailures = Arc<Mutex<Vec<String>>>;
 
-pub(crate) use crate::contracts::hotkeys::action_for_name;
+pub(crate) use crate::core::contracts::hotkeys::action_for_name;
 #[cfg(test)]
-use crate::contracts::hotkeys::{canonical_binding_key, normalize_binding};
-pub use crate::contracts::hotkeys::{hotkey_defs, validate_binding, Action, HotkeyDef};
+use crate::core::contracts::hotkeys::{canonical_binding_key, normalize_binding};
+pub use crate::core::contracts::hotkeys::{hotkey_defs, validate_binding, Action, HotkeyDef};
 
 pub struct System {
     // Keep these alive — dropping them unregisters hotkeys / removes tray icon
@@ -119,7 +119,7 @@ impl System {
         // Apply the config's autostart preference at startup so the registry
         // value stays in sync with the (authoritative) config file. Startup is
         // fail-soft (no user action to report to), so log rather than abort.
-        if let Err(e) = crate::autostart::set_auto_start(cfg.auto_start) {
+        if let Err(e) = crate::platform::autostart::set_auto_start(cfg.auto_start) {
             tracing::warn!(error = %e, "failed to apply autostart preference at startup");
         }
 

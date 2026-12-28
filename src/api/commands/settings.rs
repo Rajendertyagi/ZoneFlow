@@ -4,8 +4,8 @@ use super::{bad_request, not_found, ok, CommandContext};
 use crate::api::dto::{AppOptionsDto, SettingsDto};
 use crate::api::state::Inner;
 use crate::api::ApiError;
-use crate::apps::{self, AppEntry};
-use crate::system::validate_binding;
+use crate::platform::apps::{self, AppEntry};
+use crate::platform::system::validate_binding;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -42,7 +42,7 @@ pub(super) fn normalize_path_key(path: &str) -> String {
 /// Validate a custom library entry (Task F9): extension must be
 /// exe/lnk/bat/cmd (case-insensitive), the file must exist, and the
 /// name falls back to the file stem when blank.
-fn validate_custom_app(name: &str, path: &str) -> Result<crate::config::CustomApp, ApiError> {
+fn validate_custom_app(name: &str, path: &str) -> Result<crate::core::config::CustomApp, ApiError> {
     let path = path.trim();
     let p = std::path::Path::new(path);
     let ext_ok = p.extension().is_some_and(|e| {
@@ -69,7 +69,7 @@ fn validate_custom_app(name: &str, path: &str) -> Result<crate::config::CustomAp
     if name.is_empty() {
         return Err(bad_request("application name is empty"));
     }
-    Ok(crate::config::CustomApp {
+    Ok(crate::core::config::CustomApp {
         name,
         path: path.to_string(),
     })
@@ -85,7 +85,7 @@ pub(super) fn autostart_api_error(message: String) -> ApiError {
 /// out-of-range values. Infallible by design — validation clamps rather than
 /// rejects, so a crafted PUT can never poison the editor.
 fn apply_settings_dto(inner: &mut Inner, settings: crate::api::dto::SettingsDto) {
-    let mut settings: crate::config::Settings = settings.into();
+    let mut settings: crate::core::config::Settings = settings.into();
     settings.validate();
     inner.draft.settings = settings;
 }
@@ -101,7 +101,7 @@ fn validate_app_shortcuts(
 ) -> Result<(), ApiError> {
     for (action, keys) in shortcuts {
         for key in keys {
-            if !crate::config::validate_app_shortstroke(key) {
+            if !crate::core::config::validate_app_shortstroke(key) {
                 return Err(bad_request(format!(
                     "invalid app shortcut '{key}' for '{action}'"
                 )));
@@ -120,7 +120,8 @@ fn apply_options_dto(
     // redundant HKCU write on every Settings save (R-01). A registry failure is
     // surfaced to the UI as an Internal error instead of a false success.
     if inner.draft.auto_start != options.auto_start {
-        crate::autostart::set_auto_start(options.auto_start).map_err(autostart_api_error)?;
+        crate::platform::autostart::set_auto_start(options.auto_start)
+            .map_err(autostart_api_error)?;
     }
     apply_options_fields(inner, options);
     Ok(())
@@ -147,8 +148,8 @@ pub(super) fn autostart_needs_write(registered: bool, target: bool) -> bool {
 /// an external change flipped the registry): the next call re-derives the
 /// write from reality instead of assuming draft == registry.
 fn commit_autostart(target: bool) -> Result<(), ApiError> {
-    if autostart_needs_write(crate::autostart::is_auto_start(), target) {
-        crate::autostart::set_auto_start(target).map_err(autostart_api_error)?;
+    if autostart_needs_write(crate::platform::autostart::is_auto_start(), target) {
+        crate::platform::autostart::set_auto_start(target).map_err(autostart_api_error)?;
     }
     Ok(())
 }
@@ -176,7 +177,7 @@ pub(super) fn apps_list(
         // Installed enumeration is expensive (Start Menu + registry)
         // and runs synchronously on this worker, so it is cached in
         // Inner state; see INSTALLED_APPS_TTL_SECS / installed_cache_fresh.
-        let cap = crate::config::loaded_settings().app_list_cap;
+        let cap = crate::core::config::loaded_settings().app_list_cap;
         if !installed_cache_fresh(&inner.installed_cache, cap) {
             let found = apps::enumerate_installed_apps();
             inner.installed_cache = Some((Instant::now(), cap, found));
@@ -288,7 +289,7 @@ pub(super) fn settings_set(
     // snapshot explicitly: app enumeration reads app-list cap /
     // min-window from it and must see the new values immediately.
     // (`SettingsApply` gets this via `save()` instead.)
-    crate::config::refresh_loaded_settings(&inner.draft.settings);
+    crate::core::config::refresh_loaded_settings(&inner.draft.settings);
     // Autostart is owned by AppOptionsSet, which the Settings view calls
     // immediately afterwards. Re-writing the OLD value here was both
     // redundant and misleading (R-01); do not touch the registry here.
@@ -333,7 +334,7 @@ pub(super) fn settings_apply(
     // Refresh the loaded snapshot eagerly (mirrors `SettingsSet`):
     // `save()` below refreshes again on success, but a failed save
     // must not leave it stale against the mutated draft.
-    crate::config::refresh_loaded_settings(&inner.draft.settings);
+    crate::core::config::refresh_loaded_settings(&inner.draft.settings);
     inner.push_history();
     // Persist before any native side-effect: if the disk write
     // fails the command errors (no false success), the draft stays
@@ -352,7 +353,7 @@ pub(super) fn settings_apply(
     // until a caller can change them here).
     if inner.draft.hotkeys != hotkeys_before {
         ctx.notifier
-            .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+            .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
     }
     inner.log("info", "Settings and application options updated");
     ok()
@@ -404,7 +405,7 @@ pub(super) fn hotkeys_set(
             .map_err(ApiError::Internal)?;
         // F5: register the combined global + profile-switch map.
         ctx.notifier
-            .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+            .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
         inner.log("info", "Hotkeys updated");
         ok()
     }
@@ -428,7 +429,7 @@ pub(super) fn hotkeys_resume(
     // profile-switch map, never the global map alone — a capture
     // suspend must not silently drop profile hotkeys.
     ctx.notifier
-        .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+        .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
     ok()
 }
 
@@ -447,9 +448,9 @@ pub(super) fn set_profile_hotkey(
     let binding = binding.trim().to_string();
     if !binding.is_empty() {
         let key = format!("profile_switch:{name}");
-        match crate::system::classify_binding(&key, &binding) {
-            crate::system::BindingClass::Register(..) => {}
-            crate::system::BindingClass::Failure(entry) => {
+        match crate::platform::system::classify_binding(&key, &binding) {
+            crate::platform::system::BindingClass::Register(..) => {}
+            crate::platform::system::BindingClass::Failure(entry) => {
                 return Err(bad_request(format!("invalid profile hotkey: {entry}")));
             }
         }
@@ -466,7 +467,7 @@ pub(super) fn set_profile_hotkey(
         .save_hotkey_bindings_only()
         .map_err(ApiError::Internal)?;
     ctx.notifier
-        .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
+        .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
     if binding.is_empty() {
         inner.log("info", format!("Cleared hotkey for profile {name}"));
     } else {

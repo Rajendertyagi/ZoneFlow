@@ -30,9 +30,9 @@ use std::sync::Arc;
 use gpui_kit::*;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::contracts::host_ops::HostWindowOps;
-use crate::contracts::shutdown::ShutdownSignal;
-use crate::contracts::ui::UiEvent;
+use crate::core::contracts::host_ops::HostWindowOps;
+use crate::core::contracts::shutdown::ShutdownSignal;
+use crate::core::contracts::ui::UiEvent;
 use crate::gui::bridge::{spawn_bridge, spawn_watcher, BridgeCmdTx, BridgeDeps, CommandRequest};
 use crate::gui::services::AppServices;
 
@@ -535,8 +535,8 @@ mod gui_tests {
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             drop(cmd_requests_rx);
             let (to_ui_tx, _to_ui_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+                tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+            let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
             let app_store = app.new(|_| state::AppStore::new());
             let editor_store = app.new(|_| state::EditorStore::new());
             let dialog_service = app.new(|_| state::DialogService::new());

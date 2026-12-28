@@ -12,8 +12,8 @@ use std::sync::Arc;
 use gpui_kit::*;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::contracts::shutdown::ShutdownSignal;
-use crate::contracts::ui::UiEvent;
+use crate::core::contracts::shutdown::ShutdownSignal;
+use crate::core::contracts::ui::UiEvent;
 use crate::gui::bridge::CommandRequest;
 use crate::gui::settings::SettingsForm;
 use crate::gui::state::{AppStore, ApplyResultsStore, CanvasStore, DialogService, EditorStore};

@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::default_hotkeys;
+use crate::core::config::default_hotkeys;
 
 #[test]
 fn all_default_bindings_have_actions_and_parse() {
@@ -221,7 +221,7 @@ fn startup_auto_apply_is_never_bindable_and_zone_cycle_classifies() {
 
 #[test]
 fn combined_bindings_includes_profile_hotkeys_and_skips_empty() {
-    let mut cfg = crate::config::default_config();
+    let mut cfg = crate::core::config::default_config();
     // No profile hotkeys yet: combined map is exactly the global map.
     assert_eq!(combined_bindings(&cfg), cfg.hotkeys);
     cfg.profiles.get_mut("Coding").unwrap().hotkey = "Ctrl+Alt+F9".into();

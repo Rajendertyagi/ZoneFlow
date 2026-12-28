@@ -17,7 +17,7 @@ fn worker_window_rect(hwnd: windows::Win32::Foundation::HWND) -> (i32, i32, i32,
 
 #[test]
 fn move_window_records_original_rect_once_and_restore_unsnap_restores_it() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -64,7 +64,7 @@ fn move_window_records_original_rect_once_and_restore_unsnap_restores_it() {
         "second snap must not overwrite the original rect"
     );
     assert!(
-        crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+        crate::platform::win32::wait_until(std::time::Duration::from_secs(5), || {
             let (_, _, bw, bh) = worker_window_rect(hwnd_h);
             (bw - ow).abs() > 40 || (bh - oh).abs() > 40
         }),
@@ -78,7 +78,7 @@ fn move_window_records_original_rect_once_and_restore_unsnap_restores_it() {
     pump_worker_test_messages();
     assert!(!inner.unsnap_cache.contains(hwnd), "entry consumed");
     assert!(
-        crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+        crate::platform::win32::wait_until(std::time::Duration::from_secs(5), || {
             let (_, _, rw, rh) = worker_window_rect(hwnd_h);
             (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4
         }),
@@ -86,7 +86,7 @@ fn move_window_records_original_rect_once_and_restore_unsnap_restores_it() {
     );
     let (rx, ry, rw, rh) = worker_window_rect(hwnd_h);
     assert!(
-        crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+        crate::platform::win32::wait_until(std::time::Duration::from_secs(5), || {
             let (rx, ry, _, _) = worker_window_rect(hwnd_h);
             (rx - bx).abs() <= 4 && (ry - by).abs() <= 4
         }),
@@ -102,7 +102,7 @@ fn move_window_records_original_rect_once_and_restore_unsnap_restores_it() {
 
 #[test]
 fn restore_unsnap_setting_off_is_noop_and_keeps_entry() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -191,7 +191,7 @@ fn drain_auto_snap_result(queue: &NativeQueue) -> Option<(isize, bool)> {
 
 #[test]
 fn auto_snap_zone_for_path_matches_path_and_exe_assignments() {
-    use crate::engine_core::Rect;
+    use crate::core::engine_core::Rect;
     let mut cfg = default_config();
     let mut z1 = Zone::new(1, "PathZone", "a.exe", 0.0, 0.0, 50.0, 100.0);
     z1.path = r"C:\Apps\a.exe".into();
@@ -220,7 +220,7 @@ fn auto_snap_zone_for_path_matches_path_and_exe_assignments() {
 
 #[test]
 fn auto_snap_window_snaps_matching_window_and_records_unsnap() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -249,13 +249,13 @@ fn auto_snap_window_snaps_matching_window_and_records_unsnap() {
         "pre-snap rect must be recorded (F4)"
     );
     // Window now sits in zone A (left half of the work area).
-    let area = crate::engine::work_area();
-    let zone_rect = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
+    let area = crate::platform::win32::work_area();
+    let zone_rect = crate::core::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
     // Outer width includes the invisible DWM frame borders the move
     // compensates for, so allow border-scale slack (but far less than
     // the original 420px width).
     assert!(
-        crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+        crate::platform::win32::wait_until(std::time::Duration::from_secs(5), || {
             let (x, _y, w, _h) = worker_window_rect(hwnd_h);
             (x - zone_rect.x).abs() <= 8 && (w - zone_rect.w).abs() <= 24
         }),
@@ -268,7 +268,7 @@ fn auto_snap_window_snaps_matching_window_and_records_unsnap() {
 
 #[test]
 fn auto_snap_window_no_match_reports_false_and_does_not_move() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -393,7 +393,7 @@ fn create_fixed_test_window(x: i32, y: i32, w: i32, h: i32) -> windows::Win32::F
 
 #[test]
 fn auto_snap_window_move_only_for_non_sizebox_window() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -414,10 +414,10 @@ fn auto_snap_window_move_only_for_non_sizebox_window() {
     pump_worker_test_messages();
 
     assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, true)));
-    let area = crate::engine::work_area();
-    let zone_rect = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
+    let area = crate::platform::win32::work_area();
+    let zone_rect = crate::core::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
     assert!(
-        crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+        crate::platform::win32::wait_until(std::time::Duration::from_secs(5), || {
             let (x, y, w, h) = worker_window_rect(hwnd_h);
             (x - zone_rect.x).abs() <= 8
                 && (y - zone_rect.y).abs() <= 8
@@ -433,7 +433,7 @@ fn auto_snap_window_move_only_for_non_sizebox_window() {
 fn worker_restore_action_unsnaps_snapped_window() {
     // Win+Down on a snapped, non-maximized window with a cache entry
     // restores the pre-snap size (worker-level F4 matrix row).
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -453,10 +453,10 @@ fn worker_restore_action_unsnaps_snapped_window() {
     )
     .unwrap();
     pump_worker_test_messages();
-    crate::engine::focus_window_attached(hwnd_h);
+    crate::platform::win32::focus_window_attached(hwnd_h);
     pump_worker_test_messages();
     assert!(
-        crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+        crate::platform::win32::wait_until(std::time::Duration::from_secs(5), || {
             // SAFETY: GetForegroundWindow takes no arguments and reads no
             // caller memory.
             let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
@@ -473,7 +473,7 @@ fn worker_restore_action_unsnaps_snapped_window() {
     pump_worker_test_messages();
     assert!(!inner.unsnap_cache.contains(hwnd), "entry consumed");
     assert!(
-        crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+        crate::platform::win32::wait_until(std::time::Duration::from_secs(5), || {
             let (_, _, rw, rh) = worker_window_rect(hwnd_h);
             (rw - ow).abs() <= 4 && (rh - oh).abs() <= 4
         }),
@@ -484,8 +484,8 @@ fn worker_restore_action_unsnaps_snapped_window() {
 
 #[test]
 fn union_rect_matches_zones_accepts_bbox_and_rejects_others() {
-    use crate::engine_core::Rect;
-    use crate::native_loop::OverlayZone;
+    use crate::core::engine_core::Rect;
+    use crate::platform::native::OverlayZone;
     let zones = vec![
         OverlayZone {
             id: 1,
@@ -581,7 +581,7 @@ fn union_rect_matches_zones_accepts_bbox_and_rejects_others() {
 
 #[test]
 fn move_window_union_accepts_bbox_and_rejects_bogus_rect() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -592,7 +592,7 @@ fn move_window_union_accepts_bbox_and_rejects_bogus_rect() {
     let original = worker_window_rect(hwnd_h);
 
     let zones = inner.drag_zones();
-    let union = crate::engine_core::zones_span_union(zones[0].rect, zones[1].rect);
+    let union = crate::core::engine_core::zones_span_union(zones[0].rect, zones[1].rect);
 
     // Reject: a rect that is not the zones' bounding box (shifted).
     let bogus = RectDto {
@@ -637,7 +637,7 @@ fn move_window_union_accepts_bbox_and_rejects_bogus_rect() {
     pump_worker_test_messages();
     assert!(inner.unsnap_cache.contains(hwnd));
     assert!(
-        crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+        crate::platform::win32::wait_until(std::time::Duration::from_secs(5), || {
             let (x, y, w, h) = worker_window_rect(hwnd_h);
             (w - union.w).abs() <= 24
                 && (h - union.h).abs() <= 24
@@ -655,8 +655,8 @@ fn drain_snap_assist(
     queue: &NativeQueue,
 ) -> Option<(
     i32,
-    crate::engine_core::Rect,
-    Vec<crate::native_loop::AssistCandidate>,
+    crate::core::engine_core::Rect,
+    Vec<crate::platform::native::AssistCandidate>,
 )> {
     queue.drain().iter().find_map(|m| match m {
         NativeMessage::ShowSnapAssist {
@@ -671,8 +671,8 @@ fn drain_snap_assist(
 
 #[test]
 fn intersecting_zone_ids_and_zones_bbox() {
-    use crate::engine_core::Rect;
-    use crate::native_loop::OverlayZone;
+    use crate::core::engine_core::Rect;
+    use crate::platform::native::OverlayZone;
     let zones = vec![
         OverlayZone {
             id: 1,
@@ -745,7 +745,7 @@ fn intersecting_zone_ids_and_zones_bbox() {
 fn assist_fact(
     hwnd: isize,
     pid: u32,
-    rect: crate::engine_core::Rect,
+    rect: crate::core::engine_core::Rect,
     cloaked: bool,
     iconic: bool,
     elevation_blocked: bool,
@@ -762,9 +762,9 @@ fn assist_fact(
     }
 }
 
-fn assist_test_zones() -> Vec<crate::native_loop::OverlayZone> {
-    use crate::engine_core::Rect;
-    use crate::native_loop::OverlayZone;
+fn assist_test_zones() -> Vec<crate::platform::native::OverlayZone> {
+    use crate::core::engine_core::Rect;
+    use crate::platform::native::OverlayZone;
     vec![
         OverlayZone {
             id: 1,
@@ -801,7 +801,7 @@ fn assist_test_zones() -> Vec<crate::native_loop::OverlayZone> {
 
 #[test]
 fn assist_candidates_filter_and_cap() {
-    use crate::engine_core::Rect;
+    use crate::core::engine_core::Rect;
     let own = 999u32;
     let r = Rect {
         x: 0,
@@ -829,7 +829,7 @@ fn assist_candidates_filter_and_cap() {
 
 #[test]
 fn assist_occupancy_matrix() {
-    use crate::engine_core::Rect;
+    use crate::core::engine_core::Rect;
     let own = 999u32;
     let zones = assist_test_zones();
     let z1 = zones[0].rect;
@@ -930,7 +930,7 @@ fn assist_shell_classes_are_excluded() {
 
 #[test]
 fn assist_payload_decision_matrix() {
-    use crate::engine_core::Rect;
+    use crate::core::engine_core::Rect;
     let own = 999u32;
     let zones = assist_test_zones();
     let candidate = assist_fact(
@@ -1042,7 +1042,7 @@ fn move_window_union_rejected_shows_no_assist() {
 
 #[test]
 fn move_window_records_last_zone_and_setting_off_shows_no_assist() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -1077,7 +1077,7 @@ fn move_window_records_last_zone_and_setting_off_shows_no_assist() {
 
 #[test]
 fn move_window_union_records_intersecting_set() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -1087,7 +1087,7 @@ fn move_window_union_records_intersecting_set() {
     let hwnd_h = create_worker_test_window(200, 200, 420, 320);
     let hwnd = hwnd_h.0 as isize;
     let zones = inner.drag_zones();
-    let union = crate::engine_core::zones_span_union(zones[0].rect, zones[1].rect);
+    let union = crate::core::engine_core::zones_span_union(zones[0].rect, zones[1].rect);
     handle(
         CommandPayload::MoveWindowUnion {
             hwnd,
@@ -1113,7 +1113,7 @@ fn move_window_union_records_intersecting_set() {
 
 #[test]
 fn auto_snap_fallback_snaps_into_last_zone() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -1139,10 +1139,10 @@ fn auto_snap_fallback_snaps_into_last_zone() {
         Some((hwnd, true)),
         "memory fallback must snap the unassigned window"
     );
-    let area = crate::engine::work_area();
-    let zone_rect = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
+    let area = crate::platform::win32::work_area();
+    let zone_rect = crate::core::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
     assert!(
-        crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+        crate::platform::win32::wait_until(std::time::Duration::from_secs(5), || {
             let (x, _y, _w, _h) = worker_window_rect(hwnd_h);
             (x - zone_rect.x).abs() <= 8
         }),
@@ -1158,7 +1158,7 @@ fn auto_snap_fallback_snaps_into_last_zone() {
 
 #[test]
 fn auto_snap_fallback_setting_off_and_missing_zone_do_not_snap() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -1199,7 +1199,7 @@ fn auto_snap_fallback_setting_off_and_missing_zone_do_not_snap() {
 
 #[test]
 fn auto_snap_assignment_beats_memory() {
-    let _guard = crate::engine::REAL_WINDOW_TEST_LOCK
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let (mut inner, queue, shutdown, mut cache) = setup();
@@ -1227,10 +1227,10 @@ fn auto_snap_assignment_beats_memory() {
     .unwrap();
     pump_worker_test_messages();
     assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, true)));
-    let area = crate::engine::work_area();
-    let zone1 = crate::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
+    let area = crate::platform::win32::work_area();
+    let zone1 = crate::core::engine_core::zone_pixels(&inner.draft.active().zones[0], area);
     assert!(
-        crate::engine::wait_until(std::time::Duration::from_secs(5), || {
+        crate::platform::win32::wait_until(std::time::Duration::from_secs(5), || {
             let (x, _y, _w, _h) = worker_window_rect(hwnd_h);
             (x - zone1.x).abs() <= 8
         }),

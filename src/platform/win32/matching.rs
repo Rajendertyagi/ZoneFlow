@@ -1,8 +1,8 @@
 //! Window enumeration, path matching, and zone-to-process resolution.
 
 use super::window::{is_real_window_min_inner, process_path, window_title};
-use crate::config::Zone;
-use crate::engine_core::{CandidateWindow, Rect};
+use crate::core::config::Zone;
+use crate::core::engine_core::{CandidateWindow, Rect};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -397,7 +397,7 @@ pub(super) fn zone_needs_launch(
     launch: bool,
     running_paths: &[String],
 ) -> bool {
-    if !launch || matches!(zone.launch_mode, crate::config::LaunchMode::Attach) {
+    if !launch || matches!(zone.launch_mode, crate::core::config::LaunchMode::Attach) {
         return false;
     }
     match resolution {

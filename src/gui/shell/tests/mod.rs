@@ -3,8 +3,8 @@
 use super::modal::{exit_save_steps, run_exit_save_steps};
 use crate::api::commands::CommandPayload;
 use crate::api::dto::{AppOptionsDto, SettingsDto};
-use crate::config::CloseAction;
-use crate::contracts::ui::DirtyIntent;
+use crate::core::config::CloseAction;
+use crate::core::contracts::ui::DirtyIntent;
 use crate::gui::services::AppServices;
 use crate::gui::settings::PendingCloseValues;
 use crate::gui::state::{
@@ -48,13 +48,13 @@ fn setup_exit_save_harness(
     fail: bool,
 ) -> (
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    tokio::sync::oneshot::Receiver<crate::contracts::ui::DirtyOutcome>,
+    tokio::sync::oneshot::Receiver<crate::core::contracts::ui::DirtyOutcome>,
 ) {
     let (cmd_requests_tx, mut cmd_requests_rx) =
         tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
     let (to_ui_tx, _to_ui_rx) =
-        tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-    let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+        tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+    let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
     let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded_pump = recorded.clone();
     app.spawn(async move |_cx| {
@@ -143,7 +143,7 @@ fn exit_save_applies_pending_form_values_before_save(cx: &mut gpui_kit::TestAppC
     assert!(recorded[2].contains("Save"), "{}", recorded[2]);
     assert_eq!(
         reply_rx.try_recv(),
-        Ok(crate::contracts::ui::DirtyOutcome::Discard)
+        Ok(crate::core::contracts::ui::DirtyOutcome::Discard)
     );
     window.update(|_, app| {
         assert!(dialog_service(app).read(app).current.is_none());
@@ -168,7 +168,7 @@ fn exit_save_failure_answers_cancel_without_later_steps(cx: &mut gpui_kit::TestA
     assert!(recorded[0].contains("SettingsApply"), "{}", recorded[0]);
     assert_eq!(
         reply_rx.try_recv(),
-        Ok(crate::contracts::ui::DirtyOutcome::Cancel)
+        Ok(crate::core::contracts::ui::DirtyOutcome::Cancel)
     );
     window.update(|_, app| {
         assert!(dialog_service(app).read(app).current.is_none());
@@ -201,7 +201,7 @@ fn exit_confirm_resolution_does_not_steal_replacement_dialog(cx: &mut gpui_kit::
         });
         assert_eq!(
             exit_rx.try_recv(),
-            Ok(crate::contracts::ui::DirtyOutcome::Cancel)
+            Ok(crate::core::contracts::ui::DirtyOutcome::Cancel)
         );
         // Late completion of the exit save sequence must not answer
         // (or dismiss) the replacement dialog.
@@ -258,7 +258,7 @@ fn window_bounds_restore_from_sidecar(cx: &mut gpui_kit::TestAppContext) {
     let (cmd_tx, _cmd_rx) =
         tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
     let (to_ui_tx, _to_ui_rx) =
-        tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
+        tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
     cx.update(|app| {
         gpui_kit::init(app);
         let app_store = app.new(|_| AppStore::new());
@@ -267,7 +267,7 @@ fn window_bounds_restore_from_sidecar(cx: &mut gpui_kit::TestAppContext) {
         let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
         let canvas_store = app.new(|cx| CanvasStore::new(cx));
         let apply_results = app.new(|_| ApplyResultsStore::default());
-        let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
         app.set_global(AppServices {
             app_store,
             editor_store,

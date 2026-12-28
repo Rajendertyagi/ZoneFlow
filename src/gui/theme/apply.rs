@@ -37,7 +37,7 @@ impl Default for AppearancePreference {
 }
 
 fn appearance_path() -> PathBuf {
-    let mut p = crate::config::config_path();
+    let mut p = crate::core::config::config_path();
     p.pop();
     p.push("appearance.json");
     p

@@ -51,11 +51,11 @@ use overlay::{
 use queue::WND_QUEUE;
 use snap_assist::assist_hide;
 
-use crate::config::AppConfig;
-use crate::contracts::commands::{ApiError, Command, CommandPayload, TrayMenuState};
-use crate::engine_core::Rect;
-use crate::host::{DirtyIntent, UiEvent, View};
-use crate::system::{Action, HotkeyFailures, System};
+use crate::core::config::AppConfig;
+use crate::core::contracts::commands::{ApiError, Command, CommandPayload, TrayMenuState};
+use crate::core::engine_core::Rect;
+use crate::platform::host::{DirtyIntent, UiEvent, View};
+use crate::platform::system::{Action, HotkeyFailures, System};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -96,7 +96,10 @@ fn handle_tray_apply_reply(
     result: Result<Value, ApiError>,
     name: &str,
     to_ui: &tokio_mpsc::UnboundedSender<UiEvent>,
-) -> Option<(String, oneshot::Receiver<crate::host::DirtyOutcome>)> {
+) -> Option<(
+    String,
+    oneshot::Receiver<crate::platform::host::DirtyOutcome>,
+)> {
     match result {
         Ok(_) => None,
         Err(ApiError::DirtyState) => {
@@ -130,7 +133,10 @@ fn handle_tray_apply_reply(
 /// dropped sender leaves authoritative state untouched. No-op when nothing
 /// is pending; `Empty` keeps waiting without blocking the loop.
 fn poll_pending_confirm(
-    pending: &mut Option<(String, oneshot::Receiver<crate::host::DirtyOutcome>)>,
+    pending: &mut Option<(
+        String,
+        oneshot::Receiver<crate::platform::host::DirtyOutcome>,
+    )>,
     cmd_tx: &mpsc::Sender<Command>,
     pending_applies: &mut Vec<(String, oneshot::Receiver<Result<Value, ApiError>>)>,
     pending_save_for_switch: &mut Option<(String, oneshot::Receiver<Result<Value, ApiError>>)>,
@@ -140,7 +146,7 @@ fn poll_pending_confirm(
         Some((_, rx)) => rx.try_recv(),
     };
     match state {
-        Ok(crate::host::DirtyOutcome::Save) => {
+        Ok(crate::platform::host::DirtyOutcome::Save) => {
             if let Some((name, _)) = pending.take() {
                 let (reply, rx) = oneshot::channel();
                 if let Err(e) = cmd_tx.send(Command {
@@ -153,7 +159,7 @@ fn poll_pending_confirm(
                 }
             }
         }
-        Ok(crate::host::DirtyOutcome::Discard) => {
+        Ok(crate::platform::host::DirtyOutcome::Discard) => {
             if let Some((name, _)) = pending.take() {
                 // Keep the reply receiver (instead of dropping it) so the
                 // F5 HUD can show on this discard-and-apply success too.
@@ -171,7 +177,7 @@ fn poll_pending_confirm(
                 }
             }
         }
-        Ok(crate::host::DirtyOutcome::Cancel) => {
+        Ok(crate::platform::host::DirtyOutcome::Cancel) => {
             if let Some((name, _)) = pending.take() {
                 tracing::info!(profile = %name, "tray profile switch cancelled (dirty draft)");
             }
@@ -254,7 +260,7 @@ fn send_exit_command(cmd_tx: &mpsc::Sender<Command>, shutdown: &ShutdownHandle) 
 /// the GUI dirty-confirm answer (Save/Discard = proceed; Cancel/dropped
 /// = abort).
 enum ExitProbe {
-    Confirm(oneshot::Receiver<crate::host::DirtyOutcome>),
+    Confirm(oneshot::Receiver<crate::platform::host::DirtyOutcome>),
     Abort,
 }
 
@@ -303,7 +309,7 @@ fn exit_probe_outcome(
 /// or the user discarded it) exits.
 fn poll_pending_exit(
     probe: &mut Option<oneshot::Receiver<Result<Value, ApiError>>>,
-    pending: &mut Option<oneshot::Receiver<crate::host::DirtyOutcome>>,
+    pending: &mut Option<oneshot::Receiver<crate::platform::host::DirtyOutcome>>,
     cmd_tx: &mpsc::Sender<Command>,
     shutdown: &ShutdownHandle,
     to_ui: &tokio_mpsc::UnboundedSender<UiEvent>,
@@ -332,11 +338,14 @@ fn poll_pending_exit(
     match pending.as_mut() {
         None => {}
         Some(rx) => match rx.try_recv() {
-            Ok(crate::host::DirtyOutcome::Save | crate::host::DirtyOutcome::Discard) => {
+            Ok(
+                crate::platform::host::DirtyOutcome::Save
+                | crate::platform::host::DirtyOutcome::Discard,
+            ) => {
                 pending.take();
                 send_exit_command(cmd_tx, shutdown);
             }
-            Ok(crate::host::DirtyOutcome::Cancel) => {
+            Ok(crate::platform::host::DirtyOutcome::Cancel) => {
                 pending.take();
                 tracing::info!("exit cancelled (dirty draft)");
             }
@@ -592,7 +601,7 @@ impl NativeLoop {
         }
         .map_err(|e| format!("hidden window creation failed: {e}"))?;
 
-        let work = crate::engine::work_area();
+        let work = crate::platform::win32::work_area();
         // SAFETY: OVERLAY_CLASS is registered; the layered/ex-transparent/
         // topmost/no-activate/toolwindow styles are valid flags; all coordinates
         // are by value. WS_EX_TRANSPARENT makes it click-through, WS_EX_TOPMOST
@@ -666,9 +675,9 @@ impl NativeLoop {
         // Startup overlay zones include labels from the selected profile so the
         // very first drag already shows index badges and short zone names.
         let initial_zones: Vec<OverlayZone> = {
-            let area = crate::engine::work_area();
+            let area = crate::platform::win32::work_area();
             let profile = cfg.active();
-            crate::engine_core::compute_zones(profile, area)
+            crate::core::engine_core::compute_zones(profile, area)
                 .into_iter()
                 .zip(profile.zones.iter())
                 .map(|((id, rect), zone)| OverlayZone {
@@ -763,8 +772,10 @@ impl NativeLoop {
             Vec::new();
         // At most one dirty-confirm at a time; later tray applies wait in
         // `pending_applies` until it resolves.
-        let mut pending_confirm: Option<(String, oneshot::Receiver<crate::host::DirtyOutcome>)> =
-            None;
+        let mut pending_confirm: Option<(
+            String,
+            oneshot::Receiver<crate::platform::host::DirtyOutcome>,
+        )> = None;
         // Save dispatched for a pending tray switch (Save answer): the
         // clean ProfileApply retry is released only when this reply lands
         // Ok (see `poll_pending_save_for_switch`).
@@ -776,7 +787,7 @@ impl NativeLoop {
         // the GUI dirty-confirm answer. A second Exit while either is
         // pending is ignored (single-shot), so intents cannot stack.
         let mut pending_exit_probe: Option<oneshot::Receiver<Result<Value, ApiError>>> = None;
-        let mut pending_exit: Option<oneshot::Receiver<crate::host::DirtyOutcome>> = None;
+        let mut pending_exit: Option<oneshot::Receiver<crate::platform::host::DirtyOutcome>> = None;
         loop {
             let timeout = loop_timeout_ms(gesture.active, self.flash_until, Instant::now());
             // SAFETY: `self.event` is a valid manual-reset event created before

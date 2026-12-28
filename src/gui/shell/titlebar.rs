@@ -233,7 +233,7 @@ impl RootView {
 
 #[cfg(test)]
 mod tests {
-    use crate::host::{is_minimized_restore_target, is_restore_target};
+    use crate::platform::host::{is_minimized_restore_target, is_restore_target};
 
     const OUR_PID: u32 = 42;
     const OTHER_PID: u32 = 999;

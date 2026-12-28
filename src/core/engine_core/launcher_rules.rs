@@ -1,5 +1,5 @@
 use super::geometry::Rect;
-use crate::config::{Profile, Zone};
+use crate::core::config::{Profile, Zone};
 
 /// Choose the executable to launch: the stored full path when present,
 /// otherwise the exe name (resolved via PATH). AHK parity (§2c).

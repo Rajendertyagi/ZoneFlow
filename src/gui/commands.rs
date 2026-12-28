@@ -7,11 +7,11 @@ use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
 use crate::api::dto::{ApplyResultDto, PreviewDto, StateSnapshot};
+use crate::core::ui_core::geometry::ZoneRect;
+use crate::core::ui_core::selection::reconcile_selection;
 use crate::gui::bridge::CommandRequest;
 use crate::gui::services::AppServices;
 use crate::gui::state::{ApplyDtoOrInactive, StatusTone};
-use crate::ui_core::geometry::ZoneRect;
-use crate::ui_core::selection::reconcile_selection;
 
 /// Push an error notification through the editor window (no-op when no
 /// window is open).
@@ -373,16 +373,16 @@ pub fn run_apply(app: &mut App, payload: CommandPayload) {
         dialogs.update(cx, |d, cx| {
             d.show_dirty(
                 String::new(),
-                crate::contracts::ui::DirtyIntent::Apply,
+                crate::core::contracts::ui::DirtyIntent::Apply,
                 confirm_tx,
                 cx,
             )
         });
         let outcome = confirm_rx
             .await
-            .unwrap_or(crate::contracts::ui::DirtyOutcome::Cancel);
+            .unwrap_or(crate::core::contracts::ui::DirtyOutcome::Cancel);
         let retry = match outcome {
-            crate::contracts::ui::DirtyOutcome::Save => {
+            crate::core::contracts::ui::DirtyOutcome::Save => {
                 match dispatch_apply(&tx, CommandPayload::Save).await {
                     Ok(Ok(_)) => retry_payload(false),
                     Ok(Err(e)) => {
@@ -396,8 +396,8 @@ pub fn run_apply(app: &mut App, payload: CommandPayload) {
                     }
                 }
             }
-            crate::contracts::ui::DirtyOutcome::Discard => retry_payload(true),
-            crate::contracts::ui::DirtyOutcome::Cancel => return,
+            crate::core::contracts::ui::DirtyOutcome::Discard => retry_payload(true),
+            crate::core::contracts::ui::DirtyOutcome::Cancel => return,
         };
         match dispatch_apply(&tx, retry).await {
             Ok(result) => cx.update(|app| settle_apply(app, result)),
@@ -456,16 +456,16 @@ pub fn run_discardable(
                 dialogs.update(cx, |d, cx| {
                     d.show_dirty(
                         profile_label,
-                        crate::contracts::ui::DirtyIntent::SwitchProfile,
+                        crate::core::contracts::ui::DirtyIntent::SwitchProfile,
                         confirm_tx,
                         cx,
                     )
                 });
                 let outcome = confirm_rx
                     .await
-                    .unwrap_or(crate::contracts::ui::DirtyOutcome::Cancel);
+                    .unwrap_or(crate::core::contracts::ui::DirtyOutcome::Cancel);
                 let retry_payload = match outcome {
-                    crate::contracts::ui::DirtyOutcome::Save => {
+                    crate::core::contracts::ui::DirtyOutcome::Save => {
                         match dispatch_apply(&tx, CommandPayload::Save).await {
                             Ok(Ok(_)) => save_retry,
                             Ok(Err(e)) => {
@@ -479,8 +479,8 @@ pub fn run_discardable(
                             }
                         }
                     }
-                    crate::contracts::ui::DirtyOutcome::Discard => retry,
-                    crate::contracts::ui::DirtyOutcome::Cancel => return,
+                    crate::core::contracts::ui::DirtyOutcome::Discard => retry,
+                    crate::core::contracts::ui::DirtyOutcome::Cancel => return,
                 };
                 match dispatch_apply(&tx, retry_payload).await {
                     Ok(Ok(value)) => {

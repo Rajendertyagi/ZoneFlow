@@ -10,8 +10,8 @@ use tokio::sync::oneshot;
 
 use crate::api::commands::CommandPayload;
 use crate::api::dto::AppOptionsDto;
-use crate::config::CloseAction;
-use crate::contracts::ui::View;
+use crate::core::config::CloseAction;
+use crate::core::contracts::ui::View;
 use crate::gui::bridge::CommandRequest;
 use crate::gui::commands::push_error;
 use crate::gui::services::AppServices;

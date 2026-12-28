@@ -153,7 +153,7 @@ fn complete_open<E: std::fmt::Display>(
     result: Result<(AnyWindowHandle, Entity<RootView>), E>,
     editor_store: &Entity<crate::gui::state::EditorStore>,
     startup_failed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    shutdown: &std::sync::Arc<dyn crate::contracts::shutdown::ShutdownSignal>,
+    shutdown: &std::sync::Arc<dyn crate::core::contracts::shutdown::ShutdownSignal>,
 ) {
     // Exiting first (belt-and-braces for an already-resumed completion):
     // terminal cleanup only — capture the handle, clear opening state,
@@ -373,8 +373,8 @@ mod tests {
             let (cmd_requests_tx, _cmd_requests_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
             let (to_ui_tx, _to_ui_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::contracts::ui::UiEvent>();
-            let shutdown = crate::contracts::shutdown::AtomicShutdownSignal::arc();
+                tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+            let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
             let editor_store = app.new(|_| crate::gui::state::EditorStore::new());
             let app_store = app.new(|_| crate::gui::state::AppStore::new());
             let dialog_service = app.new(|_| crate::gui::state::DialogService::new());

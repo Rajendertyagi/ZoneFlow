@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine_core::snap_percent;
+use crate::core::engine_core::snap_percent;
 use crate::gui::theme::{parse_color, parse_color_or};
 
 fn tint_for(frame: &CanvasFrame, index: usize) -> Rgba {

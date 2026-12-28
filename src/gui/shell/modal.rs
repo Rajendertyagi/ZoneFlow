@@ -527,7 +527,7 @@ impl RootView {
                                 .on_click(move |_, _, cx| {
                                     save_svc.update(cx, |d, cx| {
                                         d.resolve_dirty_outcome(
-                                            crate::contracts::ui::DirtyOutcome::Save,
+                                            crate::core::contracts::ui::DirtyOutcome::Save,
                                             cx,
                                         )
                                     });
@@ -539,7 +539,7 @@ impl RootView {
                                 .on_click(move |_, _, cx| {
                                     discard_svc.update(cx, |d, cx| {
                                         d.resolve_dirty_outcome(
-                                            crate::contracts::ui::DirtyOutcome::Discard,
+                                            crate::core::contracts::ui::DirtyOutcome::Discard,
                                             cx,
                                         )
                                     });
@@ -577,7 +577,7 @@ impl RootView {
                                 .on_click(move |_, _, cx| {
                                     save_svc.update(cx, |d, cx| {
                                         d.resolve_dirty_outcome(
-                                            crate::contracts::ui::DirtyOutcome::Save,
+                                            crate::core::contracts::ui::DirtyOutcome::Save,
                                             cx,
                                         )
                                     });
@@ -589,7 +589,7 @@ impl RootView {
                                 .on_click(move |_, _, cx| {
                                     discard_svc.update(cx, |d, cx| {
                                         d.resolve_dirty_outcome(
-                                            crate::contracts::ui::DirtyOutcome::Discard,
+                                            crate::core::contracts::ui::DirtyOutcome::Discard,
                                             cx,
                                         )
                                     });

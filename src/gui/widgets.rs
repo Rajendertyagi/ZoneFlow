@@ -11,7 +11,7 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 
-use crate::config::{Profile, Zone};
+use crate::core::config::{Profile, Zone};
 
 /// Compact state pills: gpui-kit `Tag` at Small size — Applied =
 /// success, Selected = secondary (theme token pairs, so contrast
@@ -547,7 +547,7 @@ mod tests {
         profile_summary_line, zone_assigned_target, zone_cell_rects, zone_label_fits,
         zone_number_fits,
     };
-    use crate::config::{Profile, Zone};
+    use crate::core::config::{Profile, Zone};
 
     #[test]
     fn pluralize_zones_singular_plural() {
