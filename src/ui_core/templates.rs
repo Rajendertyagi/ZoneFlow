@@ -2,7 +2,7 @@
 //! `frontend/src/lib/components/Canvas/templates.ts` and
 //! `frontend/src/lib/state/profile-thumbnail.ts`.
 
-use crate::api::dto::ZoneDto;
+use crate::contracts::dto::ZoneDto;
 use crate::ui_core::geometry::RectPct;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

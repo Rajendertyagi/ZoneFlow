@@ -1,7 +1,7 @@
 //! Workflow rules ported from `frontend/src/lib/state/workflow.ts` that the
 //! backend does not own. GPUI-free so the default suite tests them.
 
-use crate::api::dto::ZoneDto;
+use crate::contracts::dto::ZoneDto;
 
 /// True when a zone carries any application-specific rule that `ZoneAssign`
 /// resets (D3). Mirrors the TS predicate field for field.

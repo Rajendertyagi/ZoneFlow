@@ -28,10 +28,6 @@ enum Layer {
 /// Format: "<relative_path_from_src> -> crate::<top_level_module>"
 /// Delete entries as each job (B4–B7, C1) completes; must be empty at Phase 7.
 const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[
-    // C2: ui_core -> api::dto (Job B6)
-    "ui_core/geometry.rs -> crate::api",
-    "ui_core/templates.rs -> crate::api",
-    "ui_core/workflow.rs -> crate::api",
     // C3: native_loop <-> api (Job C1)
     "native_loop.rs -> crate::api",
     // S1: gui -> host pure enums (Job B7)

@@ -6,7 +6,7 @@
 //! `SharedBoundary` type are reused from `engine_core`; everything else is
 //! ported from the TS originals with their tests.
 
-use crate::api::dto::ZoneDto;
+use crate::contracts::dto::ZoneDto;
 use crate::engine_core::{snap_percent, SharedBoundary};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
