@@ -4,22 +4,24 @@
 //! calls (including the 8-second launch wait). Never touches Win32 windows or
 //! tray/hotkey objects, and never blocks a Tokio worker.
 
-use super::commands::{handle, CommandContext, CommandPayload};
+#[cfg(test)]
+use super::commands::CommandPayload;
+use super::commands::{handle, CommandContext};
 use super::state::Inner;
+#[cfg(test)]
 use super::ApiError;
 use crate::config::AppConfig;
 use crate::native_loop::{NativeNotifier, ShutdownHandle};
 use crate::system::HotkeyFailures;
+#[cfg(test)]
 use serde_json::Value;
 use std::sync::mpsc;
 use std::sync::Arc;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::broadcast;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
-/// One command plus its oneshot reply channel.
-pub struct Command {
-    pub payload: CommandPayload,
-    pub reply: oneshot::Sender<Result<Value, ApiError>>,
-}
+pub use crate::contracts::commands::Command;
 
 /// Spawn the worker. It exits when every `Command` sender is dropped (main
 /// drops its clone at shutdown step 7, after all HTTP handlers have finished).

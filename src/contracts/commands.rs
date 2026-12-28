@@ -1,0 +1,341 @@
+//! Command payloads, worker error type, and tray menu snapshot (Layer 1).
+//!
+//! Shared across `native_loop`, `api`, and `gui` so lower layers never import
+//! upward into `api/`.
+
+use crate::contracts::dto::{
+    AppOptionsDto, AssignDto, MergeDto, RectDto, SettingsDto, SplitDto, ZoneDto,
+    ZoneGeometryUpdateDto,
+};
+use crate::contracts::hotkeys::Action;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use tokio::sync::oneshot;
+
+/// Error type returned by worker commands. The GPUI UI surfaces it as
+/// notification text; no HTTP status mapping remains.
+#[derive(Debug)]
+pub enum ApiError {
+    /// Dirty draft; save or discard first.
+    DirtyState,
+    /// Malformed or rejected input.
+    BadRequest(String),
+    /// Named resource missing.
+    NotFound(String),
+    /// Internal failure (serialization, disk I/O, …).
+    Internal(String),
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApiError::DirtyState => write!(f, "unsaved changes — save or discard first"),
+            ApiError::BadRequest(message) => write!(f, "{message}"),
+            ApiError::NotFound(what) => write!(f, "{what} not found"),
+            ApiError::Internal(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+/// Full-state snapshot pushed to the native tray menu on refresh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayMenuState {
+    pub applied: String,
+    pub selected: String,
+    pub profiles: Vec<String>,
+    pub enabled: bool,
+}
+
+/// One command plus its oneshot reply channel.
+pub struct Command {
+    pub payload: CommandPayload,
+    pub reply: oneshot::Sender<Result<Value, ApiError>>,
+}
+
+/// Every operation the worker can perform. Covers all §5 endpoints plus the
+/// native-side `Action` / `MoveWindow` inputs and shutdown.
+#[derive(Debug, Clone)]
+pub enum CommandPayload {
+    // --- state / status ---
+    StateGet,
+    StatusGet,
+    Shutdown,
+
+    // --- profiles (D6) ---
+    ProfilesList,
+    ProfileCreate {
+        name: String,
+        discard_dirty: bool,
+    },
+    ProfileRename {
+        name: String,
+        new_name: String,
+    },
+    ProfileDelete {
+        name: String,
+    },
+    ProfileDuplicate {
+        name: String,
+        new_name: String,
+    },
+    ProfileLoad {
+        name: String,
+        discard_dirty: bool,
+    },
+    ProfileSelect {
+        name: String,
+        discard_dirty: bool,
+    },
+    ProfileApply {
+        name: String,
+        discard_dirty: bool,
+    },
+
+    // --- zones ---
+    ZonesList,
+    ZoneCreate {
+        zone: ZoneDto,
+    },
+    ZoneUpdate {
+        id: i32,
+        zone: ZoneDto,
+    },
+    /// Set every zone's per-zone gap in the active profile as ONE history
+    /// entry (Inspector "Apply to all zones").
+    ZoneGapSetAll {
+        gap: i32,
+    },
+    ZonesBatchUpdate {
+        updates: Vec<ZoneGeometryUpdateDto>,
+    },
+    /// Apply a wizard template atomically (Task 4.5): `zones` are the
+    /// template's blank zones (ids ignored). With `replace`, the first
+    /// existing zone is reused in place (geometry + label only, other
+    /// fields preserved) and the rest are deleted; without it, every
+    /// template zone is created — and rejected up front when it would
+    /// overlap an existing zone. Validation completes before any
+    /// mutation, and the whole apply is ONE history entry.
+    WizardApply {
+        zones: Vec<ZoneDto>,
+        replace: bool,
+    },
+    ZoneDelete {
+        id: i32,
+    },
+    /// Remove every zone from the active profile as ONE history entry,
+    /// so a single Undo restores the whole set.
+    ZoneClear,
+    ZoneSplit {
+        id: i32,
+        spec: SplitDto,
+    },
+    ZoneMerge {
+        spec: MergeDto,
+    },
+    ZoneAssign {
+        id: i32,
+        spec: AssignDto,
+    },
+    ZoneUnassign {
+        id: i32,
+    },
+    Undo,
+    Redo,
+
+    // --- applications ---
+    AppsList {
+        source: String,
+    },
+    /// Add a portable/standalone executable to the library (Task F9).
+    CustomAppAdd {
+        name: String,
+        path: String,
+    },
+    /// Remove a custom library entry by path (Task F9).
+    CustomAppRemove {
+        path: String,
+    },
+
+    // --- actions (D1–D5) ---
+    Save,
+    /// Apply the selected profile. `discard_dirty` mirrors
+    /// `ProfileApply`: on a dirty draft the GUI confirms first, then
+    /// retries with `true` (Task 4.2).
+    Apply {
+        discard_dirty: bool,
+    },
+    /// Apply + launch missing apps; same dirty contract as `Apply`.
+    LaunchArrange {
+        discard_dirty: bool,
+    },
+    Preview,
+    Revert,
+    Disable,
+    Enable,
+
+    // --- settings / hotkeys / logs ---
+    SettingsGet,
+    SettingsSet {
+        settings: SettingsDto,
+    },
+    /// AppConfig-level options (autostart + close behavior) — no other command
+    /// exposes these, so the Settings view needs its own.
+    AppOptionsSet {
+        options: AppOptionsDto,
+    },
+    /// Apply settings and app options together as ONE mutation with a single
+    /// undo point. The Settings view uses this so one "Apply settings" click
+    /// cannot create two history entries. The two individual commands above are
+    /// kept for compatibility with other callers (e.g. CloseDialog).
+    SettingsApply {
+        settings: SettingsDto,
+        options: AppOptionsDto,
+    },
+    HotkeysGet,
+    HotkeysSet {
+        hotkeys: BTreeMap<String, String>,
+    },
+    /// Temporarily unregister all global hotkeys so the GUI capture
+    /// flow can receive keydowns for currently-registered combos
+    /// (Task F11/D1): the OS delivers registered combos as WM_HOTKEY,
+    /// never WM_KEYDOWN. Draft/config bindings are untouched; the
+    /// native thread's Finished ack still bumps the registration
+    /// sequence and republishes failures (empty while suspended).
+    HotkeysSuspend,
+    /// Re-register global hotkeys from the current draft bindings
+    /// after a capture-time suspend (Task F11/D1).
+    HotkeysResume,
+    /// Set (or clear, with an empty binding) one profile's switch hotkey
+    /// (F5). Validated against the binding grammar; unknown profiles are
+    /// `not_found`. Persists and re-registers the combined map.
+    SetProfileHotkey {
+        name: String,
+        binding: String,
+    },
+    LogsGet {
+        since: u64,
+    },
+
+    // --- native inputs ---
+    Action(Action),
+    MoveWindow {
+        hwnd: isize,
+        zone_id: i32,
+        /// True when this move came from a snap-assist thumbnail pick:
+        /// suppresses re-triggering the assist (drag-drop only trigger).
+        from_assist: bool,
+    },
+    /// Drop-outside unsnap restore (F4): restore the cached pre-snap size
+    /// keeping the current top-left, when the setting is on and an entry
+    /// exists. Fire-and-forget from the native drag release; no state
+    /// change is emitted.
+    RestoreUnsnap {
+        hwnd: isize,
+    },
+    /// The native thread found the mirrored unsnap entry stale at drag
+    /// start (the window no longer matches any zone, so it was already
+    /// unsnapped/resized by hand); drop the worker cache entry so a later
+    /// command's mirror re-push cannot resurrect it. Idempotent; no state
+    /// change is emitted.
+    UnsnapConsumed {
+        hwnd: isize,
+    },
+    /// Multi-zone span drop (F6): move `hwnd` to the bounding-box union
+    /// `rect`. The worker validates the rect against the active profile's
+    /// zones before moving.
+    MoveWindowUnion {
+        hwnd: isize,
+        rect: RectDto,
+    },
+    /// Auto-snap a newly shown window into its assigned zone (F7, Pass 3).
+    /// Sent by the native thread after the SHOW settle debounce; the
+    /// worker replies via `NativeMessage::AutoSnapResult`. No state
+    /// change is emitted.
+    AutoSnapWindow {
+        hwnd: isize,
+    },
+    /// Fire-and-forget acknowledgement sent by the native thread once it has
+    /// finished processing a `ReregisterHotkeys` message (U-03). It carries no
+    /// data; its only effects are bumping `hotkey_registration_seq` and making
+    /// the worker emit a post-registration `state-changed` so clients refresh
+    /// the shared failure slot after `System::publish_failures()` has run.
+    HotkeyRegistrationFinished,
+}
+
+impl CommandPayload {
+    /// Whether a *successful* command should broadcast a `state-changed` SSE
+    /// event. Strictly read-only commands return `false`: a client that
+    /// re-fetches its snapshot on `state-changed` would otherwise trigger yet
+    /// another event on every fetch — the idle-CPU feedback loop. Every
+    /// mutation/action returns `true` so the UI stays in sync after a real
+    /// state change.
+    ///
+    /// The match is deliberately exhaustive: adding a new variant forces the
+    /// author to decide whether it changes authoritative state.
+    pub fn emits_state_change(&self) -> bool {
+        match self {
+            // --- read-only: no authoritative state change ---
+            CommandPayload::StateGet
+            | CommandPayload::StatusGet
+            | CommandPayload::ProfilesList
+            | CommandPayload::ZonesList
+            | CommandPayload::AppsList { .. }
+            | CommandPayload::Preview
+            | CommandPayload::SettingsGet
+            | CommandPayload::HotkeysGet
+            // Suspend/Resume only queue a native re-registration; the
+            // Finished ack (emits=true) publishes the resulting state.
+            | CommandPayload::HotkeysSuspend
+            | CommandPayload::HotkeysResume
+            // Drop-outside unsnap restore changes no authoritative state.
+            | CommandPayload::RestoreUnsnap { .. }
+            // Stale-entry drop at drag start changes no authoritative state.
+            | CommandPayload::UnsnapConsumed { .. }
+            // Auto-snap is a fire-and-forget native round-trip; the
+            // AutoSnapResult/UnsnapMirror messages carry the outcome, not
+            // a state-changed broadcast.
+            | CommandPayload::AutoSnapWindow { .. }
+            | CommandPayload::LogsGet { .. } => false,
+
+            // --- mutations / actions ---
+            CommandPayload::Shutdown
+            | CommandPayload::ProfileCreate { .. }
+            | CommandPayload::ProfileRename { .. }
+            | CommandPayload::ProfileDelete { .. }
+            | CommandPayload::ProfileDuplicate { .. }
+            | CommandPayload::ProfileLoad { .. }
+            | CommandPayload::ProfileSelect { .. }
+            | CommandPayload::ProfileApply { .. }
+            | CommandPayload::ZoneCreate { .. }
+            | CommandPayload::ZoneUpdate { .. }
+            | CommandPayload::ZoneGapSetAll { .. }
+            | CommandPayload::ZonesBatchUpdate { .. }
+            | CommandPayload::WizardApply { .. }
+            | CommandPayload::ZoneDelete { .. }
+            | CommandPayload::ZoneClear
+            | CommandPayload::ZoneSplit { .. }
+            | CommandPayload::ZoneMerge { .. }
+            | CommandPayload::ZoneAssign { .. }
+            | CommandPayload::ZoneUnassign { .. }
+            | CommandPayload::Undo
+            | CommandPayload::Redo
+            | CommandPayload::Save
+            | CommandPayload::Apply { .. }
+            | CommandPayload::LaunchArrange { .. }
+            | CommandPayload::Revert
+            | CommandPayload::Disable
+            | CommandPayload::Enable
+            | CommandPayload::SettingsSet { .. }
+            | CommandPayload::AppOptionsSet { .. }
+            | CommandPayload::SettingsApply { .. }
+            | CommandPayload::HotkeysSet { .. }
+            | CommandPayload::CustomAppAdd { .. }
+            | CommandPayload::CustomAppRemove { .. }
+            | CommandPayload::Action(_)
+            | CommandPayload::MoveWindow { .. }
+            | CommandPayload::MoveWindowUnion { .. }
+            | CommandPayload::SetProfileHotkey { .. }
+            | CommandPayload::HotkeyRegistrationFinished => true,
+        }
+    }
+}

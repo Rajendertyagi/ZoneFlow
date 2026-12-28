@@ -6,11 +6,9 @@
 //! timeout (150 ms idle gesture detection → 16 ms active drag tracking) and a
 //! manual-reset shutdown event as handle 0.
 
-use crate::api::commands::CommandPayload;
-use crate::api::state::Inner;
-use crate::api::worker::Command;
-use crate::api::ApiError;
 use crate::config::AppConfig;
+use crate::contracts::commands::{ApiError, Command, CommandPayload, TrayMenuState};
+use crate::contracts::dto::RectDto;
 use crate::engine_core::Rect;
 use crate::host::{DirtyIntent, UiEvent, View};
 use crate::system::{Action, HotkeyFailures, System};
@@ -465,8 +463,8 @@ pub enum NativeMessage {
     /// the geometry windows were snapped into — so drag-start validation
     /// still passes after a Home select changed the selected profile.
     UnsnapMirror {
-        entries: Vec<(isize, crate::api::dto::RectDto)>,
-        applied_zones: Vec<crate::api::dto::RectDto>,
+        entries: Vec<(isize, RectDto)>,
+        applied_zones: Vec<RectDto>,
     },
     ShowOverlay,
     HideOverlay,
@@ -683,13 +681,12 @@ impl NativeNotifier {
 
     /// Full-state tray refresh (applied checkmark, selected bullet, profile
     /// list, Disable/Enable label). Idempotent — coalesces on overflow.
-    pub fn rebuild_menu(&self, inner: &Inner) {
-        let profiles: Vec<String> = inner.draft.profiles.keys().cloned().collect();
+    pub fn rebuild_menu(&self, state: TrayMenuState) {
         self.send(NativeMessage::RebuildMenu {
-            applied: inner.applied_profile.clone(),
-            selected: inner.selected_profile.clone(),
-            profiles,
-            enabled: inner.layout_enabled,
+            applied: state.applied,
+            selected: state.selected,
+            profiles: state.profiles,
+            enabled: state.enabled,
         });
     }
 
@@ -758,15 +755,15 @@ impl NativeNotifier {
     pub fn sync_unsnap_mirror(
         &self,
         cache: &crate::engine::UnsnapCache,
-        applied_zones: Vec<crate::api::dto::RectDto>,
+        applied_zones: Vec<RectDto>,
     ) {
-        let entries: Vec<(isize, crate::api::dto::RectDto)> = cache
+        let entries: Vec<(isize, RectDto)> = cache
             .map
             .iter()
             .map(|(hwnd, r)| {
                 (
                     *hwnd,
-                    crate::api::dto::RectDto {
+                    RectDto {
                         x: r.left,
                         y: r.top,
                         w: r.right - r.left,
@@ -1816,7 +1813,7 @@ fn drag_start_action(
 /// payload (F4 Pass 3). Pure: wholesale replacement is inherent — the
 /// returned map contains exactly `entries`, nothing carried over.
 fn mirror_from_entries(
-    entries: Vec<(isize, crate::api::dto::RectDto)>,
+    entries: Vec<(isize, RectDto)>,
 ) -> HashMap<isize, windows::Win32::Foundation::RECT> {
     entries
         .into_iter()
@@ -2146,14 +2143,28 @@ impl NativeLoop {
         // Send an initial full-state refresh so the tray reflects applied and
         // selected profiles from the very first frame.
         let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
-        let mut initial = Inner::new(cfg.clone());
-        initial.applied_profile = cfg.active_profile.clone();
-        initial.selected_profile = cfg.active_profile.clone();
-        notifier.rebuild_menu(&initial);
+        notifier.rebuild_menu(TrayMenuState {
+            applied: cfg.active_profile.clone(),
+            selected: cfg.active_profile.clone(),
+            profiles: cfg.profiles.keys().cloned().collect(),
+            enabled: true,
+        });
         notifier.set_toggle_label(true);
         // Startup overlay zones include labels from the selected profile so the
         // very first drag already shows index badges and short zone names.
-        let initial_zones = initial.overlay_zones();
+        let initial_zones: Vec<OverlayZone> = {
+            let area = crate::engine::work_area();
+            let profile = cfg.active();
+            crate::engine_core::compute_zones(profile, area)
+                .into_iter()
+                .zip(profile.zones.iter())
+                .map(|((id, rect), zone)| OverlayZone {
+                    id,
+                    rect,
+                    label: zone.label.clone(),
+                })
+                .collect()
+        };
         notifier.set_zones(initial_zones.clone());
         // F1/F4/F7 startup syncs: drag-snap options (incl. restore gate)
         // and the auto-snap toggle seed the native thread from Settings.
@@ -2358,11 +2369,7 @@ impl NativeLoop {
     /// Replace the unsnap mirror wholesale (F4 Pass 3): the worker's
     /// latest full cache state wins. The applied zones (N1) ride along
     /// in the same payload and replace wholesale too.
-    fn set_unsnap_mirror(
-        &mut self,
-        entries: Vec<(isize, crate::api::dto::RectDto)>,
-        applied_zones: Vec<crate::api::dto::RectDto>,
-    ) {
+    fn set_unsnap_mirror(&mut self, entries: Vec<(isize, RectDto)>, applied_zones: Vec<RectDto>) {
         self.unsnap_mirror = mirror_from_entries(entries);
         self.applied_zones = applied_zones
             .into_iter()
@@ -3634,7 +3641,7 @@ impl NativeLoop {
                 if let Err(e) = cmd_tx.send(Command {
                     payload: CommandPayload::MoveWindowUnion {
                         hwnd,
-                        rect: crate::api::dto::RectDto {
+                        rect: RectDto {
                             x: union.x,
                             y: union.y,
                             w: union.w,
@@ -5060,7 +5067,7 @@ mod tests {
         q.push(NativeMessage::UnsnapMirror {
             entries: vec![(
                 7,
-                crate::api::dto::RectDto {
+                RectDto {
                     x: 1,
                     y: 2,
                     w: 3,
@@ -5203,7 +5210,6 @@ mod tests {
     #[test]
     fn f4_mirror_replace_is_wholesale() {
         use super::mirror_from_entries;
-        use crate::api::dto::RectDto;
         let first = mirror_from_entries(vec![(
             1,
             RectDto {
@@ -5381,7 +5387,7 @@ mod tests {
         );
         notifier.sync_unsnap_mirror(
             &cache,
-            vec![crate::api::dto::RectDto {
+            vec![RectDto {
                 x: 10,
                 y: 20,
                 w: 960,
@@ -7183,11 +7189,13 @@ mod tests {
     fn notifier_rebuild_menu_pushes_full_state() {
         let queue = Arc::new(NativeQueue::new());
         let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
-        let mut inner = Inner::new(crate::config::default_config());
-        inner.applied_profile = "Coding".into();
-        inner.selected_profile = "Trading".into();
-        inner.layout_enabled = false;
-        notifier.rebuild_menu(&inner);
+        let cfg = crate::config::default_config();
+        notifier.rebuild_menu(TrayMenuState {
+            applied: "Coding".into(),
+            selected: "Trading".into(),
+            profiles: cfg.profiles.keys().cloned().collect(),
+            enabled: false,
+        });
         let drained = queue.drain();
         assert_eq!(drained.len(), 1);
         match &drained[0] {

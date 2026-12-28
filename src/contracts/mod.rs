@@ -4,6 +4,7 @@
 //! or `gpui_kit::`. Upper layers depend downward on `contracts`.
 
 pub mod app_text;
+pub mod commands;
 pub mod dto;
 pub mod hotkeys;
 pub mod ui;

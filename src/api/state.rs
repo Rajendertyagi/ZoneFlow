@@ -580,6 +580,16 @@ impl Inner {
         self.drag_zones()
     }
 
+    /// Snapshot of the fields needed to rebuild the native tray menu.
+    pub fn tray_menu_state(&self) -> crate::contracts::commands::TrayMenuState {
+        crate::contracts::commands::TrayMenuState {
+            applied: self.applied_profile.clone(),
+            selected: self.selected_profile.clone(),
+            profiles: self.draft.profiles.keys().cloned().collect(),
+            enabled: self.layout_enabled,
+        }
+    }
+
     /// Applied-profile zone rects (N1): the geometry windows were actually
     /// snapped into, as opposed to [`Self::drag_zones`] (selected profile).
     /// Sent alongside the unsnap mirror so drag-start validation can accept

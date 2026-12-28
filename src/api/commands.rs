@@ -5,9 +5,10 @@
 //! `Command` and await a oneshot reply.
 
 use super::dto::{
-    ApplyIntent, ApplyResultDto, AssignDto, MergeDto, PreviewDto, RectDto, SplitDto, ZoneDto,
-    ZoneGeometryUpdateDto, ZoneOutcomeDto, ZoneOutcomeStatus,
+    ApplyIntent, ApplyResultDto, PreviewDto, RectDto, ZoneDto, ZoneOutcomeDto, ZoneOutcomeStatus,
 };
+#[cfg(test)]
+use super::dto::{AssignDto, MergeDto, SplitDto, ZoneGeometryUpdateDto};
 use super::state::Inner;
 use super::ApiError;
 use crate::apps::{self, AppEntry};
@@ -19,293 +20,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Every operation the worker can perform. Covers all §5 endpoints plus the
-/// native-side `Action` / `MoveWindow` inputs and shutdown.
-#[derive(Debug, Clone)]
-pub enum CommandPayload {
-    // --- state / status ---
-    StateGet,
-    StatusGet,
-    Shutdown,
-
-    // --- profiles (D6) ---
-    ProfilesList,
-    ProfileCreate {
-        name: String,
-        discard_dirty: bool,
-    },
-    ProfileRename {
-        name: String,
-        new_name: String,
-    },
-    ProfileDelete {
-        name: String,
-    },
-    ProfileDuplicate {
-        name: String,
-        new_name: String,
-    },
-    ProfileLoad {
-        name: String,
-        discard_dirty: bool,
-    },
-    ProfileSelect {
-        name: String,
-        discard_dirty: bool,
-    },
-    ProfileApply {
-        name: String,
-        discard_dirty: bool,
-    },
-
-    // --- zones ---
-    ZonesList,
-    ZoneCreate {
-        zone: ZoneDto,
-    },
-    ZoneUpdate {
-        id: i32,
-        zone: ZoneDto,
-    },
-    /// Set every zone's per-zone gap in the active profile as ONE history
-    /// entry (Inspector "Apply to all zones").
-    ZoneGapSetAll {
-        gap: i32,
-    },
-    ZonesBatchUpdate {
-        updates: Vec<ZoneGeometryUpdateDto>,
-    },
-    /// Apply a wizard template atomically (Task 4.5): `zones` are the
-    /// template's blank zones (ids ignored). With `replace`, the first
-    /// existing zone is reused in place (geometry + label only, other
-    /// fields preserved) and the rest are deleted; without it, every
-    /// template zone is created — and rejected up front when it would
-    /// overlap an existing zone. Validation completes before any
-    /// mutation, and the whole apply is ONE history entry.
-    WizardApply {
-        zones: Vec<ZoneDto>,
-        replace: bool,
-    },
-    ZoneDelete {
-        id: i32,
-    },
-    /// Remove every zone from the active profile as ONE history entry,
-    /// so a single Undo restores the whole set.
-    ZoneClear,
-    ZoneSplit {
-        id: i32,
-        spec: SplitDto,
-    },
-    ZoneMerge {
-        spec: MergeDto,
-    },
-    ZoneAssign {
-        id: i32,
-        spec: AssignDto,
-    },
-    ZoneUnassign {
-        id: i32,
-    },
-    Undo,
-    Redo,
-
-    // --- applications ---
-    AppsList {
-        source: String,
-    },
-    /// Add a portable/standalone executable to the library (Task F9).
-    CustomAppAdd {
-        name: String,
-        path: String,
-    },
-    /// Remove a custom library entry by path (Task F9).
-    CustomAppRemove {
-        path: String,
-    },
-
-    // --- actions (D1–D5) ---
-    Save,
-    /// Apply the selected profile. `discard_dirty` mirrors
-    /// `ProfileApply`: on a dirty draft the GUI confirms first, then
-    /// retries with `true` (Task 4.2).
-    Apply {
-        discard_dirty: bool,
-    },
-    /// Apply + launch missing apps; same dirty contract as `Apply`.
-    LaunchArrange {
-        discard_dirty: bool,
-    },
-    Preview,
-    Revert,
-    Disable,
-    Enable,
-
-    // --- settings / hotkeys / logs ---
-    SettingsGet,
-    SettingsSet {
-        settings: super::dto::SettingsDto,
-    },
-    /// AppConfig-level options (autostart + close behavior) — no other command
-    /// exposes these, so the Settings view needs its own.
-    AppOptionsSet {
-        options: super::dto::AppOptionsDto,
-    },
-    /// Apply settings and app options together as ONE mutation with a single
-    /// undo point. The Settings view uses this so one "Apply settings" click
-    /// cannot create two history entries. The two individual commands above are
-    /// kept for compatibility with other callers (e.g. CloseDialog).
-    SettingsApply {
-        settings: super::dto::SettingsDto,
-        options: super::dto::AppOptionsDto,
-    },
-    HotkeysGet,
-    HotkeysSet {
-        hotkeys: BTreeMap<String, String>,
-    },
-    /// Temporarily unregister all global hotkeys so the GUI capture
-    /// flow can receive keydowns for currently-registered combos
-    /// (Task F11/D1): the OS delivers registered combos as WM_HOTKEY,
-    /// never WM_KEYDOWN. Draft/config bindings are untouched; the
-    /// native thread's Finished ack still bumps the registration
-    /// sequence and republishes failures (empty while suspended).
-    HotkeysSuspend,
-    /// Re-register global hotkeys from the current draft bindings
-    /// after a capture-time suspend (Task F11/D1).
-    HotkeysResume,
-    /// Set (or clear, with an empty binding) one profile's switch hotkey
-    /// (F5). Validated against the binding grammar; unknown profiles are
-    /// `not_found`. Persists and re-registers the combined map.
-    SetProfileHotkey {
-        name: String,
-        binding: String,
-    },
-    LogsGet {
-        since: u64,
-    },
-
-    // --- native inputs ---
-    Action(Action),
-    MoveWindow {
-        hwnd: isize,
-        zone_id: i32,
-        /// True when this move came from a snap-assist thumbnail pick:
-        /// suppresses re-triggering the assist (drag-drop only trigger).
-        from_assist: bool,
-    },
-    /// Drop-outside unsnap restore (F4): restore the cached pre-snap size
-    /// keeping the current top-left, when the setting is on and an entry
-    /// exists. Fire-and-forget from the native drag release; no state
-    /// change is emitted.
-    RestoreUnsnap {
-        hwnd: isize,
-    },
-    /// The native thread found the mirrored unsnap entry stale at drag
-    /// start (the window no longer matches any zone, so it was already
-    /// unsnapped/resized by hand); drop the worker cache entry so a later
-    /// command's mirror re-push cannot resurrect it. Idempotent; no state
-    /// change is emitted.
-    UnsnapConsumed {
-        hwnd: isize,
-    },
-    /// Multi-zone span drop (F6): move `hwnd` to the bounding-box union
-    /// `rect`. The worker validates the rect against the active profile's
-    /// zones before moving.
-    MoveWindowUnion {
-        hwnd: isize,
-        rect: RectDto,
-    },
-    /// Auto-snap a newly shown window into its assigned zone (F7, Pass 3).
-    /// Sent by the native thread after the SHOW settle debounce; the
-    /// worker replies via `NativeMessage::AutoSnapResult`. No state
-    /// change is emitted.
-    AutoSnapWindow {
-        hwnd: isize,
-    },
-    /// Fire-and-forget acknowledgement sent by the native thread once it has
-    /// finished processing a `ReregisterHotkeys` message (U-03). It carries no
-    /// data; its only effects are bumping `hotkey_registration_seq` and making
-    /// the worker emit a post-registration `state-changed` so clients refresh
-    /// the shared failure slot after `System::publish_failures()` has run.
-    HotkeyRegistrationFinished,
-}
-
-impl CommandPayload {
-    /// Whether a *successful* command should broadcast a `state-changed` SSE
-    /// event. Strictly read-only commands return `false`: a client that
-    /// re-fetches its snapshot on `state-changed` would otherwise trigger yet
-    /// another event on every fetch — the idle-CPU feedback loop. Every
-    /// mutation/action returns `true` so the UI stays in sync after a real
-    /// state change.
-    ///
-    /// The match is deliberately exhaustive: adding a new variant forces the
-    /// author to decide whether it changes authoritative state.
-    pub fn emits_state_change(&self) -> bool {
-        match self {
-            // --- read-only: no authoritative state change ---
-            CommandPayload::StateGet
-            | CommandPayload::StatusGet
-            | CommandPayload::ProfilesList
-            | CommandPayload::ZonesList
-            | CommandPayload::AppsList { .. }
-            | CommandPayload::Preview
-            | CommandPayload::SettingsGet
-            | CommandPayload::HotkeysGet
-            // Suspend/Resume only queue a native re-registration; the
-            // Finished ack (emits=true) publishes the resulting state.
-            | CommandPayload::HotkeysSuspend
-            | CommandPayload::HotkeysResume
-            // Drop-outside unsnap restore changes no authoritative state.
-            | CommandPayload::RestoreUnsnap { .. }
-            // Stale-entry drop at drag start changes no authoritative state.
-            | CommandPayload::UnsnapConsumed { .. }
-            // Auto-snap is a fire-and-forget native round-trip; the
-            // AutoSnapResult/UnsnapMirror messages carry the outcome, not
-            // a state-changed broadcast.
-            | CommandPayload::AutoSnapWindow { .. }
-            | CommandPayload::LogsGet { .. } => false,
-
-            // --- mutations / actions ---
-            CommandPayload::Shutdown
-            | CommandPayload::ProfileCreate { .. }
-            | CommandPayload::ProfileRename { .. }
-            | CommandPayload::ProfileDelete { .. }
-            | CommandPayload::ProfileDuplicate { .. }
-            | CommandPayload::ProfileLoad { .. }
-            | CommandPayload::ProfileSelect { .. }
-            | CommandPayload::ProfileApply { .. }
-            | CommandPayload::ZoneCreate { .. }
-            | CommandPayload::ZoneUpdate { .. }
-            | CommandPayload::ZoneGapSetAll { .. }
-            | CommandPayload::ZonesBatchUpdate { .. }
-            | CommandPayload::WizardApply { .. }
-            | CommandPayload::ZoneDelete { .. }
-            | CommandPayload::ZoneClear
-            | CommandPayload::ZoneSplit { .. }
-            | CommandPayload::ZoneMerge { .. }
-            | CommandPayload::ZoneAssign { .. }
-            | CommandPayload::ZoneUnassign { .. }
-            | CommandPayload::Undo
-            | CommandPayload::Redo
-            | CommandPayload::Save
-            | CommandPayload::Apply { .. }
-            | CommandPayload::LaunchArrange { .. }
-            | CommandPayload::Revert
-            | CommandPayload::Disable
-            | CommandPayload::Enable
-            | CommandPayload::SettingsSet { .. }
-            | CommandPayload::AppOptionsSet { .. }
-            | CommandPayload::SettingsApply { .. }
-            | CommandPayload::HotkeysSet { .. }
-            | CommandPayload::CustomAppAdd { .. }
-            | CommandPayload::CustomAppRemove { .. }
-            | CommandPayload::Action(_)
-            | CommandPayload::MoveWindow { .. }
-            | CommandPayload::MoveWindowUnion { .. }
-            | CommandPayload::SetProfileHotkey { .. }
-            | CommandPayload::HotkeyRegistrationFinished => true,
-        }
-    }
-}
+pub use crate::contracts::commands::CommandPayload;
 
 /// Non-authoritative context passed to the handler: side-effect channels and
 /// short-lived caches that do not belong in the persisted draft.
@@ -994,7 +709,7 @@ fn inactive_result(inner: &Inner) -> Value {
 /// cannot leave the tray, hotkeys, overlay style, drag-snap options or
 /// auto-snap toggle describing the pre-restore draft.
 fn sync_native_after_draft_restore(inner: &Inner, notifier: &NativeNotifier) {
-    notifier.rebuild_menu(inner);
+    notifier.rebuild_menu(inner.tray_menu_state());
     notifier.set_toggle_label(inner.layout_enabled);
     notifier.reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
     notifier.sync_overlay_style(&inner.draft.settings);
@@ -1009,7 +724,7 @@ fn sync_native_after_draft_restore(inner: &Inner, notifier: &NativeNotifier) {
 fn enable_and_reapply(inner: &mut Inner, ctx: &mut CommandContext<'_>) {
     inner.layout_enabled = true;
     ctx.notifier.set_toggle_label(true);
-    ctx.notifier.rebuild_menu(inner);
+    ctx.notifier.rebuild_menu(inner.tray_menu_state());
     inner.log("info", "Layout enabled");
     // Restore automation: re-apply the selected profile with the normal
     // Apply behavior, but never apply a dirty draft (D2).
@@ -1020,7 +735,7 @@ fn enable_and_reapply(inner: &mut Inner, ctx: &mut CommandContext<'_>) {
                 Ok(_) => {
                     // Re-apply may change Applied when Selected differed;
                     // refresh the tray after it, not just before.
-                    ctx.notifier.rebuild_menu(inner);
+                    ctx.notifier.rebuild_menu(inner.tray_menu_state());
                 }
                 Err(e) => {
                     tracing::warn!(error = ?e, "re-apply on enable failed");
@@ -1114,7 +829,7 @@ pub fn handle(
             inner.selected_profile = name.clone();
             inner.selected_zone = -1;
             inner.push_history();
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             inner.log("info", format!("Created profile {name}"));
             Ok(json!({ "name": name }))
         }
@@ -1145,7 +860,7 @@ pub fn handle(
             // so the history is not orphaned under the old profile name.
             inner.rename_last_zone_profile(&name, &new_name);
             inner.push_history();
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             // F5: the profile_switch key embeds the profile name, so a
             // rename must re-register the combined map.
             ctx.notifier
@@ -1182,7 +897,7 @@ pub fn handle(
             inner.purge_last_zone_profile(&name);
             inner.draft.validate();
             inner.push_history();
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             // F5: the deleted profile's switch binding must leave the
             // combined map.
             ctx.notifier
@@ -1211,7 +926,7 @@ pub fn handle(
             profile.hotkey = String::new();
             inner.draft.profiles.insert(new_name.clone(), profile);
             inner.push_history();
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             ctx.notifier
                 .reregister_hotkeys(&crate::system::combined_bindings(&inner.draft));
             inner.log("info", format!("Duplicated profile {name} as {new_name}"));
@@ -1229,7 +944,7 @@ pub fn handle(
             inner.draft.active_profile = name.clone();
             inner.selected_profile = name.clone();
             inner.push_history();
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             inner.log("info", format!("Loaded profile {name} into draft"));
             ok()
         }
@@ -1243,7 +958,7 @@ pub fn handle(
             }
             // Home: selection only — no draft change, no apply (D6).
             inner.selected_profile = name.clone();
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             inner.log("info", format!("Selected profile {name}"));
             ok()
         }
@@ -1262,7 +977,7 @@ pub fn handle(
             inner.selected_profile = name.clone();
             if !inner.layout_enabled {
                 // D6: tray select-only while disabled (D4 suspends automation).
-                ctx.notifier.rebuild_menu(inner);
+                ctx.notifier.rebuild_menu(inner.tray_menu_state());
                 inner.log("info", format!("Selected profile {name} (layout disabled)"));
                 inner.record_apply_inactive();
                 return Ok(inactive_result(inner));
@@ -1278,7 +993,7 @@ pub fn handle(
                     return Err(e);
                 }
             };
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
 
@@ -1755,7 +1470,7 @@ pub fn handle(
             let result = apply_profile(inner, &name, false)?;
             // Apply changes the applied dimension; refresh the tray checkmark
             // and header so they never lag behind authoritative state.
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
         CommandPayload::LaunchArrange { discard_dirty } => {
@@ -1766,7 +1481,7 @@ pub fn handle(
             }
             let name = inner.selected_profile.clone();
             let result = apply_profile(inner, &name, true)?;
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
         CommandPayload::Preview => {
@@ -1819,7 +1534,7 @@ pub fn handle(
         CommandPayload::Disable => {
             inner.layout_enabled = false;
             ctx.notifier.set_toggle_label(false);
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             // Snap assist must never survive a layout disable.
             ctx.notifier.hide_snap_assist();
             inner.log("info", "Layout disabled (runtime only)");
@@ -2173,7 +1888,7 @@ fn handle_action(
                 // enabled → disabled: just flip + notify, no apply (D4).
                 inner.layout_enabled = false;
                 ctx.notifier.set_toggle_label(false);
-                ctx.notifier.rebuild_menu(inner);
+                ctx.notifier.rebuild_menu(inner.tray_menu_state());
                 // Snap assist must never survive a layout disable.
                 ctx.notifier.hide_snap_assist();
                 inner.log("info", "Layout disabled (runtime only)");
@@ -2198,7 +1913,7 @@ fn handle_action(
             }
             inner.selected_profile = name.clone();
             if !inner.layout_enabled {
-                ctx.notifier.rebuild_menu(inner);
+                ctx.notifier.rebuild_menu(inner.tray_menu_state());
                 inner.record_apply_inactive();
                 return Ok(inactive_result(inner));
             }
@@ -2234,7 +1949,7 @@ fn handle_action(
             // Feature A: flash the applied zones alongside the HUD on
             // this direct-Action path (GUI Apply never shows either).
             ctx.notifier.flash_zones();
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
         Action::Reload => {
@@ -2354,7 +2069,7 @@ fn handle_action(
                     return Err(e);
                 }
             };
-            ctx.notifier.rebuild_menu(inner);
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
             Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
         Action::CycleWindowInZone(delta) => {
