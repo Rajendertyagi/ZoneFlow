@@ -49,31 +49,23 @@ fn appearance_path() -> PathBuf {
 /// value can never persist or partially apply.
 pub fn load_preference() -> AppearancePreference {
     let path = appearance_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str::<AppearancePreference>(&text) {
-            Ok(mut pref) => {
-                let normalized = normalize_preset(&pref.preset);
-                if normalized != pref.preset {
-                    tracing::warn!(
-                        preset = %pref.preset,
-                        "unknown appearance preset; falling back to {normalized}"
-                    );
-                    pref.preset = normalized.to_string();
-                    // Persist the correction so the warning does not repeat
-                    // on every startup.
-                    save_preference(&pref);
-                }
-                pref
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "appearance.json corrupt; preserving as .bad and using defaults");
-                let bad = path.with_extension("json.bad");
-                let _ = std::fs::rename(&path, &bad);
-                AppearancePreference::default()
-            }
-        },
-        Err(_) => AppearancePreference::default(),
+    let Some(mut pref) =
+        crate::api::sidecar::load_json_sidecar::<AppearancePreference>(&path, "appearance.json")
+    else {
+        return AppearancePreference::default();
+    };
+    let normalized = normalize_preset(&pref.preset);
+    if normalized != pref.preset {
+        tracing::warn!(
+            preset = %pref.preset,
+            "unknown appearance preset; falling back to {normalized}"
+        );
+        pref.preset = normalized.to_string();
+        // Persist the correction so the warning does not repeat
+        // on every startup.
+        save_preference(&pref);
     }
+    pref
 }
 
 /// Map any stored preset name onto a shipped one.
@@ -87,18 +79,7 @@ fn normalize_preset(preset: &str) -> &'static str {
 /// Persist the preference atomically (tmp + rename). Failures are logged
 /// only — appearance is cosmetic and must never break the app.
 pub fn save_preference(pref: &AppearancePreference) {
-    let path = appearance_path();
-    let tmp = path.with_extension("json.tmp");
-    let text = match serde_json::to_string_pretty(pref) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to serialize appearance preference");
-            return;
-        }
-    };
-    if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
-        tracing::warn!(error = %e, "failed to save appearance preference");
-    }
+    crate::api::sidecar::save_json_sidecar(&appearance_path(), pref, "appearance.json");
 }
 
 /// Register a preset's light/dark configs in the ThemeRegistry (idempotent;

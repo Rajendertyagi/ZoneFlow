@@ -40,34 +40,13 @@ impl PanelWidths {
     }
 
     pub fn load_from(path: &std::path::Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => match serde_json::from_str::<PanelWidths>(&text) {
-                Ok(prefs) => prefs,
-                Err(e) => {
-                    tracing::warn!(error = %e, "panels.json corrupt; preserving as .bad and using defaults");
-                    let bad = path.with_extension("json.bad");
-                    let _ = std::fs::rename(path, &bad);
-                    PanelWidths::default()
-                }
-            },
-            Err(_) => PanelWidths::default(),
-        }
+        crate::api::sidecar::load_json_sidecar(path, "panels.json").unwrap_or_default()
     }
 
     /// Persist atomically (tmp + rename); failures are logged only —
     /// panel widths are cosmetic and must never break the app.
     pub fn save_to(path: &std::path::Path, prefs: &PanelWidths) {
-        let tmp = path.with_extension("json.tmp");
-        let text = match serde_json::to_string_pretty(prefs) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to serialize panel widths");
-                return;
-            }
-        };
-        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)) {
-            tracing::warn!(error = %e, "failed to save panel widths");
-        }
+        crate::api::sidecar::save_json_sidecar(path, prefs, "panels.json");
     }
 
     /// Persist corrected widths (see `widths_from_sizes`) to the

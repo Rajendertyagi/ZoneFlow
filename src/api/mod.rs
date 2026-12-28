@@ -7,6 +7,7 @@
 pub mod commands;
 pub mod dto;
 pub mod last_zones;
+pub mod sidecar;
 pub mod state;
 pub mod worker;
 

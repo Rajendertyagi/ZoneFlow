@@ -59,33 +59,12 @@ impl WindowPrefs {
     }
 
     pub fn load_from(path: &std::path::Path) -> Option<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => match serde_json::from_str::<WindowPrefs>(&text) {
-                Ok(prefs) => Some(prefs),
-                Err(e) => {
-                    tracing::warn!(error = %e, "window.json corrupt; preserving as .bad and ignoring");
-                    let bad = path.with_extension("json.bad");
-                    let _ = std::fs::rename(path, &bad);
-                    None
-                }
-            },
-            Err(_) => None,
-        }
+        crate::api::sidecar::load_json_sidecar(path, "window.json")
     }
 
     /// Persist atomically (tmp + rename); failures are logged only.
     pub fn save_to(path: &std::path::Path, prefs: &WindowPrefs) {
-        let tmp = path.with_extension("json.tmp");
-        let text = match serde_json::to_string_pretty(prefs) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to serialize window bounds");
-                return;
-            }
-        };
-        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)) {
-            tracing::warn!(error = %e, "failed to save window bounds");
-        }
+        crate::api::sidecar::save_json_sidecar(path, prefs, "window.json");
     }
 }
 
