@@ -1,0 +1,246 @@
+//! Hotkey and tray `Action` command handling.
+
+use super::profiles::apply_profile;
+use super::{
+    enable_and_reapply, guard_dirty, inactive_result, not_found, ok,
+    sync_native_after_draft_restore, CommandContext,
+};
+use crate::api::state::Inner;
+use crate::api::ApiError;
+use crate::system::Action;
+use serde_json::Value;
+
+/// Handle an `Action` produced by `System::poll()` on the native thread.
+pub(super) fn handle_action(
+    action: Action,
+    inner: &mut Inner,
+    ctx: &mut CommandContext<'_>,
+) -> Result<Value, ApiError> {
+    match action {
+        Action::Exit => {
+            ctx.shutdown.trigger();
+            ok()
+        }
+        // Tray editor actions never reach the worker (the native loop
+        // forwards them to the GPUI side); keep the match exhaustive.
+        Action::ShowSettings | Action::OpenEditor => ok(),
+        Action::ToggleEnabled => {
+            if inner.layout_enabled {
+                // enabled → disabled: just flip + notify, no apply (D4).
+                inner.layout_enabled = false;
+                ctx.notifier.set_toggle_label(false);
+                ctx.notifier.rebuild_menu(inner.tray_menu_state());
+                // Snap assist must never survive a layout disable.
+                ctx.notifier.hide_snap_assist();
+                inner.log("info", "Layout disabled (runtime only)");
+            } else {
+                // disabled → enabled: same re-apply path as the UI Enable
+                // command, so the tray and UI verbs behave identically (F6).
+                enable_and_reapply(inner, ctx);
+            }
+            ok()
+        }
+        Action::ProfileApply(name) => {
+            // Defense in depth: the native loop now sends the guarded
+            // `ProfileApply` command, but any other caller of this legacy
+            // action must not silently overwrite a dirty draft either (D2).
+            guard_dirty(inner, false)?;
+            if !inner.draft.profiles.contains_key(&name) {
+                inner.log(
+                    "error",
+                    format!("apply profile {name} failed: profile not found"),
+                );
+                return Err(not_found("profile"));
+            }
+            inner.selected_profile = name.clone();
+            if !inner.layout_enabled {
+                ctx.notifier.rebuild_menu(inner.tray_menu_state());
+                inner.record_apply_inactive();
+                return Ok(inactive_result(inner));
+            }
+            let result = match apply_profile(inner, &name, false) {
+                Ok(result) => result,
+                Err(e) => {
+                    inner.log("error", format!("apply profile {name} failed: {e}"));
+                    return Err(e);
+                }
+            };
+            // F5 HUD: show the profile name + mini zone preview after a
+            // successful apply on this direct-Action path. (The native
+            // loop routes tray clicks and profile hotkeys through the
+            // guarded ProfileApply command and shows the HUD itself on
+            // the Ok reply; GUI Apply never shows it.)
+            let hud_zones: Vec<crate::ui_core::geometry::RectPct> = inner
+                .draft
+                .profiles
+                .get(&name)
+                .map(|p| {
+                    p.zones
+                        .iter()
+                        .map(|z| crate::ui_core::geometry::RectPct {
+                            x: z.x,
+                            y: z.y,
+                            w: z.w,
+                            h: z.h,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ctx.notifier.show_profile_hud(&name, hud_zones);
+            // Feature A: flash the applied zones alongside the HUD on
+            // this direct-Action path (GUI Apply never shows either).
+            ctx.notifier.flash_zones();
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
+            Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
+        }
+        Action::Reload => {
+            inner.reload_from_disk();
+            // A disk reload can change profiles, hotkeys and settings, so push
+            // every full-state refresh the native side caches (§3.3 step 4).
+            sync_native_after_draft_restore(inner, &ctx.notifier);
+            inner.log("info", "Reloaded config from disk");
+            ok()
+        }
+        Action::LaunchApp(i) => {
+            if !inner.layout_enabled {
+                return Ok(inactive_result(inner));
+            }
+            let mut cfg = inner.draft.clone();
+            cfg.active_profile = inner.selected_profile.clone();
+            if let Some(z) = cfg.active().zones.get(i).cloned() {
+                let area = crate::engine::work_area();
+                let rect = crate::engine_core::zone_pixels(&z, area);
+                let execution = crate::engine::execute_zone_with_config(
+                    &z,
+                    rect,
+                    &cfg,
+                    true,
+                    &mut inner.unsnap_cache,
+                );
+                // Last-known-zone memory on success, under the SELECTED
+                // profile (the one whose zone geometry was used).
+                if let crate::engine::ZoneExecution::Snapped { hwnd, .. } = &execution {
+                    let snapped_hwnd = *hwnd;
+                    let selected = inner.selected_profile.clone();
+                    inner.record_last_zone(&selected, snapped_hwnd, &[z.id]);
+                }
+                if execution.is_success() {
+                    inner.log("info", execution.message().to_string());
+                } else {
+                    tracing::warn!(message = execution.message(), "hotkey launch failed");
+                    // Hotkey-initiated: the reply is dropped native-side, so
+                    // the snapshot log (Console tab) is the user channel.
+                    inner.log(
+                        "error",
+                        format!("hotkey launch failed: {}", execution.message()),
+                    );
+                }
+            }
+            ok()
+        }
+        Action::Retile => {
+            if !inner.layout_enabled {
+                return Ok(inactive_result(inner));
+            }
+            let mut cfg = inner.draft.clone();
+            cfg.active_profile = inner.selected_profile.clone();
+            crate::engine::retile(&cfg, &mut inner.unsnap_cache);
+            ok()
+        }
+        Action::CycleNext => {
+            if !inner.layout_enabled {
+                return Ok(inactive_result(inner));
+            }
+            let mut cfg = inner.draft.clone();
+            cfg.active_profile = inner.selected_profile.clone();
+            let selected = inner.selected_profile.clone();
+            if let Some((hwnd, zone_id)) =
+                crate::engine::cycle_zone(&cfg, true, &mut inner.unsnap_cache)
+            {
+                inner.record_last_zone(&selected, hwnd, &[zone_id]);
+            }
+            ok()
+        }
+        Action::CyclePrev => {
+            if !inner.layout_enabled {
+                return Ok(inactive_result(inner));
+            }
+            let mut cfg = inner.draft.clone();
+            cfg.active_profile = inner.selected_profile.clone();
+            let selected = inner.selected_profile.clone();
+            if let Some((hwnd, zone_id)) =
+                crate::engine::cycle_zone(&cfg, false, &mut inner.unsnap_cache)
+            {
+                inner.record_last_zone(&selected, hwnd, &[zone_id]);
+            }
+            ok()
+        }
+        Action::CycleAxis(dx, dy) => {
+            if !inner.layout_enabled {
+                return Ok(inactive_result(inner));
+            }
+            let mut cfg = inner.draft.clone();
+            cfg.active_profile = inner.selected_profile.clone();
+            let selected = inner.selected_profile.clone();
+            if let Some((hwnd, zone_id)) =
+                crate::engine::cycle_zone_axis(&cfg, dx, dy, &mut inner.unsnap_cache)
+            {
+                inner.record_last_zone(&selected, hwnd, &[zone_id]);
+            }
+            ok()
+        }
+        Action::StartupAutoApply => {
+            // F2: one-shot startup apply. Silent no-op unless the user
+            // opted in AND the layout is enabled; a dirty draft at startup
+            // (should not happen, but never error-noise on boot) logs info
+            // and skips. Otherwise the exact GUI LaunchArrange path.
+            if !inner.draft.settings.auto_launch_on_startup || !inner.layout_enabled {
+                return ok();
+            }
+            if inner.is_dirty() {
+                tracing::info!("startup auto-apply skipped: draft has unsaved changes");
+                inner.log("info", "Startup auto-apply skipped: unsaved changes");
+                return ok();
+            }
+            let name = inner.selected_profile.clone();
+            let result = match apply_profile(inner, &name, true) {
+                Ok(result) => result,
+                Err(e) => {
+                    inner.log("error", format!("startup auto-apply failed: {e}"));
+                    return Err(e);
+                }
+            };
+            ctx.notifier.rebuild_menu(inner.tray_menu_state());
+            Ok(serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))?)
+        }
+        Action::CycleWindowInZone(delta) => {
+            // F3: mirrors Retile — inactive (ok) while disabled.
+            if !inner.layout_enabled {
+                return Ok(inactive_result(inner));
+            }
+            let mut cfg = inner.draft.clone();
+            cfg.active_profile = inner.selected_profile.clone();
+            crate::engine::cycle_window_in_zone(&cfg, delta);
+            ok()
+        }
+        Action::Maximize => {
+            if inner.layout_enabled {
+                crate::engine::maximize_active();
+            }
+            ok()
+        }
+        Action::Restore => {
+            if inner.layout_enabled {
+                let mut cfg = inner.draft.clone();
+                cfg.active_profile = inner.selected_profile.clone();
+                let outcome = crate::engine::restore_active(&cfg, &mut inner.unsnap_cache);
+                if outcome == crate::engine::RestoreOutcome::UnsnapRestored {
+                    inner.log("info", "Restored window to pre-snap size");
+                } else if outcome == crate::engine::RestoreOutcome::UnsnapBlockedElevated {
+                    inner.log("warn", "Skipped unsnap restore for elevated window");
+                }
+            }
+            ok()
+        }
+    }
+}

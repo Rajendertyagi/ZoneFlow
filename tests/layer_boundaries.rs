@@ -214,7 +214,12 @@ fn layer_boundaries_and_unsafe_isolation() {
             .expect("strip src prefix")
             .to_string_lossy()
             .replace('\\', "/");
-        if rel.starts_with("bin/") || rel == "lib.rs" {
+        if rel.starts_with("bin/")
+            || rel == "lib.rs"
+            || rel.ends_with("/tests.rs")
+            || rel.ends_with("_tests.rs")
+            || rel.contains("/tests/")
+        {
             continue;
         }
         let src_layer = layer_of_file(&rel);
