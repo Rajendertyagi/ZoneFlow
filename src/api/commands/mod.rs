@@ -126,7 +126,7 @@ pub fn handle(
 ) -> Result<Value, ApiError> {
     match payload {
         CommandPayload::StateGet => {
-            let area = RectDto::from(&crate::platform::win32::work_area());
+            let area = RectDto::from(&inner.effective_work_area());
             // Read the real registry state so the Settings toggle can be seeded
             // from what Windows actually has, not from the config draft.
             let auto_start_registered = crate::platform::autostart::is_auto_start();
@@ -138,7 +138,7 @@ pub fn handle(
             .map_err(|e| ApiError::Internal(e.to_string()))?)
         }
         CommandPayload::StatusGet => {
-            let area = RectDto::from(&crate::platform::win32::work_area());
+            let area = RectDto::from(&inner.effective_work_area());
             // Status-only response discards every other snapshot field, so no
             // registry read is needed here.
             let status = inner

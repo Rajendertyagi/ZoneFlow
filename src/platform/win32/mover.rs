@@ -3,15 +3,17 @@
 use super::window::invisible_borders;
 use crate::core::engine_core::{compensate_rect, mover_delta, Rect};
 use std::collections::{BTreeMap, VecDeque};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{ERROR_TIMEOUT, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsZoomed, SetWindowPlacement,
-    SetWindowPos, ShowWindow, SET_WINDOW_POS_FLAGS, SW_RESTORE, SW_SHOWMINIMIZED, WINDOWPLACEMENT,
-    WPF_ASYNCWINDOWPLACEMENT,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
+    IsZoomed, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWMINIMIZED, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOPMOST,
 };
 
 /// Top-left for a move-only (`SWP_NOSIZE`) placement so the *visible*
@@ -491,5 +493,170 @@ pub fn restore_window_size_keep_top_left(hwnd: HWND, cached: RECT) -> bool {
             }
         }
         applied
+    }
+}
+
+/* =================== non-blocking dock mover primitives ================== */
+
+/// Captured pre-dock window state used to restore both docked windows and
+/// Make-Room targets cleanly on detach, rollback, or shutdown.
+#[derive(Clone, Copy, Debug)]
+pub struct OriginalWindowState {
+    pub placement: WINDOWPLACEMENT,
+    pub was_zoomed: bool,
+    pub was_topmost: bool,
+}
+
+/// Whether Windows considers `hwnd`'s owning thread unresponsive.
+/// Checked before async dock mutations to avoid queuing work to a hung app.
+pub fn is_hung_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return true;
+    }
+    // SAFETY: `IsHungAppWindow` takes `hwnd` by value and reads no caller memory.
+    unsafe { IsHungAppWindow(hwnd).as_bool() }
+}
+
+/// Asynchronous `ShowWindow` (`ShowWindowAsync`) that posts the show-state
+/// request without blocking on the target window's message queue.
+pub fn show_window_async(hwnd: HWND, cmd: SHOW_WINDOW_CMD) -> bool {
+    if hwnd.0.is_null() || is_hung_window(hwnd) {
+        return false;
+    }
+    // SAFETY: `ShowWindowAsync` takes `hwnd` and `cmd` by value and posts asynchronously.
+    unsafe { ShowWindowAsync(hwnd, cmd).as_bool() }
+}
+
+/// Single non-blocking read of `hwnd`'s visible frame via `DWMWA_EXTENDED_FRAME_BOUNDS`.
+pub fn read_visible_frame(hwnd: HWND) -> windows::core::Result<Rect> {
+    // SAFETY: `dwm` is a local aligned `RECT` matching `DWMWA_EXTENDED_FRAME_BOUNDS`.
+    unsafe {
+        let mut dwm = RECT::default();
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut dwm as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )?;
+        Ok(Rect {
+            x: dwm.left,
+            y: dwm.top,
+            w: dwm.right - dwm.left,
+            h: dwm.bottom - dwm.top,
+        })
+    }
+}
+
+/// Compute the outer window rect required for `hwnd`'s visible frame to land at
+/// `desired_visible`, reusing DWM invisible-border compensation.
+pub fn compute_outer_for_visible(hwnd: HWND, desired_visible: Rect) -> Rect {
+    let borders = invisible_borders(hwnd);
+    compensate_rect(desired_visible, borders)
+}
+
+/// Issue a single asynchronous `SetWindowPos` (`SWP_ASYNCWINDOWPOS`) placement
+/// for `hwnd`. Never sleeps and never blocks on a hung target thread.
+pub fn place_window_once(
+    hwnd: HWND,
+    target_outer: Rect,
+    topmost: Option<bool>,
+    no_activate: bool,
+) -> windows::core::Result<()> {
+    if hwnd.0.is_null() || is_hung_window(hwnd) {
+        return Err(windows::core::Error::from(ERROR_TIMEOUT));
+    }
+    let mut flags = SWP_ASYNCWINDOWPOS;
+    if no_activate {
+        flags |= SWP_NOACTIVATE;
+    }
+    let insert_after = match topmost {
+        Some(true) => Some(HWND_TOPMOST),
+        Some(false) => Some(HWND_NOTOPMOST),
+        None => {
+            flags |= SWP_NOZORDER;
+            None
+        }
+    };
+    // SAFETY: `hwnd` is checked non-null and responsive; `SetWindowPos` with
+    // `SWP_ASYNCWINDOWPOS` posts asynchronously and borrows no caller memory.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            insert_after,
+            target_outer.x,
+            target_outer.y,
+            target_outer.w,
+            target_outer.h,
+            flags,
+        )
+    }
+}
+
+/// Capture `hwnd`'s current placement, maximized state, and topmost flag before
+/// docking or Make-Room modifies it.
+pub fn capture_window_state(hwnd: HWND) -> Option<OriginalWindowState> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // SAFETY: `placement` is a local aligned `WINDOWPLACEMENT` with `length` set;
+    // `IsWindow`, `IsZoomed`, and `GetWindowLongPtrW` take `hwnd` by value.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        GetWindowPlacement(hwnd, &mut placement).ok()?;
+        let was_zoomed = IsZoomed(hwnd).as_bool();
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let was_topmost = (ex as u32 & WS_EX_TOPMOST.0) != 0;
+        Some(OriginalWindowState {
+            placement,
+            was_zoomed,
+            was_topmost,
+        })
+    }
+}
+
+/// Asynchronously restore `hwnd` to a captured [`OriginalWindowState`] using
+/// `SetWindowPlacement(WPF_ASYNCWINDOWPLACEMENT)`, `ShowWindowAsync`, and
+/// `SWP_ASYNCWINDOWPOS` (never sleeps or blocks on a hung target).
+pub fn restore_window_state_async(hwnd: HWND, state: &OriginalWindowState) -> bool {
+    if hwnd.0.is_null() || is_hung_window(hwnd) {
+        return false;
+    }
+    // SAFETY: `hwnd` is non-null and responsive; `placement` is a local copy with
+    // `WPF_ASYNCWINDOWPLACEMENT` set; `SetWindowPos` uses `SWP_ASYNCWINDOWPOS`.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let mut placement = state.placement;
+        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
+        if let Err(e) = SetWindowPlacement(hwnd, &placement) {
+            tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "async SetWindowPlacement restore failed");
+            return false;
+        }
+        if state.was_zoomed {
+            let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        }
+        let insert_after = if state.was_topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        true
     }
 }

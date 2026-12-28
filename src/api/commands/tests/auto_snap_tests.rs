@@ -820,7 +820,8 @@ fn assist_candidates_filter_and_cap() {
     for hwnd in 10..18 {
         facts.push(assist_fact(hwnd, 50, r, false, false, false));
     }
-    let candidates = assist_candidates(&facts, 1, own);
+    let no_dock = std::collections::HashSet::new();
+    let candidates = assist_candidates(&facts, 1, own, &no_dock);
     let hwnds: Vec<isize> = candidates.iter().map(|c| c.hwnd).collect();
     assert_eq!(hwnds, vec![10, 11, 12, 13, 14, 15], "cap 6, Z-order kept");
     assert_eq!(candidates[0].exe_name, "app10.exe");
@@ -846,7 +847,8 @@ fn assist_occupancy_matrix() {
             h: 20,
         },
     )];
-    assert!(assist_zone_occupied(z1, &facts, -1, own));
+    let no_dock = std::collections::HashSet::new();
+    assert!(assist_zone_occupied(z1, &facts, -1, own, &no_dock));
     // >50% of the ZONE area without centre inside (centre on the
     // far corner, half-open outside) -> occupied via intersection.
     let facts = vec![plain(
@@ -859,7 +861,7 @@ fn assist_occupancy_matrix() {
             h: 220,
         },
     )];
-    assert!(assist_zone_occupied(z1, &facts, -1, own));
+    assert!(assist_zone_occupied(z1, &facts, -1, own, &no_dock));
     // Straddle <50% of zone area, centre outside -> not occupied.
     let facts = vec![plain(
         1,
@@ -871,7 +873,7 @@ fn assist_occupancy_matrix() {
             h: 100,
         },
     )];
-    assert!(!assist_zone_occupied(z1, &facts, -1, own));
+    assert!(!assist_zone_occupied(z1, &facts, -1, own, &no_dock));
     // Cloaked / iconic windows never occupy, even fully covering.
     let cover = Rect {
         x: 0,
@@ -880,17 +882,22 @@ fn assist_occupancy_matrix() {
         h: 100,
     };
     let facts = vec![assist_fact(1, 50, cover, true, false, false)];
-    assert!(!assist_zone_occupied(z1, &facts, -1, own));
+    assert!(!assist_zone_occupied(z1, &facts, -1, own, &no_dock));
     let facts = vec![assist_fact(1, 50, cover, false, true, false)];
-    assert!(!assist_zone_occupied(z1, &facts, -1, own));
+    assert!(!assist_zone_occupied(z1, &facts, -1, own, &no_dock));
     // Elevated windows DO occupy (they cover space).
     let facts = vec![assist_fact(1, 50, cover, false, false, true)];
-    assert!(assist_zone_occupied(z1, &facts, -1, own));
+    assert!(assist_zone_occupied(z1, &facts, -1, own, &no_dock));
     // Own-pid and just-snapped windows do not occupy.
     let facts = vec![plain(1, own, cover)];
-    assert!(!assist_zone_occupied(z1, &facts, -1, own));
+    assert!(!assist_zone_occupied(z1, &facts, -1, own, &no_dock));
     let facts = vec![plain(7, 50, cover)];
-    assert!(!assist_zone_occupied(z1, &facts, 7, own));
+    assert!(!assist_zone_occupied(z1, &facts, 7, own, &no_dock));
+    // Dock-protected windows do not occupy tiling zones or appear as candidates.
+    let mut dock_set = std::collections::HashSet::new();
+    dock_set.insert(7);
+    assert!(!assist_zone_occupied(z1, &facts, -1, own, &dock_set));
+    assert!(assist_candidates(&facts, -1, own, &dock_set).is_empty());
     // Degenerate zone (area 0): intersection test skipped, centre
     // test cannot hit -> never occupied.
     let degenerate = Rect {
@@ -900,7 +907,7 @@ fn assist_occupancy_matrix() {
         h: 100,
     };
     let facts = vec![plain(1, 50, cover)];
-    assert!(!assist_zone_occupied(degenerate, &facts, -1, own));
+    assert!(!assist_zone_occupied(degenerate, &facts, -1, own, &no_dock));
     // Pre-existing span window blocks both spanned zones.
     let facts = vec![plain(
         1,
@@ -912,9 +919,27 @@ fn assist_occupancy_matrix() {
             h: 100,
         },
     )];
-    assert!(assist_zone_occupied(zones[0].rect, &facts, -1, own));
-    assert!(assist_zone_occupied(zones[1].rect, &facts, -1, own));
-    assert!(!assist_zone_occupied(zones[2].rect, &facts, -1, own));
+    assert!(assist_zone_occupied(
+        zones[0].rect,
+        &facts,
+        -1,
+        own,
+        &no_dock
+    ));
+    assert!(assist_zone_occupied(
+        zones[1].rect,
+        &facts,
+        -1,
+        own,
+        &no_dock
+    ));
+    assert!(!assist_zone_occupied(
+        zones[2].rect,
+        &facts,
+        -1,
+        own,
+        &no_dock
+    ));
 }
 
 #[test]
@@ -947,24 +972,31 @@ fn assist_payload_decision_matrix() {
         false,
     );
     let facts = vec![candidate];
+    let no_dock = std::collections::HashSet::new();
     // Success: first empty zone (zone 2 excluded as just-snapped
     // target; zone 1 is first empty by zone order).
-    let payload = compute_assist_payload(true, true, &zones, &facts, 99, own, &[2]);
+    let payload = compute_assist_payload(true, true, &zones, &facts, 99, own, &[2], &no_dock);
     let (zone_id, rect, candidates) = payload.expect("payload expected");
     assert_eq!(zone_id, 1);
     assert_eq!(rect, zones[0].rect);
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].hwnd, 10);
     // Setting off / layout disabled -> none.
-    assert!(compute_assist_payload(false, true, &zones, &facts, 99, own, &[2]).is_none());
-    assert!(compute_assist_payload(true, false, &zones, &facts, 99, own, &[2]).is_none());
+    assert!(compute_assist_payload(false, true, &zones, &facts, 99, own, &[2], &no_dock).is_none());
+    assert!(compute_assist_payload(true, false, &zones, &facts, 99, own, &[2], &no_dock).is_none());
     // No candidates -> none.
-    assert!(compute_assist_payload(true, true, &zones, &[], 99, own, &[2]).is_none());
+    assert!(compute_assist_payload(true, true, &zones, &[], 99, own, &[2], &no_dock).is_none());
     // No empty zones (all excluded) -> none.
-    assert!(compute_assist_payload(true, true, &zones, &facts, 99, own, &[1, 2, 3]).is_none());
+    assert!(
+        compute_assist_payload(true, true, &zones, &facts, 99, own, &[1, 2, 3], &no_dock).is_none()
+    );
+    // Dock-protected candidate excluded -> none.
+    let mut dock_set = std::collections::HashSet::new();
+    dock_set.insert(10);
+    assert!(compute_assist_payload(true, true, &zones, &facts, 99, own, &[2], &dock_set).is_none());
     // Just-snapped exclusion: zone 2 excluded even though the
     // just-snapped window itself does not occupy it.
-    let empties = empty_assist_zones(&zones, &facts, 99, own, &[2]);
+    let empties = empty_assist_zones(&zones, &facts, 99, own, &[2], &no_dock);
     assert_eq!(empties.iter().map(|z| z.id).collect::<Vec<_>>(), vec![1, 3]);
 }
 

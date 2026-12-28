@@ -6,5 +6,6 @@
 
 pub mod config;
 pub mod contracts;
+pub mod dock;
 pub mod engine_core;
 pub mod ui_core;

@@ -104,6 +104,8 @@ pub(crate) struct AutoSnapFacts {
     pub elevation_blocked: bool,
     pub in_attempted: bool,
     pub in_snapped: bool,
+    /// Protected by docking (either a docked window or a Make-Room target).
+    pub in_dock_protected: bool,
     pub min_window_px: i32,
 }
 
@@ -132,7 +134,12 @@ pub(crate) fn auto_snap_eligible(f: &AutoSnapFacts) -> bool {
     if f.width <= 0 || f.height <= 0 || f.width < f.min_window_px || f.height < f.min_window_px {
         return false;
     }
-    if f.pid == f.own_pid || f.elevation_blocked || f.in_attempted || f.in_snapped {
+    if f.pid == f.own_pid
+        || f.elevation_blocked
+        || f.in_attempted
+        || f.in_snapped
+        || f.in_dock_protected
+    {
         return false;
     }
     true
@@ -317,6 +324,7 @@ fn gather_auto_snap_facts(
             elevation_blocked: crate::platform::win32::elevation_blocks(h),
             in_attempted: attempted.contains_key(&hwnd),
             in_snapped: snapped.contains(&hwnd),
+            in_dock_protected: false,
             min_window_px,
         }
     }

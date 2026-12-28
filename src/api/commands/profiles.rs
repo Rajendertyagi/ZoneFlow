@@ -40,7 +40,8 @@ pub(super) fn apply_profile(
     }
     let mut cfg = inner.draft.clone();
     cfg.active_profile = name.to_string();
-    let area = crate::platform::win32::work_area();
+    let area = inner.effective_work_area();
+    let excluded = inner.dock_protected_hwnds();
     let zones = crate::core::engine_core::compute_zones(cfg.active(), area);
     // One process snapshot for the whole profile — resolution is per zone but
     // enumeration is not (Decision 5). The snapshot is mutable: when a zone
@@ -72,6 +73,7 @@ pub(super) fn apply_profile(
             &cfg,
             launch,
             &mut running_paths,
+            &excluded,
             &mut inner.unsnap_cache,
         );
         let status = match &execution {
@@ -403,7 +405,7 @@ pub(super) fn preview(inner: &Inner) -> Result<Value, ApiError> {
     let name = inner.selected_profile.clone();
     let mut cfg = inner.draft.clone();
     cfg.active_profile = name.clone();
-    let area = crate::platform::win32::work_area();
+    let area = inner.effective_work_area();
     let zones = crate::core::engine_core::compute_zones(cfg.active(), area);
     let mut steps: Vec<String> = Vec::new();
     let mut placements: Vec<crate::api::dto::PreviewPlacement> = Vec::new();

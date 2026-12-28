@@ -130,6 +130,14 @@ pub struct Inner {
     /// full Save (after reconcile + flush), by `revert_draft`, and by a
     /// disk reload; retained across partial saves and failed saves.
     last_zones_persist_pending: bool,
+    /// Runtime-only dock ownership registry (Stage 0 foundation). Tracks both
+    /// docked windows and Make Room targets so tiling, auto-snap, Snap Assist,
+    /// and hotkeys never fight over dock-protected windows. Empty when 0 docks
+    /// are active.
+    pub dock_ownership: crate::core::dock::DockOwnershipRegistry,
+    /// Active committed dock reservations used to derive the authoritative
+    /// `effective_work_area()`. Empty in Stage 0 (zero behavior change).
+    pub dock_reservations: Vec<crate::core::dock::DockReservation>,
 }
 
 impl Inner {
@@ -168,7 +176,30 @@ impl Inner {
             last_zones: super::last_zones::LastZoneMemory::default(),
             last_zones_loaded: false,
             last_zones_persist_pending: false,
+            dock_ownership: crate::core::dock::DockOwnershipRegistry::default(),
+            dock_reservations: Vec::new(),
         }
+    }
+
+    /// Raw primary-monitor OS work area (`SPI_GETWORKAREA`), without dock
+    /// reservations subtracted.
+    pub fn raw_work_area(&self) -> crate::core::engine_core::Rect {
+        crate::platform::win32::work_area()
+    }
+
+    /// Single authoritative effective work area used by all layout, preview,
+    /// drag overlay, snap, hotkey, and state snapshot operations.
+    ///
+    /// When no docks are active (`dock_reservations` is empty), returns
+    /// `raw_work_area()` identically with zero overhead.
+    pub fn effective_work_area(&self) -> crate::core::engine_core::Rect {
+        crate::core::dock::effective_work_area(self.raw_work_area(), &self.dock_reservations)
+    }
+
+    /// Snapshot of all HWNDs currently protected by the dock ownership
+    /// registry (`Docked` and `ManagedTarget`). Empty when no docks are active.
+    pub fn dock_protected_hwnds(&self) -> std::collections::HashSet<isize> {
+        self.dock_ownership.protected_hwnds()
     }
 
     /// Load the last-zone sidecar once, from the seam-aware path
@@ -561,7 +592,7 @@ impl Inner {
     pub fn drag_zones(&self) -> Vec<OverlayZone> {
         let mut cfg = self.draft.clone();
         cfg.active_profile = self.selected_profile.clone();
-        let area = crate::platform::win32::work_area();
+        let area = self.effective_work_area();
         let profile = cfg.active();
         let geometry = crate::core::engine_core::compute_zones(profile, area);
         // `compute_zones` maps 1:1 over `profile.zones` in order, so zipping
@@ -605,7 +636,7 @@ impl Inner {
     pub fn applied_zone_rects(&self) -> Vec<RectDto> {
         let mut cfg = self.draft.clone();
         cfg.active_profile = self.applied_profile.clone();
-        let area = crate::platform::win32::work_area();
+        let area = self.effective_work_area();
         crate::core::engine_core::compute_zones(cfg.active(), area)
             .iter()
             .map(|(_, r)| RectDto::from(r))

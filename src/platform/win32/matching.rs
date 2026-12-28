@@ -3,10 +3,15 @@
 use super::window::{is_real_window_min_inner, process_path, window_title};
 use crate::core::config::Zone;
 use crate::core::engine_core::{CandidateWindow, Rect};
+use std::collections::HashSet;
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId,
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETTEXT,
 };
 
 /// Normalize a Windows path for case-insensitive comparison: trim surrounding
@@ -19,7 +24,7 @@ pub(super) fn normalize_path(path: &str) -> String {
 /// Context for `EnumWindows`: strict full-path candidates only. There is no
 /// exe-name or title comparison here — window identity is established solely
 /// by the owning process's full image path (Decision 4).
-struct FindCtx {
+struct FindCtx<'a> {
     /// Normalized candidate full paths (case/separator normalized once).
     candidates: Vec<String>,
     /// Minimum real-window size in pixels (from `settings.min_window_px`).
@@ -27,18 +32,23 @@ struct FindCtx {
     /// When true, minimized (iconic) windows are eligible via their normal
     /// rect (see [`is_real_window_min_allow_iconic`]); arrange sites only.
     allow_iconic: bool,
+    /// HWNDs excluded from tiling (docked windows and Make-Room targets).
+    excluded_hwnds: &'a HashSet<isize>,
     /// First matching window handle.
     found: Option<HWND>,
 }
 
 // SAFETY: this callback is only ever handed to `EnumWindows` by
-// `find_window_by_paths_min`, which invokes it on the calling thread with a valid
+// `find_window_by_paths_min_inner`, which invokes it on the calling thread with a valid
 // `HWND` and with `lparam` set to the address of a live `FindCtx`. We dereference
 // that pointer only while the callback runs, before the caller returns and drops
 // the context. Returning `BOOL(1)` continues enumeration; `BOOL(0)` stops it.
 // Any other caller must uphold the same `lparam` contract.
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let ctx = &mut *(lparam.0 as *mut FindCtx);
+    let ctx = &mut *(lparam.0 as *mut FindCtx<'_>);
+    if ctx.excluded_hwnds.contains(&(hwnd.0 as isize)) {
+        return BOOL(1);
+    }
     if !is_real_window_min_inner(hwnd, ctx.min_px, ctx.allow_iconic) {
         return BOOL(1);
     }
@@ -65,7 +75,17 @@ pub(super) fn path_matches(process_path: &str, normalized_candidates: &[String])
 /// `candidates` (case-insensitive, `/` and `\` normalized). `min_px` is the
 /// minimum real-window size from `settings.min_window_px`.
 pub fn find_window_by_paths_min(candidates: &[String], min_px: i32) -> Option<HWND> {
-    find_window_by_paths_min_inner(candidates, min_px, false)
+    let empty = HashSet::new();
+    find_window_by_paths_min_inner(candidates, min_px, false, &empty)
+}
+
+/// Like [`find_window_by_paths_min`], skipping any HWND in `excluded_hwnds`.
+pub fn find_window_by_paths_min_excluding(
+    candidates: &[String],
+    min_px: i32,
+    excluded_hwnds: &HashSet<isize>,
+) -> Option<HWND> {
+    find_window_by_paths_min_inner(candidates, min_px, false, excluded_hwnds)
 }
 
 /// Like [`find_window_by_paths_min`], but minimized (iconic) windows are
@@ -73,13 +93,24 @@ pub fn find_window_by_paths_min(candidates: &[String], min_px: i32) -> Option<HW
 /// [`is_real_window_min_allow_iconic`]). Arrange sites only: a minimized
 /// window found here is restored by the mover before placement.
 pub fn find_window_by_paths_min_restoring(candidates: &[String], min_px: i32) -> Option<HWND> {
-    find_window_by_paths_min_inner(candidates, min_px, true)
+    let empty = HashSet::new();
+    find_window_by_paths_min_inner(candidates, min_px, true, &empty)
+}
+
+/// Like [`find_window_by_paths_min_restoring`], skipping any HWND in `excluded_hwnds`.
+pub fn find_window_by_paths_min_restoring_excluding(
+    candidates: &[String],
+    min_px: i32,
+    excluded_hwnds: &HashSet<isize>,
+) -> Option<HWND> {
+    find_window_by_paths_min_inner(candidates, min_px, true, excluded_hwnds)
 }
 
 fn find_window_by_paths_min_inner(
     candidates: &[String],
     min_px: i32,
     allow_iconic: bool,
+    excluded_hwnds: &HashSet<isize>,
 ) -> Option<HWND> {
     if candidates.is_empty() {
         return None;
@@ -89,6 +120,7 @@ fn find_window_by_paths_min_inner(
         candidates: normalized,
         min_px,
         allow_iconic,
+        excluded_hwnds,
         found: None,
     };
     // SAFETY: `ctx` is a live stack local for the whole call. Its address is
@@ -419,5 +451,111 @@ pub(super) fn record_launched_path(snapshot: &mut Vec<String>, path: String) {
     let normalized = normalize_path(&path);
     if !snapshot.iter().any(|p| normalize_path(p) == normalized) {
         snapshot.push(path);
+    }
+}
+
+/* ==================== defensive live window identity ===================== */
+
+/// Defensive 5-field identity for a live top-level window.
+///
+/// Defeats cross-process `HWND` and `PID` reuse via `process_creation_time`.
+/// **Known OS limitation:** same-process `HWND` reuse (where one long-lived
+/// process destroys a window and immediately creates another with the same
+/// class name and recycled handle) remains theoretically possible on Windows,
+/// so this struct serves as defensive validation rather than an absolute guarantee.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowIdentity {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub process_creation_time: u64,
+    pub exe_path_normalized: String,
+    pub class_name: String,
+}
+
+/// Process creation timestamp (100-ns intervals since 1601-01-01 UTC) for `pid`.
+pub fn process_creation_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: `h` is opened with limited query rights and closed exactly once;
+    // all `FILETIME` outputs are stack locals.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let res = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user);
+        let _ = CloseHandle(h);
+        res.ok()?;
+        Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+    }
+}
+
+/// Capture a defensive [`WindowIdentity`] for a live `hwnd`.
+pub fn capture_window_identity(hwnd: HWND) -> Option<WindowIdentity> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // SAFETY: `hwnd` is null-checked; `IsWindow`, `GetWindowThreadProcessId`,
+    // and `GetClassNameW` write only into local stack buffers.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let creation_time = process_creation_time(pid)?;
+        let exe_path = process_path(pid)?;
+        let mut class_buf = [0u16; 256];
+        let n = GetClassNameW(hwnd, &mut class_buf);
+        let class_name = String::from_utf16_lossy(&class_buf[..(n as usize).min(class_buf.len())]);
+        Some(WindowIdentity {
+            hwnd: hwnd.0 as isize,
+            pid,
+            process_creation_time: creation_time,
+            exe_path_normalized: normalize_path(&exe_path),
+            class_name,
+        })
+    }
+}
+
+/// Verify that `id.hwnd` is still alive and matches all 5 captured identity fields.
+pub fn verify_window_identity(id: &WindowIdentity) -> bool {
+    let Some(current) = capture_window_identity(HWND(id.hwnd as *mut _)) else {
+        return false;
+    };
+    current == *id
+}
+
+/// Bounded cross-process window title read (`SendMessageTimeoutW` with
+/// `SMTO_ABORTIFHUNG`). Strictly for explicit window discovery/reattach —
+/// never call on the hot geometry/follow worker path.
+pub fn window_title_bounded(hwnd: HWND, timeout_ms: u32) -> String {
+    if hwnd.0.is_null() {
+        return String::new();
+    }
+    // SAFETY: `buf` is a local 512-element UTF-16 buffer; `WM_GETTEXT` writes
+    // at most `buf.len()` code units (including NUL) and returns the count in `result`.
+    unsafe {
+        let mut buf = [0u16; 512];
+        let mut result: usize = 0;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            WPARAM(buf.len()),
+            LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            timeout_ms,
+            Some(&mut result),
+        );
+        if ok.0 == 0 {
+            return String::new();
+        }
+        let n = result.min(buf.len());
+        String::from_utf16_lossy(&buf[..n])
     }
 }

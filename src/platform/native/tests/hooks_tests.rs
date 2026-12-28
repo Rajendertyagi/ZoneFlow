@@ -21,6 +21,7 @@ fn eligible_facts() -> AutoSnapFacts {
         elevation_blocked: false,
         in_attempted: false,
         in_snapped: false,
+        in_dock_protected: false,
         min_window_px: 150,
     }
 }
@@ -52,6 +53,7 @@ fn f7_filter_matrix() {
         ("elevated", |f| f.elevation_blocked = true),
         ("in-attempted", |f| f.in_attempted = true),
         ("in-snapped", |f| f.in_snapped = true),
+        ("in-dock-protected", |f| f.in_dock_protected = true),
     ];
     for (name, mutate) in cases {
         let mut f = base.clone();

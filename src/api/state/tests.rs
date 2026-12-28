@@ -929,3 +929,40 @@ fn state_snapshot_carries_registry_autostart_flag() {
     // The flag is independent of the draft's target value.
     assert!(!registered.draft.auto_start);
 }
+
+#[test]
+fn effective_work_area_and_dock_ownership_foundation() {
+    use crate::core::dock::{DockReservation, DockSide};
+
+    let mut s = Inner::new(cfg());
+    let raw = s.raw_work_area();
+    // With 0 docks configured, effective_work_area() is identical to raw_work_area().
+    assert_eq!(s.effective_work_area(), raw);
+    assert!(s.dock_protected_hwnds().is_empty());
+
+    // Adding a committed right reservation reduces effective width.
+    s.dock_reservations.push(DockReservation {
+        side: DockSide::Right,
+        extent_px: 200,
+    });
+    let eff = s.effective_work_area();
+    assert_eq!(eff.x, raw.x);
+    assert_eq!(eff.y, raw.y);
+    assert_eq!(eff.h, raw.h);
+    assert!(eff.w <= raw.w);
+
+    // Ownership registry protects both docked windows and Make Room targets.
+    assert!(s
+        .dock_ownership
+        .claim_tentative(101, "right-1", false)
+        .is_ok());
+    assert!(s
+        .dock_ownership
+        .claim_tentative(202, "right-1", true)
+        .is_ok());
+    s.dock_ownership.commit_slot("right-1");
+    let protected = s.dock_protected_hwnds();
+    assert!(protected.contains(&101));
+    assert!(protected.contains(&202));
+    assert!(!protected.contains(&303));
+}

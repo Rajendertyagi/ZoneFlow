@@ -117,7 +117,10 @@ pub(super) fn auto_snap_zone_for_path(
 /// no matching zone) returns `false` so the native side drops the hwnd
 /// from `attempted` and it becomes eligible again on the next SHOW.
 pub(super) fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
-    if !inner.layout_enabled || !inner.draft.settings.auto_snap_new_windows {
+    if !inner.layout_enabled
+        || !inner.draft.settings.auto_snap_new_windows
+        || inner.dock_protected_hwnds().contains(&hwnd)
+    {
         return false;
     }
     let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
@@ -136,7 +139,7 @@ pub(super) fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
     let applied = inner.applied_profile.clone();
     let mut cfg = inner.draft.clone();
     cfg.active_profile = applied.clone();
-    let area = crate::platform::win32::work_area();
+    let area = inner.effective_work_area();
     let (label, rect, zone_ids) = match auto_snap_zone_for_path(&cfg, &exe_path, area) {
         Some((label, rect, zone_id)) => (label, rect, vec![zone_id]),
         None => {
@@ -223,6 +226,7 @@ pub(super) fn assist_candidates(
     facts: &[AssistWindowFact],
     just_snapped: isize,
     own_pid: u32,
+    excluded_hwnds: &std::collections::HashSet<isize>,
 ) -> Vec<crate::platform::native::AssistCandidate> {
     facts
         .iter()
@@ -233,6 +237,7 @@ pub(super) fn assist_candidates(
                 && f.pid != 0
                 && !assist_is_own(f.pid, own_pid)
                 && f.hwnd != just_snapped
+                && !excluded_hwnds.contains(&f.hwnd)
         })
         .take(6)
         .map(|f| crate::platform::native::AssistCandidate {
@@ -254,10 +259,16 @@ pub(super) fn assist_zone_occupied(
     facts: &[AssistWindowFact],
     just_snapped: isize,
     own_pid: u32,
+    excluded_hwnds: &std::collections::HashSet<isize>,
 ) -> bool {
     let zone_area = zone_rect.w as i64 * zone_rect.h as i64;
     facts.iter().any(|f| {
-        if f.cloaked || f.iconic || f.hwnd == just_snapped || assist_is_own(f.pid, own_pid) {
+        if f.cloaked
+            || f.iconic
+            || f.hwnd == just_snapped
+            || excluded_hwnds.contains(&f.hwnd)
+            || assist_is_own(f.pid, own_pid)
+        {
             return false;
         }
         let cx = f.rect.x + f.rect.w / 2;
@@ -290,11 +301,12 @@ pub(super) fn empty_assist_zones(
     just_snapped: isize,
     own_pid: u32,
     excluded_ids: &[i32],
+    excluded_hwnds: &std::collections::HashSet<isize>,
 ) -> Vec<crate::platform::native::OverlayZone> {
     zones
         .iter()
         .filter(|z| !excluded_ids.contains(&z.id))
-        .filter(|z| !assist_zone_occupied(z.rect, facts, just_snapped, own_pid))
+        .filter(|z| !assist_zone_occupied(z.rect, facts, just_snapped, own_pid, excluded_hwnds))
         .cloned()
         .collect()
 }
@@ -303,6 +315,7 @@ pub(super) fn empty_assist_zones(
 /// candidates))` only when the setting is on, the layout is enabled,
 /// at least one candidate exists, and at least one empty zone remains.
 /// The target is the first empty zone by zone order.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_assist_payload(
     snap_assist_on: bool,
     layout_enabled: bool,
@@ -311,6 +324,7 @@ pub(super) fn compute_assist_payload(
     just_snapped: isize,
     own_pid: u32,
     excluded_ids: &[i32],
+    excluded_hwnds: &std::collections::HashSet<isize>,
 ) -> Option<(
     i32,
     crate::core::engine_core::Rect,
@@ -319,11 +333,18 @@ pub(super) fn compute_assist_payload(
     if !snap_assist_on || !layout_enabled {
         return None;
     }
-    let candidates = assist_candidates(facts, just_snapped, own_pid);
+    let candidates = assist_candidates(facts, just_snapped, own_pid, excluded_hwnds);
     if candidates.is_empty() {
         return None;
     }
-    let empties = empty_assist_zones(zones, facts, just_snapped, own_pid, excluded_ids);
+    let empties = empty_assist_zones(
+        zones,
+        facts,
+        just_snapped,
+        own_pid,
+        excluded_ids,
+        excluded_hwnds,
+    );
     let target = empties.first()?;
     Some((target.id, target.rect, candidates))
 }
@@ -377,6 +398,7 @@ pub(super) fn maybe_show_snap_assist(
     just_snapped: isize,
 ) {
     let facts = gather_assist_facts(inner.draft.settings.min_window_px);
+    let excluded_hwnds = inner.dock_protected_hwnds();
     let Some((target_zone, target_rect, candidates)) = compute_assist_payload(
         inner.draft.settings.snap_assist,
         inner.layout_enabled,
@@ -385,6 +407,7 @@ pub(super) fn maybe_show_snap_assist(
         just_snapped,
         std::process::id(),
         excluded_ids,
+        &excluded_hwnds,
     ) else {
         return;
     };
@@ -405,6 +428,9 @@ pub(super) fn move_window(
 ) -> Result<Value, ApiError> {
     if !inner.layout_enabled {
         return Ok(inactive_result(inner));
+    }
+    if inner.dock_protected_hwnds().contains(&hwnd) {
+        return ok();
     }
     // Use the same geometry the overlay displayed (Inner::drag_zones),
     // otherwise a Home select can make the drop snap to a different
@@ -487,6 +513,9 @@ pub(super) fn move_window_union(
 ) -> Result<Value, ApiError> {
     if !inner.layout_enabled {
         return Ok(inactive_result(inner));
+    }
+    if inner.dock_protected_hwnds().contains(&hwnd) {
+        return ok();
     }
     // F6: validate against the same authoritative geometry the
     // overlay displayed (selected profile via drag_zones).

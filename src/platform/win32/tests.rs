@@ -169,6 +169,7 @@ fn attach_zone_never_spawns_even_during_launch_arrange() {
         &cfg,
         true, // Launch & Arrange verb
         &[],  // no running processes
+        &std::collections::HashSet::new(),
         &mut UnsnapCache::default(),
     );
     assert_eq!(
@@ -331,6 +332,7 @@ fn ambiguous_zone_reports_failure_with_both_paths_without_spawning() {
         &cfg,
         true, // Launch & Arrange — still must not pick an arbitrary install
         &[a.clone(), b.clone()],
+        &std::collections::HashSet::new(),
         &mut UnsnapCache::default(),
     );
     assert_eq!(
@@ -516,6 +518,7 @@ fn launcher_zone_with_metacharacter_reports_launcher_failed_and_never_launches()
         &cfg,
         true, // Launch & Arrange — would launch if the EXE were substituted
         &[],
+        &std::collections::HashSet::new(),
         &mut UnsnapCache::default(),
     );
     assert_eq!(
@@ -546,6 +549,7 @@ fn launcher_zone_with_bad_extension_reports_launcher_failed() {
         &cfg,
         true,
         &[],
+        &std::collections::HashSet::new(),
         &mut UnsnapCache::default(),
     );
     assert_eq!(
@@ -575,6 +579,7 @@ fn launcher_zone_in_apply_mode_never_runs_the_script() {
         &cfg,
         false, // Apply
         &[],
+        &std::collections::HashSet::new(),
         &mut UnsnapCache::default(),
     );
     assert_eq!(
@@ -602,6 +607,7 @@ fn launcher_zone_in_attach_mode_never_runs_the_script() {
         &cfg,
         true, // Launch & Arrange, but Attach mode forbids launching
         &[],
+        &std::collections::HashSet::new(),
         &mut UnsnapCache::default(),
     );
     assert_eq!(
@@ -889,7 +895,7 @@ fn restore_active_snapped_window_unsnaps_to_cached_size() {
         }),
         "test window must be foreground for restore_active"
     );
-    let outcome = restore_active(&cfg, &mut cache);
+    let outcome = restore_active(&cfg, area, &std::collections::HashSet::new(), &mut cache);
     assert_eq!(outcome, RestoreOutcome::UnsnapRestored);
     assert!(
         !cache.contains(hwnd.0 as isize),
@@ -954,7 +960,7 @@ fn restore_active_maximized_window_snaps_to_zone_not_unsnap() {
         }),
         "test window must be foreground for restore_active"
     );
-    let outcome = restore_active(&cfg, &mut cache);
+    let outcome = restore_active(&cfg, area, &std::collections::HashSet::new(), &mut cache);
     assert_eq!(
         outcome,
         RestoreOutcome::SnappedToZone,
@@ -1004,7 +1010,7 @@ fn restore_active_without_cache_keeps_existing_zone_behaviour() {
         "test window must be foreground for restore_active"
     );
     let mut cache = UnsnapCache::default();
-    let outcome = restore_active(&cfg, &mut cache);
+    let outcome = restore_active(&cfg, area, &std::collections::HashSet::new(), &mut cache);
     assert_eq!(outcome, RestoreOutcome::SnappedToZone);
     destroy_test_window(hwnd);
 }
@@ -1035,7 +1041,7 @@ fn restore_active_setting_off_never_consults_cache() {
         }),
         "test window must be foreground for restore_active"
     );
-    let outcome = restore_active(&cfg, &mut cache);
+    let outcome = restore_active(&cfg, area, &std::collections::HashSet::new(), &mut cache);
     assert_eq!(outcome, RestoreOutcome::SnappedToZone);
     assert!(
         cache.contains(hwnd.0 as isize),

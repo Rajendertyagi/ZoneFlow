@@ -2,18 +2,19 @@
 
 use super::input::{send_keys, send_text};
 use super::matching::{
-    enumerate_real_windows, enumerate_real_windows_allow_iconic, find_window_by_paths_min,
-    find_window_by_paths_min_restoring, no_window_execution, no_window_failure, normalize_path,
-    record_launched_path, resolution_from_pid, resolve_zone_paths, zone_needs_launch,
-    ResolutionSource, ZoneExecution, ZoneFailure, ZoneResolution,
+    enumerate_real_windows, enumerate_real_windows_allow_iconic,
+    find_window_by_paths_min_excluding, find_window_by_paths_min_restoring_excluding,
+    no_window_execution, no_window_failure, normalize_path, record_launched_path,
+    resolution_from_pid, resolve_zone_paths, zone_needs_launch, ResolutionSource, ZoneExecution,
+    ZoneFailure, ZoneResolution,
 };
 use super::mover::{
     move_window_with_retries, restore_window_size_keep_top_left, RestoreOutcome, UnsnapCache,
 };
 use super::window::{
     elevation_blocks, focus_window, focus_window_attached, is_cloaked, is_elevated,
-    is_real_window_min, own_is_elevated, window_frame_rect, window_title, work_area,
-    DEFAULT_MIN_WINDOW_PX, DWM_SNAP_RETRIES,
+    is_real_window_min, own_is_elevated, window_frame_rect, window_title, DEFAULT_MIN_WINDOW_PX,
+    DWM_SNAP_RETRIES,
 };
 use crate::core::config::{AppConfig, TabBehavior, Zone};
 use crate::core::engine_core::{
@@ -21,6 +22,7 @@ use crate::core::engine_core::{
     filter_job_windows, launch_spec, launch_target, validate_script_path, zone_by_id,
     AttributionDecision, CandidateWindow, LaunchSpec, Rect,
 };
+use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -36,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[allow(dead_code)]
 pub fn execute_zone(zone: &Zone, rect: Rect, cache: &mut UnsnapCache) -> ZoneExecution {
     let mut running = crate::platform::apps::running_process_image_paths();
+    let empty = HashSet::new();
     execute_zone_inner(
         zone,
         rect,
@@ -43,6 +46,7 @@ pub fn execute_zone(zone: &Zone, rect: Rect, cache: &mut UnsnapCache) -> ZoneExe
         DEFAULT_MIN_WINDOW_PX,
         true,
         &mut running,
+        &empty,
         cache,
     )
 }
@@ -55,10 +59,11 @@ pub fn execute_zone_with_config(
     rect: Rect,
     cfg: &AppConfig,
     launch: bool,
+    excluded_hwnds: &HashSet<isize>,
     cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     let running = crate::platform::apps::running_process_image_paths();
-    execute_zone_with_context(zone, rect, cfg, launch, &running, cache)
+    execute_zone_with_context(zone, rect, cfg, launch, &running, excluded_hwnds, cache)
 }
 
 /// Variant that accepts a pre-enumerated running-process path snapshot. The
@@ -71,10 +76,19 @@ pub fn execute_zone_with_context(
     cfg: &AppConfig,
     launch: bool,
     running_paths: &[String],
+    excluded_hwnds: &HashSet<isize>,
     cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     let mut snapshot = running_paths.to_vec();
-    execute_zone_with_mutable_context(zone, rect, cfg, launch, &mut snapshot, cache)
+    execute_zone_with_mutable_context(
+        zone,
+        rect,
+        cfg,
+        launch,
+        &mut snapshot,
+        excluded_hwnds,
+        cache,
+    )
 }
 
 /// Variant used by `apply_profile`: the running-path snapshot is mutable and
@@ -87,6 +101,7 @@ pub fn execute_zone_with_mutable_context(
     cfg: &AppConfig,
     launch: bool,
     running_paths: &mut Vec<String>,
+    excluded_hwnds: &HashSet<isize>,
     cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     execute_zone_inner(
@@ -96,6 +111,7 @@ pub fn execute_zone_with_mutable_context(
         cfg.settings.min_window_px,
         launch,
         running_paths,
+        excluded_hwnds,
         cache,
     )
 }
@@ -197,6 +213,7 @@ pub(super) fn execute_launcher_zone(
     retries: u32,
     min_px: i32,
     launch: bool,
+    excluded_hwnds: &HashSet<isize>,
     cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     let launcher = zone.launcher_path.trim();
@@ -262,7 +279,7 @@ pub(super) fn execute_launcher_zone(
             );
             let before = seen.len();
             for w in matched {
-                if !seen.iter().any(|u| u.hwnd == w.hwnd) {
+                if !excluded_hwnds.contains(&w.hwnd) && !seen.iter().any(|u| u.hwnd == w.hwnd) {
                     seen.push(w);
                 }
             }
@@ -306,7 +323,8 @@ pub(super) fn execute_launcher_zone(
                 };
             }
             let candidates = vec![zone.path.trim().to_string()];
-            match find_window_by_paths_min_restoring(&candidates, min_px) {
+            match find_window_by_paths_min_restoring_excluding(&candidates, min_px, excluded_hwnds)
+            {
                 Some(h) => h,
                 None => {
                     return ZoneExecution::Failed {
@@ -325,6 +343,7 @@ pub(super) fn execute_launcher_zone(
     arrange_and_apply(zone, hwnd, rect, retries, launched, display_name, cache)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_zone_inner(
     zone: &Zone,
     rect: Rect,
@@ -332,6 +351,7 @@ pub(super) fn execute_zone_inner(
     min_px: i32,
     launch: bool,
     running_paths: &mut Vec<String>,
+    excluded_hwnds: &HashSet<isize>,
     cache: &mut UnsnapCache,
 ) -> ZoneExecution {
     // Launch precedence: a configured launcher script is ALWAYS the thing we
@@ -339,7 +359,7 @@ pub(super) fn execute_zone_inner(
     // is used only as a strict window-identification override. Zones without a
     // launcher keep the legacy EXE behavior below, unchanged.
     if matches!(launch_spec(zone), LaunchSpec::Script(_)) {
-        return execute_launcher_zone(zone, rect, retries, min_px, launch, cache);
+        return execute_launcher_zone(zone, rect, retries, min_px, launch, excluded_hwnds, cache);
     }
 
     let mut resolution = resolve_zone_paths(zone, running_paths);
@@ -442,12 +462,15 @@ pub(super) fn execute_zone_inner(
     };
 
     let normalized: Vec<String> = candidates.iter().map(|c| normalize_path(c)).collect();
-    let mut hwnd = find_window_by_paths_min_restoring(&normalized, min_px);
+    let mut hwnd =
+        find_window_by_paths_min_restoring_excluding(&normalized, min_px, excluded_hwnds);
     if hwnd.is_none() && launched {
         // Preserve the 8-second post-launch poll, now by resolved path only.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while std::time::Instant::now() < deadline {
-            if let Some(h) = find_window_by_paths_min_restoring(&normalized, min_px) {
+            if let Some(h) =
+                find_window_by_paths_min_restoring_excluding(&normalized, min_px, excluded_hwnds)
+            {
                 hwnd = Some(h);
                 break;
             }
@@ -531,8 +554,12 @@ pub(super) fn arrange_and_apply(
     }
 }
 
-pub fn retile(cfg: &AppConfig, cache: &mut UnsnapCache) {
-    let area = work_area();
+pub fn retile(
+    cfg: &AppConfig,
+    area: Rect,
+    excluded_hwnds: &HashSet<isize>,
+    cache: &mut UnsnapCache,
+) {
     let zones = compute_zones(cfg.active(), area);
     let retries = cfg.settings.dwm_snap_retries;
     let min_px = cfg.settings.min_window_px;
@@ -550,7 +577,11 @@ pub fn retile(cfg: &AppConfig, cache: &mut UnsnapCache) {
         match resolve_zone_paths(z, &running) {
             ZoneResolution::Resolved { candidates, .. } => {
                 if let Some(r) = zone_by_id(&zones, z.id) {
-                    if let Some(h) = find_window_by_paths_min_restoring(&candidates, min_px) {
+                    if let Some(h) = find_window_by_paths_min_restoring_excluding(
+                        &candidates,
+                        min_px,
+                        excluded_hwnds,
+                    ) {
                         cache.record(h.0 as isize);
                         move_window_with_retries(h, r, retries);
                     }
@@ -582,16 +613,20 @@ pub fn maximize_active() {
     }
 }
 
-pub fn restore_active(cfg: &AppConfig, cache: &mut UnsnapCache) -> RestoreOutcome {
-    // SAFETY: the foreground `HWND` is null-checked before use; `work_area` and
-    // `compute_zones` are safe Rust; `ShowWindow` takes no borrowed pointers.
+pub fn restore_active(
+    cfg: &AppConfig,
+    area: Rect,
+    excluded_hwnds: &HashSet<isize>,
+    cache: &mut UnsnapCache,
+) -> RestoreOutcome {
+    // SAFETY: the foreground `HWND` is null-checked before use; `compute_zones`
+    // is safe Rust; `ShowWindow` takes no borrowed pointers.
     // All Win32 calls are synchronous and self-contained.
     unsafe {
         let h = GetForegroundWindow();
-        if h.0.is_null() {
+        if h.0.is_null() || excluded_hwnds.contains(&(h.0 as isize)) {
             return RestoreOutcome::Restored;
         }
-        let area = work_area();
         let zones = compute_zones(cfg.active(), area);
         // F4 Win+Down matrix: a maximized window keeps the historical
         // behaviour below (back into its zone); a snapped, non-maximized
@@ -641,7 +676,11 @@ pub fn restore_active(cfg: &AppConfig, cache: &mut UnsnapCache) -> RestoreOutcom
         for z in cfg.active().zones.iter() {
             match resolve_zone_paths(z, &running) {
                 ZoneResolution::Resolved { candidates, .. } => {
-                    if find_window_by_paths_min(&candidates, cfg.settings.min_window_px) == Some(h)
+                    if find_window_by_paths_min_excluding(
+                        &candidates,
+                        cfg.settings.min_window_px,
+                        excluded_hwnds,
+                    ) == Some(h)
                     {
                         if let Some(r) = zone_by_id(&zones, z.id) {
                             cache.record(h.0 as isize);
@@ -681,16 +720,21 @@ pub fn restore_active(cfg: &AppConfig, cache: &mut UnsnapCache) -> RestoreOutcom
 /// Cycle the foreground window to the next/previous zone. Returns
 /// `(hwnd, target_zone_id)` when a move was issued so the worker can
 /// record last-known-zone memory; `None` when nothing moved.
-pub fn cycle_zone(cfg: &AppConfig, forward: bool, cache: &mut UnsnapCache) -> Option<(isize, i32)> {
+pub fn cycle_zone(
+    cfg: &AppConfig,
+    area: Rect,
+    excluded_hwnds: &HashSet<isize>,
+    forward: bool,
+    cache: &mut UnsnapCache,
+) -> Option<(isize, i32)> {
     // SAFETY: the foreground `HWND` is null-checked; `r` is a local, aligned `RECT`
     // passed by address to `GetWindowRect` and read only after a successful call.
     // `move_window`'s Win32 use is documented at its own site. No pointer escapes.
     unsafe {
         let h = GetForegroundWindow();
-        if h.0.is_null() {
+        if h.0.is_null() || excluded_hwnds.contains(&(h.0 as isize)) {
             return None;
         }
-        let area = work_area();
         let zones = compute_zones(cfg.active(), area);
         if zones.is_empty() {
             return None;
@@ -727,6 +771,8 @@ pub fn cycle_zone(cfg: &AppConfig, forward: bool, cache: &mut UnsnapCache) -> Op
 /// a move was issued so the worker can record last-known-zone memory.
 pub fn cycle_zone_axis(
     cfg: &AppConfig,
+    area: Rect,
+    excluded_hwnds: &HashSet<isize>,
     dx: i32,
     dy: i32,
     cache: &mut UnsnapCache,
@@ -737,10 +783,9 @@ pub fn cycle_zone_axis(
     // No pointer escapes this block.
     unsafe {
         let h = GetForegroundWindow();
-        if h.0.is_null() {
+        if h.0.is_null() || excluded_hwnds.contains(&(h.0 as isize)) {
             return None;
         }
-        let area = work_area();
         let zones = compute_zones(cfg.active(), area);
         if zones.is_empty() {
             return None;
@@ -778,17 +823,21 @@ pub fn cycle_zone_axis(
 /// non-iconic, ownerless, non-own, non-elevated windows, ordered by
 /// [`crate::core::engine_core::zone_stack_order`]. No-op when the foreground
 /// window is in no zone or fewer than two windows share its zone.
-pub fn cycle_window_in_zone(cfg: &AppConfig, delta: i32) {
+pub fn cycle_window_in_zone(
+    cfg: &AppConfig,
+    area: Rect,
+    excluded_hwnds: &HashSet<isize>,
+    delta: i32,
+) {
     // SAFETY: the foreground `HWND` is null-checked; `r` is a local,
     // aligned `RECT` passed by address to `GetWindowRect` and read only
     // after a successful call. All other Win32 use is documented at its
     // own site. No pointer escapes this block.
     unsafe {
         let foreground = GetForegroundWindow();
-        if foreground.0.is_null() {
+        if foreground.0.is_null() || excluded_hwnds.contains(&(foreground.0 as isize)) {
             return;
         }
-        let area = work_area();
         let zones = compute_zones(cfg.active(), area);
         if zones.is_empty() {
             return;
@@ -812,7 +861,7 @@ pub fn cycle_window_in_zone(cfg: &AppConfig, delta: i32) {
 
         let mut eligible: Vec<(isize, Rect)> = Vec::new();
         for w in enumerate_real_windows(min_px) {
-            if w.pid == our_pid {
+            if w.pid == our_pid || excluded_hwnds.contains(&w.hwnd) {
                 continue;
             }
             let hwnd = HWND(w.hwnd as *mut _);
