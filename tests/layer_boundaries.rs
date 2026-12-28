@@ -61,7 +61,6 @@ const ALLOWED_IMPORT_VIOLATIONS: &[&str] = &[
 /// Temporary allow-list of files outside `platform/` containing `unsafe`.
 /// Delete entries as Jobs B1–B3 complete; must be empty at Phase 7.
 const ALLOWED_UNSAFE_OUTSIDE_PLATFORM: &[&str] = &[
-    "api/commands.rs",       // Job B1: IsIconic
     "gui/mod.rs",            // Job B2: SystemParametersInfoW
     "gui/shell/titlebar.rs", // Job B3: EnumWindows / GetCurrentProcessId
 ];

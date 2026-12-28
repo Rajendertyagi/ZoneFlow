@@ -2059,6 +2059,12 @@ pub fn cycle_zone_axis(
 /// value counts as cloaked; a failed query is treated as not cloaked
 /// (the window passed the visible/size filters, so a query failure is
 /// most likely a dying handle that later filters will drop).
+/// Whether a window is currently minimized (iconic).
+pub fn is_iconic(hwnd: HWND) -> bool {
+    // SAFETY: `IsIconic` takes a window handle by value and writes no caller memory.
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
 pub fn is_cloaked(hwnd: HWND) -> bool {
     // SAFETY: `hwnd` is valid for the call; `value` is a local i32 whose
     // address/size match the DWORD DWM writes for DWMWA_CLOAKED.

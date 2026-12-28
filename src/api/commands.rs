@@ -941,7 +941,7 @@ fn gather_assist_facts(min_px: i32) -> Vec<AssistWindowFact> {
                 title: w.title,
                 exe_name,
                 cloaked: crate::engine::is_cloaked(h),
-                iconic: unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(h).as_bool() },
+                iconic: crate::engine::is_iconic(h),
                 elevation_blocked: crate::engine::elevation_blocks(h),
             }
         })
