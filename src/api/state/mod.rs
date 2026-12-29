@@ -135,19 +135,9 @@ pub struct Inner {
     /// and hotkeys never fight over dock-protected windows. Empty when 0 docks
     /// are active.
     pub dock_ownership: crate::core::dock::DockOwnershipRegistry,
-    /// Active committed dock reservations used to derive the authoritative
-    /// `effective_work_area()`. Empty when 0 docks are active (zero behavior change).
-    pub dock_reservations: Vec<crate::core::dock::DockReservation>,
-    /// In-flight dock reservations for an active coordinated relayout generation.
-    pub dock_in_flight_reservations: Vec<crate::core::dock::DockReservation>,
-    /// Observed edge strips of live stranded `Quarantined` dock windows, preserved
-    /// across layout generations until reconciled or `ConfirmedGoneOrReplaced`.
-    pub dock_quarantined_exclusions: Vec<crate::core::dock::QuarantinedExclusion>,
-    /// True when the un-clamped `(committed + in_flight + quarantined)` envelope
-    /// temporarily leaves less than `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`, signaling
-    /// callers to defer affected tiling operations until reconciliation.
-    pub tiling_deferred_for_relayout: bool,
-    /// Authoritative headless dock runtime (transaction queue, slots, original states).
+    /// Authoritative headless dock runtime (transaction queue, slots, Win32
+    /// original window states, committed/in-flight/quarantined reservations,
+    /// and tiling deferral state). Single source of truth for dock state.
     pub dock_runtime: super::dock::DockRuntime,
 }
 
@@ -188,10 +178,6 @@ impl Inner {
             last_zones_loaded: false,
             last_zones_persist_pending: false,
             dock_ownership: crate::core::dock::DockOwnershipRegistry::default(),
-            dock_reservations: Vec::new(),
-            dock_in_flight_reservations: Vec::new(),
-            dock_quarantined_exclusions: Vec::new(),
-            tiling_deferred_for_relayout: false,
             dock_runtime: super::dock::DockRuntime::new(),
         }
     }
@@ -202,25 +188,29 @@ impl Inner {
         crate::platform::win32::work_area()
     }
 
-    /// Single authoritative effective work area used by all layout, preview,
-    /// drag overlay, snap, hotkey, and state snapshot operations.
+    /// Authoritative effective work area for read-only display/status snapshots.
     ///
-    /// When no docks are active (committed, in-flight, and quarantined lists are
-    /// all empty), returns `raw_work_area()` identically with zero overhead.
+    /// When no docks are active, returns `raw_work_area()` identically with zero
+    /// overhead. When tiling is deferred because the combined `(committed +
+    /// in_flight + quarantined)` envelope temporarily leaves less than
+    /// `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`, returns a zero-size rect rather than
+    /// falling back to unsafe geometry that overlaps an active or stranded dock.
     pub fn effective_work_area(&self) -> crate::core::engine_core::Rect {
         let raw = self.raw_work_area();
-        if self.dock_reservations.is_empty()
-            && self.dock_in_flight_reservations.is_empty()
-            && self.dock_quarantined_exclusions.is_empty()
-        {
+        if !self.dock_runtime.has_any_reservations() {
             return raw;
         }
         self.effective_work_area_checked()
-            .unwrap_or_else(|_| crate::core::dock::effective_work_area(raw, &self.dock_reservations))
+            .unwrap_or(crate::core::engine_core::Rect {
+                x: raw.x,
+                y: raw.y,
+                w: 0,
+                h: 0,
+            })
     }
 
-    /// Exact un-clamped three-source combined work area across `dock_reservations`,
-    /// `dock_in_flight_reservations`, and `dock_quarantined_exclusions`.
+    /// Exact un-clamped three-source combined work area across `committed_reservations`,
+    /// all unresolved `in_flight_by_gen`, and preserved `quarantined_exclusions`.
     ///
     /// Returns `Err(DockReservationError::ExceedsTilingFloor)` instead of silently
     /// clamping away occupied dock space when a transition temporarily leaves less
@@ -228,21 +218,34 @@ impl Inner {
     pub fn effective_work_area_checked(
         &self,
     ) -> Result<crate::core::engine_core::Rect, crate::core::dock::DockReservationError> {
-        let in_flight = (!self.dock_in_flight_reservations.is_empty())
-            .then_some(self.dock_in_flight_reservations.as_slice());
-        crate::core::dock::combined_work_area(
-            self.raw_work_area(),
-            &self.dock_reservations,
-            in_flight,
-            &self.dock_quarantined_exclusions,
-        )
+        self.dock_runtime
+            .effective_work_area_checked(self.raw_work_area())
+    }
+
+    /// Authoritative effective work area for any tiling, Auto-Snap, retile, or
+    /// drag-snap operation. Returns `Err(reason)` when tiling must be deferred
+    /// until dock relayout or quarantine reconciliation restores safe space.
+    pub fn effective_work_area_for_tiling(
+        &self,
+    ) -> Result<crate::core::engine_core::Rect, &'static str> {
+        let raw = self.raw_work_area();
+        if self.dock_runtime.is_tiling_deferred(raw) {
+            return Err(if !self.dock_runtime.quarantined_exclusions.is_empty() {
+                "work_area_constrained_by_quarantine"
+            } else {
+                "dock_relayout_deferred"
+            });
+        }
+        self.dock_runtime
+            .effective_work_area_checked(raw)
+            .map_err(|_| "dock_relayout_deferred")
     }
 
     /// Whether affected tiling operations must be deferred because the combined
-    /// `(committed + in_flight + quarantined)` dock envelope temporarily leaves
+    /// `(committed + all in_flight + quarantined)` dock envelope temporarily leaves
     /// insufficient safe tiling space.
     pub fn is_tiling_deferred_for_dock_relayout(&self) -> bool {
-        self.tiling_deferred_for_relayout || self.effective_work_area_checked().is_err()
+        self.dock_runtime.is_tiling_deferred(self.raw_work_area())
     }
 
     /// Borrowed set of all HWNDs currently protected by the dock ownership
@@ -317,52 +320,55 @@ impl Inner {
     }
 
     /// Validate a candidate dock reservation against the current raw work area,
-    /// existing reservations, and the window's required actual landed visible
-    /// rect, then commit it only if the tiling floor holds and the dock does
-    /// not overlap the resulting effective work area.
-    #[allow(dead_code)] // Stage 1 dock commit entry point; exercised by Stage 0 tests
+    /// existing committed reservations, and the window's required actual landed
+    /// visible rect, then commit it only if the tiling floor holds and the dock
+    /// does not overlap the resulting effective work area.
+    #[allow(dead_code)] // Stage 0/1 dock commit entry point; exercised by tests
     pub fn commit_dock_reservation(
         &mut self,
         candidate: crate::core::dock::DockReservation,
         actual_dock_rect: crate::core::engine_core::Rect,
     ) -> Result<crate::core::engine_core::Rect, crate::core::dock::DockReservationError> {
+        let existing: Vec<crate::core::dock::DockReservation> = self
+            .dock_runtime
+            .committed_reservations
+            .iter()
+            .map(crate::core::dock::SlotDockReservation::as_reservation)
+            .collect();
         let effective = crate::core::dock::validate_dock_reservation(
             self.raw_work_area(),
-            &self.dock_reservations,
+            &existing,
             candidate,
             actual_dock_rect,
         )?;
-        self.dock_reservations.push(candidate);
+        let slot_id = format!("slot-{}", self.dock_runtime.committed_reservations.len());
+        self.dock_runtime
+            .committed_reservations
+            .push(crate::core::dock::SlotDockReservation {
+                slot_id,
+                side: candidate.side,
+                extent_px: candidate.extent_px,
+                gap_px: 0,
+            });
+        self.dock_runtime
+            .refresh_tiling_deferred(self.raw_work_area());
         Ok(effective)
     }
 
-    /// Atomically replace the committed dock reservation list for `generation`.
-    ///
-    /// Rejects stale generations (`generation < dock_runtime.layout_generation()`),
-    /// validates the new reservation set together with preserved
-    /// `dock_quarantined_exclusions` (never dropping quarantined exclusions across
-    /// layout generations), clears `dock_in_flight_reservations`, and refreshes
-    /// `tiling_deferred_for_relayout`.
+    /// Atomically validate and replace the committed dock reservation set for
+    /// `generation` against actual observed landed rects and preserved
+    /// `quarantined_exclusions`.
     pub fn replace_dock_reservations(
         &mut self,
         generation: u64,
-        next: Vec<crate::core::dock::DockReservation>,
+        entries: Vec<(
+            crate::core::dock::SlotDockReservation,
+            crate::core::engine_core::Rect,
+        )>,
     ) -> Result<crate::core::engine_core::Rect, String> {
-        let current_gen = self.dock_runtime.layout_generation();
-        if generation < current_gen {
-            return Err("stale_layout_generation".into());
-        }
-        let effective = crate::core::dock::combined_work_area(
-            self.raw_work_area(),
-            &next,
-            None,
-            &self.dock_quarantined_exclusions,
-        )
-        .map_err(|e| format!("{e:?}"))?;
-        self.dock_reservations = next;
-        self.dock_in_flight_reservations.clear();
-        self.tiling_deferred_for_relayout = false;
-        Ok(effective)
+        let raw = self.raw_work_area();
+        self.dock_runtime
+            .replace_committed_reservations(raw, generation, entries)
     }
 
     /// Load the last-zone sidecar once, from the seam-aware path
@@ -753,9 +759,11 @@ impl Inner {
     /// cached rectangle is never authoritative — the worker re-derives it from
     /// this method at release time before issuing `MoveWindow`.
     pub fn drag_zones(&self) -> Vec<OverlayZone> {
+        let Ok(area) = self.effective_work_area_for_tiling() else {
+            return Vec::new();
+        };
         let mut cfg = self.draft.clone();
         cfg.active_profile = self.selected_profile.clone();
-        let area = self.effective_work_area();
         let profile = cfg.active();
         let geometry = crate::core::engine_core::compute_zones(profile, area);
         // `compute_zones` maps 1:1 over `profile.zones` in order, so zipping
@@ -797,9 +805,11 @@ impl Inner {
     /// `selected_profile`; an empty/unknown applied name yields no rects
     /// (the `active()` fallback profile has no zones).
     pub fn applied_zone_rects(&self) -> Vec<RectDto> {
+        let Ok(area) = self.effective_work_area_for_tiling() else {
+            return Vec::new();
+        };
         let mut cfg = self.draft.clone();
         cfg.active_profile = self.applied_profile.clone();
-        let area = self.effective_work_area();
         crate::core::engine_core::compute_zones(cfg.active(), area)
             .iter()
             .map(|(_, r)| RectDto::from(r))

@@ -65,123 +65,276 @@ pub(crate) fn flush_worker_side_effects(
     }
 }
 
-/// Evaluate one non-blocking dock verification tick on the worker thread,
-/// execute any resulting async placement/retry actions, and flush side effects
-/// if any dock state or reservation changed.
-fn run_dock_verification_tick(
-    inner: &mut Inner,
-    notifier: &NativeNotifier,
-    sse_tx: &broadcast::Sender<String>,
-    last_synced_applied_zones: &mut Vec<crate::core::contracts::dto::RectDto>,
-    now: Instant,
-) {
-    run_dock_verification_tick_with(
-        inner,
-        notifier,
-        sse_tx,
-        last_synced_applied_zones,
-        now,
-        |hwnd| {
-            crate::platform::win32::observe_window_state(windows::Win32::Foundation::HWND(
-                hwnd as *mut _,
-            ))
-        },
-        crate::platform::win32::verify_window_identity_detailed,
-        |hwnd, outer, topmost| {
-            let _ = crate::platform::win32::place_window_once(
-                windows::Win32::Foundation::HWND(hwnd as *mut _),
-                outer,
-                topmost,
-                true,
-            );
-        },
+/// Platform operations used by the worker's dock verification tick and loop.
+///
+/// Production uses [`ProdDockWorkerOps`] (real Win32 APIs); headless unit tests
+/// inject deterministic mocks while executing the exact same production
+/// [`run_worker_loop_with`] scheduler.
+trait DockWorkerOps {
+    fn observe(&self, hwnd: isize) -> Option<crate::core::dock::ObservedWindowState>;
+    fn verify_identity(
+        &self,
+        id: &crate::platform::win32::WindowIdentity,
+    ) -> crate::platform::win32::IdentityVerification;
+    fn dispatch_move(
+        &mut self,
+        mv: &crate::core::dock::PendingMove,
+        original_state: Option<&crate::platform::win32::OriginalWindowState>,
     );
+    fn retry_move(
+        &mut self,
+        hwnd: isize,
+        next_outer: crate::core::engine_core::Rect,
+        topmost: Option<bool>,
+        kind: crate::core::dock::MoveKind,
+        original_state: Option<&crate::platform::win32::OriginalWindowState>,
+    );
+    fn run_deferred_retile(&mut self, inner: &mut Inner, area: crate::core::engine_core::Rect);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_dock_verification_tick_with<FObs, FId, FPlace>(
+struct ProdDockWorkerOps;
+
+impl DockWorkerOps for ProdDockWorkerOps {
+    fn observe(&self, hwnd: isize) -> Option<crate::core::dock::ObservedWindowState> {
+        crate::platform::win32::observe_window_state(windows::Win32::Foundation::HWND(
+            hwnd as *mut _,
+        ))
+    }
+
+    fn verify_identity(
+        &self,
+        id: &crate::platform::win32::WindowIdentity,
+    ) -> crate::platform::win32::IdentityVerification {
+        crate::platform::win32::verify_window_identity_detailed(id)
+    }
+
+    fn dispatch_move(
+        &mut self,
+        mv: &crate::core::dock::PendingMove,
+        original_state: Option<&crate::platform::win32::OriginalWindowState>,
+    ) {
+        let h = windows::Win32::Foundation::HWND(mv.hwnd as *mut _);
+        if mv.kind.is_restore() {
+            if let Some(orig) = original_state {
+                let _ = crate::platform::win32::restore_window_state_async(h, orig);
+                return;
+            }
+        } else if mv.expected_zoomed == Some(false) || mv.expected_iconic == Some(false) {
+            let _ = crate::platform::win32::show_window_async(
+                h,
+                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            );
+        }
+        let _ =
+            crate::platform::win32::place_window_once(h, mv.last_outer, mv.expected_topmost, true);
+    }
+
+    fn retry_move(
+        &mut self,
+        hwnd: isize,
+        next_outer: crate::core::engine_core::Rect,
+        topmost: Option<bool>,
+        kind: crate::core::dock::MoveKind,
+        original_state: Option<&crate::platform::win32::OriginalWindowState>,
+    ) {
+        let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        if kind.is_restore() {
+            if let Some(orig) = original_state {
+                let _ = crate::platform::win32::restore_window_state_async(h, orig);
+                return;
+            }
+        }
+        let _ = crate::platform::win32::place_window_once(h, next_outer, topmost, true);
+    }
+
+    fn run_deferred_retile(&mut self, inner: &mut Inner, area: crate::core::engine_core::Rect) {
+        if !inner.layout_enabled {
+            return;
+        }
+        let mut cfg = inner.draft.clone();
+        cfg.active_profile = inner.selected_profile.clone();
+        crate::platform::win32::retile(
+            &cfg,
+            area,
+            inner.dock_ownership.protected_hwnds(),
+            &mut inner.unsnap_cache,
+        );
+    }
+}
+
+fn handle_relayout_outcome<O: DockWorkerOps>(
+    inner: &mut Inner,
+    raw_area: crate::core::engine_core::Rect,
+    outcome: super::dock::relayout::RelayoutCommitOutcome,
+    now: Instant,
+    ops: &mut O,
+    reservations_changed: &mut bool,
+) {
+    use super::dock::relayout::{replan_after_partial_failure, RelayoutCommitOutcome};
+    match outcome {
+        RelayoutCommitOutcome::ReadyToCommit {
+            generation,
+            entries,
+            ..
+        } => {
+            if inner.replace_dock_reservations(generation, entries).is_ok() {
+                *reservations_changed = true;
+            }
+        }
+        RelayoutCommitOutcome::ReplanRequired {
+            generation,
+            failed_slots,
+            expanded_requests,
+        } => {
+            let moves = replan_after_partial_failure(
+                &mut inner.dock_runtime,
+                raw_area,
+                generation,
+                &failed_slots,
+                &expanded_requests,
+                |h| ops.observe(h).map(|o| o.visible).unwrap_or(raw_area),
+                now,
+            );
+            for mv in moves {
+                let orig = inner.dock_runtime.original_state(mv.hwnd).copied();
+                ops.dispatch_move(&mv, orig.as_ref());
+            }
+            *reservations_changed = true;
+        }
+        RelayoutCommitOutcome::RollbackRequired {
+            generation,
+            failed_slots,
+            ..
+        } => {
+            let empty_expand = std::collections::HashMap::new();
+            let moves = replan_after_partial_failure(
+                &mut inner.dock_runtime,
+                raw_area,
+                generation,
+                &failed_slots,
+                &empty_expand,
+                |h| ops.observe(h).map(|o| o.visible).unwrap_or(raw_area),
+                now,
+            );
+            for mv in moves {
+                let orig = inner.dock_runtime.original_state(mv.hwnd).copied();
+                ops.dispatch_move(&mv, orig.as_ref());
+            }
+            *reservations_changed = true;
+        }
+        RelayoutCommitOutcome::StaleOrInactive | RelayoutCommitOutcome::InProgress { .. } => {}
+    }
+}
+
+/// Evaluate one non-blocking dock verification tick on the worker thread,
+/// execute any resulting async placement/retry/restore/replan actions, and
+/// flush side effects if any dock state or reservation changed.
+fn run_dock_verification_tick_with<O: DockWorkerOps>(
     inner: &mut Inner,
     notifier: &NativeNotifier,
     sse_tx: &broadcast::Sender<String>,
     last_synced_applied_zones: &mut Vec<crate::core::contracts::dto::RectDto>,
     now: Instant,
-    observe: FObs,
-    verify_identity: FId,
-    mut place_async: FPlace,
-) where
-    FObs: FnMut(isize) -> Option<crate::core::dock::ObservedWindowState>,
-    FId: FnMut(&crate::platform::win32::WindowIdentity) -> crate::platform::win32::IdentityVerification,
-    FPlace: FnMut(isize, crate::core::engine_core::Rect, Option<bool>),
-{
+    ops: &mut O,
+) {
+    use super::dock::coordinator::DockDispatchAction;
+    use super::dock::relayout::{record_relayout_settlement, record_relayout_slot_failed};
+
     let raw_area = inner.raw_work_area();
     let step = super::dock::coordinator::step_verifications(
         &mut inner.dock_runtime,
         &mut inner.dock_ownership,
-        &mut inner.dock_quarantined_exclusions,
+        raw_area,
         now,
-        observe,
-        verify_identity,
+        |h| ops.observe(h),
+        |id| ops.verify_identity(id),
     );
 
     let mut reservations_changed = false;
-    for action in &step.actions {
+    for action in step.actions {
         match action {
-            super::dock::coordinator::DockDispatchAction::DispatchMove(mv) => {
-                place_async(mv.hwnd, mv.last_outer, mv.expected_topmost);
+            DockDispatchAction::DispatchMove(mv) => {
+                let orig = inner.dock_runtime.original_state(mv.hwnd).copied();
+                ops.dispatch_move(&mv, orig.as_ref());
             }
-            super::dock::coordinator::DockDispatchAction::RetryMove {
+            DockDispatchAction::RetryMove {
                 hwnd, next_outer, ..
             } => {
-                let topmost = inner
+                let (topmost, kind) = inner
                     .dock_runtime
                     .queue
-                    .active(*hwnd)
-                    .and_then(|m| m.expected_topmost);
-                place_async(*hwnd, *next_outer, topmost);
+                    .active(hwnd)
+                    .map(|m| (m.expected_topmost, m.kind))
+                    .unwrap_or((None, crate::core::dock::MoveKind::AttachOrRelayout));
+                let orig = inner.dock_runtime.original_state(hwnd).copied();
+                ops.retry_move(hwnd, next_outer, topmost, kind, orig.as_ref());
             }
-            super::dock::coordinator::DockDispatchAction::MoveSettled {
+            DockDispatchAction::MoveSettled {
                 hwnd,
                 layout_generation,
                 landed,
+                clamped,
                 stale_generation: false,
                 ..
-            } if *layout_generation > 0 => {
-                match super::dock::relayout::record_relayout_settlement(
+            } if layout_generation > 0 => {
+                let outcome = record_relayout_settlement(
                     &mut inner.dock_runtime,
                     raw_area,
-                    &inner.dock_quarantined_exclusions,
-                    *layout_generation,
-                    *hwnd,
-                    *landed,
-                ) {
-                    super::dock::relayout::RelayoutCommitOutcome::ReadyToCommit {
-                        generation,
-                        next_reservations,
-                        ..
-                    } => {
-                        if inner
-                            .replace_dock_reservations(generation, next_reservations)
-                            .is_ok()
-                        {
-                            reservations_changed = true;
-                        }
-                    }
-                    super::dock::relayout::RelayoutCommitOutcome::RollbackRequired { .. } => {
-                        super::dock::relayout::abort_relayout_keeping_unresolved_protected(
-                            &mut inner.dock_runtime,
-                            raw_area,
-                            &inner.dock_reservations,
-                            &mut inner.dock_in_flight_reservations,
-                            &inner.dock_quarantined_exclusions,
-                            &mut inner.tiling_deferred_for_relayout,
-                            None,
-                        );
-                        reservations_changed = true;
-                    }
-                    _ => {}
-                }
+                    layout_generation,
+                    hwnd,
+                    landed,
+                    clamped,
+                );
+                handle_relayout_outcome(
+                    inner,
+                    raw_area,
+                    outcome,
+                    now,
+                    ops,
+                    &mut reservations_changed,
+                );
             }
-            _ => {}
+            DockDispatchAction::MoveQuarantined {
+                slot_id,
+                hwnd,
+                layout_generation,
+                ..
+            }
+            | DockDispatchAction::IdentityGone {
+                slot_id,
+                hwnd,
+                layout_generation,
+            } => {
+                let outcome = record_relayout_slot_failed(
+                    &mut inner.dock_runtime,
+                    raw_area,
+                    layout_generation,
+                    hwnd,
+                    slot_id.as_deref(),
+                );
+                handle_relayout_outcome(
+                    inner,
+                    raw_area,
+                    outcome,
+                    now,
+                    ops,
+                    &mut reservations_changed,
+                );
+                reservations_changed = true;
+            }
+            DockDispatchAction::DetachCompleted { .. }
+            | DockDispatchAction::QuarantineReconciled { .. } => {
+                reservations_changed = true;
+            }
+            DockDispatchAction::MoveSettled { .. } => {}
+        }
+    }
+
+    if inner.dock_runtime.deferred_retile_pending {
+        if let Ok(area) = inner.effective_work_area_for_tiling() {
+            inner.dock_runtime.deferred_retile_pending = false;
+            ops.run_deferred_retile(inner, area);
+            reservations_changed = true;
         }
     }
 
@@ -194,6 +347,113 @@ fn run_dock_verification_tick_with<FObs, FId, FPlace>(
             step.state_changed || reservations_changed,
         );
     }
+}
+
+/// Production command worker event loop.
+///
+/// Extracted so both `spawn_worker` and unit tests execute the exact same
+/// starvation-free deadline scheduler and command dispatch path.
+#[allow(clippy::too_many_arguments)]
+fn run_worker_loop_with<O: DockWorkerOps>(
+    rx: mpsc::Receiver<Command>,
+    mut inner: Inner,
+    sse_tx: broadcast::Sender<String>,
+    notifier: NativeNotifier,
+    shutdown: ShutdownHandle,
+    hotkey_failures: HotkeyFailures,
+    ops: &mut O,
+) -> Inner {
+    let mut running_cache = None;
+    let notifier = Arc::new(notifier);
+
+    // N4 startup sync: seed the native unsnap mirror (and the
+    // applied-profile zones it now carries, N1) once, regardless
+    // of the dirty flag; later syncs are dirty-gated below.
+    let mut last_synced_applied_zones = inner.applied_zone_rects();
+    notifier.sync_unsnap_mirror(&inner.unsnap_cache, last_synced_applied_zones.clone());
+    inner.unsnap_cache.mark_synced();
+    notifier.sync_dock_protected(inner.dock_protected_hwnds());
+    inner.dock_ownership.mark_synced();
+
+    loop {
+        // Starvation-free scheduling: when dock verification or quarantine
+        // reconciliation is pending, check deadlines BEFORE pulling the next
+        // command so a burst of back-to-back commands never starves verification.
+        let cmd = match inner.dock_runtime.next_verify_at() {
+            None => match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    run_dock_verification_tick_with(
+                        &mut inner,
+                        &notifier,
+                        &sse_tx,
+                        &mut last_synced_applied_zones,
+                        now,
+                        ops,
+                    );
+                    continue;
+                }
+                match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+                    Ok(cmd) => cmd,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        run_dock_verification_tick_with(
+                            &mut inner,
+                            &notifier,
+                            &sse_tx,
+                            &mut last_synced_applied_zones,
+                            Instant::now(),
+                            ops,
+                        );
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        };
+
+        // Capture before `cmd.payload` is moved into `handle`. Read-only
+        // commands (e.g. StateGet) must not broadcast `state-changed`,
+        // otherwise a client refreshing on that event feeds back into
+        // another event forever (idle-CPU loop).
+        let emits_state_change = cmd.payload.emits_state_change();
+        let mut ctx = CommandContext {
+            notifier: notifier.clone(),
+            shutdown: shutdown.clone(),
+            running_cache: &mut running_cache,
+            hotkey_failures: hotkey_failures.clone(),
+        };
+        let result = handle(cmd.payload, &mut inner, &mut ctx);
+        let succeeded = result.is_ok();
+        // A dropped receiver means no UI is listening - normal.
+        if cmd.reply.send(result).is_err() {
+            tracing::debug!("command reply receiver was dropped");
+        }
+        if succeeded {
+            flush_worker_side_effects(
+                &mut inner,
+                &notifier,
+                &sse_tx,
+                &mut last_synced_applied_zones,
+                emits_state_change,
+            );
+        } else if inner.dock_ownership.is_dirty() {
+            // Backstop: even if a command failed after mutating dock_ownership,
+            // keep the native thread's authoritative protection set synced.
+            notifier.sync_dock_protected(inner.dock_protected_hwnds());
+            inner.dock_ownership.mark_synced();
+        }
+    }
+
+    tracing::info!("command worker exiting");
+    // Dropping `notifier` and `sse_tx` here stops all producers into the
+    // native queue before main performs its final drain (§3.6 step 7).
+    drop(notifier);
+    drop(sse_tx);
+    inner
 }
 
 /// Spawn the worker. It exits when every `Command` sender is dropped (main
@@ -211,94 +471,17 @@ pub fn spawn_worker(
     std::thread::Builder::new()
         .name("zoneflow-worker".into())
         .spawn(move || {
-            let mut inner = Inner::new(cfg);
-            let mut running_cache = None;
-            let notifier = Arc::new(notifier);
-
-            // N4 startup sync: seed the native unsnap mirror (and the
-            // applied-profile zones it now carries, N1) once, regardless
-            // of the dirty flag; later syncs are dirty-gated below.
-            let mut last_synced_applied_zones = inner.applied_zone_rects();
-            notifier.sync_unsnap_mirror(&inner.unsnap_cache, last_synced_applied_zones.clone());
-            inner.unsnap_cache.mark_synced();
-            notifier.sync_dock_protected(inner.dock_protected_hwnds());
-            inner.dock_ownership.mark_synced();
-            loop {
-                // Starvation-free scheduling: when dock verification or quarantine
-                // reconciliation is pending, check deadlines BEFORE pulling the next
-                // command so a burst of back-to-back commands never starves verification.
-                let cmd = match inner.dock_runtime.next_verify_at() {
-                    None => match rx.recv() {
-                        Ok(cmd) => cmd,
-                        Err(_) => break,
-                    },
-                    Some(deadline) => {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            run_dock_verification_tick(
-                                &mut inner,
-                                &notifier,
-                                &sse_tx,
-                                &mut last_synced_applied_zones,
-                                now,
-                            );
-                            continue;
-                        }
-                        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
-                            Ok(cmd) => cmd,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                run_dock_verification_tick(
-                                    &mut inner,
-                                    &notifier,
-                                    &sse_tx,
-                                    &mut last_synced_applied_zones,
-                                    Instant::now(),
-                                );
-                                continue;
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    }
-                };
-
-                // Capture before `cmd.payload` is moved into `handle`. Read-only
-                // commands (e.g. StateGet) must not broadcast `state-changed`,
-                // otherwise a client refreshing on that event feeds back into
-                // another event forever (idle-CPU loop).
-                let emits_state_change = cmd.payload.emits_state_change();
-                let mut ctx = CommandContext {
-                    notifier: notifier.clone(),
-                    shutdown: shutdown.clone(),
-                    running_cache: &mut running_cache,
-                    hotkey_failures: hotkey_failures.clone(),
-                };
-                let result = handle(cmd.payload, &mut inner, &mut ctx);
-                let succeeded = result.is_ok();
-                // A dropped receiver means no UI is listening - normal.
-                if cmd.reply.send(result).is_err() {
-                    tracing::debug!("command reply receiver was dropped");
-                }
-                if succeeded {
-                    flush_worker_side_effects(
-                        &mut inner,
-                        &notifier,
-                        &sse_tx,
-                        &mut last_synced_applied_zones,
-                        emits_state_change,
-                    );
-                } else if inner.dock_ownership.is_dirty() {
-                    // Backstop: even if a command failed after mutating dock_ownership,
-                    // keep the native thread's authoritative protection set synced.
-                    notifier.sync_dock_protected(inner.dock_protected_hwnds());
-                    inner.dock_ownership.mark_synced();
-                }
-            }
-
-            tracing::info!("command worker exiting");
-            // Dropping `notifier` and `sse_tx` here stops all producers into the
-            // native queue before main performs its final drain (§3.6 step 7).
-            drop(notifier);
-            drop(sse_tx);
+            let inner = Inner::new(cfg);
+            let mut ops = ProdDockWorkerOps;
+            let _ = run_worker_loop_with(
+                rx,
+                inner,
+                sse_tx,
+                notifier,
+                shutdown,
+                hotkey_failures,
+                &mut ops,
+            );
         })
 }
 
@@ -719,7 +902,7 @@ mod tests {
                 ),
                 Err(DockReservationError::ExceedsTilingFloor { .. })
             ));
-            assert!(inner.dock_reservations.is_empty());
+            assert!(inner.dock_runtime.committed_reservations.is_empty());
 
             let candidate = DockReservation {
                 side: DockSide::Right,
@@ -736,7 +919,7 @@ mod tests {
                 inner.commit_dock_reservation(candidate, overlapping_actual),
                 Err(DockReservationError::OverlapsEffectiveWorkArea { .. })
             ));
-            assert!(inner.dock_reservations.is_empty());
+            assert!(inner.dock_runtime.committed_reservations.is_empty());
 
             // Off-screen actual dock rect (disjoint from tiling area, but not in reserved strip)
             // must be rejected so phantom reservations cannot be committed.
@@ -750,7 +933,7 @@ mod tests {
                 inner.commit_dock_reservation(candidate, offscreen_actual),
                 Err(DockReservationError::OutsideReservedStrip { .. })
             ));
-            assert!(inner.dock_reservations.is_empty());
+            assert!(inner.dock_runtime.committed_reservations.is_empty());
 
             // Valid actual dock rect within the intended right strip commits cleanly.
             let valid_actual = Rect {
@@ -775,7 +958,10 @@ mod tests {
         let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
         let mut last_zones = inner.applied_zone_rects();
 
-        inner.dock_ownership.claim_tentative(999, "slot-1", false).unwrap();
+        inner
+            .dock_ownership
+            .claim_tentative(999, "slot-1", false)
+            .unwrap();
         assert!(inner.dock_ownership.is_dirty());
 
         flush_worker_side_effects(&mut inner, &notifier, &sse_tx, &mut last_zones, true);
@@ -785,20 +971,90 @@ mod tests {
         assert!(event.contains("state-changed"));
     }
 
+    struct MockDockWorkerOps {
+        observed: std::collections::HashMap<isize, crate::core::dock::ObservedWindowState>,
+        identity_result: crate::platform::win32::IdentityVerification,
+        dispatched_restores: Vec<(isize, Option<crate::platform::win32::OriginalWindowState>)>,
+        deferred_retiles: Vec<crate::core::engine_core::Rect>,
+    }
+
+    impl MockDockWorkerOps {
+        fn new() -> Self {
+            Self {
+                observed: std::collections::HashMap::new(),
+                identity_result: crate::platform::win32::IdentityVerification::Match,
+                dispatched_restores: Vec::new(),
+                deferred_retiles: Vec::new(),
+            }
+        }
+    }
+
+    impl DockWorkerOps for MockDockWorkerOps {
+        fn observe(&self, hwnd: isize) -> Option<crate::core::dock::ObservedWindowState> {
+            self.observed.get(&hwnd).copied()
+        }
+
+        fn verify_identity(
+            &self,
+            _id: &crate::platform::win32::WindowIdentity,
+        ) -> crate::platform::win32::IdentityVerification {
+            self.identity_result
+        }
+
+        fn dispatch_move(
+            &mut self,
+            mv: &crate::core::dock::PendingMove,
+            original_state: Option<&crate::platform::win32::OriginalWindowState>,
+        ) {
+            if mv.kind.is_restore() {
+                self.dispatched_restores
+                    .push((mv.hwnd, original_state.copied()));
+            }
+        }
+
+        fn retry_move(
+            &mut self,
+            hwnd: isize,
+            _next_outer: crate::core::engine_core::Rect,
+            _topmost: Option<bool>,
+            kind: crate::core::dock::MoveKind,
+            original_state: Option<&crate::platform::win32::OriginalWindowState>,
+        ) {
+            if kind.is_restore() {
+                self.dispatched_restores
+                    .push((hwnd, original_state.copied()));
+            }
+        }
+
+        fn run_deferred_retile(
+            &mut self,
+            _inner: &mut Inner,
+            area: crate::core::engine_core::Rect,
+        ) {
+            self.deferred_retiles.push(area);
+        }
+    }
+
     #[test]
     fn worker_500_command_burst_does_not_starve_dock_verification() {
         use crate::core::dock::{ObservedWindowState, PendingMove};
         use crate::core::engine_core::Rect;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        // Seed an active PendingMove whose next_verify_at is already due, then
-        // simulate the worker's starvation-free loop receiving 500 back-to-back
-        // commands: verification MUST run BEFORE draining all 500 commands.
+        // Execute the PRODUCTION `run_worker_loop_with` scheduler against a 500-command
+        // burst while a due PendingMove is active: verification MUST preempt the burst
+        // before commands finish draining and settle cleanly.
         let mut inner = Inner::new(default_config());
         let (sse_tx, mut sse_rx) = broadcast::channel(16);
         let queue = Arc::new(NativeQueue::new());
         let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
-        let mut last_zones = inner.applied_zone_rects();
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
 
         let target = Rect {
             x: 1520,
@@ -807,62 +1063,469 @@ mod tests {
             h: 1040,
         };
         let t0 = Instant::now() - Duration::from_millis(200);
-        let mv = PendingMove::new(1, 777, Rect { x: 0, y: 0, w: 400, h: 400 }, target, target, t0, 2);
+        let mv = PendingMove::new(
+            1,
+            777,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 400,
+                h: 400,
+            },
+            target,
+            target,
+            t0,
+            2,
+        );
         assert!(inner.dock_runtime.queue.enqueue(mv).is_some());
 
         let (tx, rx) = mpsc::channel::<Command>();
+        let mut replies = Vec::with_capacity(500);
         for _ in 0..500 {
-            let (reply_tx, _reply_rx) = oneshot::channel();
+            let (reply_tx, reply_rx) = oneshot::channel();
             tx.send(Command {
                 payload: CommandPayload::StateGet,
                 reply: reply_tx,
             })
             .unwrap();
+            replies.push(reply_rx);
+        }
+
+        let observe_count = Arc::new(AtomicUsize::new(0));
+        let observe_count_clone = observe_count.clone();
+        struct CountingOps {
+            target: Rect,
+            observe_count: Arc<AtomicUsize>,
+        }
+        impl DockWorkerOps for CountingOps {
+            fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+                self.observe_count.fetch_add(1, Ordering::SeqCst);
+                Some(ObservedWindowState::rect_only(self.target))
+            }
+            fn verify_identity(
+                &self,
+                _id: &crate::platform::win32::WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &PendingMove,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: Rect,
+                _topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_retile(&mut self, _inner: &mut Inner, _area: Rect) {}
+        }
+
+        let handle = std::thread::spawn(move || {
+            let mut ops = CountingOps {
+                target,
+                observe_count: observe_count_clone,
+            };
+            run_worker_loop_with(
+                rx,
+                inner,
+                sse_tx,
+                notifier,
+                shutdown,
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+                &mut ops,
+            )
+        });
+
+        // Wait for all 500 commands to complete; first verification tick must already
+        // have preempted the burst before command #1 ran.
+        for r in replies {
+            assert!(r.blocking_recv().unwrap().is_ok());
+        }
+        assert!(
+            observe_count.load(Ordering::SeqCst) >= 1,
+            "production scheduler must run due verification before draining 500 commands"
+        );
+
+        // Keep channel open briefly so the second verification tick settles the move.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while observe_count.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
         drop(tx);
+        let final_inner = handle.join().unwrap();
 
-        let mut cmds_processed_before_verify = None;
-        let mut cmds_processed = 0usize;
-        let mut verify_ticks = 0usize;
-        let mut sim_now = t0 + Duration::from_millis(40);
+        assert!(!final_inner.dock_runtime.has_pending_work());
+        assert!(observe_count.load(Ordering::SeqCst) >= 2);
+        assert!(
+            sse_rx.try_recv().is_ok(),
+            "verification settlement must flush state-changed"
+        );
+    }
 
-        loop {
-            if let Some(deadline) = inner.dock_runtime.next_verify_at() {
-                if sim_now >= deadline {
-                    run_dock_verification_tick_with(
-                        &mut inner,
-                        &notifier,
-                        &sse_tx,
-                        &mut last_zones,
-                        sim_now,
-                        |_| Some(ObservedWindowState::rect_only(target)),
-                        |_| crate::platform::win32::IdentityVerification::Match,
-                        |_, _, _| {},
-                    );
-                    verify_ticks += 1;
-                    if !inner.dock_runtime.has_pending_work() && cmds_processed_before_verify.is_none() {
-                        cmds_processed_before_verify = Some(cmds_processed);
-                    }
-                    sim_now += Duration::from_millis(40);
-                    continue;
-                }
-            }
-            match rx.try_recv() {
-                Ok(_cmd) => {
-                    cmds_processed += 1;
-                    sim_now += Duration::from_millis(5);
-                }
-                Err(_) => break,
-            }
+    #[test]
+    fn persistent_query_failure_does_not_busy_loop_or_starve_commands() {
+        use crate::api::dock::{DockSlotStatus, ManagedSlotRuntime};
+        use crate::core::dock::{DockSide, PendingMove};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{IdentityVerification, WindowIdentity};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let mut inner = Inner::new(default_config());
+        let (sse_tx, _sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+
+        let origin = Rect {
+            x: 100,
+            y: 100,
+            w: 400,
+            h: 400,
+        };
+        let target = Rect {
+            x: 1520,
+            y: 0,
+            w: 400,
+            h: 1040,
+        };
+        let epoch = inner.dock_runtime.next_identity_epoch();
+        let mut slot = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+        slot.status = DockSlotStatus::RelayoutInFlight;
+        slot.identity_epoch = epoch;
+        slot.attached_identity = Some(WindowIdentity {
+            hwnd: 555,
+            pid: 99,
+            process_creation_time: 1099,
+            exe_path_normalized: "c:\\apps\\tool.exe".into(),
+            class_name: "ToolWnd".into(),
+        });
+        inner.dock_runtime.slots.insert("s1".into(), slot);
+        inner
+            .dock_ownership
+            .claim_tentative(555, "s1", false)
+            .unwrap();
+
+        // Start 500ms ago so deadline expires in ~100ms.
+        let t0 = Instant::now() - Duration::from_millis(500);
+        let mv = PendingMove::new(1, 555, origin, target, target, t0, 2).with_identity_epoch(epoch);
+        assert!(inner.dock_runtime.queue.enqueue(mv).is_some());
+
+        let (tx, rx) = mpsc::channel::<Command>();
+        let mut replies = Vec::new();
+        for _ in 0..20 {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(Command {
+                payload: CommandPayload::StateGet,
+                reply: reply_tx,
+            })
+            .unwrap();
+            replies.push(reply_rx);
         }
 
-        assert_eq!(cmds_processed, 500);
-        assert!(verify_ticks >= 2, "expected at least 2 verification ticks");
-        let before = cmds_processed_before_verify.expect("pending move must settle during burst");
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let verify_calls_clone = verify_calls.clone();
+        struct FailingIdOps {
+            verify_calls: Arc<AtomicUsize>,
+        }
+        impl DockWorkerOps for FailingIdOps {
+            fn observe(&self, _hwnd: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+            fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+                self.verify_calls.fetch_add(1, Ordering::SeqCst);
+                IdentityVerification::QueryFailure
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &PendingMove,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: Rect,
+                _topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_retile(&mut self, _inner: &mut Inner, _area: Rect) {}
+        }
+
+        let handle = std::thread::spawn(move || {
+            let mut ops = FailingIdOps {
+                verify_calls: verify_calls_clone,
+            };
+            run_worker_loop_with(
+                rx,
+                inner,
+                sse_tx,
+                notifier,
+                shutdown,
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+                &mut ops,
+            )
+        });
+
+        // All 20 commands must complete immediately (no starvation).
+        for r in replies {
+            assert!(r.blocking_recv().unwrap().is_ok());
+        }
+        // Let the ~100ms deadline elapse so the move quarantines cleanly.
+        std::thread::sleep(Duration::from_millis(160));
+        drop(tx);
+        let final_inner = handle.join().unwrap();
+
+        let calls = verify_calls.load(Ordering::SeqCst);
         assert!(
-            before < 50,
-            "dock verification was starved: settled after {before} commands"
+            (1..=25).contains(&calls),
+            "persistent QueryFailure must advance timers rather than busy-looping (saw {calls} calls)"
         );
-        assert!(sse_rx.try_recv().is_ok(), "verification tick must flush state-changed");
+        assert!(final_inner.dock_runtime.queue.is_quarantined(555));
+        assert!(
+            final_inner.dock_ownership.is_dock_protected(555),
+            "QueryFailure must fail closed and preserve ownership"
+        );
+    }
+
+    #[test]
+    fn worker_detach_restoration_passes_original_state_and_releases_ownership() {
+        use crate::api::dock::coordinator::detach_slot;
+        use crate::api::dock::{DockSlotStatus, ManagedSlotRuntime, OriginalWindowState};
+        use crate::core::dock::{DockSide, ObservedWindowState};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::WindowIdentity;
+        use std::time::Duration;
+
+        let mut inner = Inner::new(default_config());
+        let (sse_tx, _sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let mut last_zones = inner.applied_zone_rects();
+
+        let orig_rect = Rect {
+            x: 120,
+            y: 80,
+            w: 900,
+            h: 700,
+        };
+        let dock_rect = Rect {
+            x: 1520,
+            y: 0,
+            w: 400,
+            h: 1040,
+        };
+        let orig_state = OriginalWindowState::from_visible_rect(orig_rect, true, false, false);
+        let epoch = inner.dock_runtime.next_identity_epoch();
+        let mut slot = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+        slot.status = DockSlotStatus::Attached;
+        slot.identity_epoch = epoch;
+        slot.attached_identity = Some(WindowIdentity {
+            hwnd: 777,
+            pid: 42,
+            process_creation_time: 1042,
+            exe_path_normalized: "c:\\apps\\tool.exe".into(),
+            class_name: "ToolWnd".into(),
+        });
+        inner.dock_runtime.slots.insert("s1".into(), slot);
+        inner
+            .dock_runtime
+            .capture_original_state_once(777, orig_state);
+        inner
+            .claim_dock_tentative(777, "s1", false, &notifier)
+            .unwrap();
+
+        let t0 = Instant::now();
+        let mv = detach_slot(&mut inner.dock_runtime, "s1", dock_rect, t0)
+            .unwrap()
+            .expect("detach move dispatched");
+        assert!(mv.kind.is_restore());
+
+        let mut ops = MockDockWorkerOps::new();
+        // Partially-applied intermediate rect settles twice -> triggers RetryMove
+        // passing the preserved OriginalWindowState to restore_window_state_async.
+        let partial_rect = Rect {
+            x: 200,
+            y: 100,
+            w: 800,
+            h: 600,
+        };
+        ops.observed.insert(
+            777,
+            ObservedWindowState::new(partial_rect, true, false, false),
+        );
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(40),
+            &mut ops,
+        );
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(80),
+            &mut ops,
+        );
+        assert_eq!(ops.dispatched_restores.len(), 1);
+        assert_eq!(ops.dispatched_restores[0].0, 777);
+        assert_eq!(ops.dispatched_restores[0].1, Some(orig_state));
+
+        // Next two ticks: window lands at restored rect + zoomed=true + topmost=false.
+        ops.observed
+            .insert(777, ObservedWindowState::new(orig_rect, true, false, false));
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(160),
+            &mut ops,
+        );
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(200),
+            &mut ops,
+        );
+
+        assert!(!inner.dock_ownership.is_dock_protected(777));
+        assert!(!queue.is_dock_protected(777));
+        assert!(inner.dock_runtime.original_state(777).is_none());
+        assert_eq!(
+            inner.dock_runtime.slots["s1"].status,
+            DockSlotStatus::Disabled
+        );
+    }
+
+    #[test]
+    fn tiling_and_auto_snap_defer_during_unsafe_relayout_and_resume_on_settle() {
+        use crate::api::dock::relayout::plan_and_dispatch_relayout;
+        use crate::api::dock::{DockSlotStatus, ManagedSlotRuntime};
+        use crate::core::dock::{
+            DockLayoutRequest, DockSide, ObservedWindowState, SlotDockReservation,
+        };
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::WindowIdentity;
+        use std::time::Duration;
+
+        let mut cfg = default_config();
+        cfg.settings.auto_snap_new_windows = true;
+        let mut inner = Inner::new(cfg);
+        let raw = inner.raw_work_area();
+        if raw.w < 1000 || raw.h < 600 {
+            return;
+        }
+        let (sse_tx, _sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let mut last_zones = inner.applied_zone_rects();
+
+        // Pick a wide dock extent (> (raw.w - 480) / 2) so Left -> Right transition
+        // temporarily violates the 480px tiling floor and must defer tiling.
+        let wide_px = ((raw.w - 480) / 2 + 60).min(raw.w - 480);
+        let old_rect = Rect {
+            x: raw.x,
+            y: raw.y,
+            w: wide_px,
+            h: raw.h,
+        };
+        let new_rect = Rect {
+            x: raw.x + raw.w - wide_px,
+            y: raw.y,
+            w: wide_px,
+            h: raw.h,
+        };
+
+        let epoch = inner.dock_runtime.next_identity_epoch();
+        let mut slot = ManagedSlotRuntime::new("wide", DockSide::Left, true);
+        slot.status = DockSlotStatus::Attached;
+        slot.identity_epoch = epoch;
+        slot.attached_identity = Some(WindowIdentity {
+            hwnd: 808,
+            pid: 55,
+            process_creation_time: 1055,
+            exe_path_normalized: "c:\\apps\\wide.exe".into(),
+            class_name: "WideWnd".into(),
+        });
+        inner.dock_runtime.slots.insert("wide".into(), slot);
+        inner
+            .dock_runtime
+            .committed_reservations
+            .push(SlotDockReservation {
+                slot_id: "wide".into(),
+                side: DockSide::Left,
+                extent_px: wide_px,
+                gap_px: 0,
+            });
+
+        let t0 = Instant::now();
+        let reqs = vec![DockLayoutRequest {
+            slot_id: "wide".into(),
+            side: DockSide::Right,
+            requested_px: wide_px,
+            min_px: 200,
+            max_px: wide_px,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+            allow_min_size_expand: false,
+        }];
+        let dispatch =
+            plan_and_dispatch_relayout(&mut inner.dock_runtime, raw, &reqs, |_| old_rect, t0)
+                .expect("wide relayout plan");
+        assert!(dispatch.tiling_deferred);
+        assert!(inner.is_tiling_deferred_for_dock_relayout());
+        assert!(inner.effective_work_area_for_tiling().is_err());
+        assert!(inner.drag_zones().is_empty());
+        assert!(inner.applied_zone_rects().is_empty());
+
+        // Simulate deferred retile request while relayout is in flight.
+        inner.dock_runtime.deferred_retile_pending = true;
+
+        // Settle the Right move across two verification ticks -> deferral clears
+        // and the deferred retile executes with the new safe work area.
+        let mut ops = MockDockWorkerOps::new();
+        ops.observed
+            .insert(808, ObservedWindowState::new(new_rect, false, false, false));
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(40),
+            &mut ops,
+        );
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(80),
+            &mut ops,
+        );
+
+        assert!(!inner.is_tiling_deferred_for_dock_relayout());
+        assert!(!inner.dock_runtime.deferred_retile_pending);
+        assert_eq!(ops.deferred_retiles.len(), 1);
+        assert_eq!(ops.deferred_retiles[0].w, raw.w - wide_px);
     }
 }

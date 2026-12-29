@@ -101,6 +101,23 @@ impl ObservedWindowState {
     }
 }
 
+/// Semantic purpose of a queued/active dock transaction so the worker executes
+/// the matching Win32 primitive (`place_window_once` vs `restore_window_state_async`)
+/// and performs ownership/state cleanup only when restoration settles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MoveKind {
+    #[default]
+    AttachOrRelayout,
+    DetachRestore,
+    RollbackRestore,
+}
+
+impl MoveKind {
+    pub const fn is_restore(self) -> bool {
+        matches!(self, Self::DetachRestore | Self::RollbackRestore)
+    }
+}
+
 /// Pure non-blocking verification state for one asynchronous window placement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingMove {
@@ -121,6 +138,7 @@ pub struct PendingMove {
     /// Monotonic identity epoch tying this move to a specific captured `WindowIdentity`
     /// so destroyed-identity cleanup never wipes a newer attachment on a recycled HWND.
     pub identity_epoch: u64,
+    pub kind: MoveKind,
     pub phase: MoveAttemptPhase,
 }
 
@@ -149,6 +167,7 @@ impl PendingMove {
             expected_topmost: None,
             layout_generation: 0,
             identity_epoch: 0,
+            kind: MoveKind::AttachOrRelayout,
             phase: MoveAttemptPhase::PendingApply { origin_visible },
         }
     }
@@ -174,6 +193,11 @@ impl PendingMove {
 
     pub fn with_identity_epoch(mut self, identity_epoch: u64) -> Self {
         self.identity_epoch = identity_epoch;
+        self
+    }
+
+    pub fn with_kind(mut self, kind: MoveKind) -> Self {
+        self.kind = kind;
         self
     }
 
@@ -301,6 +325,7 @@ pub struct QuarantinedMove {
     pub expected_iconic: Option<bool>,
     pub expected_topmost: Option<bool>,
     pub identity_epoch: u64,
+    pub kind: MoveKind,
     pub degraded: bool,
 }
 
@@ -433,6 +458,7 @@ impl PendingMoveQueue {
                         expected_iconic: finished.expected_iconic,
                         expected_topmost: finished.expected_topmost,
                         identity_epoch: finished.identity_epoch,
+                        kind: finished.kind,
                         degraded: true,
                     },
                 );

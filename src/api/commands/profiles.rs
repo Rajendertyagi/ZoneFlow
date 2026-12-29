@@ -40,7 +40,14 @@ pub(super) fn apply_profile(
     }
     let mut cfg = inner.draft.clone();
     cfg.active_profile = name.to_string();
-    let area = inner.effective_work_area();
+    let area = match inner.effective_work_area_for_tiling() {
+        Ok(area) => area,
+        Err(reason) => {
+            inner.dock_runtime.deferred_retile_pending = true;
+            inner.log("warn", format!("Deferred profile apply ({name}): {reason}"));
+            return Err(bad_request(format!("tiling deferred: {reason}")));
+        }
+    };
     let zones = crate::core::engine_core::compute_zones(cfg.active(), area);
     // One process snapshot for the whole profile — resolution is per zone but
     // enumeration is not (Decision 5). The snapshot is mutable: when a zone
@@ -404,7 +411,9 @@ pub(super) fn preview(inner: &Inner) -> Result<Value, ApiError> {
     let name = inner.selected_profile.clone();
     let mut cfg = inner.draft.clone();
     cfg.active_profile = name.clone();
-    let area = inner.effective_work_area();
+    let area = inner
+        .effective_work_area_for_tiling()
+        .map_err(|reason| bad_request(format!("tiling deferred: {reason}")))?;
     let zones = crate::core::engine_core::compute_zones(cfg.active(), area);
     let mut steps: Vec<String> = Vec::new();
     let mut placements: Vec<crate::api::dto::PreviewPlacement> = Vec::new();

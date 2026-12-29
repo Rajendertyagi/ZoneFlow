@@ -699,6 +699,7 @@ fn pending_move_queue_serializes_and_coalesces_per_hwnd() {
             expected_iconic: None,
             expected_topmost: None,
             identity_epoch: 0,
+            kind: MoveKind::AttachOrRelayout,
             degraded: true,
         })
     );
@@ -937,13 +938,27 @@ fn clear_all_queued_drops_queued_intents_without_touching_active_or_quarantined(
 
     let mut q = PendingMoveQueue::new();
     // HWND 1: active + queued
-    assert!(q.enqueue(PendingMove::new(1, 1, r1, r2, r2, t0, 2)).is_some());
-    assert!(q.enqueue(PendingMove::new(2, 1, r2, r1, r1, t0, 2)).is_none());
-    // HWND 2: quarantined + queued
-    assert!(q.enqueue(PendingMove::new(3, 2, r1, r2, r2, t0, 2)).is_some());
-    assert!(q.enqueue(PendingMove::new(4, 2, r2, r1, r1, t0, 2)).is_none());
     assert!(q
-        .finish_active(2, 3, MoveCompletion::TimedOut, r1, t0 + Duration::from_secs(1))
+        .enqueue(PendingMove::new(1, 1, r1, r2, r2, t0, 2))
+        .is_some());
+    assert!(q
+        .enqueue(PendingMove::new(2, 1, r2, r1, r1, t0, 2))
+        .is_none());
+    // HWND 2: quarantined + queued
+    assert!(q
+        .enqueue(PendingMove::new(3, 2, r1, r2, r2, t0, 2))
+        .is_some());
+    assert!(q
+        .enqueue(PendingMove::new(4, 2, r2, r1, r1, t0, 2))
+        .is_none());
+    assert!(q
+        .finish_active(
+            2,
+            3,
+            MoveCompletion::TimedOut,
+            r1,
+            t0 + Duration::from_secs(1)
+        )
         .is_none());
 
     q.clear_all_queued();
@@ -952,7 +967,13 @@ fn clear_all_queued_drops_queued_intents_without_touching_active_or_quarantined(
     assert_eq!(q.active(1).map(|m| m.tx_id), Some(1));
     assert!(q.is_quarantined(2));
     assert!(q
-        .finish_active(1, 1, MoveCompletion::Settled, r2, t0 + Duration::from_secs(1))
+        .finish_active(
+            1,
+            1,
+            MoveCompletion::Settled,
+            r2,
+            t0 + Duration::from_secs(1)
+        )
         .is_none());
     assert!(q
         .reconcile_quarantined(2, 3, true, r2, t0 + Duration::from_secs(2))
@@ -1074,7 +1095,10 @@ fn validate_dock_reservation_set_rejects_overlaps_and_accepts_four_edge_layout()
     assert!(matches!(
         validate_dock_reservation_set(
             raw,
-            &[(top_res.clone(), top_rect), (left_res.clone(), bad_left_rect)],
+            &[
+                (top_res.clone(), top_rect),
+                (left_res.clone(), bad_left_rect)
+            ],
             &[],
         ),
         Err(DockReservationError::OverlappingDocks { .. })
@@ -1087,12 +1111,9 @@ fn validate_dock_reservation_set_rejects_overlaps_and_accepts_four_edge_layout()
         w: 300,
         h: 920,
     };
-    let area = validate_dock_reservation_set(
-        raw,
-        &[(top_res, top_rect), (left_res, good_left_rect)],
-        &[],
-    )
-    .expect("non-overlapping set valid");
+    let area =
+        validate_dock_reservation_set(raw, &[(top_res, top_rect), (left_res, good_left_rect)], &[])
+            .expect("non-overlapping set valid");
     assert_eq!(
         area,
         Rect {
@@ -1122,6 +1143,7 @@ fn solve_dock_layout_places_four_edges_reserved_and_non_reserved_without_overlap
             gap_px: 4,
             reserve_space: true,
             is_percent: false,
+            allow_min_size_expand: false,
         },
         DockLayoutRequest {
             slot_id: "bot-res".into(),
@@ -1132,6 +1154,7 @@ fn solve_dock_layout_places_four_edges_reserved_and_non_reserved_without_overlap
             gap_px: 4,
             reserve_space: true,
             is_percent: false,
+            allow_min_size_expand: false,
         },
         DockLayoutRequest {
             slot_id: "left-res".into(),
@@ -1142,6 +1165,7 @@ fn solve_dock_layout_places_four_edges_reserved_and_non_reserved_without_overlap
             gap_px: 4,
             reserve_space: true,
             is_percent: false,
+            allow_min_size_expand: false,
         },
         DockLayoutRequest {
             slot_id: "right-res".into(),
@@ -1152,6 +1176,7 @@ fn solve_dock_layout_places_four_edges_reserved_and_non_reserved_without_overlap
             gap_px: 4,
             reserve_space: true,
             is_percent: false,
+            allow_min_size_expand: false,
         },
         DockLayoutRequest {
             slot_id: "top-overlay".into(),
@@ -1162,6 +1187,7 @@ fn solve_dock_layout_places_four_edges_reserved_and_non_reserved_without_overlap
             gap_px: 0,
             reserve_space: false,
             is_percent: false,
+            allow_min_size_expand: false,
         },
         DockLayoutRequest {
             slot_id: "left-overlay".into(),
@@ -1172,6 +1198,7 @@ fn solve_dock_layout_places_four_edges_reserved_and_non_reserved_without_overlap
             gap_px: 0,
             reserve_space: false,
             is_percent: false,
+            allow_min_size_expand: false,
         },
     ];
 
@@ -1225,6 +1252,7 @@ fn solve_dock_layout_detaches_lowest_priority_on_display_shrink() {
             gap_px: 0,
             reserve_space: true,
             is_percent: false,
+            allow_min_size_expand: false,
         },
         DockLayoutRequest {
             slot_id: "p1".into(),
@@ -1235,6 +1263,7 @@ fn solve_dock_layout_detaches_lowest_priority_on_display_shrink() {
             gap_px: 0,
             reserve_space: true,
             is_percent: false,
+            allow_min_size_expand: false,
         },
         DockLayoutRequest {
             slot_id: "p2-lowest".into(),
@@ -1245,11 +1274,15 @@ fn solve_dock_layout_detaches_lowest_priority_on_display_shrink() {
             gap_px: 0,
             reserve_space: true,
             is_percent: false,
+            allow_min_size_expand: false,
         },
     ];
 
     let sol = solve_dock_layout(raw, &reqs, &[]).expect("shrink layout");
-    assert_eq!(sol.detached_for_display_shrink, vec!["p2-lowest".to_string()]);
+    assert_eq!(
+        sol.detached_for_display_shrink,
+        vec!["p2-lowest".to_string()]
+    );
     assert!(sol.effective_work_area.w >= MIN_EFFECTIVE_W);
     assert!(sol.effective_work_area.h >= MIN_EFFECTIVE_H);
 }
@@ -1272,6 +1305,7 @@ fn solve_dock_layout_non_reserved_overlays_never_crush_reserved_or_overlap_when_
             gap_px: 0,
             reserve_space: true,
             is_percent: false,
+            allow_min_size_expand: false,
         },
         DockLayoutRequest {
             slot_id: "ov-top-huge".into(),
@@ -1282,6 +1316,7 @@ fn solve_dock_layout_non_reserved_overlays_never_crush_reserved_or_overlap_when_
             gap_px: 0,
             reserve_space: false,
             is_percent: false,
+            allow_min_size_expand: false,
         },
         DockLayoutRequest {
             slot_id: "ov-bottom-saturated".into(),
@@ -1292,6 +1327,7 @@ fn solve_dock_layout_non_reserved_overlays_never_crush_reserved_or_overlap_when_
             gap_px: 0,
             reserve_space: false,
             is_percent: false,
+            allow_min_size_expand: false,
         },
     ];
 
@@ -1316,7 +1352,104 @@ fn solve_dock_layout_non_reserved_overlays_never_crush_reserved_or_overlap_when_
     }
     for i in 0..sol.placements.len() {
         for j in (i + 1)..sol.placements.len() {
-            assert!(!rects_overlap(sol.placements[i].rect, sol.placements[j].rect));
+            assert!(!rects_overlap(
+                sol.placements[i].rect,
+                sol.placements[j].rect
+            ));
         }
     }
+}
+
+#[test]
+fn quarantined_exclusion_uses_actual_occupied_edge_depth_and_skips_floating() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    let right_strip = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+
+    // Floating window that never entered the right dock strip -> zero phantom exclusion.
+    let floating = Rect {
+        x: 200,
+        y: 120,
+        w: 600,
+        h: 500,
+    };
+    assert_eq!(
+        quarantined_exclusion_from_observed("s1", DockSide::Right, raw, floating, right_strip),
+        None
+    );
+
+    // Inset window overlapping the right strip: width is 300, but left edge is at x=1500
+    // so occupied depth from raw right edge (1920) is 420px (not bare thickness 300px).
+    let inset = Rect {
+        x: 1500,
+        y: 0,
+        w: 300,
+        h: 1040,
+    };
+    let ex = quarantined_exclusion_from_observed("s1", DockSide::Right, raw, inset, right_strip)
+        .expect("overlapping inset window must produce occupied-edge exclusion");
+    assert_eq!(ex.side, DockSide::Right);
+    assert_eq!(ex.extent_px, 420);
+}
+
+#[test]
+fn combined_work_area_slots_deduplicates_quarantined_and_preserves_cross_gen() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    // Slot A is committed Left 300 AND quarantined Left 300: must NOT double-count to 600.
+    let committed = vec![SlotDockReservation {
+        slot_id: "a".into(),
+        side: DockSide::Left,
+        extent_px: 300,
+        gap_px: 0,
+    }];
+    let gen1 = vec![SlotDockReservation {
+        slot_id: "b".into(),
+        side: DockSide::Right,
+        extent_px: 350,
+        gap_px: 0,
+    }];
+    let gen2 = vec![SlotDockReservation {
+        slot_id: "b".into(),
+        side: DockSide::Top,
+        extent_px: 200,
+        gap_px: 0,
+    }];
+    let quarantined = vec![QuarantinedExclusion {
+        slot_id: "a".into(),
+        side: DockSide::Left,
+        extent_px: 300,
+    }];
+
+    // Both gen1 (Right 350) and gen2 (Top 200) remain protected simultaneously while
+    // quarantined slot A (Left 300) is counted exactly once.
+    let eff = combined_work_area_slots(
+        raw,
+        &committed,
+        &[gen1.as_slice(), gen2.as_slice()],
+        &quarantined,
+    )
+    .expect("valid combined envelope");
+    assert_eq!(
+        eff,
+        Rect {
+            x: 300,
+            y: 200,
+            w: 1920 - 300 - 350,
+            h: 1040 - 200,
+        }
+    );
 }

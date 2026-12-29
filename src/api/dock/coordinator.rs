@@ -1,21 +1,22 @@
-//! Dock transaction coordinator (WP-2): PendingMoveQueue-serialized Retry,
-//! Detach, and Disable, quarantine reconciliation, three-way identity handling,
-//! and stale-generation transaction settlement.
+//! Dock transaction coordinator (WP-2): PendingMoveQueue-serialized Attach,
+//! Retry, Detach, Rollback, and Disable, quarantine reconciliation, three-way
+//! identity handling, and stale-generation transaction settlement.
 
 use super::{DockRuntime, DockSlotStatus, OriginalWindowState, QUARANTINE_RECONCILE_INTERVAL};
 use crate::core::dock::{
-    DockOwnershipRegistry, MoveCompletion, ObservedWindowState, PendingMove, PendingMoveOutcome,
-    QuarantinedExclusion, DEFAULT_MOVE_MAX_ATTEMPTS, DEFAULT_VERIFY_INTERVAL_MS,
+    quarantined_exclusion_from_observed, DockOwnershipRegistry, DockSide, MoveCompletion, MoveKind,
+    ObservedWindowState, PendingMove, PendingMoveOutcome, QuarantinedExclusion,
+    DEFAULT_MOVE_MAX_ATTEMPTS, DEFAULT_VERIFY_INTERVAL_MS,
 };
 use crate::core::engine_core::Rect;
-use crate::platform::win32::IdentityVerification;
+use crate::platform::win32::{IdentityVerification, WindowIdentity};
 use std::time::{Duration, Instant};
 
 /// Action emitted by [`step_verifications`] for the caller (worker / Win32 adapter)
 /// to execute asynchronously.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DockDispatchAction {
-    /// Post an async Win32 placement for `mv` (initial or promoted from queue).
+    /// Post an async Win32 placement or restoration for `mv` (initial or promoted from queue).
     DispatchMove(PendingMove),
     /// Post a corrective async Win32 placement for `tx_id` on `hwnd` at `next_outer`.
     RetryMove {
@@ -23,7 +24,7 @@ pub enum DockDispatchAction {
         hwnd: isize,
         next_outer: Rect,
     },
-    /// A move settled (`Verified` or `ClampedByApp`) with its final landed rect.
+    /// An attach/relayout move settled (`Verified` or `ClampedByApp`) with its final landed rect.
     /// `stale_generation` is `true` when `layout_generation < active_layout_generation`:
     /// the transaction IS settled, but stale layout reservations MUST NOT be committed.
     MoveSettled {
@@ -35,19 +36,34 @@ pub enum DockDispatchAction {
         clamped: bool,
         stale_generation: bool,
     },
-    /// A move timed out and entered quarantine; its conservative exclusion must
-    /// remain active across layout generations until reconciled or confirmed gone.
+    /// A detach or rollback restoration move settled and ownership/original state
+    /// have been cleanly released.
+    DetachCompleted {
+        slot_id: Option<String>,
+        hwnd: isize,
+        kind: MoveKind,
+    },
+    /// A move timed out and entered quarantine; `exclusion` is `Some` only when
+    /// the live window physically occupies its dock edge strip (zero phantom exclusions).
     MoveQuarantined {
         slot_id: Option<String>,
         tx_id: u64,
         hwnd: isize,
-        exclusion: QuarantinedExclusion,
+        layout_generation: u64,
+        exclusion: Option<QuarantinedExclusion>,
     },
-    /// A quarantined window reconciled to its full expected state; remove its exclusion.
+    /// A quarantined window reconciled to its full expected state; its exclusion is removed.
     QuarantineReconciled {
         slot_id: Option<String>,
         tx_id: u64,
         hwnd: isize,
+    },
+    /// A managed window was confirmed destroyed or replaced (`ConfirmedGoneOrReplaced`)
+    /// and cleaned up.
+    IdentityGone {
+        slot_id: Option<String>,
+        hwnd: isize,
+        layout_generation: u64,
     },
 }
 
@@ -75,6 +91,7 @@ pub fn enqueue_slot_move(
     expected_topmost: Option<bool>,
     layout_generation: u64,
     identity_epoch: u64,
+    kind: MoveKind,
     now: Instant,
 ) -> Option<PendingMove> {
     let tx_id = runtime.next_tx_id();
@@ -89,8 +106,63 @@ pub fn enqueue_slot_move(
     )
     .with_expected_state(expected_zoomed, expected_iconic, expected_topmost)
     .with_layout_generation(layout_generation)
-    .with_identity_epoch(identity_epoch);
+    .with_identity_epoch(identity_epoch)
+    .with_kind(kind);
     runtime.queue.enqueue(pm).cloned()
+}
+
+/// Serialized Attach for a slot: claims tentative ownership, captures
+/// [`OriginalWindowState`] ONCE per managed lifecycle (preserving it across rapid
+/// attach -> detach -> attach transitions), and enqueues the placement through
+/// [`PendingMoveQueue`].
+#[allow(clippy::too_many_arguments)]
+pub fn attach_slot(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    slot_id: &str,
+    identity: WindowIdentity,
+    original_state: OriginalWindowState,
+    desired_visible: Rect,
+    initial_outer: Rect,
+    expected_topmost: Option<bool>,
+    now: Instant,
+) -> Result<Option<PendingMove>, String> {
+    if runtime.is_shutting_down() {
+        return Err("shutdown_in_progress".into());
+    }
+    if !runtime.slots.contains_key(slot_id) {
+        return Err(format!("unknown dock slot: {slot_id}"));
+    }
+    let hwnd = identity.hwnd;
+    ownership.claim_tentative(hwnd, slot_id, false)?;
+    runtime.capture_original_state_once(hwnd, original_state);
+
+    let epoch = runtime.next_identity_epoch();
+    if let Some(slot) = runtime.slots.get_mut(slot_id) {
+        slot.attached_identity = Some(identity);
+        slot.identity_epoch = epoch;
+        if slot.status != DockSlotStatus::Quarantined {
+            slot.status = DockSlotStatus::RelayoutInFlight;
+        }
+        slot.last_error = None;
+    }
+
+    let generation = runtime.layout_generation();
+    let dispatched = enqueue_slot_move(
+        runtime,
+        hwnd,
+        original_state.visible_rect,
+        desired_visible,
+        initial_outer,
+        Some(false),
+        Some(false),
+        expected_topmost,
+        generation,
+        epoch,
+        MoveKind::AttachOrRelayout,
+        now,
+    );
+    Ok(dispatched)
 }
 
 /// Serialized Retry for a slot: always routes through [`PendingMoveQueue`] so
@@ -129,18 +201,20 @@ pub fn retry_slot(
         expected_topmost,
         generation,
         identity_epoch,
+        MoveKind::AttachOrRelayout,
         now,
     );
     Ok(dispatched)
 }
 
-/// Serialized Detach for a slot: restores the window to its preserved
-/// [`OriginalWindowState`] via [`PendingMoveQueue`]. Never bypasses quarantine
-/// and never "force unmanages" a quarantined window.
-pub fn detach_slot(
+/// Serialized Detach or Rollback restoration for a slot: restores the window to
+/// its preserved [`OriginalWindowState`] via [`PendingMoveQueue`]. Never bypasses
+/// quarantine and never "force unmanages" a quarantined window.
+pub fn detach_slot_with_kind(
     runtime: &mut DockRuntime,
     slot_id: &str,
     current_visible: Rect,
+    kind: MoveKind,
     now: Instant,
 ) -> Result<Option<PendingMove>, String> {
     let (hwnd, identity_epoch, orig) = {
@@ -151,19 +225,12 @@ pub fn detach_slot(
         let hwnd = slot
             .attached_hwnd()
             .ok_or_else(|| format!("dock slot {slot_id} has no attached window"))?;
-        let orig = runtime
-            .original_state(hwnd)
-            .cloned()
-            .unwrap_or(OriginalWindowState {
-                hwnd,
-                visible_rect: current_visible,
-                was_zoomed: false,
-                was_iconic: false,
-                was_topmost: false,
-            });
+        let orig = runtime.original_state(hwnd).copied().unwrap_or_else(|| {
+            OriginalWindowState::from_visible_rect(current_visible, false, false, false)
+        });
         (hwnd, slot.identity_epoch, orig)
     };
-    // Detach uses layout_generation 0 (single-window restore).
+    // Detach/rollback uses layout_generation 0 (single-window restore).
     let dispatched = enqueue_slot_move(
         runtime,
         hwnd,
@@ -175,9 +242,27 @@ pub fn detach_slot(
         Some(orig.was_topmost),
         0,
         identity_epoch,
+        kind,
         now,
     );
     Ok(dispatched)
+}
+
+/// Serialized Detach for a slot (restores preserved [`OriginalWindowState`] via
+/// `PendingMoveQueue` and releases ownership once verified).
+pub fn detach_slot(
+    runtime: &mut DockRuntime,
+    slot_id: &str,
+    current_visible: Rect,
+    now: Instant,
+) -> Result<Option<PendingMove>, String> {
+    detach_slot_with_kind(
+        runtime,
+        slot_id,
+        current_visible,
+        MoveKind::DetachRestore,
+        now,
+    )
 }
 
 /// Serialized Disable for all attached dock slots: enqueues a restore move for
@@ -222,12 +307,13 @@ pub fn disable_all_slots(
 ///   already `Quarantined` and returns `false`.
 /// - `ConfirmedGoneOrReplaced`: clears ONLY queue entries matching `identity_epoch`
 ///   (preserving any newer attachment on a recycled HWND), releases ownership and
-///   original state if the slot still holds that epoch, and removes any
-///   [`QuarantinedExclusion`] for that slot. Returns `true` when state changed.
+///   original state if the slot still holds that epoch, prunes any in-flight/committed
+///   reservations and [`QuarantinedExclusion`] for that slot, and refreshes
+///   `tiling_deferred_for_relayout`. Returns `true` when state changed.
 pub fn handle_identity_verification(
     runtime: &mut DockRuntime,
     ownership: &mut DockOwnershipRegistry,
-    quarantined_exclusions: &mut Vec<QuarantinedExclusion>,
+    raw_work_area: Rect,
     hwnd: isize,
     identity_epoch: u64,
     result: IdentityVerification,
@@ -269,12 +355,9 @@ pub fn handle_identity_verification(
                 });
             let queue_cleared = matching_tx
                 .map(|tx_id| {
-                    runtime.queue.clear_if_identity_gone_scoped(
-                        hwnd,
-                        tx_id,
-                        identity_epoch,
-                        false,
-                    )
+                    runtime
+                        .queue
+                        .clear_if_identity_gone_scoped(hwnd, tx_id, identity_epoch, false)
                 })
                 .unwrap_or(false);
             let mut slot_cleared = false;
@@ -292,7 +375,15 @@ pub fn handle_identity_verification(
             if slot_cleared {
                 ownership.release_hwnd(hwnd);
                 runtime.take_original_state(hwnd);
-                quarantined_exclusions.retain(|ex| !cleared_slot_ids.contains(&ex.slot_id));
+                for sid in &cleared_slot_ids {
+                    runtime.quarantined_exclusions.remove(sid);
+                    runtime.committed_reservations.retain(|r| r.slot_id != *sid);
+                    let gens: Vec<u64> = runtime.in_flight_by_gen.keys().copied().collect();
+                    for g in gens {
+                        runtime.prune_in_flight_slot(g, sid);
+                    }
+                }
+                runtime.refresh_tiling_deferred(raw_work_area);
             }
             runtime.clear_quarantine_check_if_empty();
             queue_cleared || slot_cleared
@@ -301,21 +392,23 @@ pub fn handle_identity_verification(
 }
 
 /// Evaluate one non-blocking verification tick for all active moves and
-/// quarantined HWNDs using the injected `observe` and `verify_identity` closures.
+/// due quarantined HWNDs using the injected `observe` and `verify_identity` closures.
 ///
 /// Designed to run headlessly in unit tests and against live Win32 queries in
-/// the worker thread.
+/// the worker thread. Always advances `next_verify_at` / `next_quarantine_check_at`
+/// past `now` on non-terminal paths (including persistent `QueryFailure`) so the
+/// worker loop can never spin in a busy loop or starve commands.
 pub fn step_verifications<FObs, FId>(
     runtime: &mut DockRuntime,
     ownership: &mut DockOwnershipRegistry,
-    quarantined_exclusions: &mut Vec<QuarantinedExclusion>,
+    raw_work_area: Rect,
     now: Instant,
     mut observe: FObs,
     mut verify_identity: FId,
 ) -> VerificationStepResult
 where
     FObs: FnMut(isize) -> Option<ObservedWindowState>,
-    FId: FnMut(&crate::platform::win32::WindowIdentity) -> IdentityVerification,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
 {
     let mut out = VerificationStepResult::default();
     let verify_interval = Duration::from_millis(DEFAULT_VERIFY_INTERVAL_MS);
@@ -331,61 +424,77 @@ where
             continue;
         }
 
-        // Check identity first if a slot holds this HWND + epoch.
         let slot_meta = find_slot_for_hwnd_epoch(runtime, hwnd, active_snapshot.identity_epoch);
+        let slot_id = slot_meta.as_ref().map(|(id, _)| id.clone());
+
+        // Check identity first if a slot holds this HWND + epoch.
         if let Some((_, Some(identity))) = slot_meta.as_ref() {
             let id_res = verify_identity(identity);
-            if id_res != IdentityVerification::Match {
-                if handle_identity_verification(
-                    runtime,
-                    ownership,
-                    quarantined_exclusions,
-                    hwnd,
-                    active_snapshot.identity_epoch,
-                    id_res,
-                ) {
-                    out.state_changed = true;
+            match id_res {
+                IdentityVerification::Match => {}
+                IdentityVerification::ConfirmedGoneOrReplaced => {
+                    if handle_identity_verification(
+                        runtime,
+                        ownership,
+                        raw_work_area,
+                        hwnd,
+                        active_snapshot.identity_epoch,
+                        id_res,
+                    ) {
+                        out.state_changed = true;
+                    }
+                    out.actions.push(DockDispatchAction::IdentityGone {
+                        slot_id,
+                        hwnd,
+                        layout_generation: active_snapshot.layout_generation,
+                    });
+                    continue;
                 }
-                continue;
+                IdentityVerification::QueryFailure => {
+                    // Fail closed AND advance timer (or quarantine at deadline) so
+                    // persistent QueryFailure never causes an infinite busy loop.
+                    let _ = handle_identity_verification(
+                        runtime,
+                        ownership,
+                        raw_work_area,
+                        hwnd,
+                        active_snapshot.identity_epoch,
+                        id_res,
+                    );
+                    if now >= active_snapshot.deadline {
+                        let observed_rect = observe(hwnd).map(|o| o.visible);
+                        timeout_active_move(
+                            runtime,
+                            raw_work_area,
+                            &slot_meta,
+                            &active_snapshot,
+                            observed_rect,
+                            now,
+                            &mut out,
+                        );
+                    } else if let Some(m) = runtime.queue.active_mut(hwnd) {
+                        m.next_verify_at = (now + verify_interval).min(m.deadline);
+                    }
+                    continue;
+                }
             }
         }
 
         let Some(observed) = observe(hwnd) else {
-            // Transient observation failure: fail closed and retry on next tick
-            // until deadline or ConfirmedGoneOrReplaced.
-            if let Some(m) = runtime.queue.active_mut(hwnd) {
-                if now >= m.deadline {
-                    let origin = match m.phase {
-                        crate::core::dock::MoveAttemptPhase::PendingApply { origin_visible } => {
-                            origin_visible
-                        }
-                        crate::core::dock::MoveAttemptPhase::Settling { last_landed } => {
-                            last_landed
-                        }
-                    };
-                    let tx_id = m.tx_id;
-                    let desired = m.desired_visible;
-                    let _ = runtime.queue.finish_active(
-                        hwnd,
-                        tx_id,
-                        MoveCompletion::TimedOut,
-                        origin,
-                        now,
-                    );
-                    record_quarantine_from_timeout(
-                        runtime,
-                        quarantined_exclusions,
-                        &slot_meta,
-                        tx_id,
-                        hwnd,
-                        origin,
-                        desired,
-                        now,
-                        &mut out,
-                    );
-                } else {
-                    m.next_verify_at = now + verify_interval;
-                }
+            // Transient observation failure: fail closed and advance timer until
+            // deadline or ConfirmedGoneOrReplaced.
+            if now >= active_snapshot.deadline {
+                timeout_active_move(
+                    runtime,
+                    raw_work_area,
+                    &slot_meta,
+                    &active_snapshot,
+                    None,
+                    now,
+                    &mut out,
+                );
+            } else if let Some(m) = runtime.queue.active_mut(hwnd) {
+                m.next_verify_at = (now + verify_interval).min(m.deadline);
             }
             continue;
         };
@@ -413,60 +522,69 @@ where
                 };
                 // Always settle the underlying PendingMove — even if its
                 // layout_generation is stale — so the queue never gets stuck.
-                let promoted = runtime.queue.finish_active(
-                    hwnd,
-                    active_snapshot.tx_id,
-                    MoveCompletion::Settled,
-                    landed,
-                    now,
-                );
-                let stale_generation = active_snapshot.layout_generation > 0
-                    && active_snapshot.layout_generation < current_gen;
-                let slot_id = slot_meta.as_ref().map(|(id, _)| id.clone());
-                if let Some(ref sid) = slot_id {
-                    if let Some(slot) = runtime.slots.get_mut(sid) {
-                        slot.last_landed_rect = Some(landed);
-                        if !stale_generation && slot.status != DockSlotStatus::Quarantined {
-                            slot.status = if clamped {
-                                DockSlotStatus::Degraded
-                            } else {
-                                DockSlotStatus::Attached
-                            };
+                let promoted = runtime
+                    .queue
+                    .finish_active(
+                        hwnd,
+                        active_snapshot.tx_id,
+                        MoveCompletion::Settled,
+                        landed,
+                        now,
+                    )
+                    .cloned();
+
+                if active_snapshot.kind.is_restore() {
+                    complete_restore_settlement(
+                        runtime,
+                        ownership,
+                        raw_work_area,
+                        slot_id,
+                        hwnd,
+                        active_snapshot.kind,
+                        promoted,
+                        &mut out,
+                    );
+                } else {
+                    let stale_generation = active_snapshot.layout_generation > 0
+                        && active_snapshot.layout_generation < current_gen;
+                    if let Some(ref sid) = slot_id {
+                        if stale_generation {
+                            runtime.prune_in_flight_slot(active_snapshot.layout_generation, sid);
+                            runtime.refresh_tiling_deferred(raw_work_area);
+                        }
+                        if let Some(slot) = runtime.slots.get_mut(sid) {
+                            slot.last_landed_rect = Some(landed);
+                            if !stale_generation && slot.status != DockSlotStatus::Quarantined {
+                                slot.status = if clamped {
+                                    DockSlotStatus::Degraded
+                                } else {
+                                    DockSlotStatus::Attached
+                                };
+                            }
                         }
                     }
+                    out.actions.push(DockDispatchAction::MoveSettled {
+                        slot_id,
+                        tx_id: active_snapshot.tx_id,
+                        hwnd,
+                        layout_generation: active_snapshot.layout_generation,
+                        landed,
+                        clamped,
+                        stale_generation,
+                    });
+                    if let Some(next_mv) = promoted {
+                        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
+                    }
+                    out.state_changed = true;
                 }
-                out.actions.push(DockDispatchAction::MoveSettled {
-                    slot_id,
-                    tx_id: active_snapshot.tx_id,
-                    hwnd,
-                    layout_generation: active_snapshot.layout_generation,
-                    landed,
-                    clamped,
-                    stale_generation,
-                });
-                if let Some(next_mv) = promoted {
-                    out.actions.push(DockDispatchAction::DispatchMove(next_mv.clone()));
-                }
-                out.state_changed = true;
             }
             PendingMoveOutcome::TimedOut { landed } => {
-                let tx_id = active_snapshot.tx_id;
-                let desired = active_snapshot.desired_visible;
-                let _ = runtime.queue.finish_active(
-                    hwnd,
-                    tx_id,
-                    MoveCompletion::TimedOut,
-                    landed,
-                    now,
-                );
-                record_quarantine_from_timeout(
+                timeout_active_move(
                     runtime,
-                    quarantined_exclusions,
+                    raw_work_area,
                     &slot_meta,
-                    tx_id,
-                    hwnd,
-                    landed,
-                    desired,
+                    &active_snapshot,
+                    Some(landed),
                     now,
                     &mut out,
                 );
@@ -474,56 +592,96 @@ where
         }
     }
 
-    // 2. Reconcile quarantined HWNDs (using full expected window state).
-    let quarantined_hwnds = runtime.queue.quarantined_hwnds();
-    if !quarantined_hwnds.is_empty() {
+    // 2. Reconcile quarantined HWNDs ONLY when quarantine check is due.
+    if runtime.quarantine_check_due(now) {
+        let quarantined_hwnds = runtime.queue.quarantined_hwnds();
         for hwnd in quarantined_hwnds {
             let Some(quar) = runtime.queue.quarantine(hwnd) else {
                 continue;
             };
             let slot_meta = find_slot_for_hwnd_epoch(runtime, hwnd, quar.identity_epoch);
+            let slot_id = slot_meta.as_ref().map(|(id, _)| id.clone());
             if let Some((_, Some(identity))) = slot_meta.as_ref() {
                 let id_res = verify_identity(identity);
-                if id_res != IdentityVerification::Match {
-                    if handle_identity_verification(
-                        runtime,
-                        ownership,
-                        quarantined_exclusions,
-                        hwnd,
-                        quar.identity_epoch,
-                        id_res,
-                    ) {
-                        out.state_changed = true;
+                match id_res {
+                    IdentityVerification::Match => {}
+                    IdentityVerification::ConfirmedGoneOrReplaced => {
+                        if handle_identity_verification(
+                            runtime,
+                            ownership,
+                            raw_work_area,
+                            hwnd,
+                            quar.identity_epoch,
+                            id_res,
+                        ) {
+                            out.state_changed = true;
+                        }
+                        out.actions.push(DockDispatchAction::IdentityGone {
+                            slot_id,
+                            hwnd,
+                            layout_generation: 0,
+                        });
+                        continue;
                     }
-                    continue;
+                    IdentityVerification::QueryFailure => {
+                        let _ = handle_identity_verification(
+                            runtime,
+                            ownership,
+                            raw_work_area,
+                            hwnd,
+                            quar.identity_epoch,
+                            id_res,
+                        );
+                        continue;
+                    }
                 }
             }
             let Some(observed) = observe(hwnd) else {
                 continue;
             };
             if quar.observed_state_matches(observed) {
-                let promoted =
-                    runtime
-                        .queue
-                        .reconcile_quarantined_observed(hwnd, quar.tx_id, observed, now);
-                let slot_id = slot_meta.as_ref().map(|(id, _)| id.clone());
+                let promoted = runtime
+                    .queue
+                    .reconcile_quarantined_observed(hwnd, quar.tx_id, observed, now)
+                    .cloned();
                 if let Some(ref sid) = slot_id {
-                    quarantined_exclusions.retain(|ex| ex.slot_id != *sid);
-                    if let Some(slot) = runtime.slots.get_mut(sid) {
-                        slot.status = DockSlotStatus::Attached;
-                        slot.last_landed_rect = Some(observed.visible);
-                        slot.last_error = None;
+                    runtime.quarantined_exclusions.remove(sid);
+                }
+                if quar.kind.is_restore() {
+                    complete_restore_settlement(
+                        runtime,
+                        ownership,
+                        raw_work_area,
+                        slot_id.clone(),
+                        hwnd,
+                        quar.kind,
+                        promoted,
+                        &mut out,
+                    );
+                    out.actions.push(DockDispatchAction::QuarantineReconciled {
+                        slot_id,
+                        tx_id: quar.tx_id,
+                        hwnd,
+                    });
+                } else {
+                    if let Some(ref sid) = slot_id {
+                        if let Some(slot) = runtime.slots.get_mut(sid) {
+                            slot.status = DockSlotStatus::Attached;
+                            slot.last_landed_rect = Some(observed.visible);
+                            slot.last_error = None;
+                        }
                     }
+                    runtime.refresh_tiling_deferred(raw_work_area);
+                    out.actions.push(DockDispatchAction::QuarantineReconciled {
+                        slot_id,
+                        tx_id: quar.tx_id,
+                        hwnd,
+                    });
+                    if let Some(next_mv) = promoted {
+                        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
+                    }
+                    out.state_changed = true;
                 }
-                out.actions.push(DockDispatchAction::QuarantineReconciled {
-                    slot_id,
-                    tx_id: quar.tx_id,
-                    hwnd,
-                });
-                if let Some(next_mv) = promoted {
-                    out.actions.push(DockDispatchAction::DispatchMove(next_mv.clone()));
-                }
-                out.state_changed = true;
             }
         }
         if runtime.queue.quarantined_hwnds().is_empty() {
@@ -536,54 +694,213 @@ where
     out
 }
 
-fn find_slot_for_hwnd_epoch(
-    runtime: &DockRuntime,
+#[allow(clippy::too_many_arguments)]
+fn complete_restore_settlement(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    raw_work_area: Rect,
+    slot_id: Option<String>,
     hwnd: isize,
-    identity_epoch: u64,
-) -> Option<(String, Option<crate::platform::win32::WindowIdentity>)> {
-    runtime
-        .slots
-        .values()
-        .find(|s| s.attached_hwnd() == Some(hwnd) && s.identity_epoch == identity_epoch)
-        .map(|s| (s.slot_id.clone(), s.attached_identity.clone()))
+    kind: MoveKind,
+    promoted: Option<PendingMove>,
+    out: &mut VerificationStepResult,
+) {
+    if let Some(next_mv) = promoted {
+        // Rapid detach -> re-attach: keep ownership and preserved OriginalWindowState
+        // intact, and dispatch the promoted move.
+        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
+        out.state_changed = true;
+        return;
+    }
+
+    ownership.release_hwnd(hwnd);
+    runtime.take_original_state(hwnd);
+    if let Some(ref sid) = slot_id {
+        runtime.quarantined_exclusions.remove(sid);
+        runtime.committed_reservations.retain(|r| r.slot_id != *sid);
+        let gens: Vec<u64> = runtime.in_flight_by_gen.keys().copied().collect();
+        for g in gens {
+            runtime.prune_in_flight_slot(g, sid);
+        }
+        if let Some(slot) = runtime.slots.get_mut(sid) {
+            slot.attached_identity = None;
+            slot.last_landed_rect = None;
+            slot.status = match kind {
+                MoveKind::DetachRestore => DockSlotStatus::Disabled,
+                MoveKind::RollbackRestore => DockSlotStatus::Degraded,
+                MoveKind::AttachOrRelayout => DockSlotStatus::Disabled,
+            };
+        }
+    }
+    runtime.refresh_tiling_deferred(raw_work_area);
+    out.actions.push(DockDispatchAction::DetachCompleted {
+        slot_id,
+        hwnd,
+        kind,
+    });
+    out.state_changed = true;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_quarantine_from_timeout(
+fn timeout_active_move(
     runtime: &mut DockRuntime,
-    quarantined_exclusions: &mut Vec<QuarantinedExclusion>,
-    slot_meta: &Option<(String, Option<crate::platform::win32::WindowIdentity>)>,
-    tx_id: u64,
-    hwnd: isize,
-    landed: Rect,
-    desired: Rect,
+    raw_work_area: Rect,
+    slot_meta: &Option<(String, Option<WindowIdentity>)>,
+    active_snapshot: &PendingMove,
+    observed_visible: Option<Rect>,
     now: Instant,
     out: &mut VerificationStepResult,
 ) {
+    let hwnd = active_snapshot.hwnd;
+    let tx_id = active_snapshot.tx_id;
+    let fallback_origin = match active_snapshot.phase {
+        crate::core::dock::MoveAttemptPhase::PendingApply { origin_visible } => origin_visible,
+        crate::core::dock::MoveAttemptPhase::Settling { last_landed } => last_landed,
+    };
+    let effective_observed = observed_visible.unwrap_or(fallback_origin);
+
+    let _ = runtime.queue.finish_active(
+        hwnd,
+        tx_id,
+        MoveCompletion::TimedOut,
+        effective_observed,
+        now,
+    );
+
     let slot_id = slot_meta.as_ref().map(|(id, _)| id.clone());
-    let side = slot_id
-        .as_deref()
-        .and_then(|sid| runtime.slots.get(sid))
-        .map(|s| s.side)
-        .unwrap_or(crate::core::dock::DockSide::Right);
-    let sid_label = slot_id
-        .clone()
-        .unwrap_or_else(|| format!("hwnd-{hwnd}"));
-    let exclusion = DockRuntime::exclusion_for_timeout(sid_label.clone(), side, landed, desired);
-    quarantined_exclusions.retain(|ex| ex.slot_id != sid_label);
-    quarantined_exclusions.push(exclusion.clone());
+    let (side, occupied_strip) = match slot_id.as_deref() {
+        Some(sid) => {
+            if active_snapshot.layout_generation > 0 {
+                runtime.prune_in_flight_slot(active_snapshot.layout_generation, sid);
+            }
+            let side = runtime
+                .slots
+                .get(sid)
+                .map(|s| s.side)
+                .unwrap_or(DockSide::Right);
+            let strip = occupied_strip_for_slot(
+                runtime,
+                sid,
+                side,
+                raw_work_area,
+                active_snapshot.desired_visible,
+            );
+            (side, strip)
+        }
+        None => (DockSide::Right, active_snapshot.desired_visible),
+    };
+
+    let sid_label = slot_id.clone().unwrap_or_else(|| format!("hwnd-{hwnd}"));
+    // Compute exact occupied edge exclusion from live observed geometry ONLY if
+    // the window physically overlaps its dock strip (zero phantom exclusions).
+    let exclusion = quarantined_exclusion_from_observed(
+        sid_label.clone(),
+        side,
+        raw_work_area,
+        effective_observed,
+        occupied_strip,
+    );
+    if let Some(ref ex) = exclusion {
+        runtime.quarantined_exclusions.insert(sid_label, ex.clone());
+    } else {
+        runtime.quarantined_exclusions.remove(&sid_label);
+    }
+
     if let Some(ref sid) = slot_id {
         if let Some(slot) = runtime.slots.get_mut(sid) {
             slot.status = DockSlotStatus::Quarantined;
             slot.last_error = Some("move_timed_out".into());
         }
     }
+    runtime.refresh_tiling_deferred(raw_work_area);
     runtime.schedule_quarantine_check(now + QUARANTINE_RECONCILE_INTERVAL);
     out.actions.push(DockDispatchAction::MoveQuarantined {
         slot_id,
         tx_id,
         hwnd,
+        layout_generation: active_snapshot.layout_generation,
         exclusion,
     });
     out.state_changed = true;
+}
+
+/// Union of the slot's last known dock strip (committed/planned/last_landed) and
+/// target rect so `quarantined_exclusion_from_observed` detects whether a live
+/// stranded window physically occupies its dock edge strip.
+fn occupied_strip_for_slot(
+    runtime: &DockRuntime,
+    slot_id: &str,
+    side: DockSide,
+    raw: Rect,
+    desired: Rect,
+) -> Rect {
+    if let Some(committed) = runtime
+        .committed_reservations
+        .iter()
+        .find(|r| r.slot_id == slot_id)
+    {
+        let ext = committed
+            .extent_px
+            .max(0)
+            .saturating_add(committed.gap_px.max(0));
+        let committed_strip = match committed.side {
+            DockSide::Left => Rect {
+                x: raw.x,
+                y: raw.y,
+                w: ext,
+                h: raw.h,
+            },
+            DockSide::Right => Rect {
+                x: raw.x + raw.w - ext,
+                y: raw.y,
+                w: ext,
+                h: raw.h,
+            },
+            DockSide::Top => Rect {
+                x: raw.x,
+                y: raw.y,
+                w: raw.w,
+                h: ext,
+            },
+            DockSide::Bottom => Rect {
+                x: raw.x,
+                y: raw.y + raw.h - ext,
+                w: raw.w,
+                h: ext,
+            },
+        };
+        return rect_union(committed_strip, desired);
+    }
+    let _ = side;
+    desired
+}
+
+fn rect_union(a: Rect, b: Rect) -> Rect {
+    if a.w <= 0 || a.h <= 0 {
+        return b;
+    }
+    if b.w <= 0 || b.h <= 0 {
+        return a;
+    }
+    let x1 = a.x.min(b.x);
+    let y1 = a.y.min(b.y);
+    let x2 = (a.x + a.w).max(b.x + b.w);
+    let y2 = (a.y + a.h).max(b.y + b.h);
+    Rect {
+        x: x1,
+        y: y1,
+        w: x2 - x1,
+        h: y2 - y1,
+    }
+}
+
+fn find_slot_for_hwnd_epoch(
+    runtime: &DockRuntime,
+    hwnd: isize,
+    identity_epoch: u64,
+) -> Option<(String, Option<WindowIdentity>)> {
+    runtime
+        .slots
+        .values()
+        .find(|s| s.attached_hwnd() == Some(hwnd) && s.identity_epoch == identity_epoch)
+        .map(|s| (s.slot_id.clone(), s.attached_identity.clone()))
 }

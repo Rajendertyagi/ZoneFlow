@@ -766,10 +766,7 @@ fn dock_config_validate_clamps_bounds_dedups_ids_and_caps_slots() {
 
 #[test]
 fn save_config_to_creates_v2_backup_without_clobber_and_aborts_on_backup_failure() {
-    let dir = std::env::temp_dir().join(format!(
-        "zoneflow_wp1_backup_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("zoneflow_wp1_backup_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -799,7 +796,10 @@ fn save_config_to_creates_v2_backup_without_clobber_and_aborts_on_backup_failure
     let blocked_backup = v2_backup_path(&blocked_path);
     std::fs::create_dir_all(&blocked_backup).unwrap(); // directory blocks backup file creation
     let err = save_config_to(&blocked_path, &v3_cfg);
-    assert!(err.is_err(), "v3 write must abort when backup creation fails");
+    assert!(
+        err.is_err(),
+        "v3 write must abort when backup creation fails"
+    );
     assert_eq!(
         std::fs::read_to_string(&blocked_path).unwrap(),
         v2_text,

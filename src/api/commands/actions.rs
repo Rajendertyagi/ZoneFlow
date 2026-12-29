@@ -108,7 +108,10 @@ pub(super) fn handle_action(
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
             if let Some(z) = cfg.active().zones.get(i).cloned() {
-                let area = inner.effective_work_area();
+                let Ok(area) = inner.effective_work_area_for_tiling() else {
+                    inner.log("warn", "Deferred hotkey launch until dock relayout settles");
+                    return ok();
+                };
                 let rect = crate::core::engine_core::zone_pixels(&z, area);
                 let execution = crate::platform::win32::execute_zone_with_config(
                     &z,
@@ -145,7 +148,11 @@ pub(super) fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            let area = inner.effective_work_area();
+            let Ok(area) = inner.effective_work_area_for_tiling() else {
+                inner.dock_runtime.deferred_retile_pending = true;
+                inner.log("info", "Deferred retile until dock relayout settles");
+                return ok();
+            };
             crate::platform::win32::retile(
                 &cfg,
                 area,
@@ -161,7 +168,10 @@ pub(super) fn handle_action(
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
             let selected = inner.selected_profile.clone();
-            let area = inner.effective_work_area();
+            let Ok(area) = inner.effective_work_area_for_tiling() else {
+                inner.log("info", "Deferred zone cycle until dock relayout settles");
+                return ok();
+            };
             if let Some((hwnd, zone_id)) = crate::platform::win32::cycle_zone(
                 &cfg,
                 area,
@@ -180,7 +190,10 @@ pub(super) fn handle_action(
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
             let selected = inner.selected_profile.clone();
-            let area = inner.effective_work_area();
+            let Ok(area) = inner.effective_work_area_for_tiling() else {
+                inner.log("info", "Deferred zone cycle until dock relayout settles");
+                return ok();
+            };
             if let Some((hwnd, zone_id)) = crate::platform::win32::cycle_zone(
                 &cfg,
                 area,
@@ -199,7 +212,10 @@ pub(super) fn handle_action(
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
             let selected = inner.selected_profile.clone();
-            let area = inner.effective_work_area();
+            let Ok(area) = inner.effective_work_area_for_tiling() else {
+                inner.log("info", "Deferred zone cycle until dock relayout settles");
+                return ok();
+            };
             if let Some((hwnd, zone_id)) = crate::platform::win32::cycle_zone_axis(
                 &cfg,
                 area,
@@ -243,7 +259,13 @@ pub(super) fn handle_action(
             }
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
-            let area = inner.effective_work_area();
+            let Ok(area) = inner.effective_work_area_for_tiling() else {
+                inner.log(
+                    "info",
+                    "Deferred zone window cycle until dock relayout settles",
+                );
+                return ok();
+            };
             crate::platform::win32::cycle_window_in_zone(
                 &cfg,
                 area,
@@ -262,7 +284,10 @@ pub(super) fn handle_action(
             if inner.layout_enabled {
                 let mut cfg = inner.draft.clone();
                 cfg.active_profile = inner.selected_profile.clone();
-                let area = inner.effective_work_area();
+                let Ok(area) = inner.effective_work_area_for_tiling() else {
+                    inner.log("info", "Deferred restore until dock relayout settles");
+                    return ok();
+                };
                 let outcome = crate::platform::win32::restore_active(
                     &cfg,
                     area,

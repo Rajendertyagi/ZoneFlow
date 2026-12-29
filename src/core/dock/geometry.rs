@@ -76,6 +76,7 @@ pub struct DockLayoutRequest {
     pub gap_px: i32,
     pub reserve_space: bool,
     pub is_percent: bool,
+    pub allow_min_size_expand: bool,
 }
 
 /// Solved screen-pixel placement for one dock slot.
@@ -252,6 +253,153 @@ pub fn combined_work_area(
     let right = cr.max(fr).saturating_add(qr);
     let top = ct.max(ft).saturating_add(qt);
     let bottom = cb.max(fb).saturating_add(qb);
+
+    let horiz = left.saturating_add(right);
+    let max_horiz = (raw.w - min_w).max(0);
+    if horiz > max_horiz {
+        let side = if left >= right {
+            DockSide::Left
+        } else {
+            DockSide::Right
+        };
+        return Err(DockReservationError::ExceedsTilingFloor {
+            side,
+            requested_px: horiz,
+            max_available_px: max_horiz,
+        });
+    }
+
+    let vert = top.saturating_add(bottom);
+    let max_vert = (raw.h - min_h).max(0);
+    if vert > max_vert {
+        let side = if top >= bottom {
+            DockSide::Top
+        } else {
+            DockSide::Bottom
+        };
+        return Err(DockReservationError::ExceedsTilingFloor {
+            side,
+            requested_px: vert,
+            max_available_px: max_vert,
+        });
+    }
+
+    Ok(Rect {
+        x: raw.x + left,
+        y: raw.y + top,
+        w: raw.w - horiz,
+        h: raw.h - vert,
+    })
+}
+
+/// Compute an exact, un-clamped [`QuarantinedExclusion`] from a live window's
+/// last observed visible frame (`observed_visible`) against `raw`.
+///
+/// Returns `None` if `observed_visible` does NOT physically overlap
+/// `occupied_strip` inside `raw` (for example, when an initial attach timed out
+/// while the window remained at its floating rect), preventing phantom
+/// exclusions while `DockOwnershipRegistry` continues protecting the HWND.
+///
+/// When `observed_visible` overlaps `occupied_strip`, calculates the exact edge
+/// depth from `raw`'s edge to the window's inward edge (never bare window
+/// width/height alone), so inset or partially landed windows are fully covered.
+pub fn quarantined_exclusion_from_observed(
+    slot_id: impl Into<String>,
+    side: DockSide,
+    raw: Rect,
+    observed_visible: Rect,
+    occupied_strip: Rect,
+) -> Option<QuarantinedExclusion> {
+    if raw.w <= 0 || raw.h <= 0 || observed_visible.w <= 0 || observed_visible.h <= 0 {
+        return None;
+    }
+    if !rects_overlap(observed_visible, raw) || !rects_overlap(observed_visible, occupied_strip) {
+        return None;
+    }
+    let raw_right = raw.x.saturating_add(raw.w);
+    let raw_bottom = raw.y.saturating_add(raw.h);
+    let obs_right = observed_visible.x.saturating_add(observed_visible.w);
+    let obs_bottom = observed_visible.y.saturating_add(observed_visible.h);
+
+    let extent_px = match side {
+        DockSide::Left => obs_right.saturating_sub(raw.x).clamp(0, raw.w),
+        DockSide::Right => raw_right.saturating_sub(observed_visible.x).clamp(0, raw.w),
+        DockSide::Top => obs_bottom.saturating_sub(raw.y).clamp(0, raw.h),
+        DockSide::Bottom => raw_bottom
+            .saturating_sub(observed_visible.y)
+            .clamp(0, raw.h),
+    };
+    if extent_px <= 0 {
+        return None;
+    }
+    Some(QuarantinedExclusion {
+        slot_id: slot_id.into(),
+        side,
+        extent_px,
+    })
+}
+
+fn slot_edge_sums_excluding(
+    reservations: &[SlotDockReservation],
+    excluded_slots: &HashSet<&str>,
+) -> (i32, i32, i32, i32) {
+    let (mut l, mut r, mut t, mut b) = (0i32, 0i32, 0i32, 0i32);
+    for res in reservations {
+        if excluded_slots.contains(res.slot_id.as_str()) {
+            continue;
+        }
+        let ext = res.extent_px.max(0).saturating_add(res.gap_px.max(0));
+        match res.side {
+            DockSide::Left => l = l.saturating_add(ext),
+            DockSide::Right => r = r.saturating_add(ext),
+            DockSide::Top => t = t.saturating_add(ext),
+            DockSide::Bottom => b = b.saturating_add(ext),
+        }
+    }
+    (l, r, t, b)
+}
+
+/// Compute the exact **un-clamped** combined work area across slot-attributed
+/// `committed` reservations, ALL active/unresolved `in_flight_generations`, and
+/// live `quarantined` exclusions.
+///
+/// - Deduplicates by `slot_id`: any slot present in `quarantined` is accounted
+///   for solely by its observed [`QuarantinedExclusion`] (never double-counted
+///   with its committed or in-flight entry).
+/// - Preserves unresolved geometry across generations: takes the per-edge max
+///   across `committed` and every generation in `in_flight_generations`, then
+///   adds the quarantined edge exclusions.
+/// - Never silently clamps away occupied space: returns
+///   `Err(DockReservationError::ExceedsTilingFloor)` when the combined envelope
+///   leaves less than `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`.
+pub fn combined_work_area_slots(
+    raw: Rect,
+    committed: &[SlotDockReservation],
+    in_flight_generations: &[&[SlotDockReservation]],
+    quarantined: &[QuarantinedExclusion],
+) -> Result<Rect, DockReservationError> {
+    if raw.w <= 0 || raw.h <= 0 {
+        return Err(DockReservationError::InvalidWorkArea);
+    }
+    let min_w = MIN_EFFECTIVE_W.min(raw.w);
+    let min_h = MIN_EFFECTIVE_H.min(raw.h);
+
+    let quar_ids: HashSet<&str> = quarantined.iter().map(|q| q.slot_id.as_str()).collect();
+    let (mut max_l, mut max_r, mut max_t, mut max_b) =
+        slot_edge_sums_excluding(committed, &quar_ids);
+    for gen_res in in_flight_generations {
+        let (fl, fr, ft, fb) = slot_edge_sums_excluding(gen_res, &quar_ids);
+        max_l = max_l.max(fl);
+        max_r = max_r.max(fr);
+        max_t = max_t.max(ft);
+        max_b = max_b.max(fb);
+    }
+    let (ql, qr, qt, qb) = quarantined_edge_sums(quarantined);
+
+    let left = max_l.saturating_add(ql);
+    let right = max_r.saturating_add(qr);
+    let top = max_t.saturating_add(qt);
+    let bottom = max_b.saturating_add(qb);
 
     let horiz = left.saturating_add(right);
     let max_horiz = (raw.w - min_w).max(0);

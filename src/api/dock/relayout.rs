@@ -1,17 +1,19 @@
-//! Coordinated multi-dock relayout and atomic reservation replacement (WP-3).
+//! Coordinated multi-dock relayout, atomic reservation replacement, and G -> G+1
+//! partial-failure recovery (WP-3).
 //!
 //! Enforces the un-clamped three-source combined work-area envelope
-//! (`committed + in_flight + quarantined_exclusions`): never silently clamps
-//! away occupied space, defers affected tiling when a transition temporarily
+//! (`committed + all unresolved in_flight_by_gen + quarantined_exclusions`):
+//! never silently clamps away occupied space, never commits phantom reservations
+//! from planned rectangles, defers affected tiling when a transition temporarily
 //! leaves `< MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`, preserves `quarantined_exclusions`
-//! across layout generations, and atomically replaces committed reservations
-//! only when all participating slot moves verify cleanly.
+//! and unresolved in-flight geometry across layout generations, and atomically
+//! replaces committed reservations only when all participating slot moves verify cleanly.
 
-use super::coordinator::enqueue_slot_move;
+use super::coordinator::{detach_slot, detach_slot_with_kind, enqueue_slot_move};
 use super::{ActiveRelayout, DockRuntime, DockSlotStatus};
 use crate::core::dock::{
-    combined_work_area, solve_dock_layout, validate_dock_reservation_set, DockLayoutRequest,
-    DockReservation, DockReservationError, PendingMove, QuarantinedExclusion, SlotDockReservation,
+    solve_dock_layout, validate_dock_reservation_set, DockLayoutRequest, DockReservationError,
+    DockSide, MoveKind, PendingMove, SlotDockReservation,
 };
 use crate::core::engine_core::Rect;
 use std::collections::HashMap;
@@ -23,76 +25,112 @@ pub struct RelayoutDispatch {
     pub generation: u64,
     pub dispatched_moves: Vec<PendingMove>,
     pub detached_for_display_shrink: Vec<String>,
-    /// `true` when the combined `(committed + in_flight + quarantined)` envelope
+    /// `true` when the combined `(committed + all in_flight + quarantined)` envelope
     /// temporarily leaves less than `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`.
     /// Callers MUST defer affected tiling operations until reconciliation instead
     /// of clamping away occupied dock space.
     pub tiling_deferred: bool,
 }
 
-/// Outcome of recording one settled move against the active relayout generation.
+/// Outcome of recording one settled or failed move against the active relayout generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelayoutCommitOutcome {
     /// Ignored because `generation` is older than the active relayout (or no
     /// relayout is active). The underlying `PendingMove` is already settled.
     StaleOrInactive,
-    /// Slot landed and recorded; waiting for remaining slots in this generation.
+    /// Slot event recorded; waiting for remaining slots in this generation.
     InProgress { remaining: usize },
-    /// All slots in `generation` settled and validated cleanly; commit `next_reservations`
-    /// atomically and apply `effective_work_area`.
+    /// All slots in `generation` settled and validated cleanly against their actual
+    /// landed visible rects; commit `entries` atomically and apply `effective_work_area`.
     ReadyToCommit {
         generation: u64,
-        next_reservations: Vec<DockReservation>,
+        entries: Vec<(SlotDockReservation, Rect)>,
         effective_work_area: Rect,
     },
-    /// Validation failed on landed rects (e.g. app clamped past its strip or
-    /// overlapped another dock); keep unresolved geometry protected and roll back.
+    /// Partial failure (timeout, destroyed window, min-size clamp) drained generation `G`:
+    /// roll back live failed slots and re-solve generation `G+1` for remaining healthy slots.
+    ReplanRequired {
+        generation: u64,
+        failed_slots: Vec<String>,
+        expanded_requests: HashMap<String, i32>,
+    },
+    /// Atomic set validation failed on landed rects (e.g., app clamped past its strip or
+    /// overlapped another dock); roll back affected slots and re-solve `G+1`.
     RollbackRequired {
         generation: u64,
         error: DockReservationError,
+        failed_slots: Vec<String>,
     },
 }
 
-/// Plan a coordinated multi-dock layout for `requests`, compute the un-clamped
-/// three-source envelope against `committed` and `quarantined_exclusions`, and
-/// enqueue serialized [`PendingMove`]s for every attached slot in the solution.
-#[allow(clippy::too_many_arguments)]
+/// Plan a coordinated multi-dock layout for `requests`, preserve unresolved
+/// cross-generation in-flight reservations, validate the un-clamped combined
+/// envelope, enqueue serialized `DetachRestore` moves for any display-shrink
+/// detachments, and enqueue serialized `AttachOrRelayout` moves for every
+/// attached slot in the solution.
 pub fn plan_and_dispatch_relayout<FObs>(
     runtime: &mut DockRuntime,
     raw_work_area: Rect,
     requests: &[DockLayoutRequest],
-    committed: &[DockReservation],
-    quarantined_exclusions: &[QuarantinedExclusion],
-    in_flight_reservations_out: &mut Vec<DockReservation>,
-    tiling_deferred_out: &mut bool,
     mut observe_origin: FObs,
     now: Instant,
 ) -> Result<RelayoutDispatch, DockReservationError>
 where
     FObs: FnMut(isize) -> Rect,
 {
-    let solution = solve_dock_layout(raw_work_area, requests, quarantined_exclusions)?;
+    // Only plan for slots that currently have an attached live window so every
+    // planned reservation corresponds 1:1 to a real HWND that must land and verify.
+    let attached_requests: Vec<DockLayoutRequest> = requests
+        .iter()
+        .filter(|r| {
+            runtime
+                .slots
+                .get(&r.slot_id)
+                .and_then(|s| s.attached_hwnd())
+                .is_some()
+                && !runtime.quarantined_exclusions.contains_key(&r.slot_id)
+        })
+        .cloned()
+        .collect();
+
+    let quarantined = runtime.quarantined_exclusions_vec();
+    let solution = solve_dock_layout(raw_work_area, &attached_requests, &quarantined)?;
     let generation = runtime.bump_layout_generation();
     runtime.last_requests = requests.to_vec();
 
-    let next_in_flight: Vec<DockReservation> = solution
-        .reservations
-        .iter()
-        .map(SlotDockReservation::as_reservation)
-        .collect();
+    // Preserve any unresolved in-flight reservations from earlier generations;
+    // record this generation's planned reservations under its own generation key.
+    if !solution.reservations.is_empty() {
+        runtime
+            .in_flight_by_gen
+            .insert(generation, solution.reservations.clone());
+    }
 
-    // Un-clamped three-source combined envelope check: NEVER clamp away occupied
-    // space. If `committed + in_flight + quarantined` temporarily exceeds the
-    // tiling floor (e.g. wide Left -> Right swap), defer affected tiling until
-    // reconciliation completes.
-    let tiling_deferred =
-        combined_work_area(raw_work_area, committed, Some(&next_in_flight), quarantined_exclusions)
-            .is_err();
-    *in_flight_reservations_out = next_in_flight;
-    *tiling_deferred_out = tiling_deferred;
+    // Un-clamped three-source combined envelope check across committed + ALL
+    // unresolved in-flight generations + quarantined exclusions.
+    runtime.refresh_tiling_deferred(raw_work_area);
+    let tiling_deferred = runtime.is_tiling_deferred(raw_work_area);
 
     let mut pending_hwnds = HashMap::new();
     let mut dispatched_moves = Vec::new();
+
+    // Cleanly detach lowest-priority slots shed for display shrink via PendingMoveQueue.
+    for shrink_slot_id in &solution.detached_for_display_shrink {
+        let Some(hwnd) = runtime
+            .slots
+            .get(shrink_slot_id)
+            .and_then(|s| s.attached_hwnd())
+        else {
+            continue;
+        };
+        let origin = observe_origin(hwnd);
+        if let Some(slot) = runtime.slots.get_mut(shrink_slot_id) {
+            slot.last_error = Some("detached_display_too_small".into());
+        }
+        if let Ok(Some(mv)) = detach_slot(runtime, shrink_slot_id, origin, now) {
+            dispatched_moves.push(mv);
+        }
+    }
 
     for placement in &solution.placements {
         let Some((hwnd, identity_epoch)) = runtime
@@ -122,38 +160,49 @@ where
             None,
             generation,
             identity_epoch,
+            MoveKind::AttachOrRelayout,
             now,
         ) {
             dispatched_moves.push(mv);
         }
     }
 
-    runtime.active_relayout = Some(ActiveRelayout {
-        generation,
-        planned_placements: solution.placements,
-        planned_reservations: solution.reservations,
-        pending_hwnds,
-        landed_rects: HashMap::new(),
-        failed_slots: Vec::new(),
-    });
+    if pending_hwnds.is_empty() {
+        runtime.active_relayout = None;
+        runtime.in_flight_by_gen.remove(&generation);
+        let _ = runtime.replace_committed_reservations(raw_work_area, generation, Vec::new());
+    } else {
+        runtime.active_relayout = Some(ActiveRelayout {
+            generation,
+            planned_placements: solution.placements,
+            planned_reservations: solution.reservations,
+            pending_hwnds,
+            landed_rects: HashMap::new(),
+            failed_slots: Vec::new(),
+            expanded_requests: HashMap::new(),
+        });
+    }
 
     Ok(RelayoutDispatch {
         generation,
         dispatched_moves,
         detached_for_display_shrink: solution.detached_for_display_shrink,
-        tiling_deferred,
+        tiling_deferred: runtime.is_tiling_deferred(raw_work_area) || tiling_deferred,
     })
 }
 
-/// Record a settled move for `(generation, hwnd, landed)` against the active
-/// relayout. Rejects stale generations cleanly without mutating the active plan.
+/// Record a settled move for `(generation, hwnd, landed, clamped)` against the
+/// active relayout. Rejects stale generations cleanly without mutating the active plan.
+///
+/// Never falls back to planned rectangles: every committed reservation is validated
+/// strictly against its actual observed `landed` rect.
 pub fn record_relayout_settlement(
     runtime: &mut DockRuntime,
     raw_work_area: Rect,
-    quarantined_exclusions: &[QuarantinedExclusion],
     generation: u64,
     hwnd: isize,
     landed: Rect,
+    clamped: bool,
 ) -> RelayoutCommitOutcome {
     let Some(active) = runtime.active_relayout.as_mut() else {
         return RelayoutCommitOutcome::StaleOrInactive;
@@ -162,7 +211,39 @@ pub fn record_relayout_settlement(
         return RelayoutCommitOutcome::StaleOrInactive;
     }
     if let Some(slot_id) = active.pending_hwnds.remove(&hwnd) {
-        active.landed_rects.insert(slot_id, landed);
+        active.landed_rects.insert(slot_id.clone(), landed);
+
+        if clamped {
+            // Check app-enforced minimum size against the planned reserved strip.
+            if let Some(planned_res) = active
+                .planned_reservations
+                .iter()
+                .find(|r| r.slot_id == slot_id)
+            {
+                let landed_thickness = match planned_res.side {
+                    DockSide::Left | DockSide::Right => landed.w,
+                    DockSide::Top | DockSide::Bottom => landed.h,
+                };
+                if landed_thickness > planned_res.extent_px + 1 {
+                    let req = runtime.last_requests.iter().find(|r| r.slot_id == slot_id);
+                    let can_expand = req.is_some_and(|r| {
+                        r.allow_min_size_expand && landed_thickness <= r.max_px.max(r.min_px)
+                    });
+                    if can_expand {
+                        active
+                            .expanded_requests
+                            .insert(slot_id.clone(), landed_thickness);
+                    } else {
+                        if !active.failed_slots.contains(&slot_id) {
+                            active.failed_slots.push(slot_id.clone());
+                        }
+                        if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                            slot.last_error = Some("blocked_min_size".into());
+                        }
+                    }
+                }
+            }
+        }
     }
     if !active.pending_hwnds.is_empty() {
         return RelayoutCommitOutcome::InProgress {
@@ -170,74 +251,203 @@ pub fn record_relayout_settlement(
         };
     }
 
-    // All moves in this generation have settled: validate the full reservation set
-    // atomically against the actual landed rects + preserved quarantined exclusions.
     let active = runtime.active_relayout.take().expect("checked Some");
-    let mut entries: Vec<(SlotDockReservation, Rect)> = Vec::new();
-    for res in &active.planned_reservations {
-        let rect = active
-            .landed_rects
-            .get(&res.slot_id)
-            .copied()
-            .or_else(|| {
-                active
-                    .planned_placements
-                    .iter()
-                    .find(|p| p.slot_id == res.slot_id)
-                    .map(|p| p.rect)
-            })
-            .unwrap_or(Rect {
-                x: 0,
-                y: 0,
-                w: 0,
-                h: 0,
-            });
-        entries.push((res.clone(), rect));
-    }
-
-    match validate_dock_reservation_set(raw_work_area, &entries, quarantined_exclusions) {
-        Ok(effective_work_area) => {
-            let next_reservations = active
-                .planned_reservations
-                .iter()
-                .map(SlotDockReservation::as_reservation)
-                .collect();
-            RelayoutCommitOutcome::ReadyToCommit {
-                generation: active.generation,
-                next_reservations,
-                effective_work_area,
-            }
-        }
-        Err(error) => RelayoutCommitOutcome::RollbackRequired {
-            generation: active.generation,
-            error,
-        },
-    }
+    finalize_drained_relayout(runtime, raw_work_area, active)
 }
 
-/// Abort an active relayout on partial failure/rollback while keeping any
-/// unresolved geometry protected in `in_flight_reservations` until reconciliation.
-pub fn abort_relayout_keeping_unresolved_protected(
+/// Record that a slot in the active relayout failed due to timeout (quarantine)
+/// or confirmed window destruction (`IdentityGone`), preventing the relayout
+/// generation from staying permanently pending.
+pub fn record_relayout_slot_failed(
     runtime: &mut DockRuntime,
     raw_work_area: Rect,
-    committed: &[DockReservation],
-    in_flight: &mut Vec<DockReservation>,
-    quarantined_exclusions: &[QuarantinedExclusion],
-    tiling_deferred: &mut bool,
-    failed_slot_id: Option<&str>,
-) {
-    if let Some(mut active) = runtime.active_relayout.take() {
-        if let Some(sid) = failed_slot_id {
-            active.failed_slots.push(sid.to_string());
+    generation: u64,
+    hwnd: isize,
+    slot_id: Option<&str>,
+) -> RelayoutCommitOutcome {
+    let matches_active = runtime.active_relayout.as_ref().is_some_and(|a| {
+        (generation == 0 || a.generation == generation)
+            && (a.pending_hwnds.contains_key(&hwnd)
+                || slot_id.is_some_and(|sid| a.planned_placements.iter().any(|p| p.slot_id == sid)))
+    });
+    if !matches_active {
+        if generation > 0 {
+            if let Some(sid) = slot_id {
+                runtime.prune_in_flight_slot(generation, sid);
+                runtime.refresh_tiling_deferred(raw_work_area);
+            }
         }
-        // Keep the unresolved in-flight reservations active if any slot is still
-        // moving or quarantined; only clear once all HWNDs are settled.
-        if !runtime.queue.has_any_pending() {
-            in_flight.clear();
+        return RelayoutCommitOutcome::StaleOrInactive;
+    }
+
+    let active_gen = runtime.active_relayout.as_ref().unwrap().generation;
+    let removed_sid = runtime
+        .active_relayout
+        .as_mut()
+        .unwrap()
+        .pending_hwnds
+        .remove(&hwnd);
+    let failed_sid = removed_sid.or_else(|| slot_id.map(str::to_string));
+
+    if let Some(ref sid) = failed_sid {
+        runtime.prune_in_flight_slot(active_gen, sid);
+        if let Some(active) = runtime.active_relayout.as_mut() {
+            if !active.failed_slots.contains(sid) {
+                active.failed_slots.push(sid.clone());
+            }
         }
     }
-    let in_flight_opt = (!in_flight.is_empty()).then_some(in_flight.as_slice());
-    *tiling_deferred =
-        combined_work_area(raw_work_area, committed, in_flight_opt, quarantined_exclusions)
-            .is_err();
+    runtime.refresh_tiling_deferred(raw_work_area);
+
+    let remaining = runtime
+        .active_relayout
+        .as_ref()
+        .map_or(0, |a| a.pending_hwnds.len());
+    if remaining > 0 {
+        return RelayoutCommitOutcome::InProgress { remaining };
+    }
+
+    let active = runtime.active_relayout.take().expect("checked Some");
+    finalize_drained_relayout(runtime, raw_work_area, active)
+}
+
+/// Execute genuine `G -> G+1` recovery after partial failure or min-size expansion:
+///
+/// 1. Rolls back any live, non-quarantined failed slots via serialized
+///    `MoveKind::RollbackRestore` through `PendingMoveQueue`.
+/// 2. Re-solves remaining healthy attached slots (respecting preserved
+///    `quarantined_exclusions` and any still-unresolved prior `in_flight_by_gen`)
+///    into generation `G+1` so dependent slots reclaim corners cleanly.
+/// 3. If zero healthy slots remain, atomically clears committed reservations while
+///    preserving `quarantined_exclusions` and refreshing `tiling_deferred_for_relayout`.
+pub fn replan_after_partial_failure<FObs>(
+    runtime: &mut DockRuntime,
+    raw_work_area: Rect,
+    failed_generation: u64,
+    failed_slots: &[String],
+    expanded_requests: &HashMap<String, i32>,
+    mut observe_origin: FObs,
+    now: Instant,
+) -> Vec<PendingMove>
+where
+    FObs: FnMut(isize) -> Rect,
+{
+    let mut dispatched = Vec::new();
+
+    // 1. Roll back any live, non-quarantined failed slots through PendingMoveQueue.
+    for sid in failed_slots {
+        runtime.prune_in_flight_slot(failed_generation, sid);
+        let is_quarantined = runtime.quarantined_exclusions.contains_key(sid)
+            || runtime
+                .slots
+                .get(sid)
+                .is_some_and(|s| s.status == DockSlotStatus::Quarantined);
+        if is_quarantined {
+            continue;
+        }
+        if let Some(hwnd) = runtime.slots.get(sid).and_then(|s| s.attached_hwnd()) {
+            let origin = observe_origin(hwnd);
+            if let Ok(Some(mv)) =
+                detach_slot_with_kind(runtime, sid, origin, MoveKind::RollbackRestore, now)
+            {
+                dispatched.push(mv);
+            }
+        }
+    }
+
+    // 2. Build G+1 requests for remaining healthy attached slots.
+    let next_requests: Vec<DockLayoutRequest> = runtime
+        .last_requests
+        .iter()
+        .filter(|r| {
+            !failed_slots.contains(&r.slot_id)
+                && !runtime.quarantined_exclusions.contains_key(&r.slot_id)
+                && runtime.slots.get(&r.slot_id).is_some_and(|s| {
+                    s.attached_hwnd().is_some() && s.status != DockSlotStatus::Quarantined
+                })
+        })
+        .cloned()
+        .map(|mut r| {
+            if let Some(&expanded_px) = expanded_requests.get(&r.slot_id) {
+                r.requested_px = expanded_px.clamp(r.min_px.max(1), r.max_px.max(r.min_px.max(1)));
+            }
+            r
+        })
+        .collect();
+
+    // Drop the drained failed generation's in-flight entry (quarantined slots are
+    // already protected in `quarantined_exclusions`; healthy slots are moving into G+1).
+    runtime.in_flight_by_gen.remove(&failed_generation);
+
+    if next_requests.is_empty() {
+        let g_next = runtime.bump_layout_generation();
+        let _ = runtime.replace_committed_reservations(raw_work_area, g_next, Vec::new());
+        runtime.refresh_tiling_deferred(raw_work_area);
+        return dispatched;
+    }
+
+    match plan_and_dispatch_relayout(runtime, raw_work_area, &next_requests, observe_origin, now) {
+        Ok(dispatch) => {
+            dispatched.extend(dispatch.dispatched_moves);
+        }
+        Err(_) => {
+            // Quarantined exclusions alone exceed the tiling floor: keep tiling
+            // cleanly deferred (`WorkAreaConstrainedByQuarantine`) without clamping.
+            runtime.refresh_tiling_deferred(raw_work_area);
+        }
+    }
+
+    dispatched
+}
+
+fn finalize_drained_relayout(
+    runtime: &mut DockRuntime,
+    raw_work_area: Rect,
+    active: ActiveRelayout,
+) -> RelayoutCommitOutcome {
+    if !active.failed_slots.is_empty() || !active.expanded_requests.is_empty() {
+        return RelayoutCommitOutcome::ReplanRequired {
+            generation: active.generation,
+            failed_slots: active.failed_slots,
+            expanded_requests: active.expanded_requests,
+        };
+    }
+
+    // Strict no-phantom-reservation invariant: every planned reservation MUST have
+    // a real observed landed rect from this generation. Never substitute planned rects.
+    let mut entries: Vec<(SlotDockReservation, Rect)> =
+        Vec::with_capacity(active.planned_reservations.len());
+    let mut missing_slots = Vec::new();
+    for res in &active.planned_reservations {
+        if let Some(&landed) = active.landed_rects.get(&res.slot_id) {
+            entries.push((res.clone(), landed));
+        } else {
+            missing_slots.push(res.slot_id.clone());
+        }
+    }
+    if !missing_slots.is_empty() {
+        return RelayoutCommitOutcome::ReplanRequired {
+            generation: active.generation,
+            failed_slots: missing_slots,
+            expanded_requests: HashMap::new(),
+        };
+    }
+
+    let quarantined = runtime.quarantined_exclusions_vec();
+    match validate_dock_reservation_set(raw_work_area, &entries, &quarantined) {
+        Ok(effective_work_area) => RelayoutCommitOutcome::ReadyToCommit {
+            generation: active.generation,
+            entries,
+            effective_work_area,
+        },
+        Err(error) => {
+            let failed_slots: Vec<String> =
+                entries.iter().map(|(r, _)| r.slot_id.clone()).collect();
+            RelayoutCommitOutcome::RollbackRequired {
+                generation: active.generation,
+                error,
+                failed_slots,
+            }
+        }
+    }
 }

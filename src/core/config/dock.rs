@@ -146,10 +146,9 @@ impl DockSlotConfig {
         let max_p = self.max_size_px.clamp(min_p, 1600);
         let raw = match self.size_unit {
             DockSizeUnit::Px => self.size_value.round() as i32,
-            DockSizeUnit::Percent => {
-                ((f64::from(axis_span_px.max(0)) * f64::from(self.size_value)) / 100.0).round()
-                    as i32
-            }
+            DockSizeUnit::Percent => ((f64::from(axis_span_px.max(0)) * f64::from(self.size_value))
+                / 100.0)
+                .round() as i32,
         };
         raw.clamp(min_p, max_p)
     }

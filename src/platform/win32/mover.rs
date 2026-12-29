@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
     IsZoomed, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE,
     HWND_NOTOPMOST, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOPMOST,
 };
 
@@ -500,11 +500,53 @@ pub fn restore_window_size_keep_top_left(hwnd: HWND, cached: RECT) -> bool {
 
 /// Captured pre-dock window state used to restore both docked windows and
 /// Make-Room targets cleanly on detach, rollback, or shutdown.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OriginalWindowState {
     pub placement: WINDOWPLACEMENT,
+    /// Captured screen-pixel visible frame (DWM extended frame bounds) used
+    /// for non-blocking post-restore verification. `placement.rcNormalPosition`
+    /// remains raw workspace coordinates for lossless `SetWindowPlacement`.
+    pub visible_rect: Rect,
     pub was_zoomed: bool,
+    pub was_iconic: bool,
     pub was_topmost: bool,
+}
+
+impl OriginalWindowState {
+    /// Construct a deterministic [`OriginalWindowState`] for headless tests
+    /// without needing a live Win32 `HWND`.
+    pub fn from_visible_rect(
+        visible_rect: Rect,
+        was_zoomed: bool,
+        was_iconic: bool,
+        was_topmost: bool,
+    ) -> Self {
+        let show_cmd = if was_iconic {
+            SW_SHOWMINIMIZED.0 as u32
+        } else if was_zoomed {
+            SW_SHOWMAXIMIZED.0 as u32
+        } else {
+            SW_RESTORE.0 as u32
+        };
+        let placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            showCmd: show_cmd,
+            rcNormalPosition: RECT {
+                left: visible_rect.x,
+                top: visible_rect.y,
+                right: visible_rect.x.saturating_add(visible_rect.w),
+                bottom: visible_rect.y.saturating_add(visible_rect.h),
+            },
+            ..Default::default()
+        };
+        Self {
+            placement,
+            visible_rect,
+            was_zoomed,
+            was_iconic,
+            was_topmost,
+        }
+    }
 }
 
 /// Whether Windows considers `hwnd`'s owning thread unresponsive.
@@ -604,7 +646,7 @@ pub fn capture_window_state(hwnd: HWND) -> Option<OriginalWindowState> {
         return None;
     }
     // SAFETY: `placement` is a local aligned `WINDOWPLACEMENT` with `length` set;
-    // `IsWindow`, `IsZoomed`, and `GetWindowLongPtrW` take `hwnd` by value.
+    // `IsWindow`, `IsZoomed`, `IsIconic`, and `GetWindowLongPtrW` take `hwnd` by value.
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
             return None;
@@ -614,12 +656,24 @@ pub fn capture_window_state(hwnd: HWND) -> Option<OriginalWindowState> {
             ..Default::default()
         };
         GetWindowPlacement(hwnd, &mut placement).ok()?;
+        let visible_rect = read_visible_frame(hwnd).ok().or_else(|| {
+            let mut wr = RECT::default();
+            GetWindowRect(hwnd, &mut wr).ok().map(|()| Rect {
+                x: wr.left,
+                y: wr.top,
+                w: wr.right - wr.left,
+                h: wr.bottom - wr.top,
+            })
+        })?;
         let was_zoomed = IsZoomed(hwnd).as_bool();
+        let was_iconic = IsIconic(hwnd).as_bool();
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let was_topmost = (ex as u32 & WS_EX_TOPMOST.0) != 0;
         Some(OriginalWindowState {
             placement,
+            visible_rect,
             was_zoomed,
+            was_iconic,
             was_topmost,
         })
     }
@@ -647,7 +701,17 @@ pub fn restore_window_state_async(hwnd: HWND, state: &OriginalWindowState) -> bo
             tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "async SetWindowPlacement restore failed");
             return false;
         }
-        if state.was_zoomed
+        if state.was_iconic
+            && placement.showCmd != SW_SHOWMINIMIZED.0 as u32
+            && !ShowWindowAsync(hwnd, SW_MINIMIZE).as_bool()
+        {
+            tracing::warn!(
+                hwnd = hwnd.0 as isize,
+                "ShowWindowAsync(SW_MINIMIZE) restore failed"
+            );
+            return false;
+        } else if state.was_zoomed
+            && !state.was_iconic
             && placement.showCmd != SW_SHOWMAXIMIZED.0 as u32
             && !ShowWindowAsync(hwnd, SW_MAXIMIZE).as_bool()
         {

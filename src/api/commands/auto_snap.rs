@@ -139,7 +139,13 @@ pub(super) fn auto_snap_window(inner: &mut Inner, hwnd: isize) -> bool {
     let applied = inner.applied_profile.clone();
     let mut cfg = inner.draft.clone();
     cfg.active_profile = applied.clone();
-    let area = inner.effective_work_area();
+    let Ok(area) = inner.effective_work_area_for_tiling() else {
+        inner.log(
+            "info",
+            format!("Deferred auto-snap for window {hwnd}: dock relayout in progress"),
+        );
+        return false;
+    };
     let (label, rect, zone_ids) = match auto_snap_zone_for_path(&cfg, &exe_path, area) {
         Some((label, rect, zone_id)) => (label, rect, vec![zone_id]),
         None => {
@@ -438,6 +444,10 @@ pub(super) fn move_window(
     // The native cached rectangle is NEVER used here: the worker
     // re-derives it from authoritative state at release time and only
     // the selected zone_id crosses the native → worker boundary.
+    if inner.effective_work_area_for_tiling().is_err() {
+        inner.log("info", "Deferred drag-snap until dock relayout settles");
+        return ok();
+    }
     let zones = inner.drag_zones();
     if let Some(zone) = zones.iter().find(|z| z.id == zone_id) {
         let target_rect = zone.rect;
@@ -528,6 +538,10 @@ pub(super) fn move_window_union(
         w: rect.w,
         h: rect.h,
     };
+    if inner.effective_work_area_for_tiling().is_err() {
+        inner.log("info", "Deferred span-snap until dock relayout settles");
+        return ok();
+    }
     let zones = inner.drag_zones();
     if !union_rect_matches_zones(target, &zones) {
         tracing::warn!(

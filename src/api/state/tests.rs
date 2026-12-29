@@ -932,7 +932,7 @@ fn state_snapshot_carries_registry_autostart_flag() {
 
 #[test]
 fn effective_work_area_and_dock_ownership_foundation() {
-    use crate::core::dock::{DockReservation, DockSide};
+    use crate::core::dock::DockSide;
 
     let mut s = Inner::new(cfg());
     let raw = s.raw_work_area();
@@ -941,10 +941,14 @@ fn effective_work_area_and_dock_ownership_foundation() {
     assert!(s.dock_protected_hwnds().is_empty());
 
     // Adding a committed right reservation reduces effective width.
-    s.dock_reservations.push(DockReservation {
-        side: DockSide::Right,
-        extent_px: 200,
-    });
+    s.dock_runtime
+        .committed_reservations
+        .push(crate::core::dock::SlotDockReservation {
+            slot_id: "right-1".into(),
+            side: DockSide::Right,
+            extent_px: 200,
+            gap_px: 0,
+        });
     let eff = s.effective_work_area();
     assert_eq!(eff.x, raw.x);
     assert_eq!(eff.y, raw.y);
