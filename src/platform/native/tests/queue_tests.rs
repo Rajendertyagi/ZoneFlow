@@ -201,17 +201,49 @@ fn message_kinds_are_distinct() {
             applied_zones: Vec::new(),
         }
         .kind(),
-        NativeMessage::SyncDockProtected {
-            hwnds: std::collections::HashSet::new(),
-        }
-        .kind(),
         NativeMessage::Shutdown.kind(),
     ];
     let mut unique = kinds.to_vec();
     unique.sort_unstable();
     unique.dedup();
     assert_eq!(unique.len(), kinds.len());
-    assert_eq!(unique.len(), 15);
+    assert_eq!(unique.len(), 14);
+}
+
+#[test]
+fn dock_protected_sync_is_immediate_and_survives_queue_overflow() {
+    let queue = Arc::new(NativeQueue::new());
+    let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
+
+    let mut protected = std::collections::HashSet::new();
+    protected.insert(0x4242);
+    protected.insert(0x9999);
+    notifier.sync_dock_protected(&protected);
+
+    // Synchronous publication: visible immediately without draining the FIFO.
+    assert_eq!(queue.len(), 0);
+    assert!(queue.is_dock_protected(0x4242));
+    assert!(queue.is_dock_protected(0x9999));
+    assert!(!queue.is_dock_protected(0x1111));
+
+    // Overflow the bounded FIFO queue past QUEUE_CAP with distinct replaceable messages.
+    for i in 0..(QUEUE_CAP as isize + 64) {
+        assert!(queue.push(NativeMessage::AutoSnapResult {
+            hwnd: i + 1,
+            snapped: false,
+        }));
+    }
+    assert_eq!(queue.len(), QUEUE_CAP);
+
+    // Authoritative dock protection must remain completely intact despite FIFO eviction.
+    assert!(queue.is_dock_protected(0x4242));
+    assert!(queue.is_dock_protected(0x9999));
+    assert_eq!(queue.dock_protected_snapshot(), protected);
+
+    // Clearing takes effect synchronously as well.
+    notifier.sync_dock_protected(&std::collections::HashSet::new());
+    assert!(!queue.is_dock_protected(0x4242));
+    assert!(queue.dock_protected_snapshot().is_empty());
 }
 
 /* ------------------------- reverse updates ------------------------- */

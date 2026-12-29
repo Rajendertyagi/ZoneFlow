@@ -186,7 +186,7 @@ impl NativeLoop {
         let Some(hwnd) = crate::platform::win32::window_at(x, y) else {
             return;
         };
-        if self.dock_protected.contains(&(hwnd.0 as isize)) {
+        if self.queue.is_dock_protected(hwnd.0 as isize) {
             return;
         }
         let window_pid = crate::platform::win32::window_pid(hwnd);
@@ -340,7 +340,7 @@ impl NativeLoop {
         let Some(hwnd) = hwnd else {
             return;
         };
-        if self.dock_protected.contains(&hwnd) {
+        if self.queue.is_dock_protected(hwnd) {
             return;
         }
         // B1: never snap/restore ZoneFlow's own window — a drag ending

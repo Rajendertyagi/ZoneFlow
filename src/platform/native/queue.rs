@@ -13,10 +13,10 @@ use super::{parse_tint, AssistCandidate, DragSnapOptions, OverlayZone, WM_STOP, 
 use crate::core::contracts::commands::TrayMenuState;
 use crate::core::contracts::dto::RectDto;
 use crate::core::engine_core::Rect;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::watch;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::SetEvent;
@@ -118,12 +118,6 @@ pub enum NativeMessage {
     /// Hide the snap assist (layout disabled). Full-state,
     /// kind-coalesced — latest wins.
     HideSnapAssist,
-    /// Full-state mirror of dock-protected HWNDs (`Docked` and `ManagedTarget`)
-    /// so native auto-snap and drag-start unsnap restoration never touch
-    /// dock-owned windows. Kind-coalesced — latest wins.
-    SyncDockProtected {
-        hwnds: std::collections::HashSet<isize>,
-    },
     /// Must-not-drop: latches shutdown on the native thread.
     #[allow(dead_code)] // constructed by tests and Phase 5 native triggers
     Shutdown,
@@ -147,7 +141,6 @@ impl NativeMessage {
             Self::UnsnapMirror { .. } => 11,
             Self::ShowSnapAssist { .. } => 13,
             Self::HideSnapAssist => 14,
-            Self::SyncDockProtected { .. } => 15,
             Self::Shutdown => 255,
         }
     }
@@ -175,8 +168,13 @@ struct QueueInner {
 }
 
 /// Bounded, coalescing payload queue shared between the worker and main.
+///
+/// Also holds the authoritative dock-protected HWND set behind an independent
+/// `RwLock` so ownership updates are published synchronously before any Win32
+/// mutation and can never be discarded by FIFO queue overflow.
 pub struct NativeQueue {
     inner: Mutex<QueueInner>,
+    dock_protected: RwLock<HashSet<isize>>,
 }
 
 impl NativeQueue {
@@ -186,7 +184,38 @@ impl NativeQueue {
                 items: VecDeque::new(),
                 accepting: true,
             }),
+            dock_protected: RwLock::new(HashSet::new()),
         }
+    }
+
+    /// Replace the authoritative dock-protected HWND set synchronously.
+    /// Never acquires `inner`, so it cannot deadlock with queue push/drain and
+    /// is completely immune to FIFO queue overflow.
+    pub fn set_dock_protected(&self, hwnds: &HashSet<isize>) {
+        let mut g = self
+            .dock_protected
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        g.clear();
+        g.extend(hwnds.iter().copied());
+    }
+
+    /// Fast read-only check used by native hooks and gesture handlers to skip
+    /// dock-owned (`Docked` / `ManagedTarget`) windows.
+    pub fn is_dock_protected(&self, hwnd: isize) -> bool {
+        self.dock_protected
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&hwnd)
+    }
+
+    /// Snapshot of the current dock-protected HWND set (diagnostics / tests).
+    #[allow(dead_code)]
+    pub fn dock_protected_snapshot(&self) -> HashSet<isize> {
+        self.dock_protected
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, QueueInner> {
@@ -422,12 +451,11 @@ impl NativeNotifier {
         });
     }
 
-    /// Push the worker's full dock-protected HWND set to the native thread.
-    /// Full-state and kind-coalesced — latest wins.
-    pub fn sync_dock_protected(&self, hwnds: &std::collections::HashSet<isize>) {
-        self.send(NativeMessage::SyncDockProtected {
-            hwnds: hwnds.clone(),
-        });
+    /// Publish the worker's full dock-protected HWND set synchronously into
+    /// the shared native state. Takes effect immediately before any subsequent
+    /// Win32 mutation and cannot be lost to FIFO queue overflow.
+    pub fn sync_dock_protected(&self, hwnds: &HashSet<isize>) {
+        self.queue.set_dock_protected(hwnds);
     }
     /// Show the profile HUD (F5) with the profile name and its zone
     /// preview (percent rects). Full-state and kind-coalesced.

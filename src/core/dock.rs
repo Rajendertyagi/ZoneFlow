@@ -34,6 +34,45 @@ pub struct DockReservation {
     pub extent_px: i32,
 }
 
+/// Validation error when attempting to commit a dock work-area reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockReservationError {
+    /// Raw monitor work area has non-positive dimensions.
+    InvalidWorkArea,
+    /// Candidate reservation has non-positive extent.
+    InvalidExtent { extent_px: i32 },
+    /// Candidate reservation would violate `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`
+    /// instead of fitting cleanly alongside existing reservations.
+    ExceedsTilingFloor {
+        side: DockSide,
+        requested_px: i32,
+        max_available_px: i32,
+    },
+    /// Actual landed dock window geometry has non-positive dimensions.
+    InvalidDockRect { dock_rect: Rect },
+    /// Actual landed dock window geometry overlaps the resulting effective work area.
+    OverlapsEffectiveWorkArea {
+        dock_rect: Rect,
+        effective_work_area: Rect,
+    },
+}
+
+/// Whether two axis-aligned rectangles have a positive-area intersection.
+pub fn rects_overlap(a: Rect, b: Rect) -> bool {
+    if a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0 {
+        return false;
+    }
+    let ax1 = i64::from(a.x);
+    let ay1 = i64::from(a.y);
+    let ax2 = ax1 + i64::from(a.w);
+    let ay2 = ay1 + i64::from(a.h);
+    let bx1 = i64::from(b.x);
+    let by1 = i64::from(b.y);
+    let bx2 = bx1 + i64::from(b.w);
+    let by2 = by1 + i64::from(b.h);
+    ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2
+}
+
 /// Compute the single authoritative effective work area by subtracting active
 /// dock reservations from `raw`, enforcing the minimum remaining tiling floor
 /// (`MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`, clamped to `raw` if `raw` itself is smaller).
@@ -76,6 +115,71 @@ pub fn effective_work_area(raw: Rect, reservations: &[DockReservation]) -> Rect 
         }
     }
     area
+}
+
+/// Validate a candidate [`DockReservation`] and (optionally) the actual landed
+/// dock window geometry before committing it to the active reservation list.
+///
+/// Unlike [`effective_work_area`] (which defensively clamps on read), this
+/// rejects oversized reservations that would violate `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`
+/// and rejects any actual dock rect that overlaps the resulting tiling area.
+pub fn validate_dock_reservation(
+    raw: Rect,
+    existing: &[DockReservation],
+    candidate: DockReservation,
+    actual_dock_rect: Option<Rect>,
+) -> Result<Rect, DockReservationError> {
+    if raw.w <= 0 || raw.h <= 0 {
+        return Err(DockReservationError::InvalidWorkArea);
+    }
+    if candidate.extent_px <= 0 {
+        return Err(DockReservationError::InvalidExtent {
+            extent_px: candidate.extent_px,
+        });
+    }
+    let min_w = MIN_EFFECTIVE_W.min(raw.w);
+    let min_h = MIN_EFFECTIVE_H.min(raw.h);
+    let current = effective_work_area(raw, existing);
+    let max_available_px = match candidate.side {
+        DockSide::Left | DockSide::Right => (current.w - min_w).max(0),
+        DockSide::Top | DockSide::Bottom => (current.h - min_h).max(0),
+    };
+    if candidate.extent_px > max_available_px {
+        return Err(DockReservationError::ExceedsTilingFloor {
+            side: candidate.side,
+            requested_px: candidate.extent_px,
+            max_available_px,
+        });
+    }
+    let mut next = current;
+    match candidate.side {
+        DockSide::Left => {
+            next.x += candidate.extent_px;
+            next.w -= candidate.extent_px;
+        }
+        DockSide::Right => {
+            next.w -= candidate.extent_px;
+        }
+        DockSide::Top => {
+            next.y += candidate.extent_px;
+            next.h -= candidate.extent_px;
+        }
+        DockSide::Bottom => {
+            next.h -= candidate.extent_px;
+        }
+    }
+    if let Some(dock_rect) = actual_dock_rect {
+        if dock_rect.w <= 0 || dock_rect.h <= 0 {
+            return Err(DockReservationError::InvalidDockRect { dock_rect });
+        }
+        if rects_overlap(dock_rect, next) {
+            return Err(DockReservationError::OverlapsEffectiveWorkArea {
+                dock_rect,
+                effective_work_area: next,
+            });
+        }
+    }
+    Ok(next)
 }
 
 /// Exclusive ownership state of a top-level window HWND.
@@ -306,6 +410,19 @@ pub enum PendingMoveOutcome {
     TimedOut { landed: Rect },
 }
 
+/// Whether the current async placement attempt is still waiting for the target
+/// thread to process the posted Win32 move or has already observed a new frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveAttemptPhase {
+    /// Posted `SWP_ASYNCWINDOWPOS` from `origin_visible`; target window has not
+    /// yet visibly moved away from `origin_visible`. Retries are forbidden here
+    /// so slow/busy threads are never flooded or misclassified as clamped.
+    PendingApply { origin_visible: Rect },
+    /// Target window moved away from `origin_visible`; waiting for a second
+    /// consecutive identical read at `last_landed` to confirm settlement.
+    Settling { last_landed: Rect },
+}
+
 /// Pure non-blocking verification state for one asynchronous window placement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingMove {
@@ -318,16 +435,16 @@ pub struct PendingMove {
     pub next_verify_at: Instant,
     pub deadline: Instant,
     pub stable_hits: u8,
-    /// Most recent off-target visible rect observed for the current attempt.
-    /// A retry or `ClampedByApp` classification is only emitted after a second
-    /// consecutive identical off-target read confirms the prior async move settled.
-    pub last_landed: Option<Rect>,
+    /// Distinguishes an unapplied async request (`PendingApply`) from a
+    /// completed/settling placement (`Settling`).
+    pub phase: MoveAttemptPhase,
 }
 
 impl PendingMove {
     pub fn new(
         tx_id: u64,
         hwnd: isize,
+        origin_visible: Rect,
         desired_visible: Rect,
         initial_outer: Rect,
         now: Instant,
@@ -343,8 +460,27 @@ impl PendingMove {
             next_verify_at: now + Duration::from_millis(DEFAULT_VERIFY_INTERVAL_MS),
             deadline: now + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS),
             stable_hits: 0,
-            last_landed: None,
+            phase: MoveAttemptPhase::PendingApply { origin_visible },
         }
+    }
+
+    /// Rebase a queued move right before dispatching it as the new active move.
+    ///
+    /// Resets `origin_visible`, attempt counter, settle timer, and wall-clock
+    /// deadline so time spent waiting behind a previous in-flight move never
+    /// eats into this move's budget or leaves a stale origin rect.
+    pub fn rebase_for_dispatch(&mut self, origin_visible: Rect, now: Instant) {
+        self.attempt = 1;
+        self.stable_hits = 0;
+        self.next_verify_at = now + Duration::from_millis(DEFAULT_VERIFY_INTERVAL_MS);
+        self.deadline = now + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS);
+        self.phase = MoveAttemptPhase::PendingApply { origin_visible };
+    }
+
+    /// Whether the currently dispatched async request has not yet been observed
+    /// to move the window away from its pre-attempt visible frame.
+    pub fn is_pending_apply(&self) -> bool {
+        matches!(self.phase, MoveAttemptPhase::PendingApply { .. })
     }
 
     /// Evaluate a non-blocking DWM visible-frame read-back at `now`.
@@ -353,10 +489,13 @@ impl PendingMove {
     /// - Stale `tx_id` is discarded immediately.
     /// - Once `now >= deadline`, always returns `TimedOut` (never verifies or
     ///   retries after the deadline).
-    /// - Off-target reads wait until two consecutive reads match (`settled_off_target >= 2`)
-    ///   before retrying or classifying the window as `ClampedByApp`, so an
-    ///   in-flight async move is neither retried prematurely nor misclassified
-    ///   as clamped while still moving.
+    /// - While `phase` is `PendingApply { origin_visible }` and `landed_visible == origin_visible`,
+    ///   the prior async request has not yet completed on the target thread: always
+    ///   returns `Wait` (never retries prematurely or misclassifies a slow/hung
+    ///   window as `ClampedByApp`).
+    /// - Once the window moves to a new off-target rect, waits for two consecutive
+    ///   identical reads (`Settling { last_landed }`) before retrying or classifying
+    ///   as `ClampedByApp`.
     pub fn evaluate_verify(
         &mut self,
         current_tx_id: u64,
@@ -376,7 +515,6 @@ impl PendingMove {
             return PendingMoveOutcome::Wait;
         }
         if rect_within_tolerance(landed_visible, self.desired_visible, 1) {
-            self.last_landed = None;
             self.stable_hits = self.stable_hits.saturating_add(1);
             if self.stable_hits >= 2 {
                 return PendingMoveOutcome::Verified;
@@ -385,28 +523,122 @@ impl PendingMove {
             return PendingMoveOutcome::Wait;
         }
         self.stable_hits = 0;
-        if self.last_landed != Some(landed_visible) {
-            self.last_landed = Some(landed_visible);
-            self.next_verify_at = now + verify_interval;
-            return PendingMoveOutcome::Wait;
+        match self.phase {
+            MoveAttemptPhase::PendingApply { origin_visible } => {
+                if landed_visible == origin_visible {
+                    // Prior async request has not yet taken effect on the target thread.
+                    self.next_verify_at = now + verify_interval;
+                    return PendingMoveOutcome::Wait;
+                }
+                // Movement observed! Wait for one more matching read to confirm settle.
+                self.phase = MoveAttemptPhase::Settling {
+                    last_landed: landed_visible,
+                };
+                self.next_verify_at = now + verify_interval;
+                PendingMoveOutcome::Wait
+            }
+            MoveAttemptPhase::Settling { last_landed } => {
+                if landed_visible != last_landed {
+                    // Still transitioning; track latest rect and wait for settle.
+                    self.phase = MoveAttemptPhase::Settling {
+                        last_landed: landed_visible,
+                    };
+                    self.next_verify_at = now + verify_interval;
+                    return PendingMoveOutcome::Wait;
+                }
+                if self.attempt >= self.max_attempts {
+                    return PendingMoveOutcome::ClampedByApp {
+                        landed: landed_visible,
+                    };
+                }
+                let (dx, dy, dw, dh) = mover_delta(self.desired_visible, landed_visible);
+                let next_outer = Rect {
+                    x: self.last_outer.x + dx,
+                    y: self.last_outer.y + dy,
+                    w: (self.last_outer.w + dw).max(1),
+                    h: (self.last_outer.h + dh).max(1),
+                };
+                self.last_outer = next_outer;
+                self.attempt = self.attempt.saturating_add(1);
+                self.phase = MoveAttemptPhase::PendingApply {
+                    origin_visible: landed_visible,
+                };
+                self.next_verify_at = now + verify_interval;
+                PendingMoveOutcome::Retry { next_outer }
+            }
         }
-        if self.attempt >= self.max_attempts {
-            return PendingMoveOutcome::ClampedByApp {
-                landed: landed_visible,
-            };
+    }
+}
+
+/// Serializes async window placements per HWND so a new move request never
+/// overlaps an in-flight placement for the same window.
+///
+/// At most one active [`PendingMove`] runs per HWND, and at most one latest
+/// replacement request is coalesced in `queued` to be dispatched once the
+/// active move completes (verified, clamped, timed out, or superseded).
+#[derive(Clone, Debug, Default)]
+pub struct PendingMoveQueue {
+    active: HashMap<isize, PendingMove>,
+    queued: HashMap<isize, PendingMove>,
+}
+
+impl PendingMoveQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueue a placement for `pm.hwnd`.
+    ///
+    /// Returns `Some(&PendingMove)` when the move can be dispatched immediately
+    /// (no active move in flight for that HWND). Returns `None` when an active
+    /// move is already in flight — the new request is coalesced (latest wins)
+    /// and will be returned by [`Self::complete_active`] once the active move finishes.
+    pub fn enqueue(&mut self, pm: PendingMove) -> Option<&PendingMove> {
+        let hwnd = pm.hwnd;
+        match self.active.entry(hwnd) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.queued.insert(hwnd, pm);
+                None
+            }
+            std::collections::hash_map::Entry::Vacant(e) => Some(&*e.insert(pm)),
         }
-        let (dx, dy, dw, dh) = mover_delta(self.desired_visible, landed_visible);
-        let next_outer = Rect {
-            x: self.last_outer.x + dx,
-            y: self.last_outer.y + dy,
-            w: (self.last_outer.w + dw).max(1),
-            h: (self.last_outer.h + dh).max(1),
-        };
-        self.last_outer = next_outer;
-        self.attempt = self.attempt.saturating_add(1);
-        self.last_landed = None;
-        self.next_verify_at = now + verify_interval;
-        PendingMoveOutcome::Retry { next_outer }
+    }
+
+    pub fn active(&self, hwnd: isize) -> Option<&PendingMove> {
+        self.active.get(&hwnd)
+    }
+
+    pub fn active_mut(&mut self, hwnd: isize) -> Option<&mut PendingMove> {
+        self.active.get_mut(&hwnd)
+    }
+
+    pub fn is_in_flight(&self, hwnd: isize) -> bool {
+        self.active.contains_key(&hwnd)
+    }
+
+    /// Finish the active move for `hwnd` and promote any coalesced queued move,
+    /// rebasing its `origin_visible` and deadlines to `(current_visible, now)`.
+    /// Returns the promoted move that the caller should now dispatch, if any.
+    pub fn complete_active(
+        &mut self,
+        hwnd: isize,
+        current_visible: Rect,
+        now: Instant,
+    ) -> Option<&PendingMove> {
+        self.active.remove(&hwnd);
+        if let Some(mut next) = self.queued.remove(&hwnd) {
+            next.rebase_for_dispatch(current_visible, now);
+            self.active.insert(hwnd, next);
+            self.active.get(&hwnd)
+        } else {
+            None
+        }
+    }
+
+    /// Drop all active and queued moves for `hwnd` (e.g., on window close).
+    pub fn clear_hwnd(&mut self, hwnd: isize) {
+        self.active.remove(&hwnd);
+        self.queued.remove(&hwnd);
     }
 }
 
@@ -574,15 +806,122 @@ mod tests {
     }
 
     #[test]
+    fn validate_dock_reservation_rejects_oversized_and_overlapping_geometry() {
+        let raw = Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 600,
+        };
+        // Oversized reservation (would leave w = 300 < MIN_EFFECTIVE_W = 480) must be rejected,
+        // never silently clamped.
+        assert_eq!(
+            validate_dock_reservation(
+                raw,
+                &[],
+                DockReservation {
+                    side: DockSide::Left,
+                    extent_px: 700,
+                },
+                None,
+            ),
+            Err(DockReservationError::ExceedsTilingFloor {
+                side: DockSide::Left,
+                requested_px: 700,
+                max_available_px: 520,
+            })
+        );
+
+        // Reservation fits, but actual landed dock window is wider than reserved (min-width app)
+        // and overlaps the resulting effective work area -> rejected.
+        let oversized_actual = Rect {
+            x: 0,
+            y: 0,
+            w: 500,
+            h: 600,
+        };
+        let expected_eff = Rect {
+            x: 400,
+            y: 0,
+            w: 600,
+            h: 600,
+        };
+        assert_eq!(
+            validate_dock_reservation(
+                raw,
+                &[],
+                DockReservation {
+                    side: DockSide::Left,
+                    extent_px: 400,
+                },
+                Some(oversized_actual),
+            ),
+            Err(DockReservationError::OverlapsEffectiveWorkArea {
+                dock_rect: oversized_actual,
+                effective_work_area: expected_eff,
+            })
+        );
+
+        // Degenerate/zero-sized actual dock rect must be rejected rather than
+        // silently passing `rects_overlap` as false.
+        let empty_actual = Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 600,
+        };
+        assert_eq!(
+            validate_dock_reservation(
+                raw,
+                &[],
+                DockReservation {
+                    side: DockSide::Left,
+                    extent_px: 400,
+                },
+                Some(empty_actual),
+            ),
+            Err(DockReservationError::InvalidDockRect {
+                dock_rect: empty_actual,
+            })
+        );
+
+        // Clean non-overlapping dock geometry succeeds and returns the new effective work area.
+        let clean_actual = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 600,
+        };
+        assert_eq!(
+            validate_dock_reservation(
+                raw,
+                &[],
+                DockReservation {
+                    side: DockSide::Left,
+                    extent_px: 400,
+                },
+                Some(clean_actual),
+            ),
+            Ok(expected_eff)
+        );
+    }
+
+    #[test]
     fn pending_move_verifies_on_two_stable_reads() {
         let t0 = Instant::now();
+        let origin = Rect {
+            x: 100,
+            y: 100,
+            w: 600,
+            h: 400,
+        };
         let desired = Rect {
             x: 1520,
             y: 0,
             w: 400,
             h: 1040,
         };
-        let mut pm = PendingMove::new(1, 42, desired, desired, t0, 3);
+        let mut pm = PendingMove::new(1, 42, origin, desired, desired, t0, 3);
         let interval = Duration::from_millis(30);
 
         // Before settle interval -> Wait
@@ -610,13 +949,19 @@ mod tests {
     #[test]
     fn pending_move_never_verifies_at_or_after_deadline() {
         let t0 = Instant::now();
+        let origin = Rect {
+            x: 100,
+            y: 100,
+            w: 600,
+            h: 400,
+        };
         let desired = Rect {
             x: 1520,
             y: 0,
             w: 400,
             h: 1040,
         };
-        let mut pm = PendingMove::new(1, 42, desired, desired, t0, 3);
+        let mut pm = PendingMove::new(1, 42, origin, desired, desired, t0, 3);
         let interval = Duration::from_millis(30);
         // First exact read before deadline succeeds as Wait.
         assert_eq!(
@@ -631,8 +976,51 @@ mod tests {
     }
 
     #[test]
+    fn pending_move_never_retries_while_placement_unapplied() {
+        let t0 = Instant::now();
+        let origin = Rect {
+            x: 100,
+            y: 100,
+            w: 600,
+            h: 400,
+        };
+        let desired = Rect {
+            x: 1520,
+            y: 0,
+            w: 400,
+            h: 1040,
+        };
+        let mut pm = PendingMove::new(5, 77, origin, desired, desired, t0, 3);
+        let interval = Duration::from_millis(30);
+
+        // Multiple consecutive reads at `origin` mean the target thread has not
+        // yet processed the posted async move: must stay Wait (never Retry or ClampedByApp).
+        for step in 1..=6 {
+            let now = t0 + Duration::from_millis(step * 35);
+            assert_eq!(
+                pm.evaluate_verify(5, now, origin, interval),
+                PendingMoveOutcome::Wait
+            );
+            assert!(pm.is_pending_apply());
+            assert_eq!(pm.attempt, 1);
+        }
+
+        // At deadline, an unapplied move resolves truthfully to TimedOut.
+        assert_eq!(
+            pm.evaluate_verify(5, pm.deadline, origin, interval),
+            PendingMoveOutcome::TimedOut { landed: origin }
+        );
+    }
+
+    #[test]
     fn pending_move_waits_for_settle_before_retry_and_clamp() {
         let t0 = Instant::now();
+        let origin = Rect {
+            x: 100,
+            y: 100,
+            w: 600,
+            h: 400,
+        };
         let desired = Rect {
             x: 1520,
             y: 0,
@@ -651,7 +1039,13 @@ mod tests {
             w: 500,
             h: 1040,
         };
-        let mut pm = PendingMove::new(7, 99, desired, desired, t0, 2);
+        let clamped_rect2 = Rect {
+            x: 1418,
+            y: 0,
+            w: 502,
+            h: 1040,
+        };
+        let mut pm = PendingMove::new(7, 99, origin, desired, desired, t0, 2);
         let interval = Duration::from_millis(30);
 
         // Moving rect (still transitioning): must Wait, never retry prematurely.
@@ -659,6 +1053,7 @@ mod tests {
             pm.evaluate_verify(7, t0 + Duration::from_millis(35), mid_rect, interval),
             PendingMoveOutcome::Wait
         );
+        assert!(!pm.is_pending_apply());
         // Changed again to clamped_rect: first read at clamped_rect -> Wait.
         assert_eq!(
             pm.evaluate_verify(7, t0 + Duration::from_millis(70), clamped_rect, interval),
@@ -667,19 +1062,93 @@ mod tests {
         // Second consecutive read at clamped_rect -> settled, issue Retry (attempt 1 -> 2).
         let r1 = pm.evaluate_verify(7, t0 + Duration::from_millis(105), clamped_rect, interval);
         assert!(matches!(r1, PendingMoveOutcome::Retry { .. }));
+        assert!(pm.is_pending_apply());
 
-        // Attempt 2: first read after retry -> Wait (not falsely clamped yet).
+        // Attempt 2: while still at clamped_rect (origin of attempt 2), must Wait.
         assert_eq!(
             pm.evaluate_verify(7, t0 + Duration::from_millis(140), clamped_rect, interval),
             PendingMoveOutcome::Wait
         );
-        // Attempt 2: second settled read at clamped_rect -> ClampedByApp.
-        let r2 = pm.evaluate_verify(7, t0 + Duration::from_millis(175), clamped_rect, interval);
+        // Attempt 2: moves to clamped_rect2 -> first read Wait, second read ClampedByApp.
+        assert_eq!(
+            pm.evaluate_verify(7, t0 + Duration::from_millis(175), clamped_rect2, interval),
+            PendingMoveOutcome::Wait
+        );
+        let r2 = pm.evaluate_verify(7, t0 + Duration::from_millis(210), clamped_rect2, interval);
         assert_eq!(
             r2,
             PendingMoveOutcome::ClampedByApp {
-                landed: clamped_rect
+                landed: clamped_rect2
             }
         );
+    }
+
+    #[test]
+    fn pending_move_queue_serializes_and_coalesces_per_hwnd() {
+        let t0 = Instant::now();
+        let origin = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 400,
+        };
+        let r1 = Rect {
+            x: 100,
+            y: 0,
+            w: 400,
+            h: 800,
+        };
+        let r2 = Rect {
+            x: 200,
+            y: 0,
+            w: 400,
+            h: 800,
+        };
+        let r3 = Rect {
+            x: 300,
+            y: 0,
+            w: 400,
+            h: 800,
+        };
+        let mut q = PendingMoveQueue::new();
+
+        // First move for hwnd 42 dispatches immediately.
+        assert_eq!(
+            q.enqueue(PendingMove::new(1, 42, origin, r1, r1, t0, 3))
+                .map(|m| m.tx_id),
+            Some(1)
+        );
+        assert!(q.is_in_flight(42));
+
+        // Conflicting moves for hwnd 42 while active are queued and coalesced (latest wins).
+        assert!(q
+            .enqueue(PendingMove::new(2, 42, origin, r2, r2, t0, 3))
+            .is_none());
+        assert!(q
+            .enqueue(PendingMove::new(3, 42, origin, r3, r3, t0, 3))
+            .is_none());
+        assert_eq!(q.active(42).map(|m| m.tx_id), Some(1));
+
+        // Completing active move after 500ms promotes the latest coalesced move (tx_id 3,
+        // skipping 2) and rebases its origin_visible and deadline to the dispatch time.
+        let t_dispatch = t0 + Duration::from_millis(500);
+        let promoted = q
+            .complete_active(42, r1, t_dispatch)
+            .expect("coalesced move should be promoted");
+        assert_eq!(promoted.tx_id, 3);
+        assert_eq!(promoted.desired_visible, r3);
+        assert_eq!(
+            promoted.phase,
+            MoveAttemptPhase::PendingApply { origin_visible: r1 }
+        );
+        assert_eq!(
+            promoted.deadline,
+            t_dispatch + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS)
+        );
+        assert_eq!(q.active(42).map(|m| m.desired_visible), Some(r3));
+
+        // Completing promoted move clears in-flight state.
+        assert!(q.complete_active(42, r3, t_dispatch).is_none());
+        assert!(!q.is_in_flight(42));
     }
 }

@@ -202,6 +202,74 @@ impl Inner {
         self.dock_ownership.protected_hwnds()
     }
 
+    /// Tentatively claim `hwnd` for `slot_id` (`Docked` or `ManagedTarget`)
+    /// and publish the updated protection set synchronously to the native
+    /// thread BEFORE any Win32 window mutation occurs.
+    #[allow(dead_code)] // Stage 1 dock attach entry point; exercised by Stage 0 tests
+    pub fn claim_dock_tentative(
+        &mut self,
+        hwnd: isize,
+        slot_id: &str,
+        as_target: bool,
+        notifier: &crate::platform::native::NativeNotifier,
+    ) -> Result<(), String> {
+        self.dock_ownership
+            .claim_tentative(hwnd, slot_id, as_target)?;
+        notifier.sync_dock_protected(self.dock_ownership.protected_hwnds());
+        self.dock_ownership.mark_synced();
+        Ok(())
+    }
+
+    /// Release all ownership entries for `slot_id` and publish the updated
+    /// protection set synchronously to the native thread.
+    #[allow(dead_code)] // Stage 1 dock detach/rollback entry point; exercised by Stage 0 tests
+    pub fn release_dock_slot(
+        &mut self,
+        slot_id: &str,
+        notifier: &crate::platform::native::NativeNotifier,
+    ) {
+        self.dock_ownership.release_slot(slot_id);
+        if self.dock_ownership.is_dirty() {
+            notifier.sync_dock_protected(self.dock_ownership.protected_hwnds());
+            self.dock_ownership.mark_synced();
+        }
+    }
+
+    /// Release any dock ownership role (`Docked` or `ManagedTarget`) held by
+    /// `hwnd` and publish the updated protection set synchronously.
+    #[allow(dead_code)] // Stage 1 dock teardown entry point; exercised by Stage 0 tests
+    pub fn release_dock_hwnd(
+        &mut self,
+        hwnd: isize,
+        notifier: &crate::platform::native::NativeNotifier,
+    ) {
+        self.dock_ownership.release_hwnd(hwnd);
+        if self.dock_ownership.is_dirty() {
+            notifier.sync_dock_protected(self.dock_ownership.protected_hwnds());
+            self.dock_ownership.mark_synced();
+        }
+    }
+
+    /// Validate a candidate dock reservation against the current raw work area,
+    /// existing reservations, and the window's actual landed visible rect, then
+    /// commit it only if the tiling floor holds and the dock does not overlap
+    /// the resulting effective work area.
+    #[allow(dead_code)] // Stage 1 dock commit entry point; exercised by Stage 0 tests
+    pub fn commit_dock_reservation(
+        &mut self,
+        candidate: crate::core::dock::DockReservation,
+        actual_dock_rect: Option<crate::core::engine_core::Rect>,
+    ) -> Result<crate::core::engine_core::Rect, crate::core::dock::DockReservationError> {
+        let effective = crate::core::dock::validate_dock_reservation(
+            self.raw_work_area(),
+            &self.dock_reservations,
+            candidate,
+            actual_dock_rect,
+        )?;
+        self.dock_reservations.push(candidate);
+        Ok(effective)
+    }
+
     /// Load the last-zone sidecar once, from the seam-aware path
     /// (`last_zones_path()`), so `Inner::new` never touches the real user
     /// sidecar in tests. A memory seeded directly by a test (non-empty)

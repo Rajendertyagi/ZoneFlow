@@ -472,9 +472,10 @@ pub struct NativeLoop {
     /// Drag-start validation accepts a match against these as well as
     /// the selected-profile zones in `self.zones`.
     applied_zones: Vec<(i32, Rect)>,
-    /// Mirror of dock-protected HWNDs (`Docked` and `ManagedTarget`) synced
-    /// from the worker so native auto-snap and drag-start unsnap skip them.
-    dock_protected: HashSet<isize>,
+    /// Shared native queue handle; its independent `RwLock<HashSet<isize>>`
+    /// holds the authoritative dock-protected HWND set synced synchronously
+    /// before any dock window mutation.
+    queue: Arc<NativeQueue>,
     /// Feature A: deadline until which the zones stay flashed after a
     /// profile switch; `None` when no flash is showing.
     flash_until: Option<Instant>,
@@ -734,7 +735,7 @@ impl NativeLoop {
             snapped: HashSet::new(),
             unsnap_mirror: HashMap::new(),
             applied_zones: Vec::new(),
-            dock_protected: HashSet::new(),
+            queue,
             flash_until: None,
             drag_transparency: None,
             overlay_dc: HDC::default(),
@@ -1132,7 +1133,6 @@ impl NativeLoop {
                     candidates,
                 } => self.show_snap_assist(anchor, target_zone, target_rect, candidates),
                 NativeMessage::HideSnapAssist => self.hide_snap_assist(),
-                NativeMessage::SyncDockProtected { hwnds } => self.dock_protected = hwnds,
                 NativeMessage::Shutdown => shutdown.trigger(),
             }
         }
@@ -1196,7 +1196,6 @@ impl NativeLoop {
                 // Shutdown drain: never show the assist while finishing.
                 NativeMessage::ShowSnapAssist { .. } => {}
                 NativeMessage::HideSnapAssist => self.hide_snap_assist(),
-                NativeMessage::SyncDockProtected { hwnds } => self.dock_protected = hwnds,
                 NativeMessage::Shutdown => {}
             }
         }

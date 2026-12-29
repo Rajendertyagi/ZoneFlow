@@ -1459,3 +1459,269 @@ fn maximize_active_and_restore_active_skip_dock_protected_windows() {
 
     destroy_test_window(hwnd);
 }
+
+/// Real top-level Win32 window owned by a dedicated background OS thread whose
+/// message pump can be paused/resumed to test genuinely cross-thread delayed
+/// and unresponsive windows.
+struct CrossThreadTestWindow {
+    hwnd: isize,
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CrossThreadTestWindow {
+    fn spawn(x: i32, y: i32, w: i32, h: i32, start_paused: bool) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        let paused = Arc::new(AtomicBool::new(start_paused));
+        let stop = Arc::new(AtomicBool::new(false));
+        let paused_bg = paused.clone();
+        let stop_bg = stop.clone();
+        let (tx, rx) = mpsc::channel::<isize>();
+
+        let thread = std::thread::spawn(move || {
+            let hwnd = create_test_window(x, y, w, h);
+            pump_test_messages();
+            let _ = tx.send(hwnd.0 as isize);
+
+            while !stop_bg.load(Ordering::Acquire) {
+                if paused_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                } else {
+                    pump_test_messages();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            destroy_test_window(hwnd);
+            pump_test_messages();
+        });
+
+        let hwnd = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background thread must create test window");
+        Self {
+            hwnd,
+            paused,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn hwnd(&self) -> HWND {
+        HWND(self.hwnd as *mut _)
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.paused
+            .store(paused, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for CrossThreadTestWindow {
+    fn drop(&mut self) {
+        self.paused
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn async_mover_handles_delayed_cross_thread_window() {
+    use crate::core::dock::{PendingMove, PendingMoveOutcome};
+    use std::time::Instant;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST};
+
+    let _guard = REAL_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let win = CrossThreadTestWindow::spawn(120, 120, 440, 320, true);
+    let hwnd = win.hwnd();
+
+    let orig = capture_window_state(hwnd).expect("capture cross-thread window state");
+    let origin_visible = read_visible_frame(hwnd).expect("read initial cross-thread frame");
+
+    let desired = Rect {
+        x: 280,
+        y: 200,
+        w: 500,
+        h: 360,
+    };
+    let outer = compute_outer_for_visible(hwnd, desired);
+
+    // Issue async move while the owning thread's message pump is paused:
+    // must return promptly without blocking on the stalled thread.
+    let started = Instant::now();
+    place_window_once(hwnd, outer, Some(true), true)
+        .expect("async cross-thread place must succeed");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "place_window_once must not block on a stalled cross-thread window (took {:?})",
+        started.elapsed()
+    );
+
+    // While the owning thread is still stalled, the window remains at origin_visible;
+    // PendingMove must Wait rather than prematurely retrying or misclassifying as clamped.
+    let mut pending = PendingMove::new(
+        1,
+        hwnd.0 as isize,
+        origin_visible,
+        desired,
+        outer,
+        started,
+        3,
+    );
+    let still_origin = read_visible_frame(hwnd).expect("read stalled frame");
+    assert_eq!(
+        pending.evaluate_verify(
+            1,
+            started + Duration::from_millis(120),
+            still_origin,
+            Duration::from_millis(20),
+        ),
+        PendingMoveOutcome::Wait,
+        "unapplied cross-thread move must stay in Wait while owning thread is delayed"
+    );
+    assert!(pending.is_pending_apply());
+
+    // Resume the owning thread's message pump and verify the queued async placement lands.
+    win.set_paused(false);
+    let mut verified = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(landed) = read_visible_frame(hwnd) {
+            if matches!(
+                pending.evaluate_verify(1, Instant::now(), landed, Duration::from_millis(20)),
+                PendingMoveOutcome::Verified
+            ) {
+                let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+                if (ex as u32 & WS_EX_TOPMOST.0) != 0 {
+                    verified = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        verified,
+        "delayed cross-thread window must settle at desired rect with topmost after pump resumes"
+    );
+
+    // Async restore across threads must clear topmost cleanly.
+    assert!(restore_window_state_async(hwnd, &orig));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            (ex as u32 & WS_EX_TOPMOST.0) == 0
+        }),
+        "restore_window_state_async must clear topmost on cross-thread window"
+    );
+}
+
+#[test]
+fn async_mover_does_not_block_on_unresponsive_cross_thread_window() {
+    use crate::core::dock::{PendingMove, PendingMoveOutcome};
+    use std::time::Instant;
+
+    let _guard = REAL_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let win = CrossThreadTestWindow::spawn(140, 140, 420, 300, true);
+    let hwnd = win.hwnd();
+
+    let orig = capture_window_state(hwnd).expect("capture unresponsive window state");
+    let origin_visible = read_visible_frame(hwnd).expect("read unresponsive initial frame");
+    let desired = Rect {
+        x: 320,
+        y: 220,
+        w: 480,
+        h: 340,
+    };
+    let outer = compute_outer_for_visible(hwnd, desired);
+
+    // Both async placement and async restore must return promptly even though
+    // the owning thread never pumps messages.
+    let t0 = Instant::now();
+    place_window_once(hwnd, outer, Some(true), true)
+        .expect("place_window_once should queue without blocking");
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "place_window_once blocked on unresponsive cross-thread window ({:?})",
+        t0.elapsed()
+    );
+
+    let mut pending = PendingMove::new(2, hwnd.0 as isize, origin_visible, desired, outer, t0, 3);
+    let stalled_rect = read_visible_frame(hwnd).expect("read stalled frame");
+    assert_eq!(
+        pending.evaluate_verify(
+            2,
+            t0 + Duration::from_millis(120),
+            stalled_rect,
+            Duration::from_millis(20),
+        ),
+        PendingMoveOutcome::Wait
+    );
+    assert!(matches!(
+        pending.evaluate_verify(2, pending.deadline, stalled_rect, Duration::from_millis(20),),
+        PendingMoveOutcome::TimedOut { .. }
+    ));
+
+    let t1 = Instant::now();
+    assert!(restore_window_state_async(hwnd, &orig));
+    assert!(
+        t1.elapsed() < Duration::from_millis(500),
+        "restore_window_state_async blocked on unresponsive cross-thread window ({:?})",
+        t1.elapsed()
+    );
+}
+
+#[test]
+fn async_restore_clears_queued_topmost_on_delayed_cross_thread_window() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SendMessageW, GWL_EXSTYLE, WM_NULL, WS_EX_TOPMOST,
+    };
+
+    let _guard = REAL_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let win = CrossThreadTestWindow::spawn(140, 140, 420, 300, true);
+    let hwnd = win.hwnd();
+
+    let orig = capture_window_state(hwnd).expect("capture cross-thread window state");
+    assert!(!orig.was_topmost);
+
+    let desired = Rect {
+        x: 260,
+        y: 180,
+        w: 460,
+        h: 320,
+    };
+    let outer = compute_outer_for_visible(hwnd, desired);
+
+    // Queue an async topmost placement and immediately queue rollback while the
+    // owning thread is STILL paused (so GWL_EXSTYLE still reads non-topmost).
+    place_window_once(hwnd, outer, Some(true), true)
+        .expect("async cross-thread topmost placement must queue");
+    assert!(
+        restore_window_state_async(hwnd, &orig),
+        "async rollback must queue HWND_NOTOPMOST unconditionally"
+    );
+
+    // Resume the message pump and synchronize with the target thread's queue
+    // via WM_NULL so both queued async operations have been processed.
+    win.set_paused(false);
+    let _ = unsafe { SendMessageW(hwnd, WM_NULL, Some(WPARAM(0)), Some(LPARAM(0))) };
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            (ex as u32 & WS_EX_TOPMOST.0) == 0
+        }),
+        "window must not remain stuck WS_EX_TOPMOST after queued rollback drains"
+    );
+}

@@ -657,25 +657,28 @@ pub fn restore_window_state_async(hwnd: HWND, state: &OriginalWindowState) -> bo
             );
             return false;
         }
-        let current_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-        if current_topmost != state.was_topmost {
-            let insert_after = if state.was_topmost {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            };
-            if let Err(e) = SetWindowPos(
-                hwnd,
-                Some(insert_after),
-                0,
-                0,
-                0,
-                0,
-                SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            ) {
-                tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "async topmost SetWindowPos restore failed");
-                return false;
-            }
+        // Unconditionally post the original z-order band via SWP_ASYNCWINDOWPOS.
+        // Checking GetWindowLongPtrW(GWL_EXSTYLE) first races with an earlier
+        // queued SWP_ASYNCWINDOWPOS(HWND_TOPMOST) on a delayed cross-thread
+        // window: if the target thread has not processed the attach yet, the
+        // ex-style still reads non-topmost and skipping HWND_NOTOPMOST would
+        // leave the window stuck topmost once the thread resumes.
+        let insert_after = if state.was_topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        if let Err(e) = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        ) {
+            tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "async topmost SetWindowPos restore failed");
+            return false;
         }
         true
     }

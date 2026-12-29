@@ -100,10 +100,6 @@ pub fn spawn_worker(
                             inner.unsnap_cache.mark_synced();
                         }
                     }
-                    if inner.dock_ownership.is_dirty() {
-                        notifier.sync_dock_protected(inner.dock_protected_hwnds());
-                        inner.dock_ownership.mark_synced();
-                    }
                     if emits_state_change {
                         let event = serde_json::json!({
                             "type": "state-changed",
@@ -113,6 +109,13 @@ pub fn spawn_worker(
                             tracing::debug!(error = %e, "no SSE subscribers for state-changed event");
                         }
                     }
+                }
+                // Backstop: even if a command failed or mutated dock_ownership
+                // directly without using Inner's pre-mutation sync helpers,
+                // keep the native thread's authoritative protection set synced.
+                if inner.dock_ownership.is_dirty() {
+                    notifier.sync_dock_protected(inner.dock_protected_hwnds());
+                    inner.dock_ownership.mark_synced();
                 }
             }
 
@@ -440,14 +443,13 @@ mod tests {
             reply_rx.blocking_recv().unwrap().unwrap();
         }
 
-        // Startup must push both UnsnapMirror and SyncDockProtected.
+        // Startup must push UnsnapMirror and initialize the shared
+        // dock-protected set synchronously on the queue.
         send(&tx, CommandPayload::StateGet);
         let startup = queue.drain();
         assert!(
-            startup
-                .iter()
-                .any(|m| matches!(m, NativeMessage::SyncDockProtected { .. })),
-            "startup must push SyncDockProtected: {startup:?}"
+            queue.dock_protected_snapshot().is_empty(),
+            "startup dock_protected set should start empty when no docks are active"
         );
         let initial_zones = startup.iter().find_map(|m| match m {
             NativeMessage::UnsnapMirror { applied_zones, .. } => Some(applied_zones.clone()),
@@ -476,5 +478,81 @@ mod tests {
 
         drop(tx);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn dock_ownership_pre_mutation_sync_and_validated_reservation_commit() {
+        use crate::core::dock::{DockReservation, DockReservationError, DockSide};
+        use crate::core::engine_core::Rect;
+        use crate::platform::native::NativeQueue;
+        use std::sync::OnceLock;
+
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
+        let mut inner = Inner::new(crate::core::config::default_config());
+
+        // Pre-mutation claim publishes protection synchronously before any Win32 call.
+        inner
+            .claim_dock_tentative(777, "slot-0", false, &notifier)
+            .expect("tentative claim must succeed");
+        assert!(queue.is_dock_protected(777));
+        assert!(!inner.dock_ownership.is_dirty());
+        assert_eq!(queue.len(), 0);
+
+        // Release publishes synchronously as well.
+        inner.release_dock_slot("slot-0", &notifier);
+        assert!(!queue.is_dock_protected(777));
+
+        // Reservation validation rejects oversized and overlapping dock geometry.
+        let raw = inner.raw_work_area();
+        if raw.w >= 800 && raw.h >= 600 {
+            let oversized = DockReservation {
+                side: DockSide::Right,
+                extent_px: raw.w,
+            };
+            assert!(matches!(
+                inner.commit_dock_reservation(
+                    oversized,
+                    Some(Rect {
+                        x: raw.x,
+                        y: raw.y,
+                        w: raw.w,
+                        h: raw.h,
+                    })
+                ),
+                Err(DockReservationError::ExceedsTilingFloor { .. })
+            ));
+            assert!(inner.dock_reservations.is_empty());
+
+            let candidate = DockReservation {
+                side: DockSide::Right,
+                extent_px: 200,
+            };
+            // Actual dock rect wider than reserved extent overlaps the effective work area.
+            let overlapping_actual = Rect {
+                x: raw.x + raw.w - 300,
+                y: raw.y,
+                w: 300,
+                h: raw.h,
+            };
+            assert!(matches!(
+                inner.commit_dock_reservation(candidate, Some(overlapping_actual)),
+                Err(DockReservationError::OverlapsEffectiveWorkArea { .. })
+            ));
+            assert!(inner.dock_reservations.is_empty());
+
+            // Non-overlapping actual dock rect commits cleanly and updates effective_work_area.
+            let valid_actual = Rect {
+                x: raw.x + raw.w - 200,
+                y: raw.y,
+                w: 200,
+                h: raw.h,
+            };
+            let eff = inner
+                .commit_dock_reservation(candidate, Some(valid_actual))
+                .expect("valid dock reservation must commit");
+            assert_eq!(eff.w, raw.w - 200);
+            assert_eq!(inner.effective_work_area(), eff);
+        }
     }
 }
