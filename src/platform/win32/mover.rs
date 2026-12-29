@@ -8,12 +8,15 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_WINDOW_CORNER_PREFERENCE,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
-    IsZoomed, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOPMOST,
+    GetGUIThreadInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, GUITHREADINFO, GUI_INMOVESIZE,
+    GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT,
+    WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOPMOST,
 };
 
 /// Top-left for a move-only (`SWP_NOSIZE`) placement so the *visible*
@@ -769,5 +772,77 @@ pub fn observe_window_state(hwnd: HWND) -> Option<crate::core::dock::ObservedWin
         Some(crate::core::dock::ObservedWindowState::new(
             visible, is_zoomed, is_iconic, is_topmost,
         ))
+    }
+}
+
+/// Result of probing whether a window is currently inside an interactive Win32
+/// move/size modal loop via `GetGUIThreadInfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveSizeProbe {
+    /// Target thread reports `GUI_INMOVESIZE` with `hwndMoveSize == hwnd`.
+    Active,
+    /// Target thread is reachable and reports no active move/size loop on `hwnd`.
+    Inactive,
+    /// `GetWindowThreadProcessId` or `GetGUIThreadInfo` failed (e.g., UIPI or
+    /// destroyed window); callers must use the mouse-button + static-frame fallback.
+    Unavailable,
+}
+
+/// Non-blocking native probe for whether `hwnd` is currently in a user
+/// move/size loop (`GetWindowThreadProcessId` + `GetGUIThreadInfo`).
+pub fn probe_window_movesize(hwnd: HWND) -> MoveSizeProbe {
+    if hwnd.0.is_null() {
+        return MoveSizeProbe::Unavailable;
+    }
+    // SAFETY: `hwnd` is null-checked; `GetWindowThreadProcessId` and
+    // `GetGUIThreadInfo` operate on local aligned structs and take no escaping pointers.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return MoveSizeProbe::Unavailable;
+        }
+        let tid = GetWindowThreadProcessId(hwnd, None);
+        if tid == 0 {
+            return MoveSizeProbe::Unavailable;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut info).is_err() {
+            return MoveSizeProbe::Unavailable;
+        }
+        let in_movesize = (info.flags & GUI_INMOVESIZE).0 != 0 && info.hwndMoveSize == hwnd;
+        if in_movesize {
+            MoveSizeProbe::Active
+        } else {
+            MoveSizeProbe::Inactive
+        }
+    }
+}
+
+/// Non-blocking check whether the primary left mouse button is currently held
+/// down (`GetAsyncKeyState(VK_LBUTTON)`). Used as part of the UIPI fallback
+/// when `GetGUIThreadInfo` is unavailable.
+pub fn is_left_mouse_button_down() -> bool {
+    // SAFETY: `GetAsyncKeyState` takes a plain integer virtual-key code.
+    unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 }
+}
+
+/// Non-blocking snapshot of `(is_window, is_visible, is_iconic)` for delayed
+/// minimize/restore verification.
+pub fn probe_window_visibility(hwnd: HWND) -> (bool, bool, bool) {
+    if hwnd.0.is_null() {
+        return (false, false, false);
+    }
+    // SAFETY: `IsWindow`, `IsWindowVisible`, and `IsIconic` take `hwnd` by value.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return (false, false, false);
+        }
+        (
+            true,
+            IsWindowVisible(hwnd).as_bool(),
+            IsIconic(hwnd).as_bool(),
+        )
     }
 }

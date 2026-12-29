@@ -8,7 +8,6 @@
 use super::commands::CommandPayload;
 use super::commands::{handle, CommandContext};
 use super::state::Inner;
-#[cfg(test)]
 use super::ApiError;
 use crate::core::config::AppConfig;
 use crate::platform::native::{NativeNotifier, ShutdownHandle};
@@ -63,6 +62,22 @@ pub(crate) fn flush_worker_side_effects(
         notifier.sync_dock_protected(inner.dock_protected_hwnds());
         inner.dock_ownership.mark_synced();
     }
+    publish_dock_native_sync_if_needed(inner, notifier);
+}
+
+/// Publish out-of-band dock native sync snapshot + batch credit acks whenever
+/// either `dock_runtime` state or producer acks are dirty.
+///
+/// Must be called unconditionally after command execution (both `Ok` and `Err`)
+/// and after every verification tick so native producer batch credits can never
+/// stall permanently (§5.3, §7.2).
+pub(crate) fn publish_dock_native_sync_if_needed(inner: &mut Inner, notifier: &NativeNotifier) {
+    if inner.dock_runtime.needs_native_publish() {
+        let (snap, acks) = inner
+            .dock_runtime
+            .build_native_sync_snapshot(&inner.draft.dock);
+        notifier.publish_dock_sync_and_wake(snap, acks);
+    }
 }
 
 /// Platform operations used by the worker's dock verification tick and loop.
@@ -96,6 +111,16 @@ trait DockWorkerOps {
         op: crate::api::dock::DeferredTilingOp,
         area: crate::core::engine_core::Rect,
     );
+    fn probe_movesize(&self, _hwnd: isize) -> crate::platform::win32::MoveSizeProbe {
+        crate::platform::win32::MoveSizeProbe::Unavailable
+    }
+    fn is_lbutton_down(&self) -> bool {
+        false
+    }
+    fn probe_visibility(&self, _hwnd: isize) -> (bool, bool, bool) {
+        (true, true, false)
+    }
+    fn run_shutdown_release(&mut self, _inner: &mut Inner) {}
 }
 
 struct ProdDockWorkerOps;
@@ -180,16 +205,47 @@ impl DockWorkerOps for ProdDockWorkerOps {
             }
         }
     }
+
+    fn probe_movesize(&self, hwnd: isize) -> crate::platform::win32::MoveSizeProbe {
+        crate::platform::win32::probe_window_movesize(windows::Win32::Foundation::HWND(
+            hwnd as *mut _,
+        ))
+    }
+
+    fn is_lbutton_down(&self) -> bool {
+        crate::platform::win32::is_left_mouse_button_down()
+    }
+
+    fn probe_visibility(&self, hwnd: isize) -> (bool, bool, bool) {
+        crate::platform::win32::probe_window_visibility(windows::Win32::Foundation::HWND(
+            hwnd as *mut _,
+        ))
+    }
+
+    fn run_shutdown_release(&mut self, inner: &mut Inner) {
+        let raw_area = inner.raw_work_area();
+        let _ = super::dock::shutdown::run_shutdown_dock_release(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            raw_area,
+        );
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_relayout_outcome<O: DockWorkerOps>(
     inner: &mut Inner,
+    shutdown: &ShutdownHandle,
     raw_area: crate::core::engine_core::Rect,
     outcome: super::dock::relayout::RelayoutCommitOutcome,
     now: Instant,
     ops: &mut O,
     reservations_changed: &mut bool,
 ) {
+    if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+        inner.dock_runtime.begin_shutdown();
+        return;
+    }
     use super::dock::relayout::{replan_after_partial_failure, RelayoutCommitOutcome};
     match outcome {
         RelayoutCommitOutcome::ReadyToCommit {
@@ -216,6 +272,10 @@ fn handle_relayout_outcome<O: DockWorkerOps>(
                 now,
             );
             for mv in moves {
+                if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+                    inner.dock_runtime.begin_shutdown();
+                    return;
+                }
                 let orig = inner
                     .dock_runtime
                     .original_state(mv.hwnd, mv.identity_epoch)
@@ -240,6 +300,10 @@ fn handle_relayout_outcome<O: DockWorkerOps>(
                 now,
             );
             for mv in moves {
+                if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+                    inner.dock_runtime.begin_shutdown();
+                    return;
+                }
                 let orig = inner
                     .dock_runtime
                     .original_state(mv.hwnd, mv.identity_epoch)
@@ -256,11 +320,13 @@ fn handle_relayout_outcome<O: DockWorkerOps>(
 /// slots after a completed rollback/detach frees previously occupied space.
 fn replan_remaining_healthy_slots<O: DockWorkerOps>(
     inner: &mut Inner,
+    shutdown: &ShutdownHandle,
     raw_area: crate::core::engine_core::Rect,
     now: Instant,
     ops: &mut O,
 ) {
-    if inner.dock_runtime.is_shutting_down() {
+    if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+        inner.dock_runtime.begin_shutdown();
         return;
     }
     let has_healthy = inner.dock_runtime.last_requests.iter().any(|r| {
@@ -287,6 +353,10 @@ fn replan_remaining_healthy_slots<O: DockWorkerOps>(
         now,
     ) {
         for mv in dispatch.dispatched_moves {
+            if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+                inner.dock_runtime.begin_shutdown();
+                return;
+            }
             let orig = inner
                 .dock_runtime
                 .original_state(mv.hwnd, mv.identity_epoch)
@@ -299,15 +369,24 @@ fn replan_remaining_healthy_slots<O: DockWorkerOps>(
 /// Evaluate one non-blocking dock verification tick on the worker thread,
 /// execute any resulting async placement/retry/restore/replan actions, and
 /// flush side effects if any dock state or reservation changed.
+#[allow(clippy::too_many_arguments)]
 fn run_dock_verification_tick_with<O: DockWorkerOps>(
     inner: &mut Inner,
     notifier: &NativeNotifier,
+    shutdown: &ShutdownHandle,
     sse_tx: &broadcast::Sender<String>,
     last_synced_applied_zones: &mut Vec<crate::core::contracts::dto::RectDto>,
     now: Instant,
     ops: &mut O,
 ) {
+    if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+        inner.dock_runtime.begin_shutdown();
+        publish_dock_native_sync_if_needed(inner, notifier);
+        return;
+    }
+
     use super::dock::coordinator::DockDispatchAction;
+    use super::dock::events::UserMoveSizeOutcome;
     use super::dock::relayout::{record_relayout_settlement, record_relayout_slot_failed};
 
     let raw_area = inner.raw_work_area();
@@ -321,7 +400,13 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     );
 
     let mut reservations_changed = false;
+    let mut state_changed = step.state_changed;
+
     for action in step.actions {
+        if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+            inner.dock_runtime.begin_shutdown();
+            break;
+        }
         match action {
             DockDispatchAction::DispatchMove(mv) => {
                 let orig = inner
@@ -363,6 +448,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 );
                 handle_relayout_outcome(
                     inner,
+                    shutdown,
                     raw_area,
                     outcome,
                     now,
@@ -396,6 +482,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 );
                 handle_relayout_outcome(
                     inner,
+                    shutdown,
                     raw_area,
                     outcome,
                     now,
@@ -405,18 +492,13 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 reservations_changed = true;
             }
             DockDispatchAction::DetachCompleted { .. } => {
-                replan_remaining_healthy_slots(inner, raw_area, now, ops);
+                replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
                 reservations_changed = true;
             }
             DockDispatchAction::QuarantineReconciled { .. } => {
                 reservations_changed = true;
             }
             DockDispatchAction::ReconcileRelayoutNeeded { slot_id, hwnd } => {
-                // Temporarily release the reconciled slot's exclusion so
-                // `plan_and_dispatch_relayout` includes it rather than filtering it out.
-                // If planning fails or cannot place the slot, restore the exclusion and
-                // fall back to serialized `RollbackRestore` so quarantine recovery
-                // ALWAYS reaches a terminal outcome.
                 let saved_ex = slot_id
                     .as_deref()
                     .and_then(|sid| inner.dock_runtime.occupied_exclusions.remove(sid));
@@ -434,6 +516,11 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                         now,
                     ) {
                         for mv in dispatch.dispatched_moves {
+                            if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down()
+                            {
+                                inner.dock_runtime.begin_shutdown();
+                                break;
+                            }
                             let orig = inner
                                 .dock_runtime
                                 .original_state(mv.hwnd, mv.identity_epoch)
@@ -444,7 +531,10 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                             || inner.dock_runtime.queue.queued(hwnd).is_some();
                     }
                 }
-                if !scheduled {
+                if !scheduled
+                    && !shutdown.is_shutting_down()
+                    && !inner.dock_runtime.is_shutting_down()
+                {
                     if let (Some(sid), Some(ex)) = (slot_id.as_ref(), saved_ex) {
                         inner
                             .dock_runtime
@@ -476,7 +566,110 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
         }
     }
 
-    if inner.dock_runtime.deferred_tiling_op.is_some() {
+    // Step bounded drag-end recovery probes, delayed visibility transitions,
+    // busy-claim retries, and startup deadlines — all gated on live shutdown (§5.3, §6.2, §7.2).
+    if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+        let (drag_outcomes, drag_changed) = super::dock::events::step_drag_recovery_probes(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            &inner.draft.dock,
+            raw_area,
+            now,
+            |h| ops.probe_movesize(h),
+            |h| ops.observe(h),
+            || ops.is_lbutton_down(),
+        );
+        if drag_changed {
+            state_changed = true;
+        }
+        let mut need_replan = false;
+        for outcome in drag_outcomes {
+            match outcome {
+                UserMoveSizeOutcome::Resized {
+                    slot_id,
+                    landed_px,
+                    axis_extent_px,
+                } => {
+                    let _ = inner.save_dock_geometry_only(&slot_id, landed_px, axis_extent_px);
+                    need_replan = true;
+                }
+                UserMoveSizeOutcome::Undocked { .. } | UserMoveSizeOutcome::SnapBack { .. } => {
+                    need_replan = true;
+                }
+            }
+        }
+        if need_replan && !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+            replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
+            reservations_changed = true;
+        }
+    }
+
+    if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+        let (vis_relayout, vis_changed) = super::dock::events::step_visibility_transitions(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            raw_area,
+            now,
+            |h| ops.probe_visibility(h),
+        );
+        if vis_changed {
+            state_changed = true;
+        }
+        if vis_relayout && !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+            replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
+            reservations_changed = true;
+        }
+    }
+
+    if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+        let busy_moves = super::dock::events::step_busy_claims(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            now,
+            |ownership, hwnd, slot_id| {
+                let was_dirty = ownership.is_dirty();
+                let prev_protected = ownership.is_dock_protected(hwnd);
+                ownership.claim_tentative(hwnd, slot_id, false)?;
+                if !notifier.try_claim_dock_protected(hwnd) {
+                    if !prev_protected {
+                        ownership.release_hwnd(hwnd);
+                        if !was_dirty {
+                            ownership.mark_synced();
+                        }
+                    }
+                    return Err("native_mutation_in_progress".to_string());
+                }
+                if !was_dirty {
+                    ownership.mark_synced();
+                }
+                Ok(())
+            },
+        );
+        for mv in busy_moves {
+            if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+                inner.dock_runtime.begin_shutdown();
+                break;
+            }
+            let orig = inner
+                .dock_runtime
+                .original_state(mv.hwnd, mv.identity_epoch)
+                .copied();
+            ops.dispatch_move(&mv, orig.as_ref());
+            state_changed = true;
+        }
+    }
+
+    if !shutdown.is_shutting_down()
+        && !inner.dock_runtime.is_shutting_down()
+        && super::dock::events::step_startup_deadlines(&mut inner.dock_runtime, now, |_, _| false)
+    {
+        state_changed = true;
+    }
+
+    if !shutdown.is_shutting_down()
+        && !inner.dock_runtime.is_shutting_down()
+        && inner.dock_runtime.deferred_tiling_op.is_some()
+    {
         if let Ok(area) = inner.effective_work_area_for_tiling() {
             if let Some(op) = inner.dock_runtime.deferred_tiling_op.take() {
                 ops.run_deferred_tiling(inner, notifier, op, area);
@@ -485,15 +678,17 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
         }
     }
 
-    if step.state_changed || reservations_changed || inner.dock_ownership.is_dirty() {
+    if state_changed || reservations_changed || inner.dock_ownership.is_dirty() {
         flush_worker_side_effects(
             inner,
             notifier,
             sse_tx,
             last_synced_applied_zones,
-            step.state_changed || reservations_changed,
+            state_changed || reservations_changed,
         );
     }
+    // Always publish any pending native dock state/acks even if no SSE state change fired.
+    publish_dock_native_sync_if_needed(inner, notifier);
 }
 
 /// Production command worker event loop.
@@ -521,8 +716,15 @@ fn run_worker_loop_with<O: DockWorkerOps>(
     inner.unsnap_cache.mark_synced();
     notifier.sync_dock_protected(inner.dock_protected_hwnds());
     inner.dock_ownership.mark_synced();
+    inner.dock_runtime.mark_native_sync_dirty();
+    publish_dock_native_sync_if_needed(&mut inner, &notifier);
 
     loop {
+        if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+            inner.dock_runtime.begin_shutdown();
+            break;
+        }
+
         // Starvation-free scheduling: when dock verification or quarantine
         // reconciliation is pending, check deadlines BEFORE pulling the next
         // command so a burst of back-to-back commands never starves verification.
@@ -537,6 +739,7 @@ fn run_worker_loop_with<O: DockWorkerOps>(
                     run_dock_verification_tick_with(
                         &mut inner,
                         &notifier,
+                        &shutdown,
                         &sse_tx,
                         &mut last_synced_applied_zones,
                         now,
@@ -550,6 +753,7 @@ fn run_worker_loop_with<O: DockWorkerOps>(
                         run_dock_verification_tick_with(
                             &mut inner,
                             &notifier,
+                            &shutdown,
                             &sse_tx,
                             &mut last_synced_applied_zones,
                             Instant::now(),
@@ -587,12 +791,39 @@ fn run_worker_loop_with<O: DockWorkerOps>(
                 &mut last_synced_applied_zones,
                 emits_state_change,
             );
-        } else if inner.dock_ownership.is_dirty() {
-            // Backstop: even if a command failed after mutating dock_ownership,
-            // keep the native thread's authoritative protection set synced.
-            notifier.sync_dock_protected(inner.dock_protected_hwnds());
-            inner.dock_ownership.mark_synced();
+        } else {
+            if inner.dock_ownership.is_dirty() {
+                // Backstop: even if a command failed after mutating dock_ownership,
+                // keep the native thread's authoritative protection set synced.
+                notifier.sync_dock_protected(inner.dock_protected_hwnds());
+                inner.dock_ownership.mark_synced();
+            }
+            // Unconditionally publish dock producer acks/sync even when `handle()`
+            // returns `Err(...)` so native batch delivery can never stall (§5.3).
+            publish_dock_native_sync_if_needed(&mut inner, &notifier);
         }
+    }
+
+    if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+        inner.dock_runtime.begin_shutdown();
+        while let Ok(buffered) = rx.try_recv() {
+            let _ = buffered
+                .reply
+                .send(Err(ApiError::Internal("shutdown_in_progress".into())));
+        }
+    }
+
+    if inner
+        .dock_runtime
+        .slots
+        .values()
+        .any(|s| s.attached_hwnd().is_some())
+        || inner.dock_runtime.has_pending_work()
+    {
+        ops.run_shutdown_release(&mut inner);
+        notifier.sync_dock_protected(inner.dock_protected_hwnds());
+        inner.dock_ownership.mark_synced();
+        publish_dock_native_sync_if_needed(&mut inner, &notifier);
     }
 
     tracing::info!("command worker exiting");
@@ -1480,6 +1711,12 @@ mod tests {
         let (sse_tx, _sse_rx) = broadcast::channel(16);
         let queue = Arc::new(NativeQueue::new());
         let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue.clone(),
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
         let mut last_zones = inner.applied_zone_rects();
 
         let orig_rect = Rect {
@@ -1537,6 +1774,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t0 + Duration::from_millis(40),
@@ -1545,6 +1783,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t0 + Duration::from_millis(80),
@@ -1560,6 +1799,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t0 + Duration::from_millis(160),
@@ -1568,6 +1808,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t0 + Duration::from_millis(200),
@@ -1604,6 +1845,12 @@ mod tests {
         let (sse_tx, _sse_rx) = broadcast::channel(16);
         let queue = Arc::new(NativeQueue::new());
         let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
         let mut last_zones = inner.applied_zone_rects();
 
         // Pick a wide dock extent (> (raw.w - 480) / 2) so Left -> Right transition
@@ -1676,6 +1923,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t0 + Duration::from_millis(40),
@@ -1684,6 +1932,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t0 + Duration::from_millis(80),
@@ -1928,7 +2177,13 @@ mod tests {
         // terminal state (Attached or Disabled) rather than stranding it in RelayoutInFlight.
         let mut inner = Inner::new(default_config());
         let queue = Arc::new(NativeQueue::new());
-        let notifier = NativeNotifier::new(queue, Arc::new(std::sync::OnceLock::new()));
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
         let (sse_tx, _) = broadcast::channel::<String>(16);
         let mut last_zones = inner.applied_zone_rects();
         let raw = inner.raw_work_area();
@@ -2065,6 +2320,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t_timeout,
@@ -2083,6 +2339,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t_rec,
@@ -2106,6 +2363,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t_rec + Duration::from_millis(40),
@@ -2114,6 +2372,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t_rec + Duration::from_millis(80),
@@ -2142,7 +2401,13 @@ mod tests {
 
         let mut inner = Inner::new(default_config());
         let queue = Arc::new(NativeQueue::new());
-        let notifier = NativeNotifier::new(queue, Arc::new(std::sync::OnceLock::new()));
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
         let (sse_tx, _) = broadcast::channel::<String>(16);
         let mut last_zones = inner.applied_zone_rects();
         let raw = inner.raw_work_area();
@@ -2283,6 +2548,7 @@ mod tests {
                 run_dock_verification_tick_with(
                     &mut inner,
                     &notifier,
+                    &shutdown,
                     &sse_tx,
                     &mut last_zones,
                     t,
@@ -2315,6 +2581,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t,
@@ -2324,6 +2591,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t,
@@ -2343,6 +2611,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t,
@@ -2352,6 +2621,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t,
@@ -2383,6 +2653,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t,
@@ -2392,6 +2663,7 @@ mod tests {
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
+            &shutdown,
             &sse_tx,
             &mut last_zones,
             t,
@@ -2438,7 +2710,13 @@ mod tests {
         };
         inner.raw_work_area_override = Some(raw);
         let queue = Arc::new(NativeQueue::new());
-        let notifier = NativeNotifier::new(queue, Arc::new(std::sync::OnceLock::new()));
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
         let (sse_tx, _) = broadcast::channel::<String>(16);
         let mut last_zones = inner.applied_zone_rects();
         inner.dock_runtime.slots.insert(
@@ -2620,6 +2898,7 @@ mod tests {
             run_dock_verification_tick_with(
                 &mut inner,
                 &notifier,
+                &shutdown,
                 &sse_tx,
                 &mut last_zones,
                 t,
@@ -2649,6 +2928,7 @@ mod tests {
             run_dock_verification_tick_with(
                 &mut inner,
                 &notifier,
+                &shutdown,
                 &sse_tx,
                 &mut last_zones,
                 t,
@@ -2670,6 +2950,284 @@ mod tests {
                 w: raw.w - 260,
                 h: raw.h,
             }
+        );
+    }
+
+    #[test]
+    fn worker_publishes_dock_batch_acks_even_when_command_fails_or_shutting_down() {
+        let mut inner = Inner::new(default_config());
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue.clone(),
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+        // Trigger shutdown BEFORE handling DockGeometryBatch -> handle() returns Err("shutdown_in_progress"),
+        // yet MUST still record and publish the geometry ack gen so native producer never stalls (§5.3).
+        shutdown.trigger();
+        let mut running_cache = None;
+        let mut ctx = CommandContext {
+            notifier: Arc::new(notifier.clone()),
+            shutdown,
+            running_cache: &mut running_cache,
+            hotkey_failures: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let res = handle(
+            CommandPayload::DockGeometryBatch {
+                gen: 7,
+                updates: vec![(101, 1)],
+            },
+            &mut inner,
+            &mut ctx,
+        );
+        assert!(res.is_err(), "command during shutdown must return Err");
+        publish_dock_native_sync_if_needed(&mut inner, &notifier);
+        assert_eq!(
+            queue.dock_acks_snapshot().geometry_ack_gen,
+            7,
+            "failed dock batch command must still publish its ack gen out-of-band"
+        );
+    }
+
+    #[test]
+    fn mid_verification_shutdown_blocks_retries_relayouts_and_deferred_tiling() {
+        use crate::core::dock::{ObservedWindowState, PendingMove};
+        use crate::core::engine_core::Rect;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let mut inner = Inner::new(default_config());
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+        let (sse_tx, _) = broadcast::channel::<String>(16);
+        let mut last_zones = inner.applied_zone_rects();
+
+        let target = Rect {
+            x: 1520,
+            y: 0,
+            w: 400,
+            h: 1040,
+        };
+        let wrong = Rect {
+            x: 1400,
+            y: 0,
+            w: 520,
+            h: 1040,
+        };
+        let t0 = Instant::now();
+        let mv = PendingMove::new(1, 777, wrong, target, target, t0, 2);
+        inner.dock_runtime.queue.enqueue(mv);
+        inner.dock_runtime.deferred_tiling_op = Some(crate::api::dock::DeferredTilingOp::Retile);
+
+        struct MidShutdownOps {
+            shutdown: ShutdownHandle,
+            wrong: Rect,
+            retries: Arc<AtomicUsize>,
+            deferred: Arc<AtomicUsize>,
+        }
+        impl DockWorkerOps for MidShutdownOps {
+            fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+                // Trigger shutdown right in the middle of verification observation!
+                self.shutdown.trigger();
+                Some(ObservedWindowState::rect_only(self.wrong))
+            }
+            fn verify_identity(
+                &self,
+                _id: &crate::platform::win32::WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &PendingMove,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+                self.retries.fetch_add(1, Ordering::SeqCst);
+            }
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: Rect,
+                _topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+                self.retries.fetch_add(1, Ordering::SeqCst);
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+                self.deferred.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let retries = Arc::new(AtomicUsize::new(0));
+        let deferred = Arc::new(AtomicUsize::new(0));
+        let mut ops = MidShutdownOps {
+            shutdown: shutdown.clone(),
+            wrong,
+            retries: retries.clone(),
+            deferred: deferred.clone(),
+        };
+
+        // Tick 1 triggers shutdown inside observe(); Tick 2 must also bail immediately.
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(40),
+            &mut ops,
+        );
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(80),
+            &mut ops,
+        );
+        assert!(inner.dock_runtime.is_shutting_down());
+        assert_eq!(
+            retries.load(Ordering::SeqCst),
+            0,
+            "mid-verification shutdown must block all retries and relayout dispatches"
+        );
+        assert_eq!(
+            deferred.load(Ordering::SeqCst),
+            0,
+            "mid-verification shutdown must block deferred tiling"
+        );
+    }
+
+    #[test]
+    fn worker_loop_shutdown_drain_rejects_buffered_commands_and_runs_shutdown_release() {
+        use crate::api::dock::{DockSlotStatus, ManagedSlotRuntime};
+        use crate::core::dock::DockSide;
+        use crate::platform::win32::WindowIdentity;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut inner = Inner::new(default_config());
+        let mut slot = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+        slot.status = DockSlotStatus::Attached;
+        slot.identity_epoch = 1;
+        slot.attached_identity = Some(WindowIdentity {
+            hwnd: 999,
+            pid: 42,
+            process_creation_time: 1042,
+            exe_path_normalized: "c:\\apps\\dock.exe".into(),
+            class_name: "DockWnd".into(),
+        });
+        inner.dock_runtime.slots.insert("s1".into(), slot);
+
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (sse_tx, _) = broadcast::channel::<String>(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+
+        // Buffer two commands, then trigger shutdown before worker loop iterates.
+        let (r1_tx, r1_rx) = oneshot::channel();
+        tx.send(Command {
+            payload: CommandPayload::StateGet,
+            reply: r1_tx,
+        })
+        .unwrap();
+        let (r2_tx, r2_rx) = oneshot::channel();
+        tx.send(Command {
+            payload: CommandPayload::Disable,
+            reply: r2_tx,
+        })
+        .unwrap();
+        shutdown.trigger();
+
+        let release_calls = Arc::new(AtomicUsize::new(0));
+        struct ShutdownTrackingOps {
+            release_calls: Arc<AtomicUsize>,
+        }
+        impl DockWorkerOps for ShutdownTrackingOps {
+            fn observe(&self, _hwnd: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+            fn verify_identity(
+                &self,
+                _id: &WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &crate::core::dock::PendingMove,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: crate::core::engine_core::Rect,
+                _topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: crate::core::engine_core::Rect,
+            ) {
+            }
+            fn run_shutdown_release(&mut self, inner: &mut Inner) {
+                self.release_calls.fetch_add(1, Ordering::SeqCst);
+                inner.dock_runtime.begin_shutdown();
+            }
+        }
+
+        let mut ops = ShutdownTrackingOps {
+            release_calls: release_calls.clone(),
+        };
+        let _final_inner = run_worker_loop_with(
+            rx,
+            inner,
+            sse_tx,
+            notifier,
+            shutdown,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+            &mut ops,
+        );
+
+        assert!(
+            r1_rx.blocking_recv().unwrap().is_err(),
+            "buffered command 1 must be drain-rejected on shutdown"
+        );
+        assert!(
+            r2_rx.blocking_recv().unwrap().is_err(),
+            "buffered command 2 must be drain-rejected on shutdown"
+        );
+        assert_eq!(
+            release_calls.load(Ordering::SeqCst),
+            1,
+            "worker exit must invoke run_shutdown_release when slots are attached"
         );
     }
 }

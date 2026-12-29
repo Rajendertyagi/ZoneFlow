@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BLENDFUNCTION, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, ShowWindow, UpdateLayeredWindow, SW_HIDE, SW_SHOW, ULW_ALPHA,
-    UPDATE_LAYERED_WINDOW_FLAGS,
+    DefWindowProcW, ShowWindow, UpdateLayeredWindow, SPI_SETWORKAREA, SW_HIDE, SW_SHOW, ULW_ALPHA,
+    UPDATE_LAYERED_WINDOW_FLAGS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
 };
 
 pub(super) const OVERLAY_CLASS: PCWSTR = w!("ZoneFlow.Overlay.7f3a9b7c");
@@ -75,14 +75,54 @@ pub struct OverlayZone {
     pub label: String,
 }
 
-/// Overlay window callback: no state, just default handling. The overlay is
-/// click-through (WS_EX_TRANSPARENT) and never receives input.
+/// Pure predicate for whether a `WM_SETTINGCHANGE` message could affect the
+/// desktop work area (`SPI_SETWORKAREA`, null lparam, or `"WorkArea"`).
+pub(super) fn is_work_area_setting_change(wp: usize, lp: isize) -> bool {
+    if wp == SPI_SETWORKAREA.0 as usize || lp == 0 {
+        return true;
+    }
+    // SAFETY: Windows passes a null-terminated UTF-16 string in LPARAM for
+    // WM_SETTINGCHANGE when non-zero; we read at most 16 u16 units to compare "WorkArea".
+    let ptr = lp as *const u16;
+    let target: [u16; 8] = [
+        b'W' as u16,
+        b'o' as u16,
+        b'r' as u16,
+        b'k' as u16,
+        b'A' as u16,
+        b'r' as u16,
+        b'e' as u16,
+        b'a' as u16,
+    ];
+    unsafe {
+        for (i, expected) in target.iter().enumerate() {
+            let ch = *ptr.add(i);
+            if ch != *expected {
+                return false;
+            }
+        }
+        *ptr.add(target.len()) == 0
+    }
+}
+
+/// Overlay window callback: click-through (WS_EX_TRANSPARENT) top-level popup
+/// that also receives broadcast display/work-area/DPI changes (unlike
+/// `HWND_MESSAGE` windows) and latches a store-only flag for the native tick.
 pub(super) unsafe extern "system" fn overlay_wndproc(
     hwnd: HWND,
     msg: u32,
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
+    match msg {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            super::hooks::mark_work_area_changed();
+        }
+        WM_SETTINGCHANGE if is_work_area_setting_change(wp.0, lp.0) => {
+            super::hooks::mark_work_area_changed();
+        }
+        _ => {}
+    }
     // SAFETY: all arguments are the ones Windows passed to this callback.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }

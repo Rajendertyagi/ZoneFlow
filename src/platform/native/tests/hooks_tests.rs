@@ -335,3 +335,262 @@ fn f7_notifier_syncs() {
         other => panic!("unexpected message: {other:?}"),
     }
 }
+
+#[test]
+fn dock_producer_enforces_4_fixed_global_credits_and_never_releases_on_state_gen_or_hwnd_churn() {
+    use crate::core::contracts::commands::{
+        CommandPayload, DockLifecycleEvent, DockReconcileReasons,
+    };
+    use crate::platform::native::hooks::DockEventProducer;
+    use crate::platform::native::queue::{DockNativeSyncSnapshot, DockProducerAcks};
+    use std::collections::HashMap;
+
+    let mut producer = DockEventProducer::default();
+    let mut snap = DockNativeSyncSnapshot {
+        tracked_hwnds: HashMap::from([(101, 1), (102, 2)]),
+        hooks_needed: true,
+        watching_show: false,
+        state_gen: 1,
+        acks: DockProducerAcks::default(),
+        show_hook_installed_gen: 0,
+    };
+    producer.apply_sync(&snap);
+
+    producer.record_geometry(101);
+    producer.record_lifecycle(DockLifecycleEvent::MoveSizeStart {
+        hwnd: 101,
+        binding_epoch: 1,
+    });
+    producer.record_work_area_changed();
+    producer.record_reconcile(DockReconcileReasons {
+        drag_recovery: true,
+        ..Default::default()
+    });
+
+    let mut emitted = Vec::new();
+    producer.flush(|p| {
+        emitted.push(p);
+        true
+    });
+    assert_eq!(emitted.len(), 4);
+    assert_eq!(producer.in_flight_credits(), 4);
+
+    // Churn state_gen and tracked HWNDs repeatedly without advancing acks:
+    // fixed global credits MUST stay at 4 and emit ZERO additional batches.
+    for gen in 2..=10 {
+        snap.state_gen = gen;
+        snap.tracked_hwnds = HashMap::from([(200 + gen as isize, gen)]);
+        producer.apply_sync(&snap);
+        producer.record_geometry(200 + gen as isize);
+        producer.record_lifecycle(DockLifecycleEvent::Destroyed {
+            hwnd: 200 + gen as isize,
+            binding_epoch: gen,
+        });
+        producer.record_work_area_changed();
+        producer.record_reconcile(DockReconcileReasons {
+            startup_hook_ready: true,
+            ..Default::default()
+        });
+    }
+    let mut churn_emitted = Vec::new();
+    producer.flush(|p| {
+        churn_emitted.push(p);
+        true
+    });
+    assert!(
+        churn_emitted.is_empty(),
+        "state_gen / HWND churn must NEVER release in-flight batch credits"
+    );
+    assert_eq!(producer.in_flight_credits(), 4);
+
+    // Advancing only geometry_ack_gen unlocks strictly the geometry credit.
+    snap.acks.geometry_ack_gen = 1;
+    producer.apply_sync(&snap);
+    assert_eq!(producer.in_flight_credits(), 3);
+    let mut unlocked = Vec::new();
+    producer.flush(|p| {
+        unlocked.push(p);
+        true
+    });
+    assert_eq!(unlocked.len(), 1);
+    assert!(matches!(
+        unlocked[0],
+        CommandPayload::DockGeometryBatch { gen: 2, .. }
+    ));
+    assert_eq!(producer.in_flight_credits(), 4);
+
+    // Advancing all remaining acks unlocks lifecycle, work_area, and reconcile.
+    snap.acks = DockProducerAcks {
+        geometry_ack_gen: 2,
+        lifecycle_ack_gen: 1,
+        work_area_ack_gen: 1,
+        reconcile_ack_gen: 1,
+    };
+    producer.apply_sync(&snap);
+    assert_eq!(producer.in_flight_credits(), 0);
+    let mut next = Vec::new();
+    producer.flush(|p| {
+        next.push(p);
+        true
+    });
+    assert_eq!(next.len(), 3);
+    assert!(next
+        .iter()
+        .any(|p| matches!(p, CommandPayload::DockLifecycleBatch { gen: 2, .. })));
+    assert!(next
+        .iter()
+        .any(|p| matches!(p, CommandPayload::DockWorkAreaChanged { gen: 2 })));
+    assert!(next
+        .iter()
+        .any(|p| matches!(p, CommandPayload::DockReconcile { gen: 2, .. })));
+}
+
+#[test]
+fn dock_producer_caps_overflow_and_latches_dock_reconcile() {
+    use crate::core::contracts::commands::{CommandPayload, DockLifecycleEvent};
+    use crate::platform::native::hooks::DockEventProducer;
+    use crate::platform::native::queue::{DockNativeSyncSnapshot, DockProducerAcks};
+    use std::collections::HashMap;
+
+    let mut producer = DockEventProducer::default();
+    let tracked: HashMap<isize, u64> = (1..=80).map(|h| (h as isize, 1)).collect();
+    producer.apply_sync(&DockNativeSyncSnapshot {
+        tracked_hwnds: tracked,
+        hooks_needed: true,
+        watching_show: false,
+        state_gen: 1,
+        acks: DockProducerAcks::default(),
+        show_hook_installed_gen: 0,
+    });
+
+    // Overflow geometry (> 64 distinct tracked HWNDs).
+    for h in 1..=80 {
+        producer.record_geometry(h as isize);
+    }
+    // Overflow lifecycle (> 512 distinct events) with a Destroyed event that must be prioritized over non-Destroyed eviction.
+    producer.record_lifecycle(DockLifecycleEvent::Destroyed {
+        hwnd: 1,
+        binding_epoch: 1,
+    });
+    for i in 2..=600 {
+        producer.record_lifecycle(DockLifecycleEvent::MinimizeStart {
+            hwnd: (i % 70 + 2) as isize,
+            binding_epoch: 1,
+        });
+    }
+
+    let mut emitted = Vec::new();
+    producer.flush(|p| {
+        emitted.push(p);
+        true
+    });
+
+    let geom = emitted
+        .iter()
+        .find_map(|p| match p {
+            CommandPayload::DockGeometryBatch { updates, .. } => Some(updates.len()),
+            _ => None,
+        })
+        .expect("geometry batch emitted");
+    assert_eq!(geom, 64, "geometry batch must be capped at 64");
+
+    let life = emitted
+        .iter()
+        .find_map(|p| match p {
+            CommandPayload::DockLifecycleBatch { events, .. } => Some(events.clone()),
+            _ => None,
+        })
+        .expect("lifecycle batch emitted");
+    assert_eq!(life.len(), 64, "each lifecycle batch must cap at 64 events");
+    assert!(
+        matches!(
+            life[0],
+            DockLifecycleEvent::Destroyed {
+                hwnd: 1,
+                binding_epoch: 1
+            }
+        ),
+        "overflow eviction must prefer evicting non-Destroyed events before Destroyed"
+    );
+
+    let reconcile = emitted
+        .iter()
+        .find_map(|p| match p {
+            CommandPayload::DockReconcile { reasons, .. } => Some(*reasons),
+            _ => None,
+        })
+        .expect("DockReconcile must be emitted on geometry + lifecycle overflow");
+    assert!(reconcile.geometry_overflow);
+    assert!(reconcile.lifecycle_overflow);
+}
+
+#[test]
+fn dock_producer_collapses_consecutive_duplicates_without_reordering() {
+    use crate::core::contracts::commands::{CommandPayload, DockLifecycleEvent};
+    use crate::platform::native::hooks::DockEventProducer;
+
+    let mut producer = DockEventProducer::default();
+    let e_min = DockLifecycleEvent::MinimizeStart {
+        hwnd: 55,
+        binding_epoch: 3,
+    };
+    let e_res = DockLifecycleEvent::MinimizeEnd {
+        hwnd: 55,
+        binding_epoch: 3,
+    };
+    producer.record_lifecycle(e_min);
+    producer.record_lifecycle(e_min); // consecutive duplicate -> collapsed
+    producer.record_lifecycle(e_res);
+    producer.record_lifecycle(e_res); // consecutive duplicate -> collapsed
+    producer.record_lifecycle(e_min); // non-consecutive -> preserved in order!
+
+    let mut emitted = Vec::new();
+    producer.flush(|p| {
+        emitted.push(p);
+        true
+    });
+    assert_eq!(emitted.len(), 1);
+    match &emitted[0] {
+        CommandPayload::DockLifecycleBatch { events, .. } => {
+            assert_eq!(events, &vec![e_min, e_res, e_min]);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[test]
+fn dock_show_candidate_eligibility_preserves_auto_snap_parity() {
+    let base = eligible_facts();
+    assert!(dock_show_candidate_eligible(&base));
+
+    // Tool windows and owned popups can still be matched by Dock if explicitly
+    // configured (Auto-Snap filters them out, while Dock only rejects shell,
+    // invisible, minimized, child, cloaked, own-PID, and already-docked windows).
+    let mut small = base.clone();
+    small.width = 100;
+    small.height = 100;
+    assert!(!auto_snap_eligible(&small));
+    assert!(dock_show_candidate_eligible(&small));
+
+    // Own PID, invisible, minimized, cloaked, child, dock-protected, or excluded
+    // shell classes must be rejected.
+    let mut own = base.clone();
+    own.pid = own.own_pid;
+    assert!(!dock_show_candidate_eligible(&own));
+
+    let mut cloaked = base.clone();
+    cloaked.cloaked = true;
+    assert!(!dock_show_candidate_eligible(&cloaked));
+
+    let mut child = base.clone();
+    child.child = true;
+    assert!(!dock_show_candidate_eligible(&child));
+
+    let mut protected = base.clone();
+    protected.in_dock_protected = true;
+    assert!(!dock_show_candidate_eligible(&protected));
+
+    let mut tooltip = base;
+    tooltip.class = "tooltips_class32".into();
+    assert!(!dock_show_candidate_eligible(&tooltip));
+}

@@ -154,6 +154,32 @@ impl DockSlotConfig {
     }
 }
 
+/// Convert a canonical landed pixel thickness into a slot config's own
+/// [`DockSizeUnit`] (`Px` or `Percent`), clamped to valid persisted bounds.
+///
+/// Never mutates a slot's `size_unit` and never writes a pixel value into a
+/// `Percent` slot (or vice versa).
+pub fn size_value_for_unit(
+    landed_px: i32,
+    unit: DockSizeUnit,
+    axis_extent_px: i32,
+    min_size_px: i32,
+    max_size_px: i32,
+) -> f32 {
+    let min_p = min_size_px.clamp(120, 1200);
+    let max_p = max_size_px.clamp(min_p, 1600);
+    let clamped_px = landed_px.clamp(min_p, max_p);
+    match unit {
+        DockSizeUnit::Px => clamped_px as f32,
+        DockSizeUnit::Percent => {
+            let denom = axis_extent_px.max(1) as f64;
+            let pct = (f64::from(clamped_px) / denom) * 100.0;
+            // Round to 1 decimal place for clean config persistence and clamp to valid [5, 60] range.
+            ((pct * 10.0).round() / 10.0).clamp(5.0, 60.0) as f32
+        }
+    }
+}
+
 /// Top-level persisted Dock configuration (`AppConfig::dock`, schema v3).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

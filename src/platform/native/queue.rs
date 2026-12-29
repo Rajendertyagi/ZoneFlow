@@ -178,6 +178,39 @@ struct DockProtectionState {
     native_busy: HashMap<isize, u32>,
 }
 
+/// Four scalar `u64` producer ack generations for the 4 fixed global batch
+/// credits (`DockGeometryBatch`, `DockLifecycleBatch`, `DockWorkAreaChanged`,
+/// `DockReconcile`). Stored out-of-band so FIFO `QUEUE_CAP` eviction can never
+/// drop a producer ack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DockProducerAcks {
+    pub geometry_ack_gen: u64,
+    pub lifecycle_ack_gen: u64,
+    pub work_area_ack_gen: u64,
+    pub reconcile_ack_gen: u64,
+}
+
+impl DockProducerAcks {
+    pub fn merge_max(&mut self, other: Self) {
+        self.geometry_ack_gen = self.geometry_ack_gen.max(other.geometry_ack_gen);
+        self.lifecycle_ack_gen = self.lifecycle_ack_gen.max(other.lifecycle_ack_gen);
+        self.work_area_ack_gen = self.work_area_ack_gen.max(other.work_area_ack_gen);
+        self.reconcile_ack_gen = self.reconcile_ack_gen.max(other.reconcile_ack_gen);
+    }
+}
+
+/// Overflow-safe out-of-band snapshot shared from `zoneflow-worker` to
+/// `zoneflow-native` (and `show_hook_installed_gen` published back).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DockNativeSyncSnapshot {
+    pub tracked_hwnds: HashMap<isize, u64>,
+    pub watching_show: bool,
+    pub hooks_needed: bool,
+    pub state_gen: u64,
+    pub show_hook_installed_gen: u64,
+    pub acks: DockProducerAcks,
+}
+
 /// RAII guard marking `hwnd` as undergoing an active native-thread Win32
 /// mutation or drag-transparency lifecycle (begin → end cleanup).
 ///
@@ -216,6 +249,7 @@ impl Drop for NativeMutationGuard {
 pub struct NativeQueue {
     inner: Mutex<QueueInner>,
     dock_protection: Mutex<DockProtectionState>,
+    dock_sync: Mutex<DockNativeSyncSnapshot>,
 }
 
 impl NativeQueue {
@@ -226,7 +260,49 @@ impl NativeQueue {
                 accepting: true,
             }),
             dock_protection: Mutex::new(DockProtectionState::default()),
+            dock_sync: Mutex::new(DockNativeSyncSnapshot::default()),
         }
+    }
+
+    /// Publish out-of-band dock native sync state and/or advance scalar
+    /// producer ack generations. Completely immune to FIFO `QUEUE_CAP` eviction.
+    pub fn publish_dock_sync_and_acks(
+        &self,
+        sync_state: Option<(HashMap<isize, u64>, bool, bool, u64)>,
+        acks: DockProducerAcks,
+    ) {
+        let mut g = self.dock_sync.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((tracked_hwnds, watching_show, hooks_needed, state_gen)) = sync_state {
+            g.tracked_hwnds = tracked_hwnds;
+            g.watching_show = watching_show;
+            g.hooks_needed = hooks_needed;
+            g.state_gen = g.state_gen.max(state_gen);
+        }
+        g.acks.merge_max(acks);
+    }
+
+    /// Read a consistent snapshot of the out-of-band dock sync state and scalar acks.
+    pub fn dock_sync_snapshot(&self) -> DockNativeSyncSnapshot {
+        self.dock_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Read only the 4 scalar producer ack generations (zero allocations).
+    pub fn dock_acks_snapshot(&self) -> DockProducerAcks {
+        self.dock_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acks
+    }
+
+    /// Increment `show_hook_installed_gen` when `EVENT_OBJECT_SHOW` transitions
+    /// from uninstalled → installed on `zoneflow-native`.
+    pub fn bump_show_hook_installed_gen(&self) -> u64 {
+        let mut g = self.dock_sync.lock().unwrap_or_else(|e| e.into_inner());
+        g.show_hook_installed_gen = g.show_hook_installed_gen.saturating_add(1);
+        g.show_hook_installed_gen
     }
 
     /// Replace the authoritative dock-protected HWND set synchronously.
@@ -566,6 +642,24 @@ impl NativeNotifier {
     pub fn try_claim_dock_protected(&self, hwnd: isize) -> bool {
         self.queue.try_claim_dock_protected(hwnd)
     }
+
+    /// Publish out-of-band dock sync state and/or advance scalar producer acks
+    /// into [`NativeQueue`] and wake `zoneflow-native` via `WM_WAKE`.
+    pub fn publish_dock_sync_and_wake(
+        &self,
+        sync_state: Option<(HashMap<isize, u64>, bool, bool, u64)>,
+        acks: DockProducerAcks,
+    ) {
+        self.queue.publish_dock_sync_and_acks(sync_state, acks);
+        self.post_wake();
+    }
+
+    /// Access the underlying [`NativeQueue`] (used by tests and diagnostics).
+    #[cfg(test)]
+    pub fn queue(&self) -> &Arc<NativeQueue> {
+        &self.queue
+    }
+
     /// Show the profile HUD (F5) with the profile name and its zone
     /// preview (percent rects). Full-state and kind-coalesced.
     pub fn show_profile_hud(

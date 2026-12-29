@@ -34,7 +34,8 @@ mod tests;
 pub use gesture::{DragSnapOptions, GestureInputs};
 pub use overlay::OverlayZone;
 pub use queue::{
-    HwndSend, NativeMessage, NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle,
+    DockNativeSyncSnapshot, DockProducerAcks, HwndSend, NativeMessage, NativeNotifier, NativeQueue,
+    SharedEvent, ShutdownHandle,
 };
 pub use snap_assist::AssistCandidate;
 
@@ -42,7 +43,7 @@ use gesture::{
     cursor_pos, drag_threshold, escape_down, gesture_inputs, gesture_step, is_resize_cursor,
     next_span_anchor, span_union_for, DragTransparency, GestureState, GestureStep, VK_LBUTTON,
 };
-use hooks::{apply_auto_snap_result, ShowDebounce};
+use hooks::{apply_auto_snap_result, DockEventProducer, ShowDebounce};
 use hud::{hud_wndproc, HUD_CLASS};
 use overlay::{
     blit_rect, loop_timeout_ms, overlay_wndproc, overlay_zone_at, parse_tint, truncate_label,
@@ -457,9 +458,18 @@ pub struct NativeLoop {
     show_hook: HWINEVENTHOOK,
     /// F4 `EVENT_SYSTEM_MOVESIZESTART` hook; null when not installed.
     movesize_hook: HWINEVENTHOOK,
+    /// Dock-gated `EVENT_SYSTEM_MOVESIZEEND` hook; null when `hooks_needed == false`.
+    dock_movesize_end_hook: HWINEVENTHOOK,
+    /// Dock-gated `EVENT_SYSTEM_MINIMIZESTART..MINIMIZEEND` hook; null when `hooks_needed == false`.
+    dock_minimize_hook: HWINEVENTHOOK,
+    /// Dock-gated `EVENT_OBJECT_DESTROY` hook; null when `hooks_needed == false`.
+    dock_destroy_hook: HWINEVENTHOOK,
+    /// Dock-gated `EVENT_OBJECT_LOCATIONCHANGE` hook; null when `hooks_needed == false`.
+    dock_location_hook: HWINEVENTHOOK,
+    /// Fixed-credit (hard `<= 4` commands in `cmd_tx`) dock event producer.
+    dock_producer: DockEventProducer,
     /// F7 SHOW settle-debounce (first-seen per hwnd).
     show_debounce: ShowDebounce,
-    /// F7 hwnds sent to the worker, awaiting `AutoSnapResult` (send time
     /// kept for the 30 s TTL expiry).
     attempted: HashMap<isize, Instant>,
     /// F7 hwnds successfully auto-snapped (never re-attempted while alive).
@@ -732,6 +742,11 @@ impl NativeLoop {
             auto_snap_enabled: false,
             show_hook: HWINEVENTHOOK(std::ptr::null_mut()),
             movesize_hook: HWINEVENTHOOK(std::ptr::null_mut()),
+            dock_movesize_end_hook: HWINEVENTHOOK(std::ptr::null_mut()),
+            dock_minimize_hook: HWINEVENTHOOK(std::ptr::null_mut()),
+            dock_destroy_hook: HWINEVENTHOOK(std::ptr::null_mut()),
+            dock_location_hook: HWINEVENTHOOK(std::ptr::null_mut()),
+            dock_producer: DockEventProducer::default(),
             show_debounce: ShowDebounce::default(),
             attempted: HashMap::new(),
             snapped: HashSet::new(),

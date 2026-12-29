@@ -91,6 +91,42 @@ pub struct VerificationStepResult {
     pub state_changed: bool,
 }
 
+/// Enqueue a dock placement or restore move through [`PendingMoveQueue`] with an explicit
+/// `apply_epoch` binding (`0` for non-Apply automatic/single moves).
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_slot_move_with_epoch(
+    runtime: &mut DockRuntime,
+    hwnd: isize,
+    origin_visible: Rect,
+    desired_visible: Rect,
+    initial_outer: Rect,
+    expected_zoomed: Option<bool>,
+    expected_iconic: Option<bool>,
+    expected_topmost: Option<bool>,
+    layout_generation: u64,
+    identity_epoch: u64,
+    apply_epoch: u64,
+    kind: MoveKind,
+    now: Instant,
+) -> Option<PendingMove> {
+    let tx_id = runtime.next_tx_id();
+    let pm = PendingMove::new(
+        tx_id,
+        hwnd,
+        origin_visible,
+        desired_visible,
+        initial_outer,
+        now,
+        DEFAULT_MOVE_MAX_ATTEMPTS,
+    )
+    .with_expected_state(expected_zoomed, expected_iconic, expected_topmost)
+    .with_layout_generation(layout_generation)
+    .with_identity_epoch(identity_epoch)
+    .with_apply_epoch(apply_epoch)
+    .with_kind(kind);
+    runtime.queue.enqueue(pm).cloned()
+}
+
 /// Enqueue a dock placement or restore move through [`PendingMoveQueue`].
 ///
 /// Never bypasses an active move or quarantine: if `hwnd` is already active or
@@ -111,21 +147,21 @@ pub fn enqueue_slot_move(
     kind: MoveKind,
     now: Instant,
 ) -> Option<PendingMove> {
-    let tx_id = runtime.next_tx_id();
-    let pm = PendingMove::new(
-        tx_id,
+    enqueue_slot_move_with_epoch(
+        runtime,
         hwnd,
         origin_visible,
         desired_visible,
         initial_outer,
+        expected_zoomed,
+        expected_iconic,
+        expected_topmost,
+        layout_generation,
+        identity_epoch,
+        0,
+        kind,
         now,
-        DEFAULT_MOVE_MAX_ATTEMPTS,
     )
-    .with_expected_state(expected_zoomed, expected_iconic, expected_topmost)
-    .with_layout_generation(layout_generation)
-    .with_identity_epoch(identity_epoch)
-    .with_kind(kind);
-    runtime.queue.enqueue(pm).cloned()
 }
 
 /// Serialized Attach for a slot: claims tentative ownership, captures
@@ -173,10 +209,20 @@ pub fn attach_slot(
             slot.status = DockSlotStatus::RelayoutInFlight;
         }
         slot.last_error = None;
+        slot.last_programmatic_move_at = Some(now);
+        slot.auto_reattach_suppressed = false;
+        slot.startup_match_deadline = None;
     }
+    runtime.mark_native_sync_dirty();
 
     let generation = runtime.layout_generation();
-    let dispatched = enqueue_slot_move(
+    let apply_epoch = runtime
+        .pending_apply_slots
+        .get(slot_id)
+        .filter(|e| e.apply_epoch > 0 && e.apply_epoch == runtime.apply_epoch())
+        .map(|e| e.apply_epoch)
+        .unwrap_or(0);
+    let dispatched = enqueue_slot_move_with_epoch(
         runtime,
         hwnd,
         original_state.visible_rect,
@@ -187,9 +233,19 @@ pub fn attach_slot(
         expected_topmost,
         generation,
         epoch,
+        apply_epoch,
         MoveKind::AttachOrRelayout,
         now,
     );
+    if apply_epoch > 0 {
+        let tx_id = dispatched
+            .as_ref()
+            .map(|m| m.tx_id)
+            .or_else(|| runtime.queue.queued(hwnd).map(|m| m.tx_id));
+        if let Some(tx_id) = tx_id {
+            runtime.update_pending_apply_tx_for_epoch(slot_id, apply_epoch, tx_id);
+        }
+    }
     runtime.prune_superseded_in_flight();
     Ok(dispatched)
 }
@@ -299,7 +355,13 @@ pub fn detach_slot_with_kind(
         runtime.prune_in_flight_slot(g, slot_id);
     }
     // Detach/rollback uses layout_generation 0 (single-window restore).
-    let dispatched = enqueue_slot_move(
+    let apply_epoch = runtime
+        .pending_apply_removals
+        .get(slot_id)
+        .filter(|e| e.apply_epoch > 0 && e.apply_epoch == runtime.apply_epoch())
+        .map(|e| e.apply_epoch)
+        .unwrap_or(0);
+    let dispatched = enqueue_slot_move_with_epoch(
         runtime,
         hwnd,
         current_visible,
@@ -310,9 +372,20 @@ pub fn detach_slot_with_kind(
         Some(orig.was_topmost),
         0,
         identity_epoch,
+        apply_epoch,
         kind,
         now,
     );
+    if apply_epoch > 0 {
+        let tx_id = dispatched
+            .as_ref()
+            .map(|m| m.tx_id)
+            .or_else(|| runtime.queue.queued(hwnd).map(|m| m.tx_id));
+        if let Some(tx_id) = tx_id {
+            runtime.update_pending_apply_tx_for_epoch(slot_id, apply_epoch, tx_id);
+        }
+    }
+    runtime.mark_native_sync_dirty();
     runtime.refresh_tiling_deferred(raw_work_area);
     Ok(dispatched)
 }
@@ -447,11 +520,14 @@ pub fn handle_identity_verification(
                     slot.last_landed_generation = None;
                     slot.status = DockSlotStatus::Watching;
                     slot.last_error = None;
+                    slot.clear_movesize_tracking();
+                    slot.pending_visibility = None;
                     cleared_slot_ids.push(slot.slot_id.clone());
                     slot_cleared = true;
                 }
             }
             if slot_cleared {
+                runtime.mark_native_sync_dirty();
                 let held_by_newer = runtime
                     .slots
                     .values()
@@ -625,6 +701,11 @@ where
         match outcome {
             PendingMoveOutcome::Stale | PendingMoveOutcome::Wait => {}
             PendingMoveOutcome::Retry { next_outer } => {
+                if let Some(ref sid) = slot_id {
+                    if let Some(slot) = runtime.slots.get_mut(sid) {
+                        slot.last_programmatic_move_at = Some(now);
+                    }
+                }
                 out.actions.push(DockDispatchAction::RetryMove {
                     tx_id: active_snapshot.tx_id,
                     hwnd,
@@ -658,6 +739,8 @@ where
                             slot_id,
                             hwnd,
                             active_snapshot.identity_epoch,
+                            active_snapshot.apply_epoch,
+                            active_snapshot.tx_id,
                             active_snapshot.kind,
                             clamped,
                             landed,
@@ -665,7 +748,6 @@ where
                             &mut out,
                         );
                     } else {
-                        // ClampedByApp restoration failed to restore the window to its
                         // OriginalWindowState: NEVER release ownership or drop
                         // OriginalWindowState; retain exact occupied geometry protection
                         // from the observed landed rect and mark the slot Degraded.
@@ -709,6 +791,13 @@ where
                                     slot.last_error = Some("restore_clamped_by_app".into());
                                 }
                             }
+                        }
+                        if let Some(ref sid) = slot_id {
+                            runtime.fail_pending_apply_slot(
+                                sid,
+                                active_snapshot.apply_epoch,
+                                active_snapshot.tx_id,
+                            );
                         }
                         runtime.prune_superseded_in_flight();
                         runtime.prune_stale_transaction_identities();
@@ -763,6 +852,24 @@ where
                                 sid,
                                 extent_px,
                             );
+                        }
+                    }
+                    if let Some(ref sid) = slot_id {
+                        if !stale_generation {
+                            if active_snapshot.layout_generation == 0 {
+                                let _ = runtime.settle_pending_apply_slot(
+                                    sid,
+                                    active_snapshot.apply_epoch,
+                                    active_snapshot.tx_id,
+                                );
+                            } else if let Some(active) = runtime.active_relayout.as_mut() {
+                                if active.generation == active_snapshot.layout_generation {
+                                    active.settled_apply_txs.insert(
+                                        sid.clone(),
+                                        (active_snapshot.apply_epoch, active_snapshot.tx_id),
+                                    );
+                                }
+                            }
                         }
                     }
                     runtime.prune_superseded_in_flight();
@@ -873,6 +980,8 @@ where
                         slot_id.clone(),
                         hwnd,
                         quar.identity_epoch,
+                        0,
+                        quar.tx_id,
                         quar.kind,
                         false,
                         observed.visible,
@@ -1028,6 +1137,8 @@ fn complete_restore_settlement(
     slot_id: Option<String>,
     hwnd: isize,
     identity_epoch: u64,
+    apply_epoch: u64,
+    tx_id: u64,
     kind: MoveKind,
     clamped: bool,
     landed: Rect,
@@ -1104,6 +1215,8 @@ fn complete_restore_settlement(
                 slot.attached_identity = None;
                 slot.last_landed_rect = None;
                 slot.last_landed_generation = None;
+                slot.clear_movesize_tracking();
+                slot.pending_visibility = None;
                 slot.status = match kind {
                     MoveKind::DetachRestore => DockSlotStatus::Disabled,
                     MoveKind::RollbackRestore => DockSlotStatus::Degraded,
@@ -1111,7 +1224,9 @@ fn complete_restore_settlement(
                 };
             }
         }
+        let _ = runtime.settle_pending_apply_removal(sid, apply_epoch, tx_id);
     }
+    runtime.mark_native_sync_dirty();
     runtime.prune_superseded_in_flight();
     runtime.prune_stale_transaction_identities();
     runtime.refresh_tiling_deferred(raw_work_area);
@@ -1307,7 +1422,9 @@ fn timeout_active_move(
             slot.status = DockSlotStatus::Quarantined;
             slot.last_error = Some("move_timed_out".into());
         }
+        runtime.fail_pending_apply_slot(sid, active_snapshot.apply_epoch, tx_id);
     }
+    runtime.mark_native_sync_dirty();
     runtime.prune_superseded_in_flight();
     runtime.refresh_tiling_deferred(raw_work_area);
     runtime.schedule_quarantine_check(now + QUARANTINE_RECONCILE_INTERVAL);

@@ -17,6 +17,13 @@ use std::path::{Path, PathBuf};
 /// Maximum number of retained log lines (oldest are dropped first).
 const LOG_CAP: usize = 500;
 
+/// Outcome of [`Inner::save_dock_geometry_only`] (§7.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockGeometrySaveOutcome {
+    Saved,
+    SkippedUnsavedSlot,
+}
+
 /// One undo/redo entry. The draft config is stored as JSON so snapshots are
 /// cheap to clone and compare (the same representation used for dirty checks).
 ///
@@ -157,6 +164,14 @@ impl Inner {
             selected_profile: active.clone(),
             applied_profile: active.clone(),
         }];
+        let mut dock_runtime = super::dock::DockRuntime::new();
+        dock_runtime.applied_dock_global = cfg.dock.clone();
+        for slot in &cfg.dock.slots {
+            dock_runtime
+                .applied_dock_slots
+                .insert(slot.id.clone(), slot.clone());
+        }
+        dock_runtime.mark_native_sync_dirty();
         Self {
             draft: cfg,
             last_saved_json,
@@ -181,7 +196,7 @@ impl Inner {
             last_zones_loaded: false,
             last_zones_persist_pending: false,
             dock_ownership: crate::core::dock::DockOwnershipRegistry::default(),
-            dock_runtime: super::dock::DockRuntime::new(),
+            dock_runtime,
             #[cfg(test)]
             raw_work_area_override: None,
         }
@@ -752,6 +767,20 @@ impl Inner {
         // Fix 4: a disk reload likewise abandons deferred last-zone
         // mutations (guarded reload + pending clear).
         self.reload_last_zones_guarded();
+        // Reset applied dock snapshot and advance apply_epoch so no stale
+        // pre-reload transaction can promote over the reloaded config (§7.2).
+        self.dock_runtime.bump_apply_epoch();
+        self.dock_runtime.pending_apply_slots.clear();
+        self.dock_runtime.pending_apply_removals.clear();
+        self.dock_runtime.ready_apply_txs.clear();
+        self.dock_runtime.applied_dock_global = self.draft.dock.clone();
+        self.dock_runtime.applied_dock_slots.clear();
+        for slot in &self.draft.dock.slots {
+            self.dock_runtime
+                .applied_dock_slots
+                .insert(slot.id.clone(), slot.clone());
+        }
+        self.dock_runtime.mark_native_sync_dirty();
     }
 
     /// Authoritative zone geometry + short labels for the selected profile.
@@ -966,6 +995,127 @@ impl Inner {
             }
         }
         self.persist_patched_saved(&saved)
+    }
+
+    /// Stage a new explicit Apply epoch for `next_dock` (§7.2).
+    ///
+    /// Increments `apply_epoch` (never incremented by automatic relayouts),
+    /// updates global applied dock flags, and stages `pending_apply_slots` /
+    /// `pending_apply_removals` so each slot promotes into `applied_dock_slots`
+    /// ONLY when its originating transaction for this `apply_epoch` settles cleanly.
+    pub fn begin_dock_apply_epoch(&mut self, next_dock: &crate::core::config::DockConfig) -> u64 {
+        let epoch = self.dock_runtime.bump_apply_epoch();
+        self.dock_runtime.applied_dock_global = next_dock.clone();
+        self.dock_runtime.pending_apply_slots.clear();
+        self.dock_runtime.pending_apply_removals.clear();
+        self.dock_runtime.ready_apply_txs.clear();
+
+        let enabled_ids: std::collections::HashSet<&str> = if next_dock.enabled {
+            next_dock
+                .slots
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| s.id.as_str())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        if next_dock.enabled {
+            for slot in &next_dock.slots {
+                if slot.enabled {
+                    self.dock_runtime.pending_apply_slots.insert(
+                        slot.id.clone(),
+                        super::dock::PendingApplySlot {
+                            apply_epoch: epoch,
+                            originating_tx_id: 0,
+                            config: slot.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let prev_ids: Vec<String> = self
+            .dock_runtime
+            .applied_dock_slots
+            .keys()
+            .cloned()
+            .collect();
+        for prev_id in prev_ids {
+            if !enabled_ids.contains(prev_id.as_str()) {
+                self.dock_runtime.pending_apply_removals.insert(
+                    prev_id,
+                    super::dock::PendingApplyRemoval {
+                        apply_epoch: epoch,
+                        originating_tx_id: 0,
+                    },
+                );
+            }
+        }
+
+        self.dock_runtime.mark_native_sync_dirty();
+        epoch
+    }
+
+    /// Persist ONLY the learned drag geometry for `slot_id`, preserving each
+    /// config's (`Saved`, `Applied`, `Draft`) own `size_unit` (`Px` vs `Percent`)
+    /// independently and never clobbering newer unsaved `Draft` edits (§7.2).
+    pub fn save_dock_geometry_only(
+        &mut self,
+        slot_id: &str,
+        landed_px: i32,
+        axis_extent_px: i32,
+    ) -> Result<DockGeometrySaveOutcome, String> {
+        let pre_drag_applied = self.dock_runtime.applied_dock_slots.get(slot_id).cloned();
+
+        // 1. Update Applied in Applied's own size_unit.
+        if let Some(applied_slot) = self.dock_runtime.applied_dock_slots.get_mut(slot_id) {
+            applied_slot.size_value = crate::core::config::size_value_for_unit(
+                landed_px,
+                applied_slot.size_unit,
+                axis_extent_px,
+                applied_slot.min_size_px,
+                applied_slot.max_size_px,
+            );
+        }
+
+        // 2. Update Draft ONLY if Draft's side/unit/size still matches pre-drag Applied
+        //    (preserving any newer unsaved Draft edits untouched).
+        if let Some(draft_slot) = self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id) {
+            let matches_pre_drag = pre_drag_applied.as_ref().is_some_and(|pre| {
+                draft_slot.side == pre.side
+                    && draft_slot.size_unit == pre.size_unit
+                    && (draft_slot.size_value - pre.size_value).abs() < 0.05
+            });
+            if matches_pre_drag {
+                draft_slot.size_value = crate::core::config::size_value_for_unit(
+                    landed_px,
+                    draft_slot.size_unit,
+                    axis_extent_px,
+                    draft_slot.min_size_px,
+                    draft_slot.max_size_px,
+                );
+                self.bump_draft_rev();
+            }
+        }
+
+        // 3. Reconstruct Saved from baseline (never saving full Draft) and update in
+        //    Saved's own size_unit. If the slot does not exist in Saved yet, return
+        //    `SkippedUnsavedSlot` without touching disk or `last_saved_json`.
+        let mut saved = self.saved_baseline_config()?;
+        let Some(saved_slot) = saved.dock.slots.iter_mut().find(|s| s.id == slot_id) else {
+            return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
+        };
+        saved_slot.size_value = crate::core::config::size_value_for_unit(
+            landed_px,
+            saved_slot.size_unit,
+            axis_extent_px,
+            saved_slot.min_size_px,
+            saved_slot.max_size_px,
+        );
+        self.persist_patched_saved(&saved)?;
+        Ok(DockGeometrySaveOutcome::Saved)
     }
 
     /// Build the full `GET /api/state` snapshot. `work_area`, the shared

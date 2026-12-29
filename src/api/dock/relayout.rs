@@ -9,7 +9,7 @@
 //! and unresolved in-flight geometry across layout generations, and atomically
 //! replaces committed reservations only when all participating slot moves verify cleanly.
 
-use super::coordinator::{detach_slot, detach_slot_with_kind, enqueue_slot_move};
+use super::coordinator::{detach_slot, detach_slot_with_kind, enqueue_slot_move_with_epoch};
 use super::{ActiveRelayout, DockRuntime, DockSlotStatus};
 use crate::core::dock::{
     solve_dock_layout, validate_dock_reservation_set, DockLayoutRequest, DockReservationError,
@@ -139,12 +139,19 @@ where
         if let Some(slot) = runtime.slots.get_mut(&placement.slot_id) {
             slot.side = placement.side;
             slot.reserve_space = placement.reserve_space;
+            slot.last_programmatic_move_at = Some(now);
             if slot.status != DockSlotStatus::Quarantined {
                 slot.status = DockSlotStatus::RelayoutInFlight;
             }
         }
         pending_hwnds.insert(hwnd, placement.slot_id.clone());
-        if let Some(mv) = enqueue_slot_move(
+        let apply_epoch = runtime
+            .pending_apply_slots
+            .get(&placement.slot_id)
+            .filter(|e| e.apply_epoch > 0 && e.apply_epoch == runtime.apply_epoch())
+            .map(|e| e.apply_epoch)
+            .unwrap_or(0);
+        let dispatched_mv = enqueue_slot_move_with_epoch(
             runtime,
             hwnd,
             origin,
@@ -155,9 +162,20 @@ where
             None,
             generation,
             identity_epoch,
+            apply_epoch,
             MoveKind::AttachOrRelayout,
             now,
-        ) {
+        );
+        if apply_epoch > 0 {
+            let tx_id = dispatched_mv
+                .as_ref()
+                .map(|m| m.tx_id)
+                .or_else(|| runtime.queue.queued(hwnd).map(|m| m.tx_id));
+            if let Some(tx_id) = tx_id {
+                runtime.update_pending_apply_tx_for_epoch(&placement.slot_id, apply_epoch, tx_id);
+            }
+        }
+        if let Some(mv) = dispatched_mv {
             dispatched_moves.push(mv);
         }
     }
@@ -175,12 +193,14 @@ where
             landed_rects: HashMap::new(),
             failed_slots: Vec::new(),
             expanded_requests: HashMap::new(),
+            settled_apply_txs: HashMap::new(),
         });
         // Prune any earlier in-flight generation whose queued moves were overwritten by
         // this newer generation so superseded generations never leak reservations or memory.
         runtime.prune_superseded_in_flight();
         runtime.refresh_tiling_deferred(raw_work_area);
     }
+    runtime.mark_native_sync_dirty();
 
     let tiling_deferred = runtime.is_tiling_deferred(raw_work_area);
     Ok(RelayoutDispatch {
@@ -392,6 +412,11 @@ where
                 }
             }
         }
+        if let Some(entry) = runtime.pending_apply_slots.get(sid).cloned() {
+            if entry.apply_epoch == runtime.apply_epoch() {
+                runtime.fail_pending_apply_slot(sid, entry.apply_epoch, entry.originating_tx_id);
+            }
+        }
         runtime.prune_in_flight_slot(failed_generation, sid);
     }
 
@@ -478,11 +503,18 @@ fn finalize_drained_relayout(
 
     let active_exclusions = runtime.active_exclusions_vec();
     match validate_dock_reservation_set(raw_work_area, &entries, &active_exclusions) {
-        Ok(effective_work_area) => RelayoutCommitOutcome::ReadyToCommit {
-            generation: active.generation,
-            entries,
-            effective_work_area,
-        },
+        Ok(effective_work_area) => {
+            if !active.settled_apply_txs.is_empty() {
+                runtime
+                    .ready_apply_txs
+                    .insert(active.generation, active.settled_apply_txs);
+            }
+            RelayoutCommitOutcome::ReadyToCommit {
+                generation: active.generation,
+                entries,
+                effective_work_area,
+            }
+        }
         Err(error) => {
             let failed_slots: Vec<String> =
                 entries.iter().map(|(r, _)| r.slot_id.clone()).collect();

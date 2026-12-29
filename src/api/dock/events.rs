@@ -1,0 +1,995 @@
+//! Runtime WinEvent handlers, drag-end recovery, delayed minimize/restore polling,
+//! DockReconcile, Dock-before-Auto-Snap `WindowShown`, and bounded busy-claim retries
+//! (WP-4 + WP-5, §§5.3, 6.2, 6.3).
+
+use super::coordinator::{attach_slot, detach_slot, handle_identity_verification};
+use super::{
+    DockRuntime, DockSlotStatus, ManagedSlotRuntime, PendingVisibilityTransition,
+    BUSY_CLAIM_DEADLINE, BUSY_CLAIM_MAX_ATTEMPTS, BUSY_CLAIM_RETRY_INTERVAL, DRAG_PROBE_INTERVAL,
+    SELF_MOVE_SUPPRESSION_WINDOW, UIPI_STATIC_FALLBACK_WINDOW, VISIBILITY_POLL_INTERVAL,
+    VISIBILITY_TRANSITION_DEADLINE,
+};
+use crate::core::config::{DockConfig, DockSlotConfig};
+use crate::core::contracts::commands::{DockLifecycleEvent, DockReconcileReasons};
+use crate::core::dock::{DockOwnershipRegistry, DockSide, ObservedWindowState, PendingMove};
+use crate::core::engine_core::Rect;
+use crate::platform::win32::{
+    IdentityVerification, MoveSizeProbe, OriginalWindowState, WindowIdentity,
+};
+use std::time::Instant;
+
+/// Tolerance (`±2 px` per edge) used to ignore self-moves and stationary frames (§5.3).
+pub const GEOMETRY_TOLERANCE_PX: i32 = 2;
+
+/// Outcome of confirming a user drag/resize completion on a docked window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UserMoveSizeOutcome {
+    /// Window remained within its dock strip without thickness change -> snap back.
+    SnapBack { slot_id: String },
+    /// Window was resized along its inner edge (`learn_size_on_drag`) -> persist & relayout.
+    Resized {
+        slot_id: String,
+        landed_px: i32,
+        axis_extent_px: i32,
+    },
+    /// Window was dragged away past `drag_undock_threshold_px` -> cleanly undocked.
+    Undocked {
+        slot_id: String,
+        floating_rect: Rect,
+    },
+}
+
+/// Decision emitted by [`evaluate_window_shown_for_dock`] for a newly shown window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowShownDecision {
+    /// Zero armed dock slots matched: caller may run normal Auto-Snap if `auto_snap_eligible`.
+    RunAutoSnap,
+    /// Matched a unique armed dock slot (caller must claim synchronously via
+    /// `Inner::claim_dock_tentative` and suppress Auto-Snap).
+    ClaimSlot { slot_id: String },
+    /// Multiple competing slots matched the same window: marked `CompetingSlots`,
+    /// suppress Auto-Snap.
+    CompetingSlots { slot_ids: Vec<String> },
+    /// Suppressed (e.g. dock-protected or no-op).
+    NoOp,
+}
+
+/// True when `a` and `b` match within `±tol` px on every edge.
+pub fn rect_within_tolerance(a: Rect, b: Rect, tol: i32) -> bool {
+    (a.x - b.x).abs() <= tol
+        && (a.y - b.y).abs() <= tol
+        && ((a.x + a.w) - (b.x + b.w)).abs() <= tol
+        && ((a.y + a.h) - (b.y + b.h)).abs() <= tol
+}
+
+/// True while `now` is within the `150 ms` self-move suppression window for `slot`.
+pub fn is_within_self_move_suppression(slot: &ManagedSlotRuntime, now: Instant) -> bool {
+    slot.last_programmatic_move_at
+        .is_some_and(|t| now.saturating_duration_since(t) < SELF_MOVE_SUPPRESSION_WINDOW)
+}
+
+/// Compute how far `rect` has been dragged away from the docked edge of `raw_work_area`.
+pub fn edge_drag_away_distance_px(side: DockSide, raw: Rect, rect: Rect) -> i32 {
+    match side {
+        DockSide::Left => (rect.x - raw.x).abs(),
+        DockSide::Right => ((raw.x + raw.w) - (rect.x + rect.w)).abs(),
+        DockSide::Top => (rect.y - raw.y).abs(),
+        DockSide::Bottom => ((raw.y + raw.h) - (rect.y + rect.h)).abs(),
+    }
+}
+
+/// Thickness of `rect` along the slot's dock axis (`w` for Left/Right, `h` for Top/Bottom)
+/// and the corresponding display work-area axis extent.
+pub fn slot_axis_metrics(side: DockSide, raw: Rect, rect: Rect) -> (i32, i32) {
+    match side {
+        DockSide::Left | DockSide::Right => (rect.w, raw.w),
+        DockSide::Top | DockSide::Bottom => (rect.h, raw.h),
+    }
+}
+
+/// Look up the bound slot matching `(hwnd, binding_epoch)`. Drops stale-epoch events.
+pub fn find_slot_id_for_binding(
+    runtime: &DockRuntime,
+    hwnd: isize,
+    binding_epoch: u64,
+) -> Option<String> {
+    if binding_epoch == 0 {
+        return None;
+    }
+    runtime
+        .slots
+        .values()
+        .find(|s| s.attached_hwnd() == Some(hwnd) && s.identity_epoch == binding_epoch)
+        .map(|s| s.slot_id.clone())
+}
+
+/// Process a `DockGeometryBatch` (`EVENT_OBJECT_LOCATIONCHANGE`) with stale-epoch filtering,
+/// `150 ms` self-move suppression, `±2 px` tolerance, and mid-drag suspension (§5.3).
+///
+/// Returns slot IDs that drifted externally and require snap-back / relayout.
+pub fn handle_dock_geometry_batch<FObs>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    raw_work_area: Rect,
+    updates: &[(isize, u64)],
+    now: Instant,
+    mut observe: FObs,
+) -> (Vec<String>, bool)
+where
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+{
+    let mut needs_snapback = Vec::new();
+    let mut state_changed = false;
+
+    for &(hwnd, binding_epoch) in updates {
+        let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) else {
+            // Stale binding_epoch or unbound HWND: drop silently.
+            continue;
+        };
+        if runtime.queue.active(hwnd).is_some() || runtime.queue.is_quarantined(hwnd) {
+            continue;
+        }
+        let Some(observed) = observe(hwnd) else {
+            continue;
+        };
+
+        let (in_movesize, suppressed, expected_rect, status) = {
+            let slot = &runtime.slots[&slot_id];
+            (
+                slot.in_user_movesize,
+                is_within_self_move_suppression(slot, now),
+                slot.last_landed_rect,
+                slot.status,
+            )
+        };
+
+        if in_movesize {
+            // Mid-drag: suspend snap-back and record latest observed frame for UIPI fallback.
+            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                let unchanged = slot.movesize_last_frame.is_some_and(|prev| {
+                    rect_within_tolerance(prev, observed.visible, GEOMETRY_TOLERANCE_PX)
+                });
+                if !unchanged {
+                    slot.movesize_last_frame = Some(observed.visible);
+                    slot.movesize_static_since = Some(now);
+                }
+            }
+            continue;
+        }
+
+        if status == DockSlotStatus::Minimized || observed.is_iconic {
+            continue;
+        }
+
+        if suppressed {
+            continue;
+        }
+
+        if expected_rect
+            .is_some_and(|exp| rect_within_tolerance(exp, observed.visible, GEOMETRY_TOLERANCE_PX))
+        {
+            continue;
+        }
+
+        // External maximize override: cleanly undock and latch `auto_reattach_suppressed`.
+        if observed.is_zoomed {
+            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                slot.attached_identity = None;
+                slot.last_landed_rect = None;
+                slot.last_landed_generation = None;
+                slot.status = DockSlotStatus::Watching;
+                slot.auto_reattach_suppressed = true;
+                slot.clear_movesize_tracking();
+                slot.pending_visibility = None;
+            }
+            runtime.occupied_exclusions.remove(&slot_id);
+            runtime
+                .committed_reservations
+                .retain(|r| r.slot_id != slot_id);
+            ownership.release_hwnd(hwnd);
+            runtime.mark_native_sync_dirty();
+            runtime.refresh_tiling_deferred(raw_work_area);
+            state_changed = true;
+            continue;
+        }
+
+        if !needs_snapback.contains(&slot_id) {
+            needs_snapback.push(slot_id);
+        }
+    }
+
+    (needs_snapback, state_changed)
+}
+
+/// Finalize a confirmed user drag/resize on `slot_id` (either from `MoveSizeEnd` or from
+/// bounded `GetGUIThreadInfo` / UIPI static-frame drag-end recovery).
+pub fn finalize_user_movesize(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    raw_work_area: Rect,
+    slot_id: &str,
+    observed_visible: Rect,
+) -> Option<UserMoveSizeOutcome> {
+    let (hwnd, side, expected_rect, slot_cfg) = {
+        let slot = runtime.slots.get_mut(slot_id)?;
+        slot.clear_movesize_tracking();
+        let hwnd = slot.attached_hwnd()?;
+        let cfg = runtime
+            .applied_dock_slots
+            .get(slot_id)
+            .or_else(|| dock_cfg.slots.iter().find(|s| s.id == slot_id))
+            .cloned();
+        (hwnd, slot.side, slot.last_landed_rect, cfg)
+    };
+
+    let drag_threshold = dock_cfg.drag_undock_threshold_px.max(1);
+    let edge_dist = edge_drag_away_distance_px(side, raw_work_area, observed_visible);
+
+    if edge_dist > drag_threshold {
+        // Titlebar drag-away -> cleanly undock without snapping back, save floating rect if
+        // configured, and latch `auto_reattach_suppressed = true`.
+        let remember_floating = slot_cfg.as_ref().is_some_and(|c| c.remember_floating_rect);
+        if let Some(slot) = runtime.slots.get_mut(slot_id) {
+            if remember_floating {
+                slot.saved_floating_rect = Some(observed_visible);
+            }
+            slot.attached_identity = None;
+            slot.last_landed_rect = None;
+            slot.last_landed_generation = None;
+            slot.status = DockSlotStatus::Watching;
+            slot.auto_reattach_suppressed = true;
+            slot.pending_visibility = None;
+        }
+        runtime.occupied_exclusions.remove(slot_id);
+        runtime
+            .committed_reservations
+            .retain(|r| r.slot_id != slot_id);
+        ownership.release_hwnd(hwnd);
+        runtime.mark_native_sync_dirty();
+        runtime.refresh_tiling_deferred(raw_work_area);
+        return Some(UserMoveSizeOutcome::Undocked {
+            slot_id: slot_id.to_string(),
+            floating_rect: observed_visible,
+        });
+    }
+
+    let (landed_px, axis_extent_px) = slot_axis_metrics(side, raw_work_area, observed_visible);
+    let expected_px = expected_rect.map(|r| slot_axis_metrics(side, raw_work_area, r).0);
+    let thickness_changed =
+        expected_px.is_none_or(|exp| (landed_px - exp).abs() > GEOMETRY_TOLERANCE_PX);
+    let learn_on_drag = slot_cfg.as_ref().is_none_or(|c| c.learn_size_on_drag);
+
+    if thickness_changed && learn_on_drag && landed_px > 0 {
+        return Some(UserMoveSizeOutcome::Resized {
+            slot_id: slot_id.to_string(),
+            landed_px,
+            axis_extent_px,
+        });
+    }
+
+    Some(UserMoveSizeOutcome::SnapBack {
+        slot_id: slot_id.to_string(),
+    })
+}
+
+/// Process a `DockLifecycleBatch` (in-order lifecycle events from `DockEventProducer`).
+///
+/// Returns `(movesize_outcomes, shown_candidates, relayout_needed, state_changed)`.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_dock_lifecycle_batch<FObs, FId>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    raw_work_area: Rect,
+    events: &[DockLifecycleEvent],
+    now: Instant,
+    mut observe: FObs,
+    mut verify_identity: FId,
+) -> (Vec<UserMoveSizeOutcome>, Vec<(isize, bool)>, bool, bool)
+where
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
+    let mut movesize_outcomes = Vec::new();
+    let mut shown_candidates = Vec::new();
+    let mut relayout_needed = false;
+    let mut state_changed = false;
+
+    for ev in events {
+        match *ev {
+            DockLifecycleEvent::MoveSizeStart {
+                hwnd,
+                binding_epoch,
+            } => {
+                if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
+                    if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                        slot.in_user_movesize = true;
+                        slot.movesize_inactive_streak = 0;
+                        slot.movesize_last_frame =
+                            observe(hwnd).map(|o| o.visible).or(slot.last_landed_rect);
+                        slot.movesize_static_since = Some(now);
+                        slot.next_movesize_probe_at = Some(now + DRAG_PROBE_INTERVAL);
+                    }
+                }
+            }
+            DockLifecycleEvent::MoveSizeEnd {
+                hwnd,
+                binding_epoch,
+            } => {
+                if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
+                    let observed_rect = observe(hwnd)
+                        .map(|o| o.visible)
+                        .or_else(|| runtime.slots.get(&slot_id).and_then(|s| s.last_landed_rect))
+                        .unwrap_or(raw_work_area);
+                    if let Some(outcome) = finalize_user_movesize(
+                        runtime,
+                        ownership,
+                        dock_cfg,
+                        raw_work_area,
+                        &slot_id,
+                        observed_rect,
+                    ) {
+                        if matches!(
+                            outcome,
+                            UserMoveSizeOutcome::Undocked { .. }
+                                | UserMoveSizeOutcome::Resized { .. }
+                        ) {
+                            relayout_needed = true;
+                            state_changed = true;
+                        }
+                        movesize_outcomes.push(outcome);
+                    }
+                }
+            }
+            DockLifecycleEvent::MinimizeStart {
+                hwnd,
+                binding_epoch,
+            } => {
+                if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
+                    if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                        // Last-event-wins delayed minimize verification (40ms poll, 600ms deadline).
+                        slot.pending_visibility = Some(PendingVisibilityTransition {
+                            expected_iconic: true,
+                            deadline: now + VISIBILITY_TRANSITION_DEADLINE,
+                            next_poll_at: now,
+                        });
+                    }
+                }
+            }
+            DockLifecycleEvent::MinimizeEnd {
+                hwnd,
+                binding_epoch,
+            } => {
+                if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
+                    if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                        // Last-event-wins delayed restore verification (40ms poll, 600ms deadline).
+                        slot.pending_visibility = Some(PendingVisibilityTransition {
+                            expected_iconic: false,
+                            deadline: now + VISIBILITY_TRANSITION_DEADLINE,
+                            next_poll_at: now,
+                        });
+                    }
+                }
+            }
+            DockLifecycleEvent::Destroyed {
+                hwnd,
+                binding_epoch,
+            } => {
+                let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) else {
+                    continue;
+                };
+                let identity = runtime
+                    .slots
+                    .get(&slot_id)
+                    .and_then(|s| s.attached_identity.clone());
+                let res = identity
+                    .as_ref()
+                    .map(&mut verify_identity)
+                    .unwrap_or(IdentityVerification::ConfirmedGoneOrReplaced);
+                if handle_identity_verification(
+                    runtime,
+                    ownership,
+                    raw_work_area,
+                    hwnd,
+                    binding_epoch,
+                    res,
+                ) {
+                    relayout_needed = true;
+                    state_changed = true;
+                }
+            }
+            DockLifecycleEvent::WindowShown {
+                hwnd,
+                auto_snap_eligible,
+            } => {
+                shown_candidates.push((hwnd, auto_snap_eligible));
+            }
+        }
+    }
+
+    (
+        movesize_outcomes,
+        shown_candidates,
+        relayout_needed,
+        state_changed,
+    )
+}
+
+/// Evaluate bounded `GetGUIThreadInfo` / UIPI static-frame drag-end recovery probes (§5.3).
+#[allow(clippy::too_many_arguments)]
+pub fn step_drag_recovery_probes<FProbe, FObs, FLBtn>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    raw_work_area: Rect,
+    now: Instant,
+    mut probe_movesize: FProbe,
+    mut observe: FObs,
+    mut is_lbutton_down: FLBtn,
+) -> (Vec<UserMoveSizeOutcome>, bool)
+where
+    FProbe: FnMut(isize) -> MoveSizeProbe,
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FLBtn: FnMut() -> bool,
+{
+    let due_slots: Vec<(String, isize)> = runtime
+        .slots
+        .values()
+        .filter(|s| s.in_user_movesize && s.next_movesize_probe_at.is_some_and(|t| now >= t))
+        .filter_map(|s| s.attached_hwnd().map(|h| (s.slot_id.clone(), h)))
+        .collect();
+
+    let mut outcomes = Vec::new();
+    let mut state_changed = false;
+
+    for (slot_id, hwnd) in due_slots {
+        match probe_movesize(hwnd) {
+            MoveSizeProbe::Active => {
+                if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                    slot.movesize_inactive_streak = 0;
+                    slot.next_movesize_probe_at = Some(now + DRAG_PROBE_INTERVAL);
+                }
+            }
+            MoveSizeProbe::Inactive => {
+                let confirmed = if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                    slot.movesize_inactive_streak = slot.movesize_inactive_streak.saturating_add(1);
+                    if slot.movesize_inactive_streak >= 2 {
+                        true
+                    } else {
+                        slot.next_movesize_probe_at = Some(now + DRAG_PROBE_INTERVAL);
+                        false
+                    }
+                } else {
+                    false
+                };
+                if confirmed {
+                    let observed_rect = observe(hwnd)
+                        .map(|o| o.visible)
+                        .or_else(|| runtime.slots.get(&slot_id).and_then(|s| s.last_landed_rect))
+                        .unwrap_or(raw_work_area);
+                    if let Some(outcome) = finalize_user_movesize(
+                        runtime,
+                        ownership,
+                        dock_cfg,
+                        raw_work_area,
+                        &slot_id,
+                        observed_rect,
+                    ) {
+                        state_changed = true;
+                        outcomes.push(outcome);
+                    }
+                }
+            }
+            MoveSizeProbe::Unavailable => {
+                // UIPI fallback: if frame has been unchanged for >= 1,500 ms AND left mouse
+                // button is up, confirm drag end.
+                let observed_rect = observe(hwnd).map(|o| o.visible);
+                let uipi_done = if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                    if let Some(rect) = observed_rect {
+                        let unchanged = slot.movesize_last_frame.is_some_and(|prev| {
+                            rect_within_tolerance(prev, rect, GEOMETRY_TOLERANCE_PX)
+                        });
+                        if !unchanged {
+                            slot.movesize_last_frame = Some(rect);
+                            slot.movesize_static_since = Some(now);
+                            slot.next_movesize_probe_at = Some(now + DRAG_PROBE_INTERVAL);
+                            false
+                        } else {
+                            let static_since = slot.movesize_static_since.get_or_insert(now);
+                            if now.saturating_duration_since(*static_since)
+                                >= UIPI_STATIC_FALLBACK_WINDOW
+                                && !is_lbutton_down()
+                            {
+                                true
+                            } else {
+                                slot.next_movesize_probe_at = Some(now + DRAG_PROBE_INTERVAL);
+                                false
+                            }
+                        }
+                    } else {
+                        slot.next_movesize_probe_at = Some(now + DRAG_PROBE_INTERVAL);
+                        false
+                    }
+                } else {
+                    false
+                };
+                if uipi_done {
+                    let rect = observed_rect
+                        .or_else(|| runtime.slots.get(&slot_id).and_then(|s| s.last_landed_rect))
+                        .unwrap_or(raw_work_area);
+                    if let Some(outcome) = finalize_user_movesize(
+                        runtime,
+                        ownership,
+                        dock_cfg,
+                        raw_work_area,
+                        &slot_id,
+                        rect,
+                    ) {
+                        state_changed = true;
+                        outcomes.push(outcome);
+                    }
+                }
+            }
+        }
+    }
+
+    (outcomes, state_changed)
+}
+
+/// Evaluate delayed minimize/restore verification polls (`40 ms` poll, `600 ms` deadline, §5.3).
+///
+/// Returns `(relayout_needed, state_changed)`.
+pub fn step_visibility_transitions<FVis>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    raw_work_area: Rect,
+    now: Instant,
+    mut probe_visibility: FVis,
+) -> (bool, bool)
+where
+    FVis: FnMut(isize) -> (bool, bool, bool),
+{
+    let due_slots: Vec<(String, isize, u64, PendingVisibilityTransition)> = runtime
+        .slots
+        .values()
+        .filter_map(|s| {
+            let pv = s.pending_visibility?;
+            if now >= pv.next_poll_at || now >= pv.deadline {
+                s.attached_hwnd()
+                    .map(|h| (s.slot_id.clone(), h, s.identity_epoch, pv))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut relayout_needed = false;
+    let mut state_changed = false;
+
+    for (slot_id, hwnd, identity_epoch, pv) in due_slots {
+        let (is_window, _is_visible, is_iconic) = probe_visibility(hwnd);
+        if !is_window {
+            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                slot.pending_visibility = None;
+            }
+            if handle_identity_verification(
+                runtime,
+                ownership,
+                raw_work_area,
+                hwnd,
+                identity_epoch,
+                IdentityVerification::ConfirmedGoneOrReplaced,
+            ) {
+                relayout_needed = true;
+                state_changed = true;
+            }
+            continue;
+        }
+
+        let reached = is_iconic == pv.expected_iconic;
+        let expired = now >= pv.deadline;
+        if !reached && !expired {
+            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                if let Some(ref mut cur) = slot.pending_visibility {
+                    cur.next_poll_at = (now + VISIBILITY_POLL_INTERVAL).min(cur.deadline);
+                }
+            }
+            continue;
+        }
+
+        // Reached target state OR 600 ms deadline expired: clear poll (zero wakeup leak)
+        // and reconcile from actual observed `is_iconic`.
+        if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+            slot.pending_visibility = None;
+            if is_iconic {
+                if slot.status != DockSlotStatus::Minimized {
+                    slot.status = DockSlotStatus::Minimized;
+                    runtime
+                        .committed_reservations
+                        .retain(|r| r.slot_id != slot_id);
+                    runtime.occupied_exclusions.remove(&slot_id);
+                    runtime.mark_native_sync_dirty();
+                    runtime.refresh_tiling_deferred(raw_work_area);
+                    relayout_needed = true;
+                    state_changed = true;
+                }
+            } else if slot.status == DockSlotStatus::Minimized {
+                slot.status = DockSlotStatus::Attached;
+                runtime.mark_native_sync_dirty();
+                relayout_needed = true;
+                state_changed = true;
+            }
+        }
+    }
+
+    (relayout_needed, state_changed)
+}
+
+/// Evaluate `DockReconcile` reasons (`lifecycle_overflow`, `geometry_overflow`,
+/// `startup_hook_ready`, `drag_recovery`) with bounded O(slots) verification (§5.3).
+///
+/// Returns `(drifted_slots, needs_startup_scan, relayout_needed, state_changed)`.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_dock_reconcile<FObs, FId, FProbe>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    raw_work_area: Rect,
+    reasons: DockReconcileReasons,
+    now: Instant,
+    mut observe: FObs,
+    mut verify_identity: FId,
+    mut probe_movesize: FProbe,
+) -> (Vec<String>, bool, bool, bool)
+where
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    FProbe: FnMut(isize) -> MoveSizeProbe,
+{
+    let mut drifted_slots = Vec::new();
+    let mut relayout_needed = false;
+    let mut state_changed = false;
+
+    #[allow(clippy::type_complexity)]
+    let slot_snapshot: Vec<(
+        String,
+        Option<WindowIdentity>,
+        u64,
+        DockSlotStatus,
+        bool,
+        Option<Rect>,
+    )> = runtime
+        .slots
+        .values()
+        .map(|s| {
+            (
+                s.slot_id.clone(),
+                s.attached_identity.clone(),
+                s.identity_epoch,
+                s.status,
+                s.in_user_movesize,
+                s.last_landed_rect,
+            )
+        })
+        .collect();
+
+    if reasons.lifecycle_overflow || reasons.drag_recovery {
+        for (slot_id, identity, epoch, status, in_movesize, _last_rect) in &slot_snapshot {
+            let Some(id) = identity else {
+                continue;
+            };
+            let id_res = verify_identity(id);
+            if id_res == IdentityVerification::ConfirmedGoneOrReplaced {
+                if handle_identity_verification(
+                    runtime,
+                    ownership,
+                    raw_work_area,
+                    id.hwnd,
+                    *epoch,
+                    id_res,
+                ) {
+                    relayout_needed = true;
+                    state_changed = true;
+                }
+                continue;
+            }
+            if let Some(obs) = observe(id.hwnd) {
+                if obs.is_iconic && *status != DockSlotStatus::Minimized {
+                    if let Some(slot) = runtime.slots.get_mut(slot_id) {
+                        slot.status = DockSlotStatus::Minimized;
+                        slot.pending_visibility = None;
+                    }
+                    runtime
+                        .committed_reservations
+                        .retain(|r| r.slot_id != *slot_id);
+                    runtime.occupied_exclusions.remove(slot_id);
+                    runtime.mark_native_sync_dirty();
+                    relayout_needed = true;
+                    state_changed = true;
+                } else if !obs.is_iconic && *status == DockSlotStatus::Minimized {
+                    if let Some(slot) = runtime.slots.get_mut(slot_id) {
+                        slot.status = DockSlotStatus::Attached;
+                        slot.pending_visibility = None;
+                    }
+                    runtime.mark_native_sync_dirty();
+                    relayout_needed = true;
+                    state_changed = true;
+                }
+            }
+            if *in_movesize && probe_movesize(id.hwnd) == MoveSizeProbe::Inactive {
+                let rect = observe(id.hwnd)
+                    .map(|o| o.visible)
+                    .or(*_last_rect)
+                    .unwrap_or(raw_work_area);
+                if finalize_user_movesize(
+                    runtime,
+                    ownership,
+                    dock_cfg,
+                    raw_work_area,
+                    slot_id,
+                    rect,
+                )
+                .is_some()
+                {
+                    relayout_needed = true;
+                    state_changed = true;
+                }
+            }
+        }
+    }
+
+    if reasons.geometry_overflow {
+        for (slot_id, identity, _epoch, status, in_movesize, last_rect) in &slot_snapshot {
+            if *in_movesize || *status != DockSlotStatus::Attached {
+                continue;
+            }
+            let Some(id) = identity else {
+                continue;
+            };
+            if runtime.queue.active(id.hwnd).is_some() || runtime.queue.is_quarantined(id.hwnd) {
+                continue;
+            }
+            let Some(obs) = observe(id.hwnd) else {
+                continue;
+            };
+            if obs.is_iconic {
+                continue;
+            }
+            if last_rect
+                .is_some_and(|exp| !rect_within_tolerance(exp, obs.visible, GEOMETRY_TOLERANCE_PX))
+            {
+                drifted_slots.push(slot_id.clone());
+            }
+        }
+    }
+
+    let _ = now;
+    let needs_startup_scan = reasons.startup_hook_ready || reasons.lifecycle_overflow;
+    (
+        drifted_slots,
+        needs_startup_scan,
+        relayout_needed,
+        state_changed,
+    )
+}
+
+/// Evaluate a newly shown window against armed dock slots BEFORE Auto-Snap (§6.2).
+///
+/// `matches_slot(slot_cfg)` returns whether the window matches that slot's matcher.
+pub fn evaluate_window_shown_for_dock<FMatch>(
+    runtime: &mut DockRuntime,
+    ownership: &DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    hwnd: isize,
+    auto_snap_eligible: bool,
+    mut matches_slot: FMatch,
+) -> WindowShownDecision
+where
+    FMatch: FnMut(&DockSlotConfig) -> bool,
+{
+    if ownership.is_dock_protected(hwnd) {
+        return WindowShownDecision::NoOp;
+    }
+    if dock_cfg.enabled {
+        let mut matched_slots = Vec::new();
+        for slot_cfg in &dock_cfg.slots {
+            if !slot_cfg.enabled {
+                continue;
+            }
+            let slot_rt = runtime.slots.get(&slot_cfg.id);
+            if slot_rt.is_some_and(|s| s.attached_hwnd().is_some()) {
+                continue;
+            }
+            let armed_startup = slot_rt.is_some_and(|s| s.startup_match_deadline.is_some());
+            let suppressed = slot_rt.is_some_and(|s| s.auto_reattach_suppressed);
+            let eligible = armed_startup
+                || (!suppressed
+                    && (slot_cfg.auto_reattach
+                        || slot_cfg.auto_attach_on_startup
+                        || slot_cfg.auto_launch_on_startup));
+            if !eligible {
+                continue;
+            }
+            if matches_slot(slot_cfg) {
+                matched_slots.push(slot_cfg.id.clone());
+            }
+        }
+
+        if matched_slots.len() > 1 {
+            for sid in &matched_slots {
+                if let Some(slot) = runtime.slots.get_mut(sid) {
+                    slot.status = DockSlotStatus::CompetingSlots;
+                    slot.last_error = Some("competing_dock_slots".into());
+                }
+            }
+            return WindowShownDecision::CompetingSlots {
+                slot_ids: matched_slots,
+            };
+        }
+        if let Some(slot_id) = matched_slots.into_iter().next() {
+            return WindowShownDecision::ClaimSlot { slot_id };
+        }
+    }
+
+    if auto_snap_eligible {
+        WindowShownDecision::RunAutoSnap
+    } else {
+        WindowShownDecision::NoOp
+    }
+}
+
+/// Queue a bounded non-fatal retry when `Inner::claim_dock_tentative` returns
+/// `Err("native_mutation_in_progress")` (§3.1).
+#[allow(clippy::too_many_arguments)]
+pub fn queue_busy_claim_retry(
+    runtime: &mut DockRuntime,
+    slot_id: String,
+    identity: WindowIdentity,
+    original_state: OriginalWindowState,
+    desired_visible: Rect,
+    initial_outer: Rect,
+    expected_topmost: Option<bool>,
+    now: Instant,
+) {
+    // Replace any existing busy retry for the same slot or HWND.
+    runtime
+        .busy_claims
+        .retain(|b| b.slot_id != slot_id && b.identity.hwnd != identity.hwnd);
+    runtime.busy_claims.push(super::PendingBusyClaim {
+        slot_id,
+        identity,
+        original_state,
+        desired_visible,
+        initial_outer,
+        expected_topmost,
+        attempts: 0,
+        next_retry_at: now + BUSY_CLAIM_RETRY_INTERVAL,
+        deadline: now + BUSY_CLAIM_DEADLINE,
+    });
+    runtime.mark_native_sync_dirty();
+}
+
+/// Retry any due `PendingBusyClaim` entries using the caller-provided synchronous
+/// `try_claim` (which calls `Inner::claim_dock_tentative`) (§3.1).
+pub fn step_busy_claims<FClaim>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    now: Instant,
+    mut try_claim: FClaim,
+) -> Vec<PendingMove>
+where
+    FClaim: FnMut(&mut DockOwnershipRegistry, isize, &str) -> Result<(), String>,
+{
+    if runtime.is_shutting_down() || runtime.busy_claims.is_empty() {
+        return Vec::new();
+    }
+    let mut dispatched = Vec::new();
+    let mut remaining = Vec::new();
+    let pending = std::mem::take(&mut runtime.busy_claims);
+
+    for mut item in pending {
+        if now < item.next_retry_at && now < item.deadline {
+            remaining.push(item);
+            continue;
+        }
+        item.attempts = item.attempts.saturating_add(1);
+        match try_claim(ownership, item.identity.hwnd, &item.slot_id) {
+            Ok(()) => {
+                if let Ok(Some(mv)) = attach_slot(
+                    runtime,
+                    ownership,
+                    &item.slot_id,
+                    item.identity,
+                    item.original_state,
+                    item.desired_visible,
+                    item.initial_outer,
+                    item.expected_topmost,
+                    now,
+                ) {
+                    dispatched.push(mv);
+                }
+            }
+            Err(err) if err == "native_mutation_in_progress" => {
+                if item.attempts < BUSY_CLAIM_MAX_ATTEMPTS && now < item.deadline {
+                    item.next_retry_at = (now + BUSY_CLAIM_RETRY_INTERVAL).min(item.deadline);
+                    remaining.push(item);
+                } else {
+                    tracing::warn!(
+                        slot_id = %item.slot_id,
+                        hwnd = item.identity.hwnd,
+                        attempts = item.attempts,
+                        "dock busy-claim retry budget exhausted"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    slot_id = %item.slot_id,
+                    hwnd = item.identity.hwnd,
+                    error = %err,
+                    "dock busy-claim retry failed"
+                );
+            }
+        }
+    }
+
+    runtime.busy_claims = remaining;
+    if runtime.busy_claims.is_empty() {
+        runtime.mark_native_sync_dirty();
+    }
+    dispatched
+}
+
+/// Evaluate expired `startup_match_deadline` slots (`10 s`): runs `pre_timeout_scan`
+/// once right before declaring `LaunchTimedOut` (§6.2).
+pub fn step_startup_deadlines<FScan>(
+    runtime: &mut DockRuntime,
+    now: Instant,
+    mut pre_timeout_scan: FScan,
+) -> bool
+where
+    FScan: FnMut(&mut DockRuntime, &str) -> bool,
+{
+    if runtime.is_shutting_down() {
+        return false;
+    }
+    let expired: Vec<String> = runtime
+        .slots
+        .values()
+        .filter(|s| {
+            s.attached_hwnd().is_none() && s.startup_match_deadline.is_some_and(|d| now >= d)
+        })
+        .map(|s| s.slot_id.clone())
+        .collect();
+
+    let mut changed = false;
+    for sid in expired {
+        if pre_timeout_scan(runtime, &sid) {
+            changed = true;
+            continue;
+        }
+        if let Some(slot) = runtime.slots.get_mut(&sid) {
+            slot.startup_match_deadline = None;
+            slot.status = DockSlotStatus::LaunchTimedOut;
+            slot.last_error = Some("launch_timed_out".into());
+            changed = true;
+        }
+        runtime.mark_native_sync_dirty();
+    }
+    changed
+}
+
+/// Cleanly detach a slot when explicitly requested by the user (latches `auto_reattach_suppressed`).
+pub fn manual_detach_slot(
+    runtime: &mut DockRuntime,
+    slot_id: &str,
+    raw_work_area: Rect,
+    current_visible: Rect,
+    now: Instant,
+) -> Result<Option<PendingMove>, String> {
+    if let Some(slot) = runtime.slots.get_mut(slot_id) {
+        slot.auto_reattach_suppressed = true;
+    }
+    detach_slot(runtime, slot_id, raw_work_area, current_visible, now)
+}

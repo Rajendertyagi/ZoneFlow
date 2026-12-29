@@ -7,12 +7,15 @@
 //! - `SetWinEventHook` / `UnhookWinEvent` run strictly on `zoneflow-native` inside
 //!   `set_movesize_hook`, `set_auto_snap`, and `unhook_win_events` (also called from `Drop`).
 
+use super::queue::DockNativeSyncSnapshot;
 use super::{is_resize_cursor, NativeLoop};
-use crate::core::contracts::commands::{Command, CommandPayload};
+use crate::core::contracts::commands::{
+    Command, CommandPayload, DockLifecycleEvent, DockReconcileReasons,
+};
 use crate::core::contracts::dto::RectDto;
 use crate::core::engine_core::Rect;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -20,9 +23,10 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, EVENT_OBJECT_SHOW, EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD,
-    WS_EX_TOOLWINDOW,
+    IsWindow, IsWindowVisible, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 
 /* ===================== WinEvent hooks (F7/F4, Pass 3) ==================== */
@@ -34,22 +38,60 @@ pub(super) const SHOW_SETTLE: Duration = Duration::from_millis(400);
 /// `attempted` entries older than this expire (dropped `AutoSnapResult`
 /// recovery, F7).
 pub(super) const ATTEMPTED_TTL: Duration = Duration::from_secs(30);
-/// Hard bound for the callback pending store between tick drains; the
-/// oldest half is dropped when full (event-storm hardening).
-pub(super) const WIN_EVENT_PENDING_CAP: usize = 1024;
+/// Hard bound for the geometry callback pending store between tick drains.
+pub(super) const WIN_EVENT_GEOMETRY_PENDING_CAP: usize = 512;
+/// Hard bound for the lifecycle callback pending store between tick drains.
+pub(super) const WIN_EVENT_LIFECYCLE_PENDING_CAP: usize = 512;
+/// Local coalesced geometry map cap inside [`DockEventProducer`].
+pub(crate) const DOCK_GEOMETRY_LOCAL_CAP: usize = 64;
+/// Local lifecycle FIFO ring cap inside [`DockEventProducer`].
+pub(crate) const DOCK_LIFECYCLE_LOCAL_CAP: usize = 512;
+/// Max lifecycle events sent in a single `DockLifecycleBatch` command.
+pub(crate) const DOCK_LIFECYCLE_BATCH_LIMIT: usize = 64;
 
 thread_local! {
-    /// Events stored by the WinEvent callback, drained on the native
-    /// 100 ms tick (same thread — thread-local sound, no locks).
-    static WIN_EVENT_PENDING: RefCell<Vec<(isize, u32, Instant)>> =
+    /// Tracked dock HWNDs mirrored on `zoneflow-native` so `win_event_proc`
+    /// pre-filters `EVENT_OBJECT_LOCATIONCHANGE` with zero locks and zero Win32 calls.
+    static DOCK_TRACKED_HWNDS: RefCell<HashMap<isize, u64>> =
+        RefCell::new(HashMap::new());
+    /// Store-only bounded geometry buffer (`EVENT_OBJECT_LOCATIONCHANGE` only).
+    static WIN_EVENT_GEOMETRY_PENDING: RefCell<Vec<isize>> =
         const { RefCell::new(Vec::new()) };
+    /// Store-only latch set when `WIN_EVENT_GEOMETRY_PENDING` overflows.
+    static WIN_EVENT_GEOMETRY_OVERFLOW: Cell<bool> = const { Cell::new(false) };
+    /// Store-only bounded lifecycle buffer (`SHOW`, `DESTROY`, `MOVESIZE*`, `MINIMIZE*`).
+    static WIN_EVENT_LIFECYCLE_PENDING: RefCell<VecDeque<(isize, u32, Instant)>> =
+        const { RefCell::new(VecDeque::new()) };
+    /// Store-only latch set when `WIN_EVENT_LIFECYCLE_PENDING` overflows.
+    static WIN_EVENT_LIFECYCLE_OVERFLOW: Cell<bool> = const { Cell::new(false) };
+    /// Store-only latch set by `overlay_wndproc` on display/work-area/DPI changes.
+    static WORK_AREA_CHANGED_PENDING: Cell<bool> = const { Cell::new(false) };
     /// Reentrancy guard: a nested callback invocation returns immediately.
     static WIN_EVENT_GUARD: Cell<bool> = const { Cell::new(false) };
 }
 
-/// WinEvent callback (F7/F4): store-only by construction — no Win32 calls,
-/// no locks, no message pumping, no allocation beyond the Vec push. All
-/// real work happens on the native tick in `process_win_events`.
+/// Record a display/work-area/DPI change from `overlay_wndproc` (store-only, zero locks).
+pub(super) fn mark_work_area_changed() {
+    WORK_AREA_CHANGED_PENDING.with(|c| c.set(true));
+}
+
+fn take_work_area_changed() -> bool {
+    WORK_AREA_CHANGED_PENDING.with(|c| c.replace(false))
+}
+
+pub(super) fn sync_thread_local_tracked_hwnds(tracked: &HashMap<isize, u64>) {
+    DOCK_TRACKED_HWNDS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.clear();
+            map.extend(tracked.iter().map(|(&h, &ep)| (h, ep)));
+        }
+    });
+}
+
+/// WinEvent callback (F7/F4/Dock): store-only by construction — no Win32 calls,
+/// no locks, no message pumping. Geometry (`LOCATIONCHANGE`) is pre-filtered
+/// against thread-local `DOCK_TRACKED_HWNDS` and isolated from lifecycle events
+/// so geometry storms can never evict `DESTROY`/`SHOW`/`MOVESIZE*`/`MINIMIZE*`.
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -67,18 +109,43 @@ unsafe extern "system" fn win_event_proc(
             return;
         }
         guard.set(true);
-        WIN_EVENT_PENDING.with(|pending| {
-            if let Ok(mut v) = pending.try_borrow_mut() {
-                // Bound the store: a SHOW/MOVESIZESTART storm between
-                // 100 ms ticks drops the oldest half instead of growing
-                // without limit (audit Pass 3 fix 2).
-                if v.len() >= WIN_EVENT_PENDING_CAP {
-                    let drop_n = v.len() / 2;
-                    v.drain(..drop_n);
-                }
-                v.push((hwnd.0 as isize, event, Instant::now()));
+        let raw_hwnd = hwnd.0 as isize;
+        if event == EVENT_OBJECT_LOCATIONCHANGE {
+            let tracked = DOCK_TRACKED_HWNDS.with(|t| {
+                t.try_borrow()
+                    .map(|m| m.contains_key(&raw_hwnd))
+                    .unwrap_or(false)
+            });
+            if tracked {
+                WIN_EVENT_GEOMETRY_PENDING.with(|pending| {
+                    if let Ok(mut v) = pending.try_borrow_mut() {
+                        if v.len() >= WIN_EVENT_GEOMETRY_PENDING_CAP {
+                            let drop_n = v.len() / 2;
+                            v.drain(..drop_n);
+                            WIN_EVENT_GEOMETRY_OVERFLOW.with(|ov| ov.set(true));
+                        }
+                        v.push(raw_hwnd);
+                    }
+                });
             }
-        });
+        } else {
+            WIN_EVENT_LIFECYCLE_PENDING.with(|pending| {
+                if let Ok(mut q) = pending.try_borrow_mut() {
+                    if q.len() >= WIN_EVENT_LIFECYCLE_PENDING_CAP {
+                        // Prefer evicting oldest non-DESTROY; if all are DESTROY, evict oldest DESTROY.
+                        if let Some(pos) =
+                            q.iter().position(|(_, ev, _)| *ev != EVENT_OBJECT_DESTROY)
+                        {
+                            q.remove(pos);
+                        } else {
+                            q.pop_front();
+                        }
+                        WIN_EVENT_LIFECYCLE_OVERFLOW.with(|ov| ov.set(true));
+                    }
+                    q.push_back((raw_hwnd, event, Instant::now()));
+                }
+            });
+        }
         guard.set(false);
     });
 }
@@ -143,6 +210,204 @@ pub(crate) fn auto_snap_eligible(f: &AutoSnapFacts) -> bool {
         return false;
     }
     true
+}
+
+/// Cheap pre-filter for a `SHOW` candidate when Dock is watching for new windows.
+/// Rejects tooltips/menus/shell/own-process/dock-protected/minimized/invisible
+/// windows on `zoneflow-native` before crossing to `zoneflow-worker`.
+pub(crate) fn dock_show_candidate_eligible(f: &AutoSnapFacts) -> bool {
+    if !f.visible || f.minimized || f.child || f.cloaked || f.in_dock_protected {
+        return false;
+    }
+    if f.pid == f.own_pid {
+        return false;
+    }
+    if AUTO_SNAP_EXCLUDED_CLASSES
+        .iter()
+        .any(|c| f.class.eq_ignore_ascii_case(c))
+    {
+        return false;
+    }
+    true
+}
+
+/// Fixed-credit (hard constant `<= 4` commands in `cmd_tx`) native-side Dock
+/// event producer. Pure (no Win32 calls) so every credit, overflow, causal-order,
+/// and churn invariant is unit-testable headlessly.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DockEventProducer {
+    pub tracked_hwnds: HashMap<isize, u64>,
+    pub watching_show: bool,
+    pub hooks_needed: bool,
+    pub state_gen: u64,
+    pending_geometry: HashMap<isize, u64>,
+    pending_lifecycle: VecDeque<DockLifecycleEvent>,
+    pending_work_area: bool,
+    pending_reconcile: DockReconcileReasons,
+    geometry_sent_gen: u64,
+    geometry_ack_gen: u64,
+    lifecycle_sent_gen: u64,
+    lifecycle_ack_gen: u64,
+    work_area_sent_gen: u64,
+    work_area_ack_gen: u64,
+    reconcile_sent_gen: u64,
+    reconcile_ack_gen: u64,
+}
+
+impl DockEventProducer {
+    /// Apply an out-of-band [`DockNativeSyncSnapshot`] from `NativeQueue`.
+    ///
+    /// Returns `(state_changed, watching_show_newly_enabled)`.
+    /// Credits are NEVER released by `state_gen` or `tracked_hwnds` changes —
+    /// only by advancing the 4 scalar `*_ack_gen` counters.
+    pub fn apply_sync(&mut self, snap: &DockNativeSyncSnapshot) -> (bool, bool) {
+        let mut state_changed = false;
+        let mut watching_show_newly_enabled = false;
+        if snap.state_gen > self.state_gen
+            || snap.watching_show != self.watching_show
+            || snap.hooks_needed != self.hooks_needed
+        {
+            if snap.watching_show && !self.watching_show {
+                watching_show_newly_enabled = true;
+            }
+            self.tracked_hwnds = snap.tracked_hwnds.clone();
+            self.watching_show = snap.watching_show;
+            self.hooks_needed = snap.hooks_needed;
+            self.state_gen = self.state_gen.max(snap.state_gen);
+            state_changed = true;
+        }
+        self.geometry_ack_gen = self.geometry_ack_gen.max(snap.acks.geometry_ack_gen);
+        self.lifecycle_ack_gen = self.lifecycle_ack_gen.max(snap.acks.lifecycle_ack_gen);
+        self.work_area_ack_gen = self.work_area_ack_gen.max(snap.acks.work_area_ack_gen);
+        self.reconcile_ack_gen = self.reconcile_ack_gen.max(snap.acks.reconcile_ack_gen);
+        (state_changed, watching_show_newly_enabled)
+    }
+
+    pub fn tracked_binding_epoch(&self, hwnd: isize) -> Option<u64> {
+        self.tracked_hwnds.get(&hwnd).copied()
+    }
+
+    pub fn record_geometry(&mut self, hwnd: isize) {
+        let Some(&binding_epoch) = self.tracked_hwnds.get(&hwnd) else {
+            return;
+        };
+        if let std::collections::hash_map::Entry::Occupied(mut e) =
+            self.pending_geometry.entry(hwnd)
+        {
+            e.insert(binding_epoch);
+            return;
+        }
+        if self.pending_geometry.len() >= DOCK_GEOMETRY_LOCAL_CAP {
+            self.pending_reconcile.geometry_overflow = true;
+            return;
+        }
+        self.pending_geometry.insert(hwnd, binding_epoch);
+    }
+
+    pub fn record_geometry_overflow(&mut self) {
+        self.pending_reconcile.geometry_overflow = true;
+    }
+
+    pub fn record_lifecycle_overflow(&mut self) {
+        self.pending_reconcile.lifecycle_overflow = true;
+    }
+
+    pub fn record_work_area_changed(&mut self) {
+        self.pending_work_area = true;
+    }
+
+    pub fn record_reconcile(&mut self, reasons: DockReconcileReasons) {
+        self.pending_reconcile.merge(reasons);
+    }
+
+    /// Push one lifecycle event into the strictly bounded FIFO ring (cap 512).
+    /// Collapses only *consecutive* identical events (never reorders distinct
+    /// events); on overflow, evicts oldest non-`Destroyed` if present else
+    /// oldest `Destroyed` and latches `lifecycle_overflow`.
+    pub fn record_lifecycle(&mut self, event: DockLifecycleEvent) {
+        if self.pending_lifecycle.back() == Some(&event) {
+            return;
+        }
+        if self.pending_lifecycle.len() >= DOCK_LIFECYCLE_LOCAL_CAP {
+            if let Some(pos) = self
+                .pending_lifecycle
+                .iter()
+                .position(|e| !matches!(e, DockLifecycleEvent::Destroyed { .. }))
+            {
+                self.pending_lifecycle.remove(pos);
+            } else {
+                self.pending_lifecycle.pop_front();
+            }
+            self.pending_reconcile.lifecycle_overflow = true;
+        }
+        self.pending_lifecycle.push_back(event);
+    }
+
+    /// Emit at most 1 in-flight batch per channel (hard constant `<= 4`
+    /// commands total across all dock producers).
+    pub fn flush(&mut self, mut emit: impl FnMut(CommandPayload) -> bool) {
+        // 1. DockGeometryBatch (1 global credit)
+        if self.geometry_sent_gen == self.geometry_ack_gen && !self.pending_geometry.is_empty() {
+            let next_gen = self.geometry_sent_gen.saturating_add(1);
+            let updates: Vec<(isize, u64)> = self
+                .pending_geometry
+                .iter()
+                .map(|(&h, &e)| (h, e))
+                .collect();
+            if emit(CommandPayload::DockGeometryBatch {
+                gen: next_gen,
+                updates,
+            }) {
+                self.geometry_sent_gen = next_gen;
+                self.pending_geometry.clear();
+            }
+        }
+
+        // 2. DockLifecycleBatch (1 global credit, up to 64 FIFO events/batch)
+        if self.lifecycle_sent_gen == self.lifecycle_ack_gen && !self.pending_lifecycle.is_empty() {
+            let next_gen = self.lifecycle_sent_gen.saturating_add(1);
+            let count = self.pending_lifecycle.len().min(DOCK_LIFECYCLE_BATCH_LIMIT);
+            let events: Vec<DockLifecycleEvent> =
+                self.pending_lifecycle.iter().take(count).copied().collect();
+            if emit(CommandPayload::DockLifecycleBatch {
+                gen: next_gen,
+                events,
+            }) {
+                self.lifecycle_sent_gen = next_gen;
+                self.pending_lifecycle.drain(..count);
+            }
+        }
+
+        // 3. DockWorkAreaChanged (1 global credit, coalesced latest-wins)
+        if self.work_area_sent_gen == self.work_area_ack_gen && self.pending_work_area {
+            let next_gen = self.work_area_sent_gen.saturating_add(1);
+            if emit(CommandPayload::DockWorkAreaChanged { gen: next_gen }) {
+                self.work_area_sent_gen = next_gen;
+                self.pending_work_area = false;
+            }
+        }
+
+        // 4. DockReconcile (1 global credit, coalesced bitwise-OR reasons)
+        if self.reconcile_sent_gen == self.reconcile_ack_gen && !self.pending_reconcile.is_empty() {
+            let next_gen = self.reconcile_sent_gen.saturating_add(1);
+            let reasons = self.pending_reconcile;
+            if emit(CommandPayload::DockReconcile {
+                gen: next_gen,
+                reasons,
+            }) {
+                self.reconcile_sent_gen = next_gen;
+                self.pending_reconcile = DockReconcileReasons::default();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn in_flight_credits(&self) -> usize {
+        usize::from(self.geometry_sent_gen > self.geometry_ack_gen)
+            + usize::from(self.lifecycle_sent_gen > self.lifecycle_ack_gen)
+            + usize::from(self.work_area_sent_gen > self.work_area_ack_gen)
+            + usize::from(self.reconcile_sent_gen > self.reconcile_ack_gen)
+    }
 }
 
 /// SHOW settle-debounce state (F7): first-seen `Instant` per hwnd; a hwnd
@@ -332,10 +597,65 @@ fn gather_auto_snap_facts(
 }
 
 impl NativeLoop {
-    /// Install/unhook ONLY the MOVESIZESTART hook (F4 drag-start restore),
-    /// gated by `restore_unsnap_size`. Idempotent via handle null checks.
-    pub(super) fn set_movesize_hook(&mut self, enabled: bool) {
-        if enabled && self.movesize_hook.0.is_null() {
+    /// Reconcile `EVENT_OBJECT_SHOW` hook lifetime against
+    /// `self.auto_snap_enabled || self.dock_producer.watching_show`.
+    /// When transitioning uninstalled → installed while `watching_show == true`,
+    /// bumps out-of-band `show_hook_installed_gen` and triggers
+    /// `DockReconcile(startup_hook_ready)`.
+    pub(super) fn reconcile_show_hook(&mut self, watching_show_newly_enabled: bool) {
+        let want_show = self.auto_snap_enabled || self.dock_producer.watching_show;
+        let was_installed = !self.show_hook.0.is_null();
+        if want_show && !was_installed {
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            // SAFETY: `win_event_proc` is a plain extern "system" fn with
+            // the WINEVENTPROC signature; hmod None (out-of-context, no DLL injection).
+            let show_hook = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_SHOW,
+                    EVENT_OBJECT_SHOW,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                )
+            };
+            if show_hook.0.is_null() {
+                tracing::warn!("SHOW hook installation failed");
+                return;
+            }
+            self.show_hook = show_hook;
+            tracing::info!("SHOW hook installed");
+            if self.dock_producer.watching_show {
+                self.queue.bump_show_hook_installed_gen();
+                self.dock_producer.record_reconcile(DockReconcileReasons {
+                    startup_hook_ready: true,
+                    ..Default::default()
+                });
+            }
+        } else if want_show && was_installed && watching_show_newly_enabled {
+            self.queue.bump_show_hook_installed_gen();
+            self.dock_producer.record_reconcile(DockReconcileReasons {
+                startup_hook_ready: true,
+                ..Default::default()
+            });
+        } else if !want_show && was_installed {
+            // SAFETY: `self.show_hook` is a live handle installed on this thread
+            // and not yet unhooked (nulled immediately below).
+            unsafe {
+                let _ = UnhookWinEvent(self.show_hook);
+            }
+            self.show_hook = HWINEVENTHOOK(std::ptr::null_mut());
+            self.show_debounce.clear();
+            tracing::info!("SHOW hook removed");
+        }
+    }
+
+    /// Install/unhook ONLY the MOVESIZESTART hook, gated by
+    /// `self.drag_snap.restore_unsnap_size || self.dock_producer.hooks_needed`.
+    pub(super) fn set_movesize_hook(&mut self, _enabled: bool) {
+        let want = self.drag_snap.restore_unsnap_size || self.dock_producer.hooks_needed;
+        if want && self.movesize_hook.0.is_null() {
             // SAFETY: `win_event_proc` is a plain extern "system" fn with
             // the WINEVENTPROC signature; hmod None (out-of-context).
             let hook = unsafe {
@@ -351,78 +671,115 @@ impl NativeLoop {
             };
             if hook.0.is_null() {
                 tracing::warn!(
-                    "MOVESIZESTART hook installation failed; drag-start restore stays off"
+                    "MOVESIZESTART hook installation failed; drag-start restore/dock movesize off"
                 );
                 return;
             }
             self.movesize_hook = hook;
-            tracing::info!("MOVESIZESTART hook installed (drag-start restore)");
-        } else if !enabled && !self.movesize_hook.0.is_null() {
+            tracing::info!("MOVESIZESTART hook installed");
+        } else if !want && !self.movesize_hook.0.is_null() {
             // SAFETY: `self.movesize_hook` is a live handle installed on
             // this thread and not yet unhooked (nulled immediately below).
             unsafe {
                 let _ = UnhookWinEvent(self.movesize_hook);
             }
             self.movesize_hook = HWINEVENTHOOK(std::ptr::null_mut());
-            tracing::info!("MOVESIZESTART hook removed (restore-unsnap off)");
+            tracing::info!("MOVESIZESTART hook removed");
+        }
+    }
+
+    /// Install/unhook dock-only WinEvent hooks (`MOVESIZEEND`, `MINIMIZE*`,
+    /// `DESTROY`, `LOCATIONCHANGE`) strictly gated by `dock_producer.hooks_needed`.
+    pub(super) fn reconcile_dock_hooks(&mut self) {
+        let want = self.dock_producer.hooks_needed;
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let specs = [
+            (
+                EVENT_SYSTEM_MOVESIZEEND,
+                EVENT_SYSTEM_MOVESIZEEND,
+                &mut self.dock_movesize_end_hook,
+                "dock MOVESIZEEND",
+            ),
+            (
+                EVENT_SYSTEM_MINIMIZESTART,
+                EVENT_SYSTEM_MINIMIZEEND,
+                &mut self.dock_minimize_hook,
+                "dock MINIMIZE",
+            ),
+            (
+                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_DESTROY,
+                &mut self.dock_destroy_hook,
+                "dock DESTROY",
+            ),
+            (
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                &mut self.dock_location_hook,
+                "dock LOCATIONCHANGE",
+            ),
+        ];
+        for (min_ev, max_ev, slot, label) in specs {
+            if want && slot.0.is_null() {
+                // SAFETY: `win_event_proc` is a plain extern "system" fn; out-of-context hook.
+                let h = unsafe {
+                    SetWinEventHook(min_ev, max_ev, None, Some(win_event_proc), 0, 0, flags)
+                };
+                if h.0.is_null() {
+                    tracing::warn!(hook = label, "dock WinEvent hook installation failed");
+                } else {
+                    *slot = h;
+                    tracing::info!(hook = label, "dock WinEvent hook installed");
+                }
+            } else if !want && !slot.0.is_null() {
+                // SAFETY: live handle installed on this thread; nulled immediately below.
+                unsafe {
+                    let _ = UnhookWinEvent(*slot);
+                }
+                *slot = HWINEVENTHOOK(std::ptr::null_mut());
+                tracing::info!(hook = label, "dock WinEvent hook removed");
+            }
+        }
+        self.set_movesize_hook(self.drag_snap.restore_unsnap_size);
+    }
+
+    /// Sync out-of-band dock native state & scalar acks from `NativeQueue`,
+    /// updating thread-local `DOCK_TRACKED_HWNDS` and gated hook lifetimes.
+    pub(super) fn sync_dock_native_state(&mut self) {
+        let snap = self.queue.dock_sync_snapshot();
+        let (state_changed, watching_show_newly_enabled) = self.dock_producer.apply_sync(&snap);
+        if state_changed {
+            sync_thread_local_tracked_hwnds(&self.dock_producer.tracked_hwnds);
+            self.reconcile_dock_hooks();
+            self.reconcile_show_hook(watching_show_newly_enabled);
         }
     }
 
     /// Install/unhook ONLY the SHOW hook (F7 auto-snap) to match the
-    /// auto-snap toggle. The MOVESIZESTART hook (F4 drag-start restore) is
-    /// gated separately by `restore_unsnap_size` via
-    /// [`Self::set_movesize_hook`] (audit Pass 3 fix 1: separate lifecycles).
-    /// Idempotent: enabling while enabled (or disabling while disabled) is
-    /// a no-op. A null handle from `SetWinEventHook` logs a warning and
-    /// leaves the feature off.
+    /// auto-snap toggle.
     pub(super) fn set_auto_snap(&mut self, enabled: bool) {
         if enabled == self.auto_snap_enabled {
             return;
         }
-        if enabled {
-            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-            // SAFETY: `win_event_proc` is a plain extern "system" fn with
-            // the WINEVENTPROC signature; hmod None (out-of-context, no
-            // DLL injection); idProcess/idThread 0 = all processes/threads.
-            let show_hook = unsafe {
-                SetWinEventHook(
-                    EVENT_OBJECT_SHOW,
-                    EVENT_OBJECT_SHOW,
-                    None,
-                    Some(win_event_proc),
-                    0,
-                    0,
-                    flags,
-                )
-            };
-            if show_hook.0.is_null() {
-                tracing::warn!("SHOW hook installation failed; auto-snap stays off");
-                return;
-            }
-            self.show_hook = show_hook;
-            self.auto_snap_enabled = true;
-            tracing::info!("SHOW hook installed (auto-snap)");
-        } else {
-            if !self.show_hook.0.is_null() {
-                // SAFETY: `self.show_hook` is a live handle installed on
-                // this thread and not yet unhooked (nulled immediately below).
-                unsafe {
-                    let _ = UnhookWinEvent(self.show_hook);
-                }
-                self.show_hook = HWINEVENTHOOK(std::ptr::null_mut());
-            }
-            self.auto_snap_enabled = false;
-            self.show_debounce.clear();
+        self.auto_snap_enabled = enabled;
+        if !enabled {
             self.attempted.clear();
             self.snapped.clear();
-            tracing::info!("SHOW hook removed (auto-snap off)");
         }
+        self.reconcile_show_hook(false);
     }
 
-    /// Unhook both WinEvent hooks exactly once (handles nulled after the
+    /// Unhook all WinEvent hooks exactly once (handles nulled after the
     /// call, so repeat calls are no-ops).
     pub(super) fn unhook_win_events(&mut self) {
-        for hook in [&mut self.show_hook, &mut self.movesize_hook] {
+        for hook in [
+            &mut self.show_hook,
+            &mut self.movesize_hook,
+            &mut self.dock_movesize_end_hook,
+            &mut self.dock_minimize_hook,
+            &mut self.dock_destroy_hook,
+            &mut self.dock_location_hook,
+        ] {
             if !hook.0.is_null() {
                 // SAFETY: `hook` is a live handle installed on this thread
                 // and not yet unhooked (nulled immediately below).
@@ -465,52 +822,173 @@ impl NativeLoop {
     /// `AutoSnapWindow`; MOVESIZESTART → drag-start restore. Runs every
     /// loop iteration; cheap when no events are pending.
     pub(super) fn process_win_events(&mut self, cmd_tx: &mpsc::Sender<Command>) {
-        let events = WIN_EVENT_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        // 1. Always sync out-of-band dock state + 4 scalar acks first (immune to FIFO overflow).
+        self.sync_dock_native_state();
+
+        // 2. Work-area / DPI change latched by overlay_wndproc.
+        if take_work_area_changed() {
+            self.work = crate::platform::win32::work_area();
+            self.overlay_full_dirty = true;
+            if self.dock_producer.hooks_needed || self.dock_producer.watching_show {
+                self.dock_producer.record_work_area_changed();
+            }
+        }
+
+        // 3. Drain store-only geometry buffer (`LOCATIONCHANGE`, pre-filtered).
+        if WIN_EVENT_GEOMETRY_OVERFLOW.with(|ov| ov.replace(false)) {
+            self.dock_producer.record_geometry_overflow();
+        }
+        let geo_hwnds = WIN_EVENT_GEOMETRY_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        for hwnd in geo_hwnds {
+            self.dock_producer.record_geometry(hwnd);
+        }
+
+        // 4. Drain store-only lifecycle buffer (`SHOW`, `DESTROY`, `MOVESIZE*`, `MINIMIZE*`).
+        if WIN_EVENT_LIFECYCLE_OVERFLOW.with(|ov| ov.replace(false)) {
+            self.dock_producer.record_lifecycle_overflow();
+        }
+        let events = WIN_EVENT_LIFECYCLE_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
         let now = Instant::now();
         for (hwnd, event, at) in events {
             match event {
                 EVENT_OBJECT_SHOW => self.show_debounce.observe(hwnd, at),
-                EVENT_SYSTEM_MOVESIZESTART => self.on_move_size_start(hwnd, cmd_tx),
+                EVENT_SYSTEM_MOVESIZESTART => {
+                    if let Some(binding_epoch) = self.dock_producer.tracked_binding_epoch(hwnd) {
+                        self.dock_producer
+                            .record_lifecycle(DockLifecycleEvent::MoveSizeStart {
+                                hwnd,
+                                binding_epoch,
+                            });
+                    }
+                    self.on_move_size_start(hwnd, cmd_tx);
+                }
+                EVENT_SYSTEM_MOVESIZEEND => {
+                    if let Some(binding_epoch) = self.dock_producer.tracked_binding_epoch(hwnd) {
+                        self.dock_producer
+                            .record_lifecycle(DockLifecycleEvent::MoveSizeEnd {
+                                hwnd,
+                                binding_epoch,
+                            });
+                    }
+                }
+                EVENT_SYSTEM_MINIMIZESTART => {
+                    if let Some(binding_epoch) = self.dock_producer.tracked_binding_epoch(hwnd) {
+                        self.dock_producer
+                            .record_lifecycle(DockLifecycleEvent::MinimizeStart {
+                                hwnd,
+                                binding_epoch,
+                            });
+                    }
+                }
+                EVENT_SYSTEM_MINIMIZEEND => {
+                    if let Some(binding_epoch) = self.dock_producer.tracked_binding_epoch(hwnd) {
+                        self.dock_producer
+                            .record_lifecycle(DockLifecycleEvent::MinimizeEnd {
+                                hwnd,
+                                binding_epoch,
+                            });
+                    }
+                }
+                EVENT_OBJECT_DESTROY => {
+                    if let Some(binding_epoch) = self.dock_producer.tracked_binding_epoch(hwnd) {
+                        self.dock_producer
+                            .record_lifecycle(DockLifecycleEvent::Destroyed {
+                                hwnd,
+                                binding_epoch,
+                            });
+                    }
+                }
                 _ => {}
             }
         }
+
+        // 5. SHOW settle debounce (400 ms) — preserve exact Auto-Snap parity.
         self.prune_auto_snap_sets(now);
-        if !self.auto_snap_enabled || !self.enabled {
-            // Feature off or layout disabled: never send, never accumulate.
+        let dock_watching = self.dock_producer.watching_show;
+        let auto_snap_active = self.auto_snap_enabled && self.enabled;
+        if !auto_snap_active && !dock_watching {
             self.show_debounce.clear();
-            return;
-        }
-        let ready = self.show_debounce.ready(now, SHOW_SETTLE);
-        if ready.is_empty() {
-            return;
-        }
-        let min_window_px = crate::core::config::loaded_settings().min_window_px;
-        for hwnd in ready {
-            let dock_protected = self.queue.is_dock_protected(hwnd);
-            if self.attempted.contains_key(&hwnd) || self.snapped.contains(&hwnd) || dock_protected
-            {
-                continue;
+        } else {
+            let ready = self.show_debounce.ready(now, SHOW_SETTLE);
+            if !ready.is_empty() {
+                let min_window_px = crate::core::config::loaded_settings().min_window_px;
+                if !dock_watching {
+                    // Exact no-dock Auto-Snap fast path unchanged.
+                    for hwnd in ready {
+                        let dock_protected = self.queue.is_dock_protected(hwnd);
+                        if self.attempted.contains_key(&hwnd)
+                            || self.snapped.contains(&hwnd)
+                            || dock_protected
+                        {
+                            continue;
+                        }
+                        let facts = gather_auto_snap_facts(
+                            hwnd,
+                            min_window_px,
+                            &self.attempted,
+                            &self.snapped,
+                            dock_protected,
+                        );
+                        if !auto_snap_eligible(&facts) {
+                            continue;
+                        }
+                        self.attempted.insert(hwnd, now);
+                        let (reply, _) = oneshot::channel();
+                        if let Err(e) = cmd_tx.send(Command {
+                            payload: CommandPayload::AutoSnapWindow { hwnd },
+                            reply,
+                        }) {
+                            tracing::warn!(
+                                error = %e,
+                                hwnd,
+                                "failed to forward auto-snap to worker"
+                            );
+                            self.attempted.remove(&hwnd);
+                        }
+                    }
+                } else {
+                    // Dock-watching path: preserve SHOW_SETTLE + auto_snap_eligible + attempted/snapped.
+                    for hwnd in ready {
+                        if !window_alive(hwnd) {
+                            continue;
+                        }
+                        let dock_protected = self.queue.is_dock_protected(hwnd);
+                        let facts = gather_auto_snap_facts(
+                            hwnd,
+                            min_window_px,
+                            &self.attempted,
+                            &self.snapped,
+                            dock_protected,
+                        );
+                        let dock_candidate = dock_show_candidate_eligible(&facts);
+                        let auto_snap_ok = auto_snap_active && auto_snap_eligible(&facts);
+                        if !dock_candidate && !auto_snap_ok {
+                            continue;
+                        }
+                        if auto_snap_ok {
+                            self.attempted.insert(hwnd, now);
+                        }
+                        self.dock_producer
+                            .record_lifecycle(DockLifecycleEvent::WindowShown {
+                                hwnd,
+                                auto_snap_eligible: auto_snap_ok,
+                            });
+                    }
+                }
             }
-            let facts = gather_auto_snap_facts(
-                hwnd,
-                min_window_px,
-                &self.attempted,
-                &self.snapped,
-                dock_protected,
-            );
-            if !auto_snap_eligible(&facts) {
-                continue;
-            }
-            self.attempted.insert(hwnd, now);
+        }
+
+        // 6. Flush bounded fixed-credit dock batches (hard constant <= 4 in-flight).
+        self.dock_producer.flush(|payload| {
             let (reply, _) = oneshot::channel();
-            if let Err(e) = cmd_tx.send(Command {
-                payload: CommandPayload::AutoSnapWindow { hwnd },
-                reply,
-            }) {
-                tracing::warn!(error = %e, hwnd, "failed to forward auto-snap to worker");
-                self.attempted.remove(&hwnd);
+            match cmd_tx.send(Command { payload, reply }) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to forward dock batch to worker");
+                    false
+                }
             }
-        }
+        });
     }
 
     /// Prune attempted/snapped/debounce by `IsWindow` (only when

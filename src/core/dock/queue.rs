@@ -138,6 +138,10 @@ pub struct PendingMove {
     /// Monotonic identity epoch tying this move to a specific captured `WindowIdentity`
     /// so destroyed-identity cleanup never wipes a newer attachment on a recycled HWND.
     pub identity_epoch: u64,
+    /// Monotonic explicit-Apply epoch this move belongs to (`0` for non-Apply moves).
+    /// Carried forward across automatic relayouts so pending Apply snapshots survive
+    /// `layout_generation` bumps while older transactions never promote newer configs.
+    pub apply_epoch: u64,
     pub kind: MoveKind,
     pub phase: MoveAttemptPhase,
 }
@@ -167,6 +171,7 @@ impl PendingMove {
             expected_topmost: None,
             layout_generation: 0,
             identity_epoch: 0,
+            apply_epoch: 0,
             kind: MoveKind::AttachOrRelayout,
             phase: MoveAttemptPhase::PendingApply { origin_visible },
         }
@@ -198,6 +203,11 @@ impl PendingMove {
 
     pub fn with_kind(mut self, kind: MoveKind) -> Self {
         self.kind = kind;
+        self
+    }
+
+    pub fn with_apply_epoch(mut self, apply_epoch: u64) -> Self {
+        self.apply_epoch = apply_epoch;
         self
     }
 

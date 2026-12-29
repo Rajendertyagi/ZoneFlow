@@ -46,6 +46,61 @@ pub struct TrayMenuState {
     pub enabled: bool,
 }
 
+/// Tracked-window and startup lifecycle events delivered in exact FIFO WinEvent
+/// causal order via [`CommandPayload::DockLifecycleBatch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockLifecycleEvent {
+    WindowShown {
+        hwnd: isize,
+        auto_snap_eligible: bool,
+    },
+    Destroyed {
+        hwnd: isize,
+        binding_epoch: u64,
+    },
+    MoveSizeStart {
+        hwnd: isize,
+        binding_epoch: u64,
+    },
+    MoveSizeEnd {
+        hwnd: isize,
+        binding_epoch: u64,
+    },
+    MinimizeStart {
+        hwnd: isize,
+        binding_epoch: u64,
+    },
+    MinimizeEnd {
+        hwnd: isize,
+        binding_epoch: u64,
+    },
+}
+
+/// Coalesced bitwise-OR reasons for [`CommandPayload::DockReconcile`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DockReconcileReasons {
+    pub lifecycle_overflow: bool,
+    pub geometry_overflow: bool,
+    pub startup_hook_ready: bool,
+    pub drag_recovery: bool,
+}
+
+impl DockReconcileReasons {
+    pub const fn is_empty(&self) -> bool {
+        !self.lifecycle_overflow
+            && !self.geometry_overflow
+            && !self.startup_hook_ready
+            && !self.drag_recovery
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.lifecycle_overflow |= other.lifecycle_overflow;
+        self.geometry_overflow |= other.geometry_overflow;
+        self.startup_hook_ready |= other.startup_hook_ready;
+        self.drag_recovery |= other.drag_recovery;
+    }
+}
+
 /// One command plus its oneshot reply channel.
 pub struct Command {
     pub payload: CommandPayload,
@@ -260,6 +315,27 @@ pub enum CommandPayload {
     /// the worker emit a post-registration `state-changed` so clients refresh
     /// the shared failure slot after `System::publish_failures()` has run.
     HotkeyRegistrationFinished,
+    /// Fixed-credit (1 global credit) coalesced geometry updates for tracked
+    /// docked windows (`(hwnd, binding_epoch)`).
+    DockGeometryBatch {
+        gen: u64,
+        updates: Vec<(isize, u64)>,
+    },
+    /// Fixed-credit (1 global credit) FIFO causal-order lifecycle event batch.
+    DockLifecycleBatch {
+        gen: u64,
+        events: Vec<DockLifecycleEvent>,
+    },
+    /// Fixed-credit (1 global credit) display/work-area/DPI change notification.
+    DockWorkAreaChanged {
+        gen: u64,
+    },
+    /// Fixed-credit (1 global credit) bounded reconciliation trigger for
+    /// lifecycle/geometry overflow, startup hook readiness, or drag recovery.
+    DockReconcile {
+        gen: u64,
+        reasons: DockReconcileReasons,
+    },
 }
 
 impl CommandPayload {
@@ -295,6 +371,10 @@ impl CommandPayload {
             // AutoSnapResult/UnsnapMirror messages carry the outcome, not
             // a state-changed broadcast.
             | CommandPayload::AutoSnapWindow { .. }
+            | CommandPayload::DockGeometryBatch { .. }
+            | CommandPayload::DockLifecycleBatch { .. }
+            | CommandPayload::DockWorkAreaChanged { .. }
+            | CommandPayload::DockReconcile { .. }
             | CommandPayload::LogsGet { .. } => false,
 
             // --- mutations / actions ---

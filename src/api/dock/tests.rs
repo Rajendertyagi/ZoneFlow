@@ -3030,3 +3030,1249 @@ fn clamped_restore_with_queued_reattachment_retains_geometry_protection_until_se
         .expect("effective area valid");
     assert_eq!(eff_final.w, 1920 - 320);
 }
+
+/* ------------------ Milestone 2 (WP-4 + WP-5) regression tests ------------------ */
+
+#[test]
+fn stale_binding_epoch_events_are_ignored_after_reattach() {
+    use super::events::{handle_dock_geometry_batch, handle_dock_lifecycle_batch};
+    use crate::core::config::DockConfig;
+    use crate::core::contracts::commands::DockLifecycleEvent;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let dock_cfg = DockConfig::default();
+
+    let mut slot = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+    slot.status = DockSlotStatus::Attached;
+    slot.identity_epoch = 2; // current binding epoch
+    slot.attached_identity = Some(test_identity(101, 500));
+    let docked_rect = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    slot.last_landed_rect = Some(docked_rect);
+    runtime.slots.insert("s1".into(), slot);
+    ownership.claim_tentative(101, "s1", false).unwrap();
+
+    let now = Instant::now();
+    // Stale binding_epoch=1 geometry & lifecycle events must be ignored completely.
+    let (drifted, g_changed) = handle_dock_geometry_batch(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        &[(101, 1)],
+        now,
+        |_| {
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 100,
+                    y: 100,
+                    w: 400,
+                    h: 400,
+                },
+                true,
+                false,
+                false,
+            ))
+        },
+    );
+    assert!(drifted.is_empty());
+    assert!(!g_changed);
+    assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Attached);
+
+    let (outcomes, _shown, relayout, l_changed) = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[
+            DockLifecycleEvent::MoveSizeStart {
+                hwnd: 101,
+                binding_epoch: 1,
+            },
+            DockLifecycleEvent::MinimizeStart {
+                hwnd: 101,
+                binding_epoch: 1,
+            },
+            DockLifecycleEvent::Destroyed {
+                hwnd: 101,
+                binding_epoch: 1,
+            },
+        ],
+        now,
+        |_| Some(ObservedWindowState::new(docked_rect, false, false, false)),
+        |_| IdentityVerification::ConfirmedGoneOrReplaced,
+    );
+    assert!(outcomes.is_empty());
+    assert!(!relayout);
+    assert!(!l_changed);
+    assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Attached);
+    assert!(!runtime.slots["s1"].in_user_movesize);
+    assert!(ownership.is_dock_protected(101));
+}
+
+#[test]
+fn self_move_suppression_150ms_and_2px_tolerance_filter_echoes() {
+    use super::events::handle_dock_geometry_batch;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+    let docked_rect = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+
+    let mut slot = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+    slot.status = DockSlotStatus::Attached;
+    slot.identity_epoch = 1;
+    slot.attached_identity = Some(test_identity(101, 500));
+    slot.last_landed_rect = Some(docked_rect);
+    slot.last_programmatic_move_at = Some(t0);
+    runtime.slots.insert("s1".into(), slot);
+
+    // Within 150 ms suppression window -> ignored even if moved far away.
+    let (d1, _) = handle_dock_geometry_batch(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        &[(101, 1)],
+        t0 + Duration::from_millis(100),
+        |_| {
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 1200,
+                    y: 0,
+                    w: 720,
+                    h: 1040,
+                },
+                false,
+                false,
+                false,
+            ))
+        },
+    );
+    assert!(d1.is_empty());
+
+    // After 150 ms, within +-2 px tolerance -> suppressed.
+    let (d2, _) = handle_dock_geometry_batch(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        &[(101, 1)],
+        t0 + Duration::from_millis(200),
+        |_| {
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 1522,
+                    y: 0,
+                    w: 398,
+                    h: 1040,
+                },
+                false,
+                false,
+                false,
+            ))
+        },
+    );
+    assert!(d2.is_empty());
+
+    // After 150 ms, beyond +-2 px -> flagged as drifted.
+    let (d3, _) = handle_dock_geometry_batch(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        &[(101, 1)],
+        t0 + Duration::from_millis(200),
+        |_| {
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 1480,
+                    y: 0,
+                    w: 440,
+                    h: 1040,
+                },
+                false,
+                false,
+                false,
+            ))
+        },
+    );
+    assert_eq!(d3, vec!["s1".to_string()]);
+}
+
+#[test]
+fn missed_movesize_end_recovers_via_two_inactive_probes_and_uipi_static_fallback() {
+    use super::events::{
+        handle_dock_lifecycle_batch, step_drag_recovery_probes, UserMoveSizeOutcome,
+    };
+    use crate::core::config::{DockConfig, DockSlotConfig};
+    use crate::core::contracts::commands::DockLifecycleEvent;
+    use crate::platform::win32::MoveSizeProbe;
+
+    let mut dock_cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Right,
+        size_value: 400.0,
+        ..Default::default()
+    });
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let mut slot = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+    slot.status = DockSlotStatus::Attached;
+    slot.identity_epoch = 1;
+    slot.attached_identity = Some(test_identity(201, 600));
+    slot.last_landed_rect = Some(Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    });
+    runtime.slots.insert("s1".into(), slot);
+    ownership.claim_tentative(201, "s1", false).unwrap();
+
+    let t0 = Instant::now();
+    let resized_rect = Rect {
+        x: 1420,
+        y: 0,
+        w: 500,
+        h: 1040,
+    };
+
+    // Case A: MoveSizeStart with missed MoveSizeEnd -> recovers on 2 consecutive Inactive probes.
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MoveSizeStart {
+            hwnd: 201,
+            binding_epoch: 1,
+        }],
+        t0,
+        |_| Some(ObservedWindowState::new(resized_rect, false, false, false)),
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.slots["s1"].in_user_movesize);
+
+    // Probe 1: Active -> stays in movesize.
+    let (o1, _) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        t0 + Duration::from_millis(260),
+        |_| MoveSizeProbe::Active,
+        |_| Some(ObservedWindowState::new(resized_rect, false, false, false)),
+        || false,
+    );
+    assert!(o1.is_empty());
+    assert!(runtime.slots["s1"].in_user_movesize);
+
+    // Probe 2: first Inactive -> streak=1, does NOT finalize yet.
+    let (o2, _) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        t0 + Duration::from_millis(520),
+        |_| MoveSizeProbe::Inactive,
+        |_| Some(ObservedWindowState::new(resized_rect, false, false, false)),
+        || false,
+    );
+    assert!(o2.is_empty());
+    assert_eq!(runtime.slots["s1"].movesize_inactive_streak, 1);
+
+    // Probe 3: second consecutive Inactive -> finalizes Resized(500 px)!
+    let (o3, changed) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        t0 + Duration::from_millis(780),
+        |_| MoveSizeProbe::Inactive,
+        |_| Some(ObservedWindowState::new(resized_rect, false, false, false)),
+        || false,
+    );
+    assert!(changed);
+    assert!(!runtime.slots["s1"].in_user_movesize);
+    assert_eq!(
+        o3,
+        vec![UserMoveSizeOutcome::Resized {
+            slot_id: "s1".into(),
+            landed_px: 500,
+            axis_extent_px: 1920,
+        }]
+    );
+
+    // Case B: UIPI Unavailable fallback -> waits >= 1,500 ms static frame AND !lbutton_down.
+    let t1 = t0 + Duration::from_secs(2);
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MoveSizeStart {
+            hwnd: 201,
+            binding_epoch: 1,
+        }],
+        t1,
+        |_| Some(ObservedWindowState::new(resized_rect, false, false, false)),
+        |_| IdentityVerification::Match,
+    );
+    // First Unavailable probe seeds static frame.
+    let (u1, _) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        t1 + Duration::from_millis(260),
+        |_| MoveSizeProbe::Unavailable,
+        |_| Some(ObservedWindowState::new(resized_rect, false, false, false)),
+        || true,
+    );
+    assert!(u1.is_empty());
+
+    // After 1,600 ms static frame, lbutton is STILL down -> must NOT finalize!
+    let (u2, _) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        t1 + Duration::from_millis(1900),
+        |_| MoveSizeProbe::Unavailable,
+        |_| Some(ObservedWindowState::new(resized_rect, false, false, false)),
+        || true,
+    );
+    assert!(u2.is_empty());
+    assert!(runtime.slots["s1"].in_user_movesize);
+
+    // Now lbutton releases -> finalizes cleanly!
+    let (u3, _) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        t1 + Duration::from_millis(2200),
+        |_| MoveSizeProbe::Unavailable,
+        |_| Some(ObservedWindowState::new(resized_rect, false, false, false)),
+        || false,
+    );
+    assert_eq!(u3.len(), 1);
+    assert!(!runtime.slots["s1"].in_user_movesize);
+}
+
+#[test]
+fn drag_to_undock_releases_ownership_and_latches_auto_reattach_suppressed() {
+    use super::events::{
+        evaluate_window_shown_for_dock, finalize_user_movesize, UserMoveSizeOutcome,
+        WindowShownDecision,
+    };
+    use crate::core::config::{DockConfig, DockSlotConfig};
+
+    let mut dock_cfg = DockConfig {
+        enabled: true,
+        drag_undock_threshold_px: 48,
+        ..Default::default()
+    };
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Right,
+        drag_to_undock: true,
+        auto_reattach: true,
+        ..Default::default()
+    });
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let mut slot = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+    slot.status = DockSlotStatus::Attached;
+    slot.identity_epoch = 1;
+    slot.attached_identity = Some(test_identity(301, 700));
+    runtime.slots.insert("s1".into(), slot);
+    ownership.claim_tentative(301, "s1", false).unwrap();
+
+    // Dragged 300 px away from right edge (> 48 px threshold).
+    let pulled_away = Rect {
+        x: 1220,
+        y: 100,
+        w: 400,
+        h: 800,
+    };
+    let outcome = finalize_user_movesize(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        "s1",
+        pulled_away,
+    );
+    assert_eq!(
+        outcome,
+        Some(UserMoveSizeOutcome::Undocked {
+            slot_id: "s1".into(),
+            floating_rect: pulled_away,
+        })
+    );
+    assert!(!ownership.is_dock_protected(301));
+    assert!(runtime.slots["s1"].auto_reattach_suppressed);
+    assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Watching);
+
+    // While auto_reattach_suppressed is latched, newly shown matching windows must NOT auto-reattach.
+    let decision =
+        evaluate_window_shown_for_dock(&mut runtime, &ownership, &dock_cfg, 302, true, |_| true);
+    assert_eq!(decision, WindowShownDecision::RunAutoSnap);
+}
+
+#[test]
+fn delayed_minimize_and_restore_poll_40ms_deadline_600ms_last_event_wins_zero_leak() {
+    use super::events::{handle_dock_lifecycle_batch, step_visibility_transitions};
+    use crate::core::config::DockConfig;
+    use crate::core::contracts::commands::DockLifecycleEvent;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let dock_cfg = DockConfig::default();
+
+    let mut slot = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+    slot.status = DockSlotStatus::Attached;
+    slot.identity_epoch = 1;
+    slot.attached_identity = Some(test_identity(401, 800));
+    runtime.slots.insert("s1".into(), slot);
+    ownership.claim_tentative(401, "s1", false).unwrap();
+
+    let t0 = Instant::now();
+    // MinimizeStart arms PendingVisibilityTransition (40 ms poll, 600 ms deadline).
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeStart {
+            hwnd: 401,
+            binding_epoch: 1,
+        }],
+        t0,
+        |_| None,
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.slots["s1"].pending_visibility.is_some());
+    assert!(runtime.next_verify_at().is_some());
+
+    // Poll at +40 ms: still not iconic -> reschedules.
+    let (rel1, ch1) = step_visibility_transitions(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(40),
+        |_| (true, true, false),
+    );
+    assert!(!rel1 && !ch1);
+    assert!(runtime.slots["s1"].pending_visibility.is_some());
+
+    // Poll at +80 ms: now iconic -> transitions to Minimized and clears timer (zero wakeup leak).
+    let (rel2, ch2) = step_visibility_transitions(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(80),
+        |_| (true, true, true),
+    );
+    assert!(rel2 && ch2);
+    assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Minimized);
+    assert!(runtime.slots["s1"].pending_visibility.is_none());
+    assert!(runtime.next_verify_at().is_none());
+
+    // Rapid MinimizeStart then MinimizeEnd -> last-event-wins (expected_iconic = false).
+    let t1 = t0 + Duration::from_secs(1);
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[
+            DockLifecycleEvent::MinimizeStart {
+                hwnd: 401,
+                binding_epoch: 1,
+            },
+            DockLifecycleEvent::MinimizeEnd {
+                hwnd: 401,
+                binding_epoch: 1,
+            },
+        ],
+        t1,
+        |_| None,
+        |_| IdentityVerification::Match,
+    );
+    assert!(
+        !runtime.slots["s1"]
+            .pending_visibility
+            .unwrap()
+            .expected_iconic
+    );
+    // At 600 ms deadline, even if still iconic, clears poll cleanly (zero wakeup leak).
+    let (_, _) = step_visibility_transitions(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t1 + Duration::from_millis(600),
+        |_| (true, true, true),
+    );
+    assert!(runtime.slots["s1"].pending_visibility.is_none());
+    assert!(runtime.next_verify_at().is_none());
+}
+
+#[test]
+fn dock_reconcile_handles_lifecycle_overflow_and_geometry_overflow() {
+    use super::events::handle_dock_reconcile;
+    use crate::core::config::DockConfig;
+    use crate::core::contracts::commands::DockReconcileReasons;
+    use crate::platform::win32::MoveSizeProbe;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let dock_cfg = DockConfig::default();
+
+    let mut s1 = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+    s1.status = DockSlotStatus::Attached;
+    s1.identity_epoch = 1;
+    s1.attached_identity = Some(test_identity(501, 901));
+    s1.last_landed_rect = Some(Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    });
+    runtime.slots.insert("s1".into(), s1);
+    ownership.claim_tentative(501, "s1", false).unwrap();
+
+    let mut s2 = ManagedSlotRuntime::new("s2", DockSide::Left, true);
+    s2.status = DockSlotStatus::Attached;
+    s2.identity_epoch = 2;
+    s2.attached_identity = Some(test_identity(502, 902));
+    s2.last_landed_rect = Some(Rect {
+        x: 0,
+        y: 0,
+        w: 300,
+        h: 1040,
+    });
+    runtime.slots.insert("s2".into(), s2);
+    ownership.claim_tentative(502, "s2", false).unwrap();
+
+    let (drifted, needs_scan, relayout, changed) = handle_dock_reconcile(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        DockReconcileReasons {
+            lifecycle_overflow: true,
+            geometry_overflow: true,
+            ..Default::default()
+        },
+        Instant::now(),
+        |h| {
+            if h == 502 {
+                Some(ObservedWindowState::new(
+                    Rect {
+                        x: 50,
+                        y: 0,
+                        w: 300,
+                        h: 1040,
+                    },
+                    false,
+                    false,
+                    false,
+                ))
+            } else {
+                None
+            }
+        },
+        |id| {
+            if id.hwnd == 501 {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            } else {
+                IdentityVerification::Match
+            }
+        },
+        |_| MoveSizeProbe::Inactive,
+    );
+    assert!(needs_scan);
+    assert!(relayout);
+    assert!(changed);
+    assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Watching);
+    assert!(!ownership.is_dock_protected(501));
+    assert_eq!(drifted, vec!["s2".to_string()]);
+}
+
+#[test]
+fn window_shown_dock_before_auto_snap_and_competing_slots() {
+    use super::events::{evaluate_window_shown_for_dock, WindowShownDecision};
+    use crate::core::config::{DockConfig, DockSlotConfig};
+
+    let mut dock_cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "s1".into(),
+        auto_attach_on_startup: true,
+        ..Default::default()
+    });
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "s2".into(),
+        auto_attach_on_startup: true,
+        ..Default::default()
+    });
+
+    let mut runtime = DockRuntime::new();
+    let ownership = DockOwnershipRegistry::new();
+    runtime.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+    runtime.slots.insert(
+        "s2".into(),
+        ManagedSlotRuntime::new("s2", DockSide::Left, true),
+    );
+
+    // Single match -> ClaimSlot wins BEFORE Auto-Snap.
+    let d1 =
+        evaluate_window_shown_for_dock(&mut runtime, &ownership, &dock_cfg, 601, true, |cfg| {
+            cfg.id == "s1"
+        });
+    assert_eq!(
+        d1,
+        WindowShownDecision::ClaimSlot {
+            slot_id: "s1".into()
+        }
+    );
+
+    // Two matches -> CompetingSlots marks both slots and suppresses Auto-Snap.
+    let d2 =
+        evaluate_window_shown_for_dock(&mut runtime, &ownership, &dock_cfg, 602, true, |_| true);
+    assert_eq!(
+        d2,
+        WindowShownDecision::CompetingSlots {
+            slot_ids: vec!["s1".into(), "s2".into()]
+        }
+    );
+    assert_eq!(runtime.slots["s1"].status, DockSlotStatus::CompetingSlots);
+    assert_eq!(runtime.slots["s2"].status, DockSlotStatus::CompetingSlots);
+
+    // Zero matches -> falls through to Auto-Snap iff auto_snap_eligible.
+    assert_eq!(
+        evaluate_window_shown_for_dock(&mut runtime, &ownership, &dock_cfg, 603, true, |_| false),
+        WindowShownDecision::RunAutoSnap
+    );
+    assert_eq!(
+        evaluate_window_shown_for_dock(&mut runtime, &ownership, &dock_cfg, 604, false, |_| false),
+        WindowShownDecision::NoOp
+    );
+}
+
+#[test]
+fn pending_busy_claim_bounded_retries_and_budget_exhaustion() {
+    use super::events::{queue_busy_claim_retry, step_busy_claims};
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    runtime.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+
+    let t0 = Instant::now();
+    let rect = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let orig = OriginalWindowState::from_visible_rect(rect, false, false, false);
+    queue_busy_claim_retry(
+        &mut runtime,
+        "s1".into(),
+        test_identity(701, 1001),
+        orig,
+        rect,
+        rect,
+        None,
+        t0,
+    );
+    assert_eq!(runtime.busy_claims.len(), 1);
+    assert!(runtime.next_verify_at().is_some());
+
+    // Exhaust 3 attempts while native lock stays busy -> drops cleanly with zero leaked timers.
+    for step in 1..=3 {
+        let moves = step_busy_claims(
+            &mut runtime,
+            &mut ownership,
+            t0 + Duration::from_millis(50 * step),
+            |_, _, _| Err("native_mutation_in_progress".into()),
+        );
+        assert!(moves.is_empty());
+    }
+    assert!(runtime.busy_claims.is_empty());
+    assert!(runtime.next_verify_at().is_none());
+
+    // Re-queue and let attempt 2 succeed once native lock clears -> dispatches attach move!
+    queue_busy_claim_retry(
+        &mut runtime,
+        "s1".into(),
+        test_identity(702, 1002),
+        orig,
+        rect,
+        rect,
+        None,
+        t0,
+    );
+    let m1 = step_busy_claims(
+        &mut runtime,
+        &mut ownership,
+        t0 + Duration::from_millis(50),
+        |_, _, _| Err("native_mutation_in_progress".into()),
+    );
+    assert!(m1.is_empty());
+    let m2 = step_busy_claims(
+        &mut runtime,
+        &mut ownership,
+        t0 + Duration::from_millis(100),
+        |own, h, sid| own.claim_tentative(h, sid, false),
+    );
+    assert_eq!(m2.len(), 1);
+    assert_eq!(m2[0].hwnd, 702);
+    assert!(runtime.busy_claims.is_empty());
+}
+
+#[test]
+fn startup_deadline_10s_runs_pre_timeout_scan_then_marks_launch_timed_out() {
+    use super::events::step_startup_deadlines;
+
+    let mut runtime = DockRuntime::new();
+    let t0 = Instant::now();
+    let mut slot = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+    slot.startup_match_deadline = Some(t0 + Duration::from_secs(10));
+    runtime.slots.insert("s1".into(), slot);
+
+    // Before deadline: no-op.
+    let mut scans = 0usize;
+    assert!(!step_startup_deadlines(
+        &mut runtime,
+        t0 + Duration::from_secs(9),
+        |_, _| {
+            scans += 1;
+            false
+        }
+    ));
+    assert_eq!(scans, 0);
+
+    // At deadline: runs pre_timeout_scan once; false -> LaunchTimedOut and clears deadline.
+    assert!(step_startup_deadlines(
+        &mut runtime,
+        t0 + Duration::from_secs(10),
+        |_, sid| {
+            assert_eq!(sid, "s1");
+            scans += 1;
+            false
+        }
+    ));
+    assert_eq!(scans, 1);
+    assert_eq!(runtime.slots["s1"].status, DockSlotStatus::LaunchTimedOut);
+    assert!(runtime.slots["s1"].startup_match_deadline.is_none());
+}
+
+#[test]
+fn apply_epoch_survives_automatic_g_to_g_plus_1_relayout_and_blocks_older_epoch_promotion() {
+    use super::relayout::{
+        plan_and_dispatch_relayout, record_relayout_settlement, record_relayout_slot_failed,
+        replan_after_partial_failure, RelayoutCommitOutcome,
+    };
+    use crate::core::config::DockSlotConfig;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let mut s1 = ManagedSlotRuntime::new("s1", DockSide::Top, true);
+    s1.status = DockSlotStatus::Attached;
+    s1.identity_epoch = runtime.next_identity_epoch();
+    s1.attached_identity = Some(test_identity(801, 1101));
+    runtime.slots.insert("s1".into(), s1);
+    ownership.claim_tentative(801, "s1", false).unwrap();
+
+    let mut s2 = ManagedSlotRuntime::new("s2", DockSide::Left, true);
+    s2.status = DockSlotStatus::Attached;
+    s2.identity_epoch = runtime.next_identity_epoch();
+    s2.attached_identity = Some(test_identity(802, 1102));
+    runtime.slots.insert("s2".into(), s2);
+    ownership.claim_tentative(802, "s2", false).unwrap();
+
+    // Seed prior applied snapshots (epoch 0).
+    let old_s1 = DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Top,
+        size_value: 120.0,
+        ..Default::default()
+    };
+    let old_s2 = DockSlotConfig {
+        id: "s2".into(),
+        side: DockSide::Left,
+        size_value: 200.0,
+        ..Default::default()
+    };
+    runtime
+        .applied_dock_slots
+        .insert("s1".into(), old_s1.clone());
+    runtime.applied_dock_slots.insert("s2".into(), old_s2);
+
+    // Begin Apply epoch 1 updating s1 -> 160px and s2 -> 280px.
+    let epoch1 = runtime.bump_apply_epoch();
+    let new_s1 = DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Top,
+        size_value: 160.0,
+        ..Default::default()
+    };
+    let new_s2 = DockSlotConfig {
+        id: "s2".into(),
+        side: DockSide::Left,
+        size_value: 280.0,
+        ..Default::default()
+    };
+    runtime.pending_apply_slots.insert(
+        "s1".into(),
+        super::PendingApplySlot {
+            apply_epoch: epoch1,
+            originating_tx_id: 0,
+            config: new_s1,
+        },
+    );
+    runtime.pending_apply_slots.insert(
+        "s2".into(),
+        super::PendingApplySlot {
+            apply_epoch: epoch1,
+            originating_tx_id: 0,
+            config: new_s2.clone(),
+        },
+    );
+
+    let reqs = vec![
+        DockLayoutRequest {
+            slot_id: "s1".into(),
+            side: DockSide::Top,
+            requested_px: 160,
+            min_px: 120,
+            max_px: 240,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+            allow_min_size_expand: false,
+        },
+        DockLayoutRequest {
+            slot_id: "s2".into(),
+            side: DockSide::Left,
+            requested_px: 280,
+            min_px: 200,
+            max_px: 400,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+            allow_min_size_expand: false,
+        },
+    ];
+    let t0 = Instant::now();
+    let d1 = plan_and_dispatch_relayout(&mut runtime, RAW_1080P, &reqs, |_| RAW_1080P, t0).unwrap();
+    let s2_g1_mv = d1.dispatched_moves.iter().find(|m| m.hwnd == 802).unwrap();
+    assert_eq!(s2_g1_mv.apply_epoch, epoch1);
+    assert_eq!(
+        runtime.pending_apply_slots["s2"].originating_tx_id,
+        s2_g1_mv.tx_id
+    );
+
+    // Gen 1: s1 fails, s2 lands -> ReplanRequired automatically advances s2 to Gen 2 while preserving epoch1!
+    let _ = record_relayout_slot_failed(&mut runtime, RAW_1080P, d1.generation, 801, Some("s1"));
+    let _ = runtime.queue.finish_active(
+        802,
+        s2_g1_mv.tx_id,
+        crate::core::dock::MoveCompletion::Settled,
+        s2_g1_mv.desired_visible,
+        t0 + Duration::from_millis(30),
+    );
+    let out1 = record_relayout_settlement(
+        &mut runtime,
+        RAW_1080P,
+        d1.generation,
+        802,
+        s2_g1_mv.desired_visible,
+        false,
+    );
+    let failed_slots = match out1 {
+        RelayoutCommitOutcome::ReplanRequired { failed_slots, .. } => failed_slots,
+        other => panic!("expected ReplanRequired, got {other:?}"),
+    };
+    let g2_moves = replan_after_partial_failure(
+        &mut runtime,
+        RAW_1080P,
+        d1.generation,
+        &failed_slots,
+        &std::collections::HashMap::new(),
+        |_| Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 160,
+        },
+        t0 + Duration::from_millis(40),
+    );
+    assert!(!runtime.pending_apply_slots.contains_key("s1"));
+    assert_eq!(
+        runtime.applied_dock_slots["s1"].size_value,
+        old_s1.size_value
+    );
+
+    // Gen 2 commits s2 -> preserves epoch1 and rebinds originating_tx_id to s2_g2_mv.tx_id!
+    let s2_g2_mv = g2_moves.iter().find(|m| m.hwnd == 802).unwrap();
+    assert_eq!(s2_g2_mv.apply_epoch, epoch1);
+    assert_eq!(
+        runtime.pending_apply_slots["s2"].originating_tx_id,
+        s2_g2_mv.tx_id
+    );
+    let g2_gen = s2_g2_mv.layout_generation;
+    let out2 = record_relayout_settlement(
+        &mut runtime,
+        RAW_1080P,
+        g2_gen,
+        802,
+        s2_g2_mv.desired_visible,
+        false,
+    );
+    assert!(runtime.settle_pending_apply_slot("s2", s2_g2_mv.apply_epoch, s2_g2_mv.tx_id));
+    match out2 {
+        RelayoutCommitOutcome::ReadyToCommit {
+            generation,
+            entries,
+            ..
+        } => {
+            runtime
+                .replace_committed_reservations(RAW_1080P, generation, entries)
+                .unwrap();
+        }
+        other => panic!("expected ReadyToCommit, got {other:?}"),
+    }
+    assert_eq!(
+        runtime.applied_dock_slots["s2"].size_value,
+        new_s2.size_value
+    );
+
+    // Older epoch/tx settlement must NEVER overwrite a newer Apply epoch 2 snapshot.
+    let epoch2 = runtime.bump_apply_epoch();
+    let newer_s2 = DockSlotConfig {
+        id: "s2".into(),
+        side: DockSide::Left,
+        size_value: 350.0,
+        ..Default::default()
+    };
+    runtime.pending_apply_slots.insert(
+        "s2".into(),
+        super::PendingApplySlot {
+            apply_epoch: epoch2,
+            originating_tx_id: 9999,
+            config: newer_s2,
+        },
+    );
+    // Attempting to settle with stale epoch1 or wrong tx_id must NOT promote.
+    assert!(!runtime.settle_pending_apply_slot("s2", epoch1, 9999));
+    assert!(!runtime.settle_pending_apply_slot("s2", epoch2, 1234));
+    assert_eq!(runtime.applied_dock_slots["s2"].size_value, 280.0);
+}
+
+#[test]
+fn save_dock_geometry_only_preserves_px_and_percent_units_and_isolates_draft() {
+    use crate::api::state::{DockGeometrySaveOutcome, Inner};
+    use crate::core::config::{
+        default_config, save_config_to, AppConfig, DockSizeUnit, DockSlotConfig,
+    };
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("zoneflow_dock_geom_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let cfg_path = tmp_dir.join("config.json");
+
+    let mut cfg = default_config();
+    cfg.dock.enabled = true;
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "px_slot".into(),
+        side: DockSide::Right,
+        size_unit: DockSizeUnit::Px,
+        size_value: 360.0,
+        min_size_px: 200,
+        max_size_px: 800,
+        ..Default::default()
+    });
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "pct_slot".into(),
+        side: DockSide::Left,
+        size_unit: DockSizeUnit::Percent,
+        size_value: 20.0,
+        min_size_px: 200,
+        max_size_px: 800,
+        ..Default::default()
+    });
+    save_config_to(&cfg_path, &cfg).unwrap();
+
+    let mut inner = Inner::new(cfg);
+    inner.save_path = Some(cfg_path.clone());
+    // Make an unrelated unsaved draft edit (global gap) + add an unsaved draft-only dock slot.
+    inner.draft.settings.grid_cols = 19;
+    inner.draft.dock.slots.push(DockSlotConfig {
+        id: "unsaved_slot".into(),
+        side: DockSide::Bottom,
+        ..Default::default()
+    });
+    assert!(inner.is_dirty());
+
+    // 1. Px slot drag-resize to 440 px -> updates Draft, Applied, and Saved in Px without persisting gap=19.
+    assert_eq!(
+        inner.save_dock_geometry_only("px_slot", 440, 1920).unwrap(),
+        DockGeometrySaveOutcome::Saved
+    );
+    assert_eq!(
+        inner
+            .draft
+            .dock
+            .slots
+            .iter()
+            .find(|s| s.id == "px_slot")
+            .unwrap()
+            .size_value,
+        440.0
+    );
+    assert_eq!(
+        inner.dock_runtime.applied_dock_slots["px_slot"].size_value,
+        440.0
+    );
+
+    // 2. Percent slot drag-resize to 480 px on 1920 px axis -> 25.0% preserved across Draft, Applied, Saved!
+    assert_eq!(
+        inner
+            .save_dock_geometry_only("pct_slot", 480, 1920)
+            .unwrap(),
+        DockGeometrySaveOutcome::Saved
+    );
+    let pct_draft = inner
+        .draft
+        .dock
+        .slots
+        .iter()
+        .find(|s| s.id == "pct_slot")
+        .unwrap();
+    assert_eq!(pct_draft.size_unit, DockSizeUnit::Percent);
+    assert!((pct_draft.size_value - 25.0).abs() < 0.01);
+    assert!((inner.dock_runtime.applied_dock_slots["pct_slot"].size_value - 25.0).abs() < 0.01);
+
+    // Verify disk file has updated dock geometries while unrelated unsaved draft edit (gap=19) was NOT persisted.
+    let on_disk: AppConfig =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_ne!(
+        on_disk.settings.grid_cols, 19,
+        "unrelated unsaved draft edits must stay isolated"
+    );
+    assert!(
+        inner.is_dirty(),
+        "unrelated unsaved draft edits must remain dirty"
+    );
+    let disk_px = on_disk
+        .dock
+        .slots
+        .iter()
+        .find(|s| s.id == "px_slot")
+        .unwrap();
+    assert_eq!(disk_px.size_unit, DockSizeUnit::Px);
+    assert_eq!(disk_px.size_value, 440.0);
+    let disk_pct = on_disk
+        .dock
+        .slots
+        .iter()
+        .find(|s| s.id == "pct_slot")
+        .unwrap();
+    assert_eq!(disk_pct.size_unit, DockSizeUnit::Percent);
+    assert!((disk_pct.size_value - 25.0).abs() < 0.01);
+
+    // 3. Unsaved draft-only slot -> SkippedUnsavedSlot without corrupting Saved.
+    assert_eq!(
+        inner
+            .save_dock_geometry_only("unsaved_slot", 300, 1080)
+            .unwrap(),
+        DockGeometrySaveOutcome::SkippedUnsavedSlot
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn shutdown_dock_release_clears_queued_first_respects_caps_and_skips_quarantined() {
+    use super::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+    use crate::core::dock::PendingMove;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let orig_rect = Rect {
+        x: 200,
+        y: 120,
+        w: 600,
+        h: 500,
+    };
+    let dock_rect = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let orig = OriginalWindowState::from_visible_rect(orig_rect, false, false, false);
+
+    // s_ok (901): healthy attached slot -> restores cleanly.
+    let e1 = runtime.next_identity_epoch();
+    let mut s_ok = ManagedSlotRuntime::new("s_ok", DockSide::Right, true);
+    s_ok.status = DockSlotStatus::Attached;
+    s_ok.identity_epoch = e1;
+    s_ok.attached_identity = Some(test_identity(901, 2001));
+    runtime.slots.insert("s_ok".into(), s_ok);
+    runtime.capture_original_state_once(901, e1, orig);
+    ownership.claim_tentative(901, "s_ok", false).unwrap();
+
+    // s_slow (902): unresponsive window -> hits 250 ms per-window cap without hanging.
+    let e2 = runtime.next_identity_epoch();
+    let mut s_slow = ManagedSlotRuntime::new("s_slow", DockSide::Left, true);
+    s_slow.status = DockSlotStatus::Attached;
+    s_slow.identity_epoch = e2;
+    s_slow.attached_identity = Some(test_identity(902, 2002));
+    runtime.slots.insert("s_slow".into(), s_slow);
+    runtime.capture_original_state_once(902, e2, orig);
+    ownership.claim_tentative(902, "s_slow", false).unwrap();
+
+    // s_q (903): quarantined slot -> skipped without restoring.
+    let e3 = runtime.next_identity_epoch();
+    let mut s_q = ManagedSlotRuntime::new("s_q", DockSide::Top, true);
+    s_q.status = DockSlotStatus::Quarantined;
+    s_q.identity_epoch = e3;
+    s_q.attached_identity = Some(test_identity(903, 2003));
+    runtime.slots.insert("s_q".into(), s_q);
+    ownership.claim_tentative(903, "s_q", false).unwrap();
+    let t0 = Instant::now();
+    let mv_q =
+        PendingMove::new(1, 903, dock_rect, dock_rect, dock_rect, t0, 1).with_identity_epoch(e3);
+    runtime.queue.enqueue(mv_q);
+    runtime.queue.finish_active(
+        903,
+        1,
+        crate::core::dock::MoveCompletion::TimedOut,
+        dock_rect,
+        t0,
+    );
+
+    // s_qf (904): QueryFailure -> skipped safely.
+    let e4 = runtime.next_identity_epoch();
+    let mut s_qf = ManagedSlotRuntime::new("s_qf", DockSide::Bottom, true);
+    s_qf.status = DockSlotStatus::Attached;
+    s_qf.identity_epoch = e4;
+    s_qf.attached_identity = Some(test_identity(904, 2004));
+    runtime.slots.insert("s_qf".into(), s_qf);
+    ownership.claim_tentative(904, "s_qf", false).unwrap();
+
+    // Enqueue a queued intent on 901 that MUST be dropped by clear_all_queued() first!
+    let mv_a =
+        PendingMove::new(2, 901, dock_rect, dock_rect, dock_rect, t0, 1).with_identity_epoch(e1);
+    let mv_b =
+        PendingMove::new(3, 901, dock_rect, dock_rect, dock_rect, t0, 1).with_identity_epoch(e1);
+    runtime.queue.enqueue(mv_a);
+    runtime.queue.enqueue(mv_b);
+    assert!(runtime.queue.queued(901).is_some());
+
+    struct VirtualClockShutdownOps {
+        now: Instant,
+        orig_rect: Rect,
+        dock_rect: Rect,
+        restored_hwnds: Vec<isize>,
+    }
+    impl ShutdownRestoreOps for VirtualClockShutdownOps {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, dur: Duration) {
+            self.now += dur;
+        }
+        fn observe(&self, hwnd: isize) -> Option<ObservedWindowState> {
+            if hwnd == 901 {
+                Some(ObservedWindowState::new(
+                    self.orig_rect,
+                    false,
+                    false,
+                    false,
+                ))
+            } else if hwnd == 902 {
+                // Unresponsive window: readback unavailable until per-window 250 ms cap expires.
+                None
+            } else if hwnd == 903 {
+                // Stranded quarantined window: does NOT match desired dock_rect so it stays quarantined.
+                Some(ObservedWindowState::new(
+                    Rect {
+                        x: 100,
+                        y: 100,
+                        w: 300,
+                        h: 300,
+                    },
+                    false,
+                    false,
+                    false,
+                ))
+            } else {
+                Some(ObservedWindowState::new(
+                    self.dock_rect,
+                    false,
+                    false,
+                    false,
+                ))
+            }
+        }
+        fn verify_identity(&self, id: &WindowIdentity) -> IdentityVerification {
+            if id.hwnd == 904 {
+                IdentityVerification::QueryFailure
+            } else {
+                IdentityVerification::Match
+            }
+        }
+        fn dispatch_restore(
+            &mut self,
+            hwnd: isize,
+            _original: Option<&OriginalWindowState>,
+            _target: Rect,
+        ) {
+            self.restored_hwnds.push(hwnd);
+        }
+    }
+
+    let mut ops = VirtualClockShutdownOps {
+        now: t0,
+        orig_rect,
+        dock_rect,
+        restored_hwnds: Vec::new(),
+    };
+    let summary = run_shutdown_dock_release_with(&mut runtime, &mut ownership, RAW_1080P, &mut ops);
+    assert!(runtime.is_shutting_down());
+    assert!(runtime.queue.queued(901).is_none());
+    assert_eq!(summary.restored, 1);
+    assert_eq!(summary.timed_out, 1);
+    assert_eq!(summary.skipped, 2);
+    assert!(!ownership.is_dock_protected(901));
+    assert!(!ops.restored_hwnds.contains(&903));
+    assert!(!ops.restored_hwnds.contains(&904));
+    assert!(ops.now.saturating_duration_since(t0) <= Duration::from_millis(1_500));
+}

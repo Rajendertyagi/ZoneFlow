@@ -125,6 +125,33 @@ pub fn handle(
     inner: &mut Inner,
     ctx: &mut CommandContext<'_>,
 ) -> Result<Value, ApiError> {
+    // Record dock producer acks unconditionally BEFORE any fallible check or
+    // shutdown rejection so fixed global batch credits can never stall (§6.2).
+    match &payload {
+        CommandPayload::DockGeometryBatch { gen, .. } => {
+            inner.dock_runtime.record_geometry_ack(*gen);
+        }
+        CommandPayload::DockLifecycleBatch { gen, .. } => {
+            inner.dock_runtime.record_lifecycle_ack(*gen);
+        }
+        CommandPayload::DockWorkAreaChanged { gen } => {
+            inner.dock_runtime.record_work_area_ack(*gen);
+        }
+        CommandPayload::DockReconcile { gen, .. } => {
+            inner.dock_runtime.record_reconcile_ack(*gen);
+        }
+        _ => {}
+    }
+
+    // Immediate universal shutdown gate (§7.3): check live shutdown signal before
+    // any state mutation, window placement, or process spawn.
+    if !matches!(payload, CommandPayload::Shutdown)
+        && (ctx.shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down())
+    {
+        inner.dock_runtime.begin_shutdown();
+        return Err(ApiError::Internal("shutdown_in_progress".into()));
+    }
+
     match payload {
         CommandPayload::StateGet => {
             let area = RectDto::from(&inner.effective_work_area());
@@ -148,6 +175,7 @@ pub fn handle(
             Ok(serde_json::to_value(status).map_err(|e| ApiError::Internal(e.to_string()))?)
         }
         CommandPayload::Shutdown => {
+            inner.dock_runtime.begin_shutdown();
             ctx.shutdown.trigger();
             ok()
         }
@@ -245,5 +273,280 @@ pub fn handle(
         CommandPayload::AutoSnapWindow { hwnd } => {
             auto_snap::auto_snap_window_cmd(hwnd, inner, ctx)
         }
+        CommandPayload::DockGeometryBatch { updates, .. } => {
+            handle_dock_geometry_cmd(&updates, inner, ctx)
+        }
+        CommandPayload::DockLifecycleBatch { events, .. } => {
+            handle_dock_lifecycle_cmd(&events, inner, ctx)
+        }
+        CommandPayload::DockWorkAreaChanged { .. } => handle_dock_work_area_changed(inner, ctx),
+        CommandPayload::DockReconcile { reasons, .. } => {
+            handle_dock_reconcile_cmd(reasons, inner, ctx)
+        }
     }
+}
+
+fn dispatch_dock_move_prod(inner: &Inner, mv: &crate::core::dock::PendingMove) {
+    let h = windows::Win32::Foundation::HWND(mv.hwnd as *mut _);
+    if mv.kind.is_restore() {
+        if let Some(orig) = inner
+            .dock_runtime
+            .original_state(mv.hwnd, mv.identity_epoch)
+        {
+            let _ = crate::platform::win32::restore_window_state_async(h, orig);
+            return;
+        }
+    } else if mv.expected_zoomed == Some(false) || mv.expected_iconic == Some(false) {
+        let _ = crate::platform::win32::show_window_async(
+            h,
+            windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+        );
+    }
+    let _ = crate::platform::win32::place_window_once(h, mv.last_outer, mv.expected_topmost, true);
+}
+
+fn trigger_dock_relayout_prod(inner: &mut Inner, shutdown: &ShutdownHandle) {
+    if shutdown.is_shutting_down()
+        || inner.dock_runtime.is_shutting_down()
+        || inner.dock_runtime.last_requests.is_empty()
+    {
+        return;
+    }
+    let raw = inner.raw_work_area();
+    let reqs = inner.dock_runtime.last_requests.clone();
+    let now = Instant::now();
+    if let Ok(dispatch) = crate::api::dock::relayout::plan_and_dispatch_relayout(
+        &mut inner.dock_runtime,
+        raw,
+        &reqs,
+        |h| {
+            crate::platform::win32::observe_window_state(windows::Win32::Foundation::HWND(
+                h as *mut _,
+            ))
+            .map(|o| o.visible)
+            .unwrap_or(raw)
+        },
+        now,
+    ) {
+        for mv in dispatch.dispatched_moves {
+            if shutdown.is_shutting_down() {
+                break;
+            }
+            dispatch_dock_move_prod(inner, &mv);
+        }
+    }
+}
+
+fn handle_dock_geometry_cmd(
+    updates: &[(isize, u64)],
+    inner: &mut Inner,
+    ctx: &mut CommandContext<'_>,
+) -> Result<Value, ApiError> {
+    let raw = inner.raw_work_area();
+    let now = Instant::now();
+    let (needs_snapback, _changed) = crate::api::dock::events::handle_dock_geometry_batch(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        raw,
+        updates,
+        now,
+        |h| {
+            crate::platform::win32::observe_window_state(windows::Win32::Foundation::HWND(
+                h as *mut _,
+            ))
+        },
+    );
+    if !needs_snapback.is_empty() {
+        trigger_dock_relayout_prod(inner, &ctx.shutdown);
+    }
+    ok()
+}
+
+fn handle_dock_lifecycle_cmd(
+    events: &[crate::core::contracts::commands::DockLifecycleEvent],
+    inner: &mut Inner,
+    ctx: &mut CommandContext<'_>,
+) -> Result<Value, ApiError> {
+    let raw = inner.raw_work_area();
+    let now = Instant::now();
+    let dock_cfg = inner.draft.dock.clone();
+    let (movesize_outcomes, shown_candidates, mut relayout_needed, _changed) =
+        crate::api::dock::events::handle_dock_lifecycle_batch(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            &dock_cfg,
+            raw,
+            events,
+            now,
+            |h| {
+                crate::platform::win32::observe_window_state(windows::Win32::Foundation::HWND(
+                    h as *mut _,
+                ))
+            },
+            crate::platform::win32::verify_window_identity_detailed,
+        );
+
+    for outcome in movesize_outcomes {
+        match outcome {
+            crate::api::dock::events::UserMoveSizeOutcome::Resized {
+                slot_id,
+                landed_px,
+                axis_extent_px,
+            } => {
+                if let Err(e) = inner.save_dock_geometry_only(&slot_id, landed_px, axis_extent_px) {
+                    tracing::warn!(slot_id = %slot_id, error = %e, "dock drag geometry save failed");
+                }
+                if let Some(req) = inner
+                    .dock_runtime
+                    .last_requests
+                    .iter_mut()
+                    .find(|r| r.slot_id == slot_id)
+                {
+                    req.requested_px =
+                        landed_px.clamp(req.min_px.max(1), req.max_px.max(req.min_px.max(1)));
+                }
+                relayout_needed = true;
+            }
+            crate::api::dock::events::UserMoveSizeOutcome::SnapBack { .. }
+            | crate::api::dock::events::UserMoveSizeOutcome::Undocked { .. } => {
+                relayout_needed = true;
+            }
+        }
+    }
+
+    for (hwnd, auto_snap_eligible) in shown_candidates {
+        if ctx.shutdown.is_shutting_down() {
+            break;
+        }
+        let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        let pid = crate::platform::win32::window_pid(h);
+        let exe_path = crate::platform::win32::process_path(pid).unwrap_or_default();
+        let exe_norm = settings::normalize_path_key(&exe_path);
+        let exe_base = exe_norm
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_string();
+
+        let decision = crate::api::dock::events::evaluate_window_shown_for_dock(
+            &mut inner.dock_runtime,
+            &inner.dock_ownership,
+            &dock_cfg,
+            hwnd,
+            auto_snap_eligible,
+            |slot_cfg| {
+                if slot_cfg.target.exe_path.trim().is_empty() || exe_base.is_empty() {
+                    return false;
+                }
+                let target = settings::normalize_path_key(&slot_cfg.target.exe_path);
+                target == exe_norm || target == exe_base
+            },
+        );
+
+        match decision {
+            crate::api::dock::events::WindowShownDecision::RunAutoSnap => {
+                let _ = auto_snap::auto_snap_window_cmd(hwnd, inner, ctx);
+            }
+            crate::api::dock::events::WindowShownDecision::ClaimSlot { slot_id } => {
+                if auto_snap_eligible {
+                    ctx.notifier.auto_snap_result(hwnd, false);
+                }
+                let Some(identity) = crate::platform::win32::capture_window_identity(h) else {
+                    continue;
+                };
+                let orig = crate::platform::win32::capture_window_state(h).unwrap_or_else(|| {
+                    crate::platform::win32::OriginalWindowState::from_visible_rect(
+                        raw, false, false, false,
+                    )
+                });
+                match inner.claim_dock_tentative(hwnd, &slot_id, false, &ctx.notifier) {
+                    Ok(()) => {
+                        if let Ok(Some(mv)) = crate::api::dock::coordinator::attach_slot(
+                            &mut inner.dock_runtime,
+                            &mut inner.dock_ownership,
+                            &slot_id,
+                            identity,
+                            orig,
+                            raw,
+                            raw,
+                            None,
+                            now,
+                        ) {
+                            dispatch_dock_move_prod(inner, &mv);
+                        }
+                        relayout_needed = true;
+                    }
+                    Err(e) if e == "native_mutation_in_progress" => {
+                        crate::api::dock::events::queue_busy_claim_retry(
+                            &mut inner.dock_runtime,
+                            slot_id,
+                            identity,
+                            orig,
+                            raw,
+                            raw,
+                            None,
+                            now,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(slot_id = %slot_id, hwnd, error = %e, "dock tentative claim failed");
+                    }
+                }
+            }
+            crate::api::dock::events::WindowShownDecision::CompetingSlots { .. }
+            | crate::api::dock::events::WindowShownDecision::NoOp => {
+                if auto_snap_eligible {
+                    ctx.notifier.auto_snap_result(hwnd, false);
+                }
+            }
+        }
+    }
+
+    if relayout_needed {
+        trigger_dock_relayout_prod(inner, &ctx.shutdown);
+    }
+    ok()
+}
+
+fn handle_dock_work_area_changed(
+    inner: &mut Inner,
+    ctx: &mut CommandContext<'_>,
+) -> Result<Value, ApiError> {
+    trigger_dock_relayout_prod(inner, &ctx.shutdown);
+    ctx.notifier.set_zones(inner.drag_zones());
+    ok()
+}
+
+fn handle_dock_reconcile_cmd(
+    reasons: crate::core::contracts::commands::DockReconcileReasons,
+    inner: &mut Inner,
+    ctx: &mut CommandContext<'_>,
+) -> Result<Value, ApiError> {
+    let raw = inner.raw_work_area();
+    let now = Instant::now();
+    let dock_cfg = inner.draft.dock.clone();
+    let (drifted, _needs_startup_scan, relayout_needed, _changed) =
+        crate::api::dock::events::handle_dock_reconcile(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            &dock_cfg,
+            raw,
+            reasons,
+            now,
+            |h| {
+                crate::platform::win32::observe_window_state(windows::Win32::Foundation::HWND(
+                    h as *mut _,
+                ))
+            },
+            crate::platform::win32::verify_window_identity_detailed,
+            |h| {
+                crate::platform::win32::probe_window_movesize(windows::Win32::Foundation::HWND(
+                    h as *mut _,
+                ))
+            },
+        );
+    if relayout_needed || !drifted.is_empty() {
+        trigger_dock_relayout_prod(inner, &ctx.shutdown);
+    }
+    ok()
 }

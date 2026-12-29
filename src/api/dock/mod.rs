@@ -4,17 +4,21 @@
 //! Zero `unsafe` code; all Win32 operations flow through `crate::platform::win32`.
 
 pub mod coordinator;
+pub mod events;
 pub mod relayout;
+pub mod shutdown;
 
 #[cfg(test)]
 mod tests;
 
+use crate::core::config::{DockConfig, DockSlotConfig};
 use crate::core::dock::{
     combined_work_area_slots, validate_dock_reservation_set, DockLayoutRequest,
     DockReservationError, DockSide, DockSlotPlacement, PendingMoveQueue, QuarantinedExclusion,
     SlotDockReservation,
 };
 use crate::core::engine_core::Rect;
+use crate::platform::native::DockProducerAcks;
 pub use crate::platform::win32::OriginalWindowState;
 use crate::platform::win32::WindowIdentity;
 use std::collections::{BTreeMap, HashMap};
@@ -22,6 +26,24 @@ use std::time::{Duration, Instant};
 
 /// Default polling interval used while reconciling quarantined windows.
 pub const QUARANTINE_RECONCILE_INTERVAL: Duration = Duration::from_millis(120);
+/// Self-move suppression window after a programmatic dock placement (§5.3).
+pub const SELF_MOVE_SUPPRESSION_WINDOW: Duration = Duration::from_millis(150);
+/// Bounded `GetGUIThreadInfo` probe interval while a docked window is in a user drag/resize.
+pub const DRAG_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+/// UIPI fallback static-frame timeout when `GetGUIThreadInfo` is unavailable.
+pub const UIPI_STATIC_FALLBACK_WINDOW: Duration = Duration::from_millis(1_500);
+/// Polling interval for delayed minimize/restore state verification (§5.3).
+pub const VISIBILITY_POLL_INTERVAL: Duration = Duration::from_millis(40);
+/// Hard deadline for delayed minimize/restore state transitions.
+pub const VISIBILITY_TRANSITION_DEADLINE: Duration = Duration::from_millis(600);
+/// Bounded retry interval when `claim_dock_tentative` returns `native_mutation_in_progress`.
+pub const BUSY_CLAIM_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+/// Hard deadline for bounded `native_mutation_in_progress` claim retries.
+pub const BUSY_CLAIM_DEADLINE: Duration = Duration::from_millis(300);
+/// Maximum retry attempts for a busy tentative claim.
+pub const BUSY_CLAIM_MAX_ATTEMPTS: u8 = 3;
+/// Default startup auto-launch/match deadline before declaring `LaunchTimedOut`.
+pub const STARTUP_MATCH_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Lifecycle status for one configured dock slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,6 +55,53 @@ pub enum DockSlotStatus {
     RelayoutInFlight,
     Degraded,
     Quarantined,
+    Minimized,
+    Ambiguous,
+    CompetingSlots,
+    LaunchTimedOut,
+}
+
+/// Bounded delayed minimize/restore verification tracker for a docked slot (§5.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingVisibilityTransition {
+    pub expected_iconic: bool,
+    pub deadline: Instant,
+    pub next_poll_at: Instant,
+}
+
+/// Bounded non-fatal retry entry queued when `Inner::claim_dock_tentative`
+/// returns `Err("native_mutation_in_progress")` (§3.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingBusyClaim {
+    pub slot_id: String,
+    pub identity: WindowIdentity,
+    pub original_state: OriginalWindowState,
+    pub desired_visible: Rect,
+    pub initial_outer: Rect,
+    pub expected_topmost: Option<bool>,
+    pub attempts: u8,
+    pub next_retry_at: Instant,
+    pub deadline: Instant,
+}
+
+/// Pending asynchronous Apply settlement entry for a slot (§7.2).
+///
+/// Bound to both the explicit `apply_epoch` and the `originating_tx_id` so an
+/// older transaction can NEVER promote a newer configuration and automatic
+/// relayouts (which preserve `apply_epoch` while updating `originating_tx_id`)
+/// do not drop Apply settlement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingApplySlot {
+    pub apply_epoch: u64,
+    pub originating_tx_id: u64,
+    pub config: DockSlotConfig,
+}
+
+/// Pending asynchronous Apply removal entry for a slot being detached/disabled (§7.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingApplyRemoval {
+    pub apply_epoch: u64,
+    pub originating_tx_id: u64,
 }
 
 /// Authoritative per-slot runtime tracking inside [`DockRuntime`].
@@ -50,6 +119,27 @@ pub struct ManagedSlotRuntime {
     /// detach, or confirmed window disappearance.
     pub last_landed_generation: Option<u64>,
     pub last_error: Option<String>,
+    /// True while the user is actively dragging or resizing this docked window.
+    pub in_user_movesize: bool,
+    /// Consecutive `MoveSizeProbe::Inactive` observations during drag-end recovery.
+    pub movesize_inactive_streak: u8,
+    /// Last observed visible rect while `in_user_movesize` (for UIPI static fallback).
+    pub movesize_last_frame: Option<Rect>,
+    /// Timestamp when `movesize_last_frame` stopped changing (for UIPI static fallback).
+    pub movesize_static_since: Option<Instant>,
+    /// Next bounded `GetGUIThreadInfo` probe instant while `in_user_movesize`.
+    pub next_movesize_probe_at: Option<Instant>,
+    /// Timestamp of the last programmatic dock placement (150 ms self-move suppression).
+    pub last_programmatic_move_at: Option<Instant>,
+    /// Delayed minimize/restore verification tracker (`40 ms` poll / `600 ms` deadline).
+    pub pending_visibility: Option<PendingVisibilityTransition>,
+    /// Startup auto-launch/match deadline (`10 s`); cleared on match or timeout.
+    pub startup_match_deadline: Option<Instant>,
+    /// Latched once a manual detach / drag-undock / toggle-off occurred; prevents
+    /// `auto_reattach` from recapturing until explicit attach, re-enable, fresh launch, or restart.
+    pub auto_reattach_suppressed: bool,
+    /// Last floating rect captured on drag-to-undock when `remember_floating_rect` is enabled.
+    pub saved_floating_rect: Option<Rect>,
 }
 
 impl ManagedSlotRuntime {
@@ -64,11 +154,29 @@ impl ManagedSlotRuntime {
             last_landed_rect: None,
             last_landed_generation: None,
             last_error: None,
+            in_user_movesize: false,
+            movesize_inactive_streak: 0,
+            movesize_last_frame: None,
+            movesize_static_since: None,
+            next_movesize_probe_at: None,
+            last_programmatic_move_at: None,
+            pending_visibility: None,
+            startup_match_deadline: None,
+            auto_reattach_suppressed: false,
+            saved_floating_rect: None,
         }
     }
 
     pub fn attached_hwnd(&self) -> Option<isize> {
         self.attached_identity.as_ref().map(|id| id.hwnd)
+    }
+
+    pub fn clear_movesize_tracking(&mut self) {
+        self.in_user_movesize = false;
+        self.movesize_inactive_streak = 0;
+        self.movesize_last_frame = None;
+        self.movesize_static_since = None;
+        self.next_movesize_probe_at = None;
     }
 }
 
@@ -86,6 +194,8 @@ pub struct ActiveRelayout {
     pub failed_slots: Vec<String>,
     /// Slots whose `ClampedByApp` landed rect exceeded the planned strip and requested expansion.
     pub expanded_requests: HashMap<String, i32>,
+    /// Settled `(apply_epoch, tx_id)` per slot in this generation for atomic Apply promotion.
+    pub settled_apply_txs: HashMap<String, (u64, u64)>,
 }
 
 /// Deferred tiling operation queued while `tiling_deferred_for_relayout` is active,
@@ -145,6 +255,29 @@ pub struct DockRuntime {
     next_quarantine_check_at: Option<Instant>,
     /// True once shutdown begins; blocks all new attach/launch/relayout intents.
     shutting_down: bool,
+    /// Out-of-band native dock sync dirty flag (hooks, tracked HWNDs, show watch).
+    pub native_state_dirty: bool,
+    /// Monotonic native dock state generation published to `NativeQueue`.
+    pub native_state_gen: u64,
+    /// Highest processed dock producer batch generations awaiting publication.
+    pub pending_acks: DockProducerAcks,
+    /// True when `pending_acks` has advanced since the last native publication.
+    pub acks_dirty: bool,
+    /// Monotonic Apply epoch incremented ONLY on explicit Apply or disk reload
+    /// (never on automatic relayouts).
+    pub apply_epoch: u64,
+    /// Authoritative applied global dock settings (separate from Draft and Saved).
+    pub applied_dock_global: DockConfig,
+    /// Authoritative applied per-slot dock configs promoted only on verified settlement.
+    pub applied_dock_slots: BTreeMap<String, DockSlotConfig>,
+    /// Pending Apply slot configs awaiting transaction settlement (`(apply_epoch, tx_id)`).
+    pub pending_apply_slots: BTreeMap<String, PendingApplySlot>,
+    /// Pending Apply slot removals awaiting restore settlement (`(apply_epoch, tx_id)`).
+    pub pending_apply_removals: BTreeMap<String, PendingApplyRemoval>,
+    /// Settled `(apply_epoch, tx_id)` per slot awaiting atomic reservation commit for a generation.
+    pub ready_apply_txs: BTreeMap<u64, HashMap<String, (u64, u64)>>,
+    /// Bounded non-fatal retries for `claim_dock_tentative` busy collisions.
+    pub busy_claims: Vec<PendingBusyClaim>,
 }
 
 impl DockRuntime {
@@ -177,9 +310,224 @@ impl DockRuntime {
 
     pub fn begin_shutdown(&mut self) {
         self.shutting_down = true;
-        // Shutdown reconciliation: drop all queued intents immediately so no
-        // queued attachment or relayout can promote during teardown.
+        // Shutdown reconciliation: drop all queued intents, deferred tiling,
+        // startup deadlines, visibility polls, drag probes, and busy retries
+        // immediately so nothing can promote or mutate during teardown (§7.3).
         self.queue.clear_all_queued();
+        self.deferred_tiling_op = None;
+        self.busy_claims.clear();
+        self.pending_apply_slots.clear();
+        self.pending_apply_removals.clear();
+        self.ready_apply_txs.clear();
+        for slot in self.slots.values_mut() {
+            slot.clear_movesize_tracking();
+            slot.pending_visibility = None;
+            slot.startup_match_deadline = None;
+        }
+        self.native_state_dirty = true;
+    }
+
+    /// Increment the explicit Apply epoch (called ONLY on explicit Apply or
+    /// disk reload — never on automatic G -> G+1 relayouts).
+    pub fn bump_apply_epoch(&mut self) -> u64 {
+        self.apply_epoch = self.apply_epoch.saturating_add(1).max(1);
+        self.apply_epoch
+    }
+
+    pub fn apply_epoch(&self) -> u64 {
+        self.apply_epoch
+    }
+
+    /// Update `originating_tx_id` for a pending Apply slot or removal ONLY when
+    /// it belongs to the same `apply_epoch` (preserving Apply settlement across
+    /// automatic relayouts without letting an older epoch overwrite a newer one).
+    pub fn update_pending_apply_tx_for_epoch(
+        &mut self,
+        slot_id: &str,
+        apply_epoch: u64,
+        new_tx_id: u64,
+    ) {
+        if apply_epoch == 0 {
+            return;
+        }
+        if let Some(entry) = self.pending_apply_slots.get_mut(slot_id) {
+            if entry.apply_epoch == apply_epoch {
+                entry.originating_tx_id = new_tx_id;
+            }
+        }
+        if let Some(entry) = self.pending_apply_removals.get_mut(slot_id) {
+            if entry.apply_epoch == apply_epoch {
+                entry.originating_tx_id = new_tx_id;
+            }
+        }
+    }
+
+    /// Promote a pending Apply slot into `applied_dock_slots` ONLY if both
+    /// `apply_epoch` (matching current `self.apply_epoch`) and `originating_tx_id`
+    /// match verbatim (§7.2).
+    pub fn settle_pending_apply_slot(
+        &mut self,
+        slot_id: &str,
+        apply_epoch: u64,
+        tx_id: u64,
+    ) -> bool {
+        if apply_epoch == 0 || apply_epoch != self.apply_epoch {
+            return false;
+        }
+        let matches = self
+            .pending_apply_slots
+            .get(slot_id)
+            .is_some_and(|e| e.apply_epoch == apply_epoch && e.originating_tx_id == tx_id);
+        if !matches {
+            return false;
+        }
+        if let Some(entry) = self.pending_apply_slots.remove(slot_id) {
+            self.applied_dock_slots
+                .insert(slot_id.to_string(), entry.config);
+            return true;
+        }
+        false
+    }
+
+    /// Remove a pending Apply slot from `applied_dock_slots` ONLY if both
+    /// `apply_epoch` (matching current `self.apply_epoch`) and `originating_tx_id`
+    /// match verbatim (§7.2).
+    pub fn settle_pending_apply_removal(
+        &mut self,
+        slot_id: &str,
+        apply_epoch: u64,
+        tx_id: u64,
+    ) -> bool {
+        if apply_epoch == 0 || apply_epoch != self.apply_epoch {
+            return false;
+        }
+        let matches = self
+            .pending_apply_removals
+            .get(slot_id)
+            .is_some_and(|e| e.apply_epoch == apply_epoch && e.originating_tx_id == tx_id);
+        if !matches {
+            return false;
+        }
+        self.pending_apply_removals.remove(slot_id);
+        self.applied_dock_slots.remove(slot_id);
+        true
+    }
+
+    /// Clear a failed/quarantined pending Apply entry for `(slot_id, apply_epoch, tx_id)`
+    /// while retaining the prior `applied_dock_slots` entry unchanged (§7.2).
+    pub fn fail_pending_apply_slot(&mut self, slot_id: &str, apply_epoch: u64, tx_id: u64) {
+        if apply_epoch == 0 {
+            return;
+        }
+        let matches_slot = self
+            .pending_apply_slots
+            .get(slot_id)
+            .is_some_and(|e| e.apply_epoch == apply_epoch && e.originating_tx_id == tx_id);
+        if matches_slot {
+            self.pending_apply_slots.remove(slot_id);
+        }
+        let matches_removal = self
+            .pending_apply_removals
+            .get(slot_id)
+            .is_some_and(|e| e.apply_epoch == apply_epoch && e.originating_tx_id == tx_id);
+        if matches_removal {
+            self.pending_apply_removals.remove(slot_id);
+        }
+    }
+
+    pub fn mark_native_sync_dirty(&mut self) {
+        self.native_state_dirty = true;
+    }
+
+    pub fn record_geometry_ack(&mut self, gen: u64) {
+        if gen > self.pending_acks.geometry_ack_gen {
+            self.pending_acks.geometry_ack_gen = gen;
+            self.acks_dirty = true;
+        }
+    }
+
+    pub fn record_lifecycle_ack(&mut self, gen: u64) {
+        if gen > self.pending_acks.lifecycle_ack_gen {
+            self.pending_acks.lifecycle_ack_gen = gen;
+            self.acks_dirty = true;
+        }
+    }
+
+    pub fn record_work_area_ack(&mut self, gen: u64) {
+        if gen > self.pending_acks.work_area_ack_gen {
+            self.pending_acks.work_area_ack_gen = gen;
+            self.acks_dirty = true;
+        }
+    }
+
+    pub fn record_reconcile_ack(&mut self, gen: u64) {
+        if gen > self.pending_acks.reconcile_ack_gen {
+            self.pending_acks.reconcile_ack_gen = gen;
+            self.acks_dirty = true;
+        }
+    }
+
+    pub fn needs_native_publish(&self) -> bool {
+        self.native_state_dirty || self.acks_dirty
+    }
+
+    /// Build the authoritative out-of-band native dock sync snapshot + acks
+    /// and clear dirty flags.
+    #[allow(clippy::type_complexity)]
+    pub fn build_native_sync_snapshot(
+        &mut self,
+        dock_cfg: &DockConfig,
+    ) -> (
+        Option<(HashMap<isize, u64>, bool, bool, u64)>,
+        DockProducerAcks,
+    ) {
+        let sync_state = if self.native_state_dirty {
+            self.native_state_gen = self.native_state_gen.saturating_add(1).max(1);
+            let mut tracked_hwnds = HashMap::new();
+            for slot in self.slots.values() {
+                if let Some(hwnd) = slot.attached_hwnd() {
+                    if matches!(
+                        slot.status,
+                        DockSlotStatus::Attached
+                            | DockSlotStatus::RelayoutInFlight
+                            | DockSlotStatus::Degraded
+                            | DockSlotStatus::Quarantined
+                            | DockSlotStatus::Minimized
+                    ) {
+                        tracked_hwnds.insert(hwnd, slot.identity_epoch);
+                    }
+                }
+            }
+            let hooks_needed = !self.shutting_down
+                && (!tracked_hwnds.is_empty()
+                    || self.queue.has_any_pending()
+                    || !self.busy_claims.is_empty());
+            let has_startup_deadline = self
+                .slots
+                .values()
+                .any(|s| s.startup_match_deadline.is_some());
+            let watching_show = !self.shutting_down
+                && (has_startup_deadline
+                    || (dock_cfg.enabled
+                        && dock_cfg.slots.iter().any(|s| {
+                            s.enabled
+                                && (s.auto_attach_on_startup
+                                    || s.auto_launch_on_startup
+                                    || s.auto_reattach)
+                        })));
+            Some((
+                tracked_hwnds,
+                hooks_needed,
+                watching_show,
+                self.native_state_gen,
+            ))
+        } else {
+            None
+        };
+        let acks = self.pending_acks;
+        self.native_state_dirty = false;
+        self.acks_dirty = false;
+        (sync_state, acks)
     }
 
     /// Capture `state` for `(hwnd, identity_epoch)` ONLY if not already captured
@@ -401,27 +749,47 @@ impl DockRuntime {
         }
         self.prune_superseded_in_flight();
         self.refresh_tiling_deferred(raw);
+        if let Some(txs) = self.ready_apply_txs.remove(&generation) {
+            for (sid, (epoch, tx_id)) in txs {
+                let _ = self.settle_pending_apply_slot(&sid, epoch, tx_id);
+            }
+        }
+        self.ready_apply_txs.retain(|&g, _| g > generation);
         Ok(next_area)
     }
 
     /// Earliest instant the worker loop must wake to evaluate active move
-    /// verification or quarantined window reconciliation.
+    /// verification, quarantined window reconciliation, drag-end probes,
+    /// delayed minimize/restore polls, startup deadlines, or busy-claim retries.
     ///
-    /// Returns `None` when no dock moves or quarantines are pending, preserving
-    /// zero-wakeup idle parity when docks are unused or settled.
+    /// Returns `None` when no dock timers are pending, preserving zero-wakeup
+    /// idle parity when docks are unused or settled.
     pub fn next_verify_at(&self) -> Option<Instant> {
-        let active_at = self.queue.next_verify_at();
-        let quar_at = if self.queue.quarantined_hwnds().is_empty() {
-            None
-        } else {
-            self.next_quarantine_check_at
+        let mut earliest = self.queue.next_verify_at();
+        let mut consider = |candidate: Option<Instant>| {
+            if let Some(c) = candidate {
+                earliest = Some(match earliest {
+                    Some(e) => e.min(c),
+                    None => c,
+                });
+            }
         };
-        match (active_at, quar_at) {
-            (Some(a), Some(q)) => Some(a.min(q)),
-            (Some(a), None) => Some(a),
-            (None, Some(q)) => Some(q),
-            (None, None) => None,
+        if !self.queue.quarantined_hwnds().is_empty() {
+            consider(self.next_quarantine_check_at);
         }
+        for slot in self.slots.values() {
+            if slot.in_user_movesize {
+                consider(slot.next_movesize_probe_at);
+            }
+            if let Some(pv) = slot.pending_visibility {
+                consider(Some(pv.next_poll_at.min(pv.deadline)));
+            }
+            consider(slot.startup_match_deadline);
+        }
+        for busy in &self.busy_claims {
+            consider(Some(busy.next_retry_at.min(busy.deadline)));
+        }
+        earliest
     }
 
     pub fn quarantine_check_due(&self, now: Instant) -> bool {
