@@ -2430,12 +2430,17 @@ mod tests {
         use std::time::Duration;
 
         let mut inner = Inner::new(default_config());
+        let raw = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        inner.raw_work_area_override = Some(raw);
         let queue = Arc::new(NativeQueue::new());
         let notifier = NativeNotifier::new(queue, Arc::new(std::sync::OnceLock::new()));
         let (sse_tx, _) = broadcast::channel::<String>(16);
         let mut last_zones = inner.applied_zone_rects();
-        let raw = inner.raw_work_area();
-
         inner.dock_runtime.slots.insert(
             "s1".into(),
             ManagedSlotRuntime::new("s1", DockSide::Right, true),

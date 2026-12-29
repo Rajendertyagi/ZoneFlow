@@ -139,6 +139,9 @@ pub struct Inner {
     /// original window states, committed/in-flight/quarantined reservations,
     /// and tiling deferral state). Single source of truth for dock state.
     pub dock_runtime: super::dock::DockRuntime,
+    /// Deterministic display work-area override for unit tests (compiled out in production).
+    #[cfg(test)]
+    pub(crate) raw_work_area_override: Option<crate::core::engine_core::Rect>,
 }
 
 impl Inner {
@@ -179,12 +182,18 @@ impl Inner {
             last_zones_persist_pending: false,
             dock_ownership: crate::core::dock::DockOwnershipRegistry::default(),
             dock_runtime: super::dock::DockRuntime::new(),
+            #[cfg(test)]
+            raw_work_area_override: None,
         }
     }
 
     /// Raw primary-monitor OS work area (`SPI_GETWORKAREA`), without dock
     /// reservations subtracted.
     pub fn raw_work_area(&self) -> crate::core::engine_core::Rect {
+        #[cfg(test)]
+        if let Some(area) = self.raw_work_area_override {
+            return area;
+        }
         crate::platform::win32::work_area()
     }
 
