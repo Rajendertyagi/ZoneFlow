@@ -20,7 +20,7 @@
    - One authoritative effective work area (`Inner::effective_work_area()` backed by `core::dock::effective_work_area()`).
    - One authoritative ownership registry (`DockOwnershipRegistry` in `src/core/dock.rs`, mirrored out-of-band to `NativeQueue::dock_protection` in `src/platform/native/queue.rs`).
    - One native hook/event pump (`zoneflow-native` in `src/platform/native/`) and one command worker (`zoneflow-worker` in `src/api/worker.rs`).
-   - One atomic persistence & partial-save pipeline (`save_config_to` in `src/core/config/io.rs` and `saved_baseline_config` / `persist_patched_saved` in `src/api/state/mod.rs`).
+   - One atomic persistence & partial-save pipeline (`save_config_to` in `src/core/config/io.rs` and `saved_baseline_config` / `persist_patched_saved` private helpers inside `src/api/state/mod.rs`, exposed via focused `save_*_only()` methods).
    - One window-placement engine (`src/platform/win32/mover.rs` + `src/platform/win32/apply.rs`).
 5. **No Temporary Patches or Speculative Abstractions:** No trait hierarchies for single implementations, no Stage 2/3 scaffolding, no polling threads, and no per-event disk writes.
 6. **Zero-Regression No-Dock Guarantee:** When docking is globally disabled or no dock slots are active, ZoneFlow behaves identically to pre-dock `main` with negligible idle overhead (0 verification timers, 0 additional hooks, O(1) empty-set short-circuits).
@@ -33,7 +33,7 @@ The previous plan pre-dated Stage 0 and contained superseded descriptions (inclu
 
 | Layer | File | Verified Stage 0 Primitives to Reuse Directly |
 |---|---|---|
-| `core` | `src/core/dock.rs` | `MIN_EFFECTIVE_W = 480`, `MIN_EFFECTIVE_H = 320`, `DEFAULT_MOVE_MAX_ATTEMPTS = 3`, `DEFAULT_MOVE_DEADLINE_MS = 600`, `DEFAULT_VERIFY_INTERVAL_MS = 30`; `DockSide`, `DockReservation`, `DockReservationError` (`InvalidWorkArea`, `InvalidExtent`, `ExceedsTilingFloor`, `InvalidDockRect`, `OverlapsEffectiveWorkArea`, `OutsideReservedStrip`); `effective_work_area()`, `validate_dock_reservation()`, `rects_overlap()`, `rect_contained_in()`, `rect_within_tolerance()`; `WindowOwner`, `DockOwnershipRegistry` (cached `protected_hwnds()`, `claim_tentative`, `commit`, `release_hwnd`, `release_slot`, `is_dirty`/`mark_synced`); `DockTransactionPhase`, `ObservedWindowState`, `MoveAttemptPhase`, `PendingMove` (`with_expected_state`, `observed_state_matches`, `rebase_for_dispatch`, `evaluate_verify`), `PendingMoveOutcome`, `MoveCompletion`, `QuarantinedMove`, `PendingMoveQueue` (`enqueue`, `finish_active(hwnd, tx_id, ...)`, `reconcile_quarantined(hwnd, tx_id, ...)`, `clear_if_identity_gone(hwnd, tx_id, ...)`, `clear_for_tx(hwnd, tx_id)`). |
+| `core` | `src/core/dock.rs` | `MIN_EFFECTIVE_W = 480`, `MIN_EFFECTIVE_H = 320`, `DEFAULT_MOVE_MAX_ATTEMPTS = 3`, `DEFAULT_MOVE_DEADLINE_MS = 600`, `DEFAULT_VERIFY_INTERVAL_MS = 30`; `DockSide`, `DockReservation`, `DockReservationError` (`InvalidWorkArea`, `InvalidExtent`, `ExceedsTilingFloor`, `InvalidDockRect`, `OverlapsEffectiveWorkArea`, `OutsideReservedStrip`); `effective_work_area()`, `validate_dock_reservation(raw, existing, candidate, actual_dock_rect)`, `rects_overlap()`, `rect_contained_in()`, `rect_within_tolerance()`; `WindowOwner` (`Unmanaged`, `Tiled`, `Docked { slot_id, tentative }`, `ManagedTarget { slot_id, tentative }`), `DockOwnershipRegistry` (cached `protected_hwnds()`, `claim_tentative`, `commit_slot`, `release_hwnd`, `release_slot`, `is_dirty`/`mark_synced`); `DockTransactionPhase` (`Detached`, `Attaching`, `Active`, `Detaching`, `Minimized`, `WaitingForApp`, `WaitingForTarget`), `ObservedWindowState`, `MoveAttemptPhase`, `PendingMove` (`with_expected_state`, `observed_state_matches`, `rebase_for_dispatch`, `evaluate_verify`), `PendingMoveOutcome`, `MoveCompletion`, `QuarantinedMove { tx_id, desired_visible, degraded }`, `PendingMoveQueue` (`enqueue`, `finish_active(hwnd, tx_id, ...)`, `reconcile_quarantined(hwnd, tx_id, ...)`, `clear_if_identity_gone(hwnd, tx_id, ...)`, `clear_for_tx(hwnd, tx_id)`). |
 | `platform` | `src/platform/win32/mover.rs` | `is_hung_window`, `show_window_async`, `read_visible_frame`, `compute_outer_for_visible`, `place_window_once`, `capture_window_state`, `restore_window_state_async`, `OriginalWindowState`. |
 | `platform` | `src/platform/win32/matching.rs` | 5-field `WindowIdentity` (`hwnd`, `pid`, `process_creation_time`, `exe_path_normalized`, `class_name`), `process_creation_time`, `capture_window_identity`, `verify_window_identity`, `normalize_path`. |
 | `platform` | `src/platform/win32/apply.rs` | All tiling, retile, cycle, maximize, and restore paths already take explicit `(area: Rect, excluded_hwnds: &HashSet<isize>)`. |
@@ -99,14 +99,14 @@ The previous plan pre-dated Stage 0 and contained superseded descriptions (inclu
 - **Quarantine & Recovery:**
   - Triggered when an attach, resize, or restore hits `DEFAULT_MOVE_DEADLINE_MS` (600 ms) or `DEFAULT_MOVE_MAX_ATTEMPTS` (3), or when `is_hung_window(hwnd)` becomes true mid-transaction.
   - While `Quarantined`:
-    1. `DockOwnershipRegistry` retains protection (`WindowOwner::Dock { slot_id, phase: Quarantined }`) so Auto-Snap and tiling ignore the HWND.
+    1. `DockOwnershipRegistry` retains protection (`WindowOwner::Docked { slot_id, tentative }`) and quarantine state lives exclusively in `PendingMoveQueue::quarantined` (`QuarantinedMove { tx_id, desired_visible, degraded }`) so Auto-Snap and tiling ignore the HWND without adding duplicate state to `WindowOwner`.
     2. If the window was *never* successfully committed, **no** `DockReservation` is committed (preventing phantom reservations). If it *was* previously committed and a resize/re-layout timed out, the existing reservation is validated against the actual observed frame or dropped if the window left the strip.
     3. Bounded background reconciliation checks quarantined HWNDs only on lifecycle events or a low-frequency backoff tick (1s → 2s → 5s, capped; stopped immediately when quarantine is empty).
-    4. If `verify_window_identity(hwnd, &expected)` fails (window destroyed or HWND recycled to a different process/class/creation time), `clear_if_identity_gone(hwnd, tx_id)` releases ownership and returns the slot to `Idle`.
+    4. If `verify_window_identity(&expected)` fails (window destroyed or HWND recycled to a different process/class/creation time), `clear_if_identity_gone(hwnd, tx_id, false)` releases ownership and returns the slot to `Idle`.
     5. User-initiated **Retry** re-enters `Pending`; user-initiated **Force Unmanage** clears ownership and reservation *only* after checking `is_hung_window` and warning in UI that the app did not confirm restoration.
 - **Partial Failures:**
   - If `SetWindowPos` succeeds on position/size but fails on `WS_EX_TOPMOST` (or `ShowWindowAsync` fails to unmaximize), `ObservedWindowState` fails verification, triggering bounded retry and then `Quarantined` with a specific diagnostic (`TopmostRejected` / `ShowStateMismatch`) rather than silently reporting `Active`.
-- **Stale Events & Recycled HWNDs:** Every hook event and verification tick validates the full 5-field `WindowIdentity` (`hwnd`, `pid`, `process_creation_time`, `exe_path_normalized`, `class_name`) via `verify_window_identity` (`src/platform/win32/matching.rs`). Windows reuses HWND values rapidly within the same process (e.g., Electron/Chromium transient windows) and across processes; `process_creation_time` + `class_name` + `exe_path_normalized` reject recycled HWNDs immediately.
+- **Stale Events & Recycled HWNDs:** Every hook event and verification tick validates the full 5-field `WindowIdentity` (`hwnd`, `pid`, `process_creation_time`, `exe_path_normalized`, `class_name`) via `verify_window_identity(&expected)` (`src/platform/win32/matching.rs:529`). Windows reuses HWND values rapidly within the same process (e.g., Electron/Chromium transient windows) and across processes; `process_creation_time` + `class_name` + `exe_path_normalized` reject recycled HWNDs immediately.
 - **Bounded Shutdown & Unresolved Recovery:**
   - On app exit (`src/bin/screenlayout.rs` already gives `zoneflow-worker` a 15 s join budget and `zoneflow-native` a 5 s join budget):
     1. Worker enters `ShutdownDockRelease` with a strict **total budget of 1,500 ms** across all active/pending docks (leaving ample headroom inside the 15 s worker join).
@@ -152,7 +152,7 @@ All geometry calculations are pure functions in `src/core/dock.rs`, always compu
 
 ### 4.3 Post-Landed Geometry Validation & Edge-Case Behavior
 - **Validate Actual Landed Geometry Before Committing:**
-  - After `PendingMove` reports frame + show-state + topmost settled, read the actual visible DWM frame (`read_visible_frame`) and run `validate_dock_reservation(raw_work_area, &existing_reservations, candidate)` (`src/core/dock.rs`).
+  - After `PendingMove` reports frame + show-state + topmost settled, read the actual visible DWM frame (`read_visible_frame`) and run `validate_dock_reservation(raw_work_area, &existing_reservations, candidate, actual_dock_rect)` (`src/core/dock.rs:134`).
   - `validate_dock_reservation` enforces: non-empty valid rect, `OutsideReservedStrip` (the landed window must fit inside its assigned strip within `FRAME_TOLERANCE_PX`), no overlap with any other committed `DockReservation` (`rects_overlap`), no overlap with the resulting `effective_work_area()`, and preservation of `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`.
 - **App-Enforced Minimum Sizes (`WM_GETMINMAXINFO`):**
   - Some apps (e.g., Chromium/Electron, Visual Studio, Teams) enforce a minimum window width/height larger than the requested dock strip.
@@ -172,10 +172,10 @@ All geometry calculations are pure functions in `src/core/dock.rs`, always compu
 ## 5. Native Events, Win32 Delivery & Performance Architecture
 
 ### 5.1 Critical Win32 Finding — Broadcast Message & DPI Routing
-Inspection of `src/platform/native/mod.rs` (lines 593–616) and `src/platform/native/overlay.rs` (line 78) against official Microsoft Learn documentation revealed a critical defect in the previous plan:
+Inspection of `src/platform/native/mod.rs` (lines 592–643) and `src/platform/native/overlay.rs` (line 80) against official Microsoft Learn documentation revealed a critical defect in the previous plan:
 
-- `hidden` (`src/platform/native/mod.rs:593`) is created with `hwndParent = Some(HWND_MESSAGE)` (a **message-only window**). Per Microsoft Learn ([*Window Features — Message-Only Windows*](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features)), message-only windows **do not receive broadcast messages** (`WM_DISPLAYCHANGE`, `WM_SETTINGCHANGE`) and do not receive top-level `WM_DPICHANGED`.
-- `overlay` (`src/platform/native/mod.rs:616`, handled by `overlay_wndproc` in `src/platform/native/overlay.rs`) **is** a top-level `WS_POPUP` window (`hwndParent = None`) running on the exact same `zoneflow-native` thread.
+- `hidden` (`src/platform/native/mod.rs:592–608`) is created with `hwndParent = Some(HWND_MESSAGE)` (a **message-only window**). Per Microsoft Learn ([*Window Features — Message-Only Windows*](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features)), message-only windows **do not receive broadcast messages** (`WM_DISPLAYCHANGE`, `WM_SETTINGCHANGE`) and do not receive top-level `WM_DPICHANGED`.
+- `overlay` (`src/platform/native/mod.rs:615–643`, handled by `overlay_wndproc` in `src/platform/native/overlay.rs:80`) **is** a top-level `WS_POPUP` window (`hwndParent = None`) running on the exact same `zoneflow-native` thread.
 - **Stage 1 Fix:** Handle `WM_DISPLAYCHANGE` ([Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/gdi/wm-displaychange)), `WM_SETTINGCHANGE` filtered to `wParam == SPI_SETWORKAREA` or `lParam` matching `"WorkArea"` / null ([Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-settingchange)), and `WM_DPICHANGED` ([Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged)) in **`overlay_wndproc`**. On receipt, update `overlay` bounds to the fresh `raw_work_area()` and enqueue a coalesced `NativeEvent::WorkAreaChanged` to `NativeQueue`.
 
 ### 5.2 Win32 API Grounding (Verified Against Microsoft Learn)
@@ -186,8 +186,9 @@ Inspection of `src/platform/native/mod.rs` (lines 593–616) and `src/platform/n
 - **`PeekMessageW` / `SendMessageTimeoutW`** ([`PeekMessageW`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-peekmessagew), [`SendMessageTimeoutW`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw)): Never issue blocking `SendMessageW` to foreign HWNDs from `zoneflow-native` or `zoneflow-worker`.
 
 ### 5.3 Event Routing, Coalescing & Overflow Recovery
-1. **Reuse Existing Hooks (`src/platform/native/hooks.rs`):**
-   - Already installed on `zoneflow-native`: `EVENT_SYSTEM_MOVESIZESTART`, `EVENT_SYSTEM_MOVESIZEEND`, `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_SHOW`, `EVENT_OBJECT_DESTROY`, `EVENT_SYSTEM_MINIMIZESTART`, `EVENT_SYSTEM_MINIMIZEEND`, `EVENT_SYSTEM_FOREGROUND`.
+1. **Extend Existing Hook Module (`src/platform/native/hooks.rs`):**
+   - Already installed on `zoneflow-native` today (separate toggleable lifecycles): `EVENT_SYSTEM_MOVESIZESTART` (`set_movesize_hook`, gated by `restore_unsnap_size`) and `EVENT_OBJECT_SHOW` (`set_auto_snap`, gated by `auto_snap_enabled`).
+   - **Stage 1 extension (lazy, gated by docking state):** Add dock lifecycle hook registration inside `hooks.rs` for `EVENT_SYSTEM_MOVESIZEEND`, `EVENT_OBJECT_DESTROY`, `EVENT_SYSTEM_MINIMIZESTART`, `EVENT_SYSTEM_MINIMIZEEND`, and (only while a dock slot is active or armed) `EVENT_OBJECT_LOCATIONCHANGE`, reusing the existing store-only `win_event_proc` + `WIN_EVENT_PENDING` (`WIN_EVENT_PENDING_CAP = 1024`) drain on `zoneflow-native`. When docking is globally disabled and no slots are armed, **zero** dock hooks are installed.
    - **Zero new WinEvent hook threads** and **zero polling loops** when idle.
    - **Fast-Path Filtering in Hook Callback:** Check `NativeQueue::dock_protection` (short-locked mutex, < 1 µs) first. If no dock slots are active AND `auto_reattach` has no armed detached slots, dock hook logic short-circuits in O(1) with zero allocations.
 2. **Bounded Geometry Coalescing & Lifecycle Overflow Recovery (`src/platform/native/queue.rs`):**
@@ -202,7 +203,7 @@ Inspection of `src/platform/native/mod.rs` (lines 593–616) and `src/platform/n
    - `zoneflow-worker` uses a bounded `recv_timeout(next_deadline)` on its command/event channel **only** while `PendingMoveQueue` has active moves (`30 ms` interval) or quarantined moves (`1s → 2s → 5s` backoff).
    - When `PendingMoveQueue` is empty (the normal idle state, and always when docking is disabled), `zoneflow-worker` blocks indefinitely on `recv()` — **0.0% idle CPU, 0 timer wakeups**.
 5. **Defensive Handling of Missed `SHOW`/`DESTROY` & Same-Process HWND Reuse:**
-   - Every slot interaction, resize, work-area change, and bounded quarantine tick verifies `IsWindow(hwnd)` + `verify_window_identity(hwnd, &expected)`.
+   - Every slot interaction, resize, work-area change, and bounded quarantine tick verifies `IsWindow(hwnd)` + `verify_window_identity(&expected)`.
    - If a docked app silently closes without delivering `EVENT_OBJECT_DESTROY` (e.g., process termination under load), the next work-area event, layout apply, or user interaction detects `!IsWindow(hwnd)` / identity mismatch, clears `DockOwnershipRegistry` + `DockReservation`, and transitions the slot cleanly to `Detached`.
 
 ---
@@ -214,24 +215,24 @@ Stage 1 preserves ZoneFlow's existing separation in `src/api/state/mod.rs` and e
 
 | State | Authority | Contents | Mutated By |
 |---|---|---|---|
-| **Draft** | `Inner::config` | Editable `Config` (including `dock: DockConfig`), tracked in `Inner::history` for Undo/Redo. | GUI edits on Dock/Editor/Settings pages, Undo/Redo, `revert_draft`, `reload_from_disk`. |
+| **Draft** | `Inner::config` | Editable `AppConfig` (including `dock: DockConfig`), tracked in `Inner::history` for Undo/Redo. | GUI edits on Dock/Editor/Settings pages, Undo/Redo, `revert_draft`, `reload_from_disk`. |
 | **Applied** | `Inner::applied_profile` + `Inner::applied_dock_config` | Last configuration snapshot applied to live windows. | `Apply` command, startup apply, profile/dock apply. |
-| **Saved** | Disk JSON (`config.json`) mirrored by `Inner::saved_baseline_config()` | Last explicitly persisted configuration on disk. | `Save` command, `persist_patched_saved()` (isolated partial saves). |
-| **Live Runtime** | `Inner::dock_runtime` (`DockOwnershipRegistry`, `PendingMoveQueue`, active `DockReservation`s, per-slot `DockSlotStatus`, `OriginalWindowState`) | Ephemeral OS window bindings and in-flight transactions (never written to `config.json`). | Attach/detach/resize/reconcile/shutdown/native events. |
+| **Saved** | Disk JSON (`ScreenLayout.json` next to `current_exe()`) mirrored by `Inner::saved_baseline_config()` | Last explicitly persisted configuration on disk. | `Save` command, `persist_patched_saved()` (via focused `save_*_only()` methods). |
+| **Live Runtime** | `Inner::dock_runtime` (`DockOwnershipRegistry`, `PendingMoveQueue`, active `DockReservation`s, per-slot `DockSlotStatus`, `OriginalWindowState`) | Ephemeral OS window bindings and in-flight transactions (never written to `ScreenLayout.json`). | Attach/detach/resize/reconcile/shutdown/native events. |
 
 ### 6.2 Operations & Semantics
 - **Apply:** Validates `Draft.dock`, computes target layout against `raw_work_area()`, reconciles live slots against `Draft.dock` (detaching removed/disabled slots, re-laying out resized/moved slots, attaching newly enabled slots if configured), and updates `Applied` on success. **Does not write to disk.**
 - **Save:** Validates and atomically writes the full `Draft` via `save_config_to` (`.json.tmp` → `rename`), updating `Saved` baseline.
 - **Discard (`revert_draft`):** Reverts `Draft` to `Saved` baseline (pushing/clearing dirty state) without unexpectedly detaching already-applied docks unless the user clicks **Apply**.
-- **Reload (`reload_from_disk`):** Reloads `config.json` (running idempotent migration if needed), replaces `Draft` and `Saved`, and leaves live runtime coherent (reconciling if auto-apply is triggered).
+- **Reload (`reload_from_disk`):** Reloads `ScreenLayout.json` (running idempotent migration if needed), replaces `Draft` and `Saved`, and leaves live runtime coherent (reconciling if auto-apply is triggered).
 - **Undo / Redo (`Inner::history`):** Snapshots `cfg_json` (which includes `dock: DockConfig`), so Dock configuration edits participate in the exact same Undo/Redo stack as zones and profiles with zero duplicate history code.
 - **Partial-Failure Semantics:** If `Apply` succeeds on Slot A and fails on Slot B (e.g., Slot B's target app is elevated or violates the work-area floor), Slot A remains `Active` with its validated reservation while Slot B reports its specific failure status (`Blocked (Elevated)` / `Blocked (Work Area Floor)`). The command returns a structured per-slot result rather than rolling back healthy docks or leaving phantom reservations.
 - **Isolated Partial Saves (Zero Unrelated Draft Leakage):**
   - Learned geometry (interactive edge resize of a live dock), dock hotkey bindings, and tray enable/disable toggles MUST persist through `Inner::persist_patched_saved()` (the exact same pattern as `save_custom_apps_only` and `save_hotkey_bindings_only` in `src/api/state/mod.rs`).
-  - This patches *only* the specific field in `saved_baseline_config()` on disk while updating the matching field in `Draft`, **never** writing unrelated unsaved draft edits (e.g., half-edited zones or unsaved profile renames) to `config.json`.
+  - This patches *only* the specific field in `saved_baseline_config()` on disk while updating the matching field in `Draft`, **never** writing unrelated unsaved draft edits (e.g., half-edited zones or unsaved profile renames) to `ScreenLayout.json`.
 
 ### 6.3 Schema v2 → v3 Idempotent Migration & Backup
-- `SCHEMA_VERSION` in `src/core/config/schema.rs` bumps from `2` to `3`, adding `#[serde(default)] pub dock: DockConfig` to `Config`.
+- `SCHEMA_VERSION` in `src/core/config/schema.rs` bumps from `2` to `3`, adding `#[serde(default)] pub dock: DockConfig` to `AppConfig`.
 - `DockConfig`:
   - `enabled: bool` (default `false` — preserves exact no-dock behavior on upgrade)
   - `gap_px: i32` (default `0`, clamped `[0, 32]`)
@@ -265,7 +266,7 @@ Stage 1 preserves ZoneFlow's existing separation in `src/api/state/mod.rs` and e
 ### 7.1 Deterministic Window Selection & Ambiguity Policy
 1. **Two Ways to Bind a Slot:**
    - **Attach Existing Window:** Reuses `PickerState` / live window enumeration to pick a running top-level window; captures its `exe_path_normalized`, `class_name`, and optional title discriminator into `DockTargetSpec` and immediately binds its 5-field `WindowIdentity`.
-   - **Launch Application:** Reuses `src/platform/launcher.rs` (Job-object attributed `ScriptLaunch` / process spawning) with `exe_path`, `args`, and `working_dir`, then matches the spawned window by normalized executable path + optional `class_name` / `title_contains` discriminators.
+   - **Launch Application:** Reuses `src/platform/launcher.rs` (`ScriptLaunch` / `spawn_script`) for `.bat`/`.cmd` script launches (Job-object attributed), and existing `CreateProcessW` spawning in `platform/` for direct `.exe` launches with `args` and `working_dir`, then matches the spawned window by normalized executable path + optional `class_name` / `title_contains` discriminators.
 2. **Strict No-Auto-Selection on Ambiguity:**
    - When matching live windows against `DockTargetSpec` (on Attach, Auto-Reattach, or Startup):
      - `0` matches → `Status::WaitingForWindow` (or launch if `auto_launch_on_startup` / user clicked Launch).
@@ -325,7 +326,7 @@ Each package is independently auditable, leaves `cargo test` and `tests/layer_bo
 
 ### WP-1: Configuration Schema v3 & Idempotent Migration
 - **Dependencies:** Stage 0 (`da400a1`).
-- **Source Files:** `src/core/config/schema.rs`, `src/core/config/migrate.rs`, `src/core/config/io.rs`, `src/core/config/validate.rs` (or existing validation module).
+- **Source Files:** `src/core/config/schema.rs`, `src/core/config/migrate.rs`, `src/core/config/io.rs`, `src/core/config/tests.rs`.
 - **Reused Functions:** `migrate()`, `save_config_to()`, `load_config_from()`, existing `.json.bad` corrupt handling.
 - **Architectural Invariants:**
   - `SCHEMA_VERSION = 3`; `DockConfig::default().enabled == false`.
@@ -366,7 +367,7 @@ Each package is independently auditable, leaves `cargo test` and `tests/layer_bo
 ### WP-4: Native Events, Display/DPI Routing & Lifecycle Integration
 - **Dependencies:** WP-2, WP-3.
 - **Source Files:** `src/platform/native/overlay.rs`, `src/platform/native/hooks.rs`, `src/platform/native/queue.rs`, `src/platform/native/mod.rs`, `src/platform/launcher.rs`, `src/api/worker.rs`, `src/api/dock.rs`.
-- **Reused Functions:** `overlay_wndproc`, `NativeQueue` (`dock_protection`, `try_claim_dock_protected`, `try_begin_native_mutation`), existing WinEvent hook registration, `ScriptLaunch` / launcher process spawning, `verify_window_identity`.
+- **Reused Functions:** `overlay_wndproc`, `NativeQueue` (`dock_protection`, `try_claim_dock_protected`, `try_begin_native_mutation`), existing `hooks.rs` store-only `win_event_proc` + `WIN_EVENT_PENDING` drain (extended with lazy dock-lifecycle hooks), `ScriptLaunch` / `spawn_script` (for `.bat`/`.cmd`), `verify_window_identity(&expected)`.
 - **Architectural Invariants:**
   - `WM_DISPLAYCHANGE`, `WM_SETTINGCHANGE` (`SPI_SETWORKAREA` / `"WorkArea"`), and `WM_DPICHANGED` routed via top-level `overlay_wndproc` (never `HWND_MESSAGE`).
   - `LifecycleOverflowResync` sentinel guarantees queue overflow never leaves stale ownership; recovery scans only registered/armed slots.
