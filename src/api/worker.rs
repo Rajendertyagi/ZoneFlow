@@ -380,6 +380,12 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 slot_id,
                 hwnd,
                 layout_generation,
+            }
+            | DockDispatchAction::MoveCancelled {
+                slot_id,
+                hwnd,
+                layout_generation,
+                ..
             } => {
                 let outcome = record_relayout_slot_failed(
                     &mut inner.dock_runtime,
@@ -2399,6 +2405,258 @@ mod tests {
         assert_eq!(inner.dock_runtime.committed_reservations.len(), 1);
         assert_eq!(inner.dock_runtime.committed_reservations[0].slot_id, "s2");
         assert!(inner.dock_runtime.in_flight_by_gen.is_empty());
+        assert_eq!(
+            inner.effective_work_area_checked().unwrap(),
+            Rect {
+                x: raw.x + 260,
+                y: raw.y,
+                w: raw.w - 260,
+                h: raw.h,
+            }
+        );
+    }
+
+    #[test]
+    fn worker_query_failure_cancelled_move_resolves_pending_relayout_and_commits_sibling() {
+        use super::super::dock::coordinator::attach_slot;
+        use super::super::dock::relayout::plan_and_dispatch_relayout;
+        use super::super::dock::{DockSlotStatus, ManagedSlotRuntime};
+        use crate::core::dock::{
+            DockLayoutRequest, DockSide, MoveKind, ObservedWindowState, PendingMove,
+        };
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{IdentityVerification, OriginalWindowState, WindowIdentity};
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        let mut inner = Inner::new(default_config());
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue, Arc::new(std::sync::OnceLock::new()));
+        let (sse_tx, _) = broadcast::channel::<String>(16);
+        let mut last_zones = inner.applied_zone_rects();
+        let raw = inner.raw_work_area();
+
+        inner.dock_runtime.slots.insert(
+            "s1".into(),
+            ManagedSlotRuntime::new("s1", DockSide::Right, true),
+        );
+        inner.dock_runtime.slots.insert(
+            "s2".into(),
+            ManagedSlotRuntime::new("s2", DockSide::Left, true),
+        );
+
+        let mk_id = |hwnd: isize, pid: u32| WindowIdentity {
+            hwnd,
+            pid,
+            process_creation_time: 1000 + pid as u64,
+            exe_path_normalized: "c:\\apps\\test.exe".into(),
+            class_name: "TestWin".into(),
+        };
+        let orig_rect = Rect {
+            x: raw.x + 400,
+            y: raw.y + 120,
+            w: 500,
+            h: 400,
+        };
+        let orig = OriginalWindowState::from_visible_rect(orig_rect, false, false, false);
+
+        let s1_init = Rect {
+            x: raw.x + raw.w - 320,
+            y: raw.y,
+            w: 320,
+            h: raw.h,
+        };
+        let s2_init = Rect {
+            x: raw.x,
+            y: raw.y,
+            w: 260,
+            h: raw.h,
+        };
+        let mut t = Instant::now();
+        let _ = attach_slot(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            "s1",
+            mk_id(931, 6101),
+            orig,
+            s1_init,
+            s1_init,
+            None,
+            t,
+        )
+        .unwrap();
+        let _ = attach_slot(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            "s2",
+            mk_id(932, 6102),
+            orig,
+            s2_init,
+            s2_init,
+            None,
+            t,
+        )
+        .unwrap();
+
+        // Queue recycled-HWND epoch (PID 6109) on s1 while old epoch (PID 6101) is active,
+        // and plan coordinated relayout Gen 1 for both slots.
+        t += Duration::from_millis(10);
+        let _ = attach_slot(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            "s1",
+            mk_id(931, 6109),
+            orig,
+            s1_init,
+            s1_init,
+            None,
+            t,
+        )
+        .unwrap();
+        let reqs = vec![
+            DockLayoutRequest {
+                slot_id: "s1".into(),
+                side: DockSide::Right,
+                requested_px: 320,
+                min_px: 200,
+                max_px: 600,
+                gap_px: 0,
+                is_percent: false,
+                reserve_space: true,
+                allow_min_size_expand: false,
+            },
+            DockLayoutRequest {
+                slot_id: "s2".into(),
+                side: DockSide::Left,
+                requested_px: 260,
+                min_px: 200,
+                max_px: 600,
+                gap_px: 0,
+                is_percent: false,
+                reserve_space: true,
+                allow_min_size_expand: false,
+            },
+        ];
+        let _ = plan_and_dispatch_relayout(
+            &mut inner.dock_runtime,
+            raw,
+            &reqs,
+            |_| orig_rect,
+            t + Duration::from_millis(5),
+        )
+        .unwrap();
+
+        struct QueryFailMockOps {
+            observed: HashMap<isize, ObservedWindowState>,
+            dispatched: Vec<isize>,
+        }
+        impl DockWorkerOps for QueryFailMockOps {
+            fn observe(&self, hwnd: isize) -> Option<ObservedWindowState> {
+                self.observed.get(&hwnd).copied()
+            }
+            fn verify_identity(&self, id: &WindowIdentity) -> IdentityVerification {
+                if id.hwnd == 931 && id.pid == 6101 {
+                    IdentityVerification::ConfirmedGoneOrReplaced
+                } else if id.hwnd == 931 && id.pid == 6109 {
+                    IdentityVerification::QueryFailure
+                } else {
+                    IdentityVerification::Match
+                }
+            }
+            fn dispatch_move(
+                &mut self,
+                mv: &PendingMove,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+                self.dispatched.push(mv.hwnd);
+            }
+            fn retry_move(
+                &mut self,
+                hwnd: isize,
+                _next_outer: Rect,
+                _topmost: Option<bool>,
+                _kind: MoveKind,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+                self.dispatched.push(hwnd);
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
+        }
+
+        let s2_rect = Rect {
+            x: raw.x,
+            y: raw.y,
+            w: 260,
+            h: raw.h,
+        };
+        let mut ops = QueryFailMockOps {
+            observed: HashMap::from([(
+                932,
+                ObservedWindowState::new(s2_rect, false, false, false),
+            )]),
+            dispatched: Vec::new(),
+        };
+
+        // Ticks 1..=4:
+        // - Tick 1: old epoch on 931 is ConfirmedGoneOrReplaced -> queued recycled 931 hits
+        //   QueryFailure -> emits MoveCancelled -> worker records relayout failure for s1.
+        // - s2 finishes its initial attach move, promotes Gen 1, and settles Gen 1 -> Gen 1
+        //   resolves as ReplanRequired -> worker replans s2 into Gen 2 without dispatching
+        //   any unverified move for 931.
+        for _ in 0..4 {
+            t += Duration::from_millis(40);
+            run_dock_verification_tick_with(
+                &mut inner,
+                &notifier,
+                &sse_tx,
+                &mut last_zones,
+                t,
+                &mut ops,
+            );
+        }
+        assert!(
+            !ops.dispatched.contains(&931),
+            "worker must never dispatch an unverified move or rollback for QueryFailure hwnd 931"
+        );
+        assert_eq!(
+            inner.dock_runtime.slots["s1"].last_error.as_deref(),
+            Some("identity_query_failed")
+        );
+        assert!(
+            inner
+                .dock_runtime
+                .active_relayout
+                .as_ref()
+                .is_some_and(|r| r.generation == 2),
+            "worker must advance from cancelled Gen 1 to replanned Gen 2 for healthy sibling s2"
+        );
+
+        // Settle s2 in Gen 2 -> commits cleanly!
+        for _ in 0..2 {
+            t += Duration::from_millis(40);
+            run_dock_verification_tick_with(
+                &mut inner,
+                &notifier,
+                &sse_tx,
+                &mut last_zones,
+                t,
+                &mut ops,
+            );
+        }
+        assert!(inner.dock_runtime.active_relayout.is_none());
+        assert_eq!(
+            inner.dock_runtime.slots["s2"].status,
+            DockSlotStatus::Attached
+        );
+        assert_eq!(inner.dock_runtime.committed_reservations.len(), 1);
+        assert_eq!(inner.dock_runtime.committed_reservations[0].slot_id, "s2");
         assert_eq!(
             inner.effective_work_area_checked().unwrap(),
             Rect {

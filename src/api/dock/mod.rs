@@ -352,9 +352,11 @@ impl DockRuntime {
                     let has_live_move = s
                         .attached_hwnd()
                         .is_some_and(|hwnd| queue.has_move_for_generation(gen, hwnd));
-                    let physically_occupied = s.attached_hwnd().is_some()
-                        && s.reserve_space
-                        && s.last_landed_generation == Some(gen);
+                    // Retain physically occupied reservations even if a superseding
+                    // generation toggled `reserve_space = false` until the newer move
+                    // actually verifies settlement or commits.
+                    let physically_occupied =
+                        s.attached_hwnd().is_some() && s.last_landed_generation == Some(gen);
                     has_live_move || physically_occupied
                 })
             });

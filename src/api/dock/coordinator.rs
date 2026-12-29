@@ -73,6 +73,15 @@ pub enum DockDispatchAction {
         hwnd: isize,
         layout_generation: u64,
     },
+    /// A queued move was cancelled before dispatch (e.g. `QueryFailure` or missing
+    /// identity on a recycled HWND) so any pending coordinated relayout for
+    /// `layout_generation` resolves cleanly instead of staying permanently pending.
+    MoveCancelled {
+        slot_id: Option<String>,
+        tx_id: u64,
+        hwnd: isize,
+        layout_generation: u64,
+    },
 }
 
 /// Summary returned by one [`step_verifications`] tick.
@@ -650,6 +659,8 @@ where
                             hwnd,
                             active_snapshot.identity_epoch,
                             active_snapshot.kind,
+                            clamped,
+                            landed,
                             promoted,
                             &mut out,
                         );
@@ -730,6 +741,12 @@ where
                                     DockSlotStatus::Attached
                                 };
                             }
+                        }
+                        if !stale_generation && runtime.queue.quarantine(hwnd).is_none() {
+                            // Verified non-restore settlement resolves any prior clamped-restore
+                            // occupied exclusion for this slot (geometry protection continues via
+                            // `committed_reservations` / `in_flight_by_gen` and unblocks relayout).
+                            runtime.occupied_exclusions.remove(sid);
                         }
                         if stale_generation && clamped {
                             let side = runtime
@@ -857,6 +874,8 @@ where
                         hwnd,
                         quar.identity_epoch,
                         quar.kind,
+                        false,
+                        observed.visible,
                         promoted,
                         &mut out,
                     );
@@ -1010,14 +1029,43 @@ fn complete_restore_settlement(
     hwnd: isize,
     identity_epoch: u64,
     kind: MoveKind,
+    clamped: bool,
+    landed: Rect,
     promoted: Option<PendingMove>,
     out: &mut VerificationStepResult,
 ) {
     if let Some(next_mv) = promoted {
         // Rapid detach -> re-attach: keep ownership and preserved OriginalWindowState
-        // intact for the same epoch, clear occupied exclusion if the next move is not
-        // itself a restore, and dispatch the promoted move.
-        if !next_mv.kind.is_restore() {
+        // intact for the same epoch, and dispatch the promoted move.
+        // If restoration was ClampedByApp, the window did NOT leave the dock strip:
+        // retain/update exact occupied geometry protection from `landed` until the
+        // promoted reattachment actually verifies settlement.
+        if clamped {
+            let (side, occupied_strip) = match slot_id.as_deref() {
+                Some(sid) => {
+                    let side = runtime
+                        .slots
+                        .get(sid)
+                        .map(|s| s.side)
+                        .unwrap_or(DockSide::Right);
+                    let strip = occupied_strip_for_slot(runtime, sid, side, raw_work_area, landed);
+                    (side, strip)
+                }
+                None => (DockSide::Right, landed),
+            };
+            let sid_label = slot_id.clone().unwrap_or_else(|| format!("hwnd-{hwnd}"));
+            if let Some(ex) = quarantined_exclusion_from_observed(
+                sid_label.clone(),
+                side,
+                raw_work_area,
+                landed,
+                occupied_strip,
+            ) {
+                runtime.occupied_exclusions.insert(sid_label, ex);
+            } else {
+                runtime.occupied_exclusions.remove(&sid_label);
+            }
+        } else if !next_mv.kind.is_restore() {
             if let Some(ref sid) = slot_id {
                 runtime.occupied_exclusions.remove(sid);
             }
@@ -1105,13 +1153,22 @@ where
 
     let queued_slot_meta = find_slot_for_hwnd_epoch(runtime, hwnd, queued_epoch);
     let Some((queued_slot_id, Some(queued_identity))) = queued_slot_meta else {
-        // Fail closed: never promote/dispatch without a verifiable window identity.
+        // Fail closed: never promote/dispatch without a verifiable window identity,
+        // and emit MoveCancelled so any pending coordinated relayout resolves cleanly.
+        let cancelled_slot_id = queued_slot_meta.map(|(sid, _)| sid);
         let _ =
             runtime
                 .queue
                 .clear_if_identity_gone_scoped(hwnd, queued_tx_id, queued_epoch, false);
         runtime.prune_superseded_in_flight();
         runtime.prune_stale_transaction_identities();
+        out.actions.push(DockDispatchAction::MoveCancelled {
+            slot_id: cancelled_slot_id,
+            tx_id: queued_tx_id,
+            hwnd,
+            layout_generation: queued_gen,
+        });
+        out.state_changed = true;
         return None;
     };
 
@@ -1136,7 +1193,8 @@ where
         }
         IdentityVerification::QueryFailure => {
             // Fail closed: preserve ownership/reservations, mark slot Degraded,
-            // and drop the un-dispatched queued move so it never dispatches unverified.
+            // drop the un-dispatched queued move so it never dispatches unverified,
+            // and emit MoveCancelled so any pending coordinated relayout resolves.
             let _ = handle_identity_verification(
                 runtime,
                 ownership,
@@ -1153,6 +1211,12 @@ where
             );
             runtime.prune_superseded_in_flight();
             runtime.prune_stale_transaction_identities();
+            out.actions.push(DockDispatchAction::MoveCancelled {
+                slot_id: Some(queued_slot_id),
+                tx_id: queued_tx_id,
+                hwnd,
+                layout_generation: queued_gen,
+            });
             out.state_changed = true;
             return None;
         }

@@ -2323,3 +2323,710 @@ fn clamped_restore_retains_ownership_and_occupied_protection() {
     );
     assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Degraded);
 }
+
+#[test]
+fn switching_to_non_reserved_mode_retains_occupied_geometry_until_settlement() {
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+    let orig_s1 = Rect {
+        x: 100,
+        y: 100,
+        w: 600,
+        h: 500,
+    };
+    let orig_s2 = Rect {
+        x: 750,
+        y: 100,
+        w: 500,
+        h: 500,
+    };
+    attach_test_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        601,
+        DockSide::Right,
+        orig_s1,
+    );
+    attach_test_slot(
+        &mut runtime,
+        &mut ownership,
+        "s2",
+        602,
+        DockSide::Left,
+        orig_s2,
+    );
+
+    // Gen 1: both slots reserve space. Land s1 (Right 400px) while s2 stays in-flight.
+    let gen1_reqs = vec![
+        DockLayoutRequest {
+            slot_id: "s1".into(),
+            side: DockSide::Right,
+            requested_px: 400,
+            min_px: 200,
+            max_px: 600,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: true,
+            allow_min_size_expand: false,
+        },
+        DockLayoutRequest {
+            slot_id: "s2".into(),
+            side: DockSide::Left,
+            requested_px: 300,
+            min_px: 200,
+            max_px: 600,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: true,
+            allow_min_size_expand: false,
+        },
+    ];
+    let d1 = plan_and_dispatch_relayout(
+        &mut runtime,
+        RAW_1080P,
+        &gen1_reqs,
+        |h| if h == 601 { orig_s1 } else { orig_s2 },
+        t0 + Duration::from_millis(10),
+    )
+    .unwrap();
+    let s1_g1_rect = d1
+        .dispatched_moves
+        .iter()
+        .find(|m| m.hwnd == 601)
+        .unwrap()
+        .desired_visible;
+    let s2_g1_rect = d1
+        .dispatched_moves
+        .iter()
+        .find(|m| m.hwnd == 602)
+        .unwrap()
+        .desired_visible;
+    // Settle s1 only (two ticks) while s2 has not landed yet.
+    for tick in 1..=2u64 {
+        let _ = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t0 + Duration::from_millis(10 + tick * 40),
+            |h| {
+                if h == 601 {
+                    Some(ObservedWindowState::new(s1_g1_rect, false, false, false))
+                } else {
+                    Some(ObservedWindowState::new(orig_s2, false, false, false))
+                }
+            },
+            |_| IdentityVerification::Match,
+        );
+    }
+    assert_eq!(runtime.slots["s1"].last_landed_generation, Some(1));
+
+    // Gen 2: supersede Gen 1 and switch s1 to non-reserved mode (`reserve_space = false`).
+    let gen2_reqs = vec![
+        DockLayoutRequest {
+            slot_id: "s1".into(),
+            side: DockSide::Right,
+            requested_px: 400,
+            min_px: 200,
+            max_px: 600,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: false,
+            allow_min_size_expand: false,
+        },
+        DockLayoutRequest {
+            slot_id: "s2".into(),
+            side: DockSide::Left,
+            requested_px: 300,
+            min_px: 200,
+            max_px: 600,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: true,
+            allow_min_size_expand: false,
+        },
+    ];
+    let t2 = t0 + Duration::from_millis(120);
+    let d2 = plan_and_dispatch_relayout(
+        &mut runtime,
+        RAW_1080P,
+        &gen2_reqs,
+        |h| if h == 601 { s1_g1_rect } else { orig_s2 },
+        t2,
+    )
+    .unwrap();
+    assert!(!runtime.slots["s1"].reserve_space);
+
+    // BEFORE Gen 2 settles: s1 still physically occupies its Gen 1 right strip (400px),
+    // so Gen 1's reservation MUST be retained and excluded from the effective work area.
+    assert!(
+        runtime.in_flight_by_gen.contains_key(&1),
+        "Gen 1 occupied reservation must be retained while non-reserved Gen 2 is still in-flight"
+    );
+    let eff_before = runtime
+        .effective_work_area_checked(RAW_1080P)
+        .expect("effective area valid");
+    assert_eq!(
+        eff_before.x + eff_before.w,
+        1920 - 400,
+        "physically occupied Right 400px strip must remain protected until Gen 2 settles"
+    );
+
+    // Now settle both s1 and s2 in Gen 2.
+    let s1_g2_rect = d2
+        .dispatched_moves
+        .iter()
+        .find(|m| m.hwnd == 601)
+        .unwrap()
+        .desired_visible;
+    let s2_g2_rect = d2
+        .dispatched_moves
+        .iter()
+        .find(|m| m.hwnd == 602)
+        .map(|m| m.desired_visible)
+        .unwrap_or(s2_g1_rect);
+    for tick in 1..=6u64 {
+        let res = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t2 + Duration::from_millis(tick * 40),
+            |h| match h {
+                601 => Some(ObservedWindowState::new(s1_g2_rect, false, false, false)),
+                602 => Some(ObservedWindowState::new(s2_g2_rect, false, false, false)),
+                _ => None,
+            },
+            |_| IdentityVerification::Match,
+        );
+        for action in res.actions {
+            if let DockDispatchAction::MoveSettled {
+                hwnd,
+                layout_generation,
+                landed,
+                clamped,
+                ..
+            } = action
+            {
+                if layout_generation == 2 {
+                    let _ = record_relayout_settlement(
+                        &mut runtime,
+                        RAW_1080P,
+                        2,
+                        hwnd,
+                        landed,
+                        clamped,
+                    );
+                }
+            }
+        }
+    }
+    assert!(runtime.active_relayout.is_none());
+    assert!(
+        !runtime.in_flight_by_gen.contains_key(&1),
+        "Gen 1 reservation must be pruned once Gen 2 verifies settlement and commits"
+    );
+    let eff_after = runtime
+        .effective_work_area_checked(RAW_1080P)
+        .expect("effective area valid");
+    assert_eq!(
+        eff_after,
+        Rect {
+            x: 300,
+            y: 0,
+            w: 1920 - 300,
+            h: 1040,
+        },
+        "only s2's Left 300px reservation should remain after non-reserved s1 settles"
+    );
+}
+
+#[test]
+fn query_failure_cancelled_promoted_transaction_resolves_pending_relayout() {
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+    runtime.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+    runtime.slots.insert(
+        "s2".into(),
+        ManagedSlotRuntime::new("s2", DockSide::Left, true),
+    );
+
+    let orig_s1 = Rect {
+        x: 100,
+        y: 100,
+        w: 600,
+        h: 500,
+    };
+    let orig_s2 = Rect {
+        x: 750,
+        y: 100,
+        w: 500,
+        h: 500,
+    };
+    // Attach old epoch on hwnd 611 (s1) and healthy hwnd 612 (s2).
+    let old_id = test_identity(611, 5101);
+    let s2_id = test_identity(612, 5102);
+    let s1_rect = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let s2_init_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 300,
+        h: 1040,
+    };
+    let _ = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        old_id,
+        OriginalWindowState::from_visible_rect(orig_s1, false, false, false),
+        s1_rect,
+        s1_rect,
+        None,
+        t0,
+    )
+    .unwrap();
+    let _ = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s2",
+        s2_id,
+        OriginalWindowState::from_visible_rect(orig_s2, false, false, false),
+        s2_init_rect,
+        s2_init_rect,
+        None,
+        t0,
+    )
+    .unwrap();
+
+    // Re-attach recycled hwnd 611 (new PID 5109) while old epoch move is still active,
+    // then plan coordinated relayout Gen 1 containing both recycled s1 and healthy s2.
+    let new_id = test_identity(611, 5109);
+    let _ = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        new_id,
+        OriginalWindowState::from_visible_rect(orig_s1, false, false, false),
+        s1_rect,
+        s1_rect,
+        None,
+        t0 + Duration::from_millis(10),
+    )
+    .unwrap();
+    let reqs = vec![
+        DockLayoutRequest {
+            slot_id: "s1".into(),
+            side: DockSide::Right,
+            requested_px: 400,
+            min_px: 200,
+            max_px: 600,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: true,
+            allow_min_size_expand: false,
+        },
+        DockLayoutRequest {
+            slot_id: "s2".into(),
+            side: DockSide::Left,
+            requested_px: 300,
+            min_px: 200,
+            max_px: 600,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: true,
+            allow_min_size_expand: false,
+        },
+    ];
+    let _ = plan_and_dispatch_relayout(
+        &mut runtime,
+        RAW_1080P,
+        &reqs,
+        |h| if h == 611 { orig_s1 } else { orig_s2 },
+        t0 + Duration::from_millis(20),
+    )
+    .unwrap();
+    let relayout_gen = runtime
+        .active_relayout
+        .as_ref()
+        .expect("active relayout pending")
+        .generation;
+
+    // Tick verification: old epoch (PID 5101) is ConfirmedGoneOrReplaced, and verifying the
+    // queued recycled epoch (PID 5109) returns QueryFailure.
+    let s2_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 300,
+        h: 1040,
+    };
+    let res = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(60),
+        |h| match h {
+            612 => Some(ObservedWindowState::new(s2_rect, false, false, false)),
+            _ => None,
+        },
+        |id| {
+            if id.hwnd == 611 && id.pid == 5101 {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            } else if id.hwnd == 611 && id.pid == 5109 {
+                IdentityVerification::QueryFailure
+            } else {
+                IdentityVerification::Match
+            }
+        },
+    );
+
+    assert!(
+        !res.actions
+            .iter()
+            .any(|a| matches!(a, DockDispatchAction::DispatchMove(m) if m.hwnd == 611)),
+        "QueryFailure must fail closed without dispatching unverified move for hwnd 611"
+    );
+    let cancelled = res.actions.iter().find_map(|a| match a {
+        DockDispatchAction::MoveCancelled {
+            slot_id,
+            hwnd,
+            layout_generation,
+            ..
+        } if *hwnd == 611 => Some((slot_id.clone(), *layout_generation)),
+        _ => None,
+    });
+    assert_eq!(
+        cancelled,
+        Some((Some("s1".to_string()), relayout_gen)),
+        "cancelled queued transaction must emit MoveCancelled with its relayout generation"
+    );
+    assert_eq!(
+        runtime.slots["s1"].last_error.as_deref(),
+        Some("identity_query_failed")
+    );
+
+    // Settle healthy s2 (first finishes its initial attach move, promotes Gen 1, then settles Gen 1)
+    // and feed MoveCancelled into record_relayout_slot_failed.
+    let mut s2_settled_gen = false;
+    for tick in 2..=6u64 {
+        let res_tick = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t0 + Duration::from_millis(20 + tick * 40),
+            |h| match h {
+                612 => Some(ObservedWindowState::new(s2_rect, false, false, false)),
+                _ => None,
+            },
+            |_| IdentityVerification::Match,
+        );
+        if res_tick.actions.iter().any(|a| {
+            matches!(
+                a,
+                DockDispatchAction::MoveSettled {
+                    hwnd: 612,
+                    layout_generation,
+                    ..
+                } if *layout_generation == relayout_gen
+            )
+        }) {
+            s2_settled_gen = true;
+            break;
+        }
+    }
+    assert!(
+        s2_settled_gen,
+        "healthy sibling s2 must settle in relayout_gen"
+    );
+
+    let outcome_s1 =
+        record_relayout_slot_failed(&mut runtime, RAW_1080P, relayout_gen, 611, Some("s1"));
+    assert_eq!(
+        outcome_s1,
+        RelayoutCommitOutcome::InProgress { remaining: 1 }
+    );
+    let outcome_s2 =
+        record_relayout_settlement(&mut runtime, RAW_1080P, relayout_gen, 612, s2_rect, false);
+    assert_eq!(
+        outcome_s2,
+        RelayoutCommitOutcome::ReplanRequired {
+            generation: relayout_gen,
+            failed_slots: vec!["s1".into()],
+            expanded_requests: HashMap::new(),
+        }
+    );
+    assert!(
+        runtime.active_relayout.is_none(),
+        "pending relayout must be resolved once cancelled slot and sibling finish"
+    );
+
+    // Replan after partial failure: must NOT dispatch an unverified RollbackRestore for hwnd 611,
+    // and must replan healthy sibling s2 into the next generation.
+    let replan_moves = replan_after_partial_failure(
+        &mut runtime,
+        RAW_1080P,
+        relayout_gen,
+        &["s1".to_string()],
+        &HashMap::new(),
+        |_| orig_s2,
+        t0 + Duration::from_millis(110),
+    );
+    assert!(
+        !replan_moves.iter().any(|m| m.hwnd == 611),
+        "identity_query_failed slot must not receive an unverified RollbackRestore move"
+    );
+    assert!(
+        replan_moves.iter().any(|m| m.hwnd == 612),
+        "healthy sibling s2 must be replanned cleanly"
+    );
+}
+
+#[test]
+fn clamped_restore_with_queued_reattachment_retains_geometry_protection_until_settled() {
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+    runtime.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+
+    let id = test_identity(621, 5201);
+    let orig = OriginalWindowState::from_visible_rect(
+        Rect {
+            x: 100,
+            y: 100,
+            w: 800,
+            h: 600,
+        },
+        false,
+        false,
+        false,
+    );
+    let docked_rect = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let _ = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        id.clone(),
+        orig,
+        docked_rect,
+        docked_rect,
+        None,
+        t0,
+    )
+    .unwrap();
+    for tick in 1..=2u64 {
+        let _ = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t0 + Duration::from_millis(tick * 40),
+            |_| Some(ObservedWindowState::new(docked_rect, false, false, false)),
+            |_| IdentityVerification::Match,
+        );
+    }
+    runtime.committed_reservations.push(SlotDockReservation {
+        slot_id: "s1".into(),
+        side: DockSide::Right,
+        extent_px: 400,
+        gap_px: 0,
+    });
+
+    // 1. Start DetachRestore while window occupies Right 400px.
+    let t1 = t0 + Duration::from_millis(100);
+    let _ = detach_slot(&mut runtime, "s1", RAW_1080P, docked_rect, t1)
+        .unwrap()
+        .expect("detach dispatched");
+
+    // 2. While DetachRestore is in-flight, queue a reattachment move in a coordinated relayout
+    //    (Right 320px) on the same hwnd 621.
+    let t2 = t1 + Duration::from_millis(10);
+    let reattach_rect = Rect {
+        x: 1600,
+        y: 0,
+        w: 320,
+        h: 1040,
+    };
+    let _ = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        id,
+        orig,
+        reattach_rect,
+        reattach_rect,
+        None,
+        t2,
+    )
+    .unwrap();
+    let reqs = vec![DockLayoutRequest {
+        slot_id: "s1".into(),
+        side: DockSide::Right,
+        requested_px: 320,
+        min_px: 200,
+        max_px: 600,
+        gap_px: 0,
+        is_percent: false,
+        reserve_space: true,
+        allow_min_size_expand: false,
+    }];
+    let _ = plan_and_dispatch_relayout(
+        &mut runtime,
+        RAW_1080P,
+        &reqs,
+        |_| docked_rect,
+        t2 + Duration::from_millis(5),
+    )
+    .unwrap();
+    assert!(runtime.queue.active(621).unwrap().kind.is_restore());
+    assert!(runtime.queue.queued(621).is_some());
+
+    // 3. Drive DetachRestore to ClampedByApp while window remains stuck at Right 440px (x=1480).
+    let mut promoted_move = None;
+    let mut t_cur = t2 + Duration::from_millis(20);
+    for _ in 0..20 {
+        let attempt = runtime
+            .queue
+            .active(621)
+            .map(|m| m.attempt as i32)
+            .unwrap_or(3);
+        let clamped_rect = Rect {
+            x: 1480 - (attempt - 1) * 4,
+            y: 0,
+            w: 440 + (attempt - 1) * 4,
+            h: 1040,
+        };
+        t_cur += Duration::from_millis(40);
+        let res = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t_cur,
+            |_| Some(ObservedWindowState::new(clamped_rect, false, false, false)),
+            |_| IdentityVerification::Match,
+        );
+        if let Some(mv) = res.actions.into_iter().find_map(|a| match a {
+            DockDispatchAction::DispatchMove(mv) if !mv.kind.is_restore() => Some(mv),
+            _ => None,
+        }) {
+            promoted_move = Some(mv);
+            break;
+        }
+    }
+    let promoted_mv =
+        promoted_move.expect("queued reattachment must be promoted after clamped restore");
+    assert_eq!(promoted_mv.desired_visible.w, 320);
+
+    // 4. CRITICAL: While the promoted reattachment move is still in-flight (not yet verified),
+    //    occupied geometry protection MUST remain active at the clamped window's strip (>= 440px)!
+    assert!(
+        runtime.occupied_exclusions.contains_key("s1"),
+        "occupied_exclusions must remain active after ClampedByApp restore with queued reattachment"
+    );
+    let eff_mid = runtime
+        .effective_work_area_checked(RAW_1080P)
+        .expect("effective area valid");
+    assert!(
+        eff_mid.w <= 1920 - 440,
+        "clamped window's right strip (>=440px) must stay protected until promoted reattachment settles, got eff.w={}",
+        eff_mid.w
+    );
+
+    // 5. Once the promoted reattachment verifies settlement at Right 320px, the clamped-restore
+    //    `occupied_exclusions` entry clears (unblocking coordinated relayout while committed
+    //    reservation protection remains intact until the next relayout commits).
+    for _ in 0..2 {
+        t_cur += Duration::from_millis(40);
+        let _ = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t_cur,
+            |_| {
+                Some(ObservedWindowState::new(
+                    promoted_mv.desired_visible,
+                    false,
+                    false,
+                    false,
+                ))
+            },
+            |_| IdentityVerification::Match,
+        );
+    }
+    assert!(
+        !runtime.occupied_exclusions.contains_key("s1"),
+        "clamped-restore occupied_exclusions must clear once promoted reattachment verifies settlement"
+    );
+
+    // 6. A subsequent coordinated relayout commits cleanly and clears occupied_exclusions
+    //    once its coordinated move verifies settlement.
+    t_cur += Duration::from_millis(20);
+    let _ = plan_and_dispatch_relayout(
+        &mut runtime,
+        RAW_1080P,
+        &reqs,
+        |_| promoted_mv.desired_visible,
+        t_cur,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        t_cur += Duration::from_millis(40);
+        let res = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t_cur,
+            |_| {
+                Some(ObservedWindowState::new(
+                    promoted_mv.desired_visible,
+                    false,
+                    false,
+                    false,
+                ))
+            },
+            |_| IdentityVerification::Match,
+        );
+        for action in res.actions {
+            if let DockDispatchAction::MoveSettled {
+                hwnd,
+                layout_generation,
+                landed,
+                clamped,
+                ..
+            } = action
+            {
+                let _ = record_relayout_settlement(
+                    &mut runtime,
+                    RAW_1080P,
+                    layout_generation,
+                    hwnd,
+                    landed,
+                    clamped,
+                );
+            }
+        }
+    }
+    assert!(
+        !runtime.occupied_exclusions.contains_key("s1"),
+        "occupied_exclusions must clear once coordinated relayout verifies settlement"
+    );
+    assert!(runtime.active_relayout.is_none());
+    let eff_final = runtime
+        .effective_work_area_checked(RAW_1080P)
+        .expect("effective area valid");
+    assert_eq!(eff_final.w, 1920 - 320);
+}

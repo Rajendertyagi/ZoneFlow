@@ -371,12 +371,13 @@ where
     //    `committed_reservations` is replaced, preserving protection until
     //    restoration verifies, enters quarantine, or is confirmed gone.
     for sid in failed_slots {
-        let is_quarantined = runtime.slots.get(sid).is_some_and(|s| {
+        let skip_rollback = runtime.slots.get(sid).is_some_and(|s| {
             s.status == DockSlotStatus::Quarantined
+                || s.last_error.as_deref() == Some("identity_query_failed")
                 || s.attached_hwnd()
                     .is_some_and(|h| runtime.queue.quarantine(h).is_some())
         });
-        if !is_quarantined {
+        if !skip_rollback {
             if let Some(hwnd) = runtime.slots.get(sid).and_then(|s| s.attached_hwnd()) {
                 let origin = observe_origin(hwnd);
                 if let Ok(Some(mv)) = detach_slot_with_kind(
