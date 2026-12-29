@@ -1,9 +1,9 @@
 # ZoneFlow — Dock Feature Plan (Stage 1 Authoritative Architecture — Re-Audit Corrected)
 
-- **Document Status:** PLAN MODE ONLY — Final Stage 1 Architecture & Plan Correction (aligned to approved Stage 0 implementation at `da400a1`, resolving all P1/P2 findings from the `668225d` re-audit).
+- **Document Status:** PLAN MODE ONLY — Stage 1 Authoritative Architecture (aligned to approved Stage 0 implementation at `da400a1`, with targeted corrections resolving all P1/P2 findings from the `575c8a8` audit).
 - **Scope:** Stage 1 — Generic Screen-Edge Docking (single-monitor `SPI_GETWORKAREA`, four screen edges, multiple reserved & non-reserved docks, native GPUI UI, hotkeys, tray, atomic persistence).
 - **Deferred Scope (No Premature Infrastructure):** Stage 2 (App-to-App Docking / `make_room` / `hide_with_target`) and Stage 3 (`companion/` WebView2 `zoneflow-web.exe` / GMcp preset).
-- **Repository Baseline:** `main` @ `da400a1` (518 headless / 575 GPUI tests passing; `tests/layer_boundaries.rs` green; CI #126 green; zero new dependencies).
+- **Repository Baseline:** `main` @ `da400a1` (518 headless / 575 GPUI tests passing; `tests/layer_boundaries.rs` green; zero new dependencies).
 
 ---
 
@@ -23,7 +23,7 @@
    - One worker post-step synchronization/notification pipeline (`flush_worker_side_effects` extracted from `src/api/worker.rs:71–119`).
    - One atomic persistence pipeline (`save_config_to` + `saved_baseline_config` / `persist_patched_saved`) and one Undo/Redo history (`Inner::history`).
    - One window-placement engine (`platform/win32/mover.rs` + `platform/win32/apply.rs`).
-5. **No-Dock Parity:** When `dock.enabled == false` or 0 slots are active/watching/pending/quarantined, existing tiling, Auto-Snap, Snap Assist, hotkeys, tray, and idle CPU/memory remain unchanged.
+5. **No-Dock Parity (Including Post-Cleanup):** When `dock.enabled == false` or 0 slots are active/watching/pending/releasing/quarantined, existing tiling, Auto-Snap, Snap Assist, hotkeys, tray, and idle CPU/memory remain unchanged. If docking is disabled or all slots are deleted while a transaction is still `Pending`, `Releasing`, or `Quarantined`, dock hooks and verification timers remain active *only* until those final transactions settle or are `ConfirmedGoneOrReplaced`, immediately restoring 0-wakeup no-dock parity afterward.
 
 ---
 
@@ -53,23 +53,28 @@ Verified against `src/platform/native/queue.rs:235–310`:
 ### 3.2 Strict Preservation of Stage 0 `PendingMoveQueue` Serialization (`core/dock.rs:787–905`)
 In Stage 0 (`src/core/dock.rs:787–795`), `PendingMoveQueue::enqueue(pm)` **refuses to dispatch** (`returns None`, storing `pm` in `self.queued`) whenever `self.active.contains_key(&hwnd) || self.quarantined.contains_key(&hwnd)`. **Stage 1 strictly preserves this invariant across Retry, Detach, Disable, and Shutdown:**
 
-1. **Quarantine Retry (NEVER bypasses `PendingMoveQueue`):**
+1. **Full Expected State in `QuarantinedMove` (`src/core/dock.rs:753–757`) & Identity-Scoped Queue Cleanup:**
+   - Extend `QuarantinedMove` (`core/dock.rs:753–757`) to preserve the full expected window state copied from the timed-out `PendingMove` (`desired_visible: Rect`, `expected_show_state`, and `expected_topmost`, not just `desired_visible`), so quarantine reconciliation verifies full `ObservedWindowState` (frame + show-state + topmost) identically to `PendingMove::observed_state_matches`.
+   - When `IdentityVerification::ConfirmedGoneOrReplaced` clears an active/quarantined `(hwnd, tx_id)`, clear any queued intent in `self.queued` **only** if that queued intent belongs to the same destroyed `WindowIdentity` (or same transaction lineage) — **never** clearing a queued intent belonging to a newer attachment on a recycled/rebound HWND.
+2. **Quarantine Retry (NEVER bypasses `PendingMoveQueue`):**
    - When the user clicks **Retry** on a `Quarantined` slot `(hwnd, tx_id)`:
-     1. Run a **read-only probe** first: `verify_window_identity_detailed(&expected)` (Section 5.3) and `observe_window_state(hwnd)` (DWM frame + show-state + topmost).
-     2. If `IdentityVerification::ConfirmedGoneOrReplaced` → call `PendingMoveQueue::clear_if_identity_gone(hwnd, tx_id, false)`, release `DockOwnershipRegistry`, and transition to `Idle`.
+     1. Run a **read-only probe** first: `verify_window_identity_detailed(&expected)` (Section 5.2) and `observe_window_state(hwnd)` (DWM frame + show-state + topmost) compared against `QuarantinedMove`'s full expected state.
+     2. If `IdentityVerification::ConfirmedGoneOrReplaced` → call `PendingMoveQueue::clear_if_identity_gone(hwnd, tx_id, false)` (clearing only queued intents for that destroyed identity), release `DockOwnershipRegistry`, and transition to `Idle`.
      3. If `IdentityVerification::Match` AND `observed_state_matches` (the prior timed-out OS mutation has now settled) → call `PendingMoveQueue::reconcile_quarantined(hwnd, tx_id, true, current_visible, now)`, which clears quarantine and promotes any coalesced `queued` intent (or allows a new `enqueue()`).
      4. If `IdentityVerification::Match` AND `!observed_state_matches`, OR `IdentityVerification::QueryFailure` → **fail closed in `Quarantined`**. Do **not** issue a conflicting Win32 mutation. Queue the desired intent via `PendingMoveQueue::enqueue(next_pm)` (stored in `self.queued`, returning `None`) so it promotes **only** once the prior operation settles or the window is confirmed gone.
-2. **Detach / Disable / Slot Deletion While `Active` (in-flight) or `Quarantined`:**
-   - Never issues raw `restore_window_state_async` directly while `PendingMoveQueue::is_in_flight(hwnd)` is true!
-   - Instead, constructs the restore `PendingMove` and calls `PendingMoveQueue::enqueue(restore_pm)`:
+3. **Preserving `OriginalWindowState` Across Rapid Transitions:**
+   - Capture `OriginalWindowState` **once** when an unmanaged or tiled window first enters a dock slot (`Idle` → `Pending`), and **never overwrite it** during rapid `Pending` ↔ `Active` ↔ `Releasing` transitions (including rapid `Attach` → `Detach` → `Attach` before `Idle` is reached). Clear `OriginalWindowState` only when the slot reaches `Idle` after verified restoration or `ConfirmedGoneOrReplaced`.
+4. **Detach / Disable / Slot Deletion While `Active` (in-flight) or `Quarantined`:**
+   - Never issues raw `restore_window_state_async` directly while `PendingMoveQueue::is_in_flight(hwnd)` is true.
+   - Constructs the restore `PendingMove` (targeting the preserved `OriginalWindowState` or `saved_floating_rect`) and calls `PendingMoveQueue::enqueue(restore_pm)`:
      - If `!is_in_flight(hwnd)` (settled `Active` dock): `enqueue` returns `Some(&PendingMove)` immediately and dispatches `restore_window_state_async`.
-     - If `active` or `quarantined`: `enqueue` stores the restore intent in `self.queued` (latest wins) and returns `None`, deferring dispatch until `finish_active(Settled)` or `reconcile_quarantined(true)` completes (and immediately removing any reserved strip only if safe, while retaining `DockOwnershipRegistry` protection until restoration verifies or `ConfirmedGoneOrReplaced`).
-3. **Shutdown While `Active` (in-flight) or `Quarantined`:**
-   - **Never** bypasses `PendingMoveQueue` or dispatches a conflicting restore on an already-`quarantined` HWND or an `active` HWND whose prior OS mutation has not settled!
+     - If `active` or `quarantined`: `enqueue` stores the restore intent in `self.queued` (latest wins) and returns `None`, deferring dispatch until `finish_active(Settled)` or `reconcile_quarantined(true)` completes (retaining `DockOwnershipRegistry` protection until restoration verifies or `ConfirmedGoneOrReplaced`).
+5. **Shutdown While `Active` (in-flight) or `Quarantined`:**
+   - **Never** bypasses `PendingMoveQueue` or dispatches a conflicting restore on an already-`quarantined` HWND or an `active` HWND whose prior OS mutation has not settled.
    - For settled responsive docks (`!is_in_flight(hwnd)` && `!is_hung_window(hwnd)`): enqueues restore through `PendingMoveQueue::enqueue` (which dispatches immediately) and polls verification within its bounded slice.
    - For `active` (in-flight) docks: enqueues restore into `PendingMoveQueue::enqueue` (`self.queued`) and polls verification of the active move within the bounded slice; dispatches restore **only** if the active move settles before the slice expires.
-   - For `quarantined` docks: runs one read-only reconciliation probe; dispatches restore **only** if `reconcile_quarantined(true)` clears quarantine first. Otherwise logs `tracing::warn!(slot_id, reason = "quarantined_unresolved")` and exits without issuing a conflicting Win32 call.
-4. **No Unsafe Force Unmanage:** Permanently prohibited. Quarantined ownership exits **only** via `reconcile_quarantined(true)` or `clear_if_identity_gone` on `IdentityVerification::ConfirmedGoneOrReplaced`.
+   - For `quarantined` docks: runs one read-only reconciliation probe against `QuarantinedMove`'s full expected state; dispatches restore **only** if `reconcile_quarantined(true)` clears quarantine first. Otherwise logs `tracing::warn!(slot_id, reason = "quarantined_unresolved")` and exits without issuing a conflicting Win32 call.
+6. **No Unsafe Force Unmanage:** Permanently prohibited. Quarantined ownership exits **only** via `reconcile_quarantined(true)` or `clear_if_identity_gone` on `IdentityVerification::ConfirmedGoneOrReplaced`.
 
 ### 3.3 Complete Transaction State Machine
 ```text
@@ -95,24 +100,25 @@ At `da400a1`, `Inner::commit_dock_reservation` (`src/api/state/mod.rs:275–287`
 **Stage 1 Structural Replacement:**
 1. Attach `slot_id: String` to `DockReservation` (keeping `side`, `thickness_px`, `gap_px`, etc.) and add pure **`core::dock::validate_dock_reservation_set(raw: Rect, entries: &[(DockReservation, Rect)]) -> Result<Rect, DockReservationError>`** which validates the **entire** candidate set atomically (no duplicate `slot_id`, no overlapping dock rects, every actual rect inside its assigned strip within tolerance, zero overlap with resulting `effective_work_area()`, and `effective_work_area() >= 480×320`).
 2. Replace append-only commits in `Inner` with **`Inner::replace_dock_reservations(entries: Vec<(DockReservation, Rect)>) -> Result<Rect, DockReservationError>`**, which validates the full set via `validate_dock_reservation_set` and swaps `self.dock_reservations` **atomically** (all-or-nothing; on `Err`, prior committed reservations remain untouched).
-3. **Cross-Slot Layout Generations (`layout_generation: u64`):**
+3. **Cross-Slot Layout Generations (`layout_generation: u64`) — Reject Stale Commits Without Stalling Transactions:**
    - Every coordinated `solve_dock_layout()` batch increments `Inner::dock_layout_generation: u64`.
    - Every `PendingMove` in that batch carries `(tx_id, layout_generation)`.
-   - If a newer layout generation (`G+1`) is triggered before `G` finishes, late verification results from `G` are rejected immediately by `(tx_id, layout_generation)` so stale geometry can never commit over `G+1`.
-4. **Protection During Partial Relayout & Deterministic Rollback:**
+   - **Separate transaction settlement from reservation commit:** If a newer generation (`G+1`) is triggered before an active move from `G` finishes, `G`'s active `PendingMove` MUST **still settle** through `PendingMoveQueue::finish_active(hwnd, tx_id, Settled | TimedOut, ...)` so `PendingMoveQueue` clears `G` and **promotes** `G+1`'s coalesced move from `self.queued` (or quarantines `G` fail-closed on timeout). Only the **reservation commit** (`replace_dock_reservations`) is gated on `pm.layout_generation == Inner::dock_layout_generation` — stale generation `G` never commits over `G+1` and never leaves `self.active` stuck.
+4. **Safe `effective_work_area()` During Partial Relayout & Unresolved Rollback:**
    - All participating HWNDs stay protected in `DockOwnershipRegistry` across the entire relayout generation.
-   - If Slot B fails in generation `G` (hung, UIPI, min-size floor breach):
-     1. Slot B rolls back via `PendingMoveQueue::enqueue` to its prior verified rect (or `OriginalWindowState` if initial attach).
-     2. Slot B is excluded from the active reserved set.
-     3. Worker immediately advances to `generation = G+1`, runs `solve_dock_layout()` over the remaining healthy slots, dispatches updated moves for any dependent slots (e.g., `Left`/`Right` reclaiming the corner when a `Top` dock fails), and atomically commits via `replace_dock_reservations()` once verified — guaranteeing zero phantom reservations and zero overlap.
+   - **In-flight safety:** While generation `G` is in-flight, `self.dock_reservations` retains the **last known-good committed reservation set** (never dropping reservations before windows move and never exposing unverified strips to tiling).
+   - **Settled partial-failure rollback:** If Slot B fails in generation `G` (min-size floor breach, UIPI, etc.) and its rollback via `PendingMoveQueue::enqueue` **settles** (or `ConfirmedGoneOrReplaced`), exclude Slot B, advance to `generation = G+1`, run `solve_dock_layout()` over the remaining healthy slots, relayout any dependent slots (e.g., `Left`/`Right` reclaiming a corner after a `Top` dock fails), and atomically swap via `replace_dock_reservations()` once verified.
+   - **Unresolved / quarantined rollback safety:** If Slot B's rollback times out or hangs (`Quarantined`) while Slot B is still live:
+     - If Slot B **had a prior committed reservation** and its observed frame still occupies that strip, **retain** Slot B's prior reservation in `effective_work_area()` (so tiling does not overlap a physically stranded window) until Slot B reconciles or is `ConfirmedGoneOrReplaced`.
+     - If Slot B was a **brand-new initial attach** (no prior committed reservation), keep `effective_work_area()` at the prior healthy set without adding a phantom reservation, while retaining `DockOwnershipRegistry` protection on Slot B so tiling/Auto-Snap never move it.
 
-### 4.2 Optional Reserved Space & Resolved Overlap Policy (Re-Audit Item #6)
+### 4.2 Optional Reserved Space & Resolved Same-Edge / Cross-Edge Overlap Policy
 Stage 1 implements a **ZoneFlow-internal reserved area** (`effective_work_area()`), **not** a Windows system-wide `SHAppBarMessage` AppBar ([Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shappbarmessage)).
 - **Reserved docks (`reserve_space: true`, default):** Allocated first from `raw_work_area()` (horizontal-first corners: `Top`/`Bottom` full width; `Left`/`Right` between `Top` and `Bottom`; same-edge docks stack inward by `slot_order` with `gap_px`). Subtracted from `raw_work_area()` to form `effective_work_area()` (enforcing `480×320` floor).
 - **Non-reserved docks (`reserve_space: false`):** Do **not** shrink `effective_work_area()` and do **not** fail the `480×320` tiling floor.
-- **Explicit Reserved / Non-Reserved Overlap Policy (Resolved):**
-  - Non-reserved docks **never overlap reserved docks** and **never overlap other non-reserved docks** on the same edge.
-  - On any edge, reserved docks claim the outermost strip(s) first; any non-reserved dock(s) on that same edge are placed **inward of the reserved strip(s) + `gap_px`** (stacking inward by `slot_order` with `gap_px`), overlapping *only* the tiling area as intended by `reserve_space: false`.
+- **Explicit Same-Edge & Cross-Edge Overlap Policy:**
+  - **Same edge:** Reserved docks claim the outermost strip(s) first; any non-reserved dock(s) on that edge are placed **inward of the reserved strip(s) + `gap_px`** (stacking inward by `slot_order` with `gap_px`), overlapping *only* the tiling area as intended by `reserve_space: false`.
+  - **Cross edge (corners):** Horizontal-first corner clamping applies to **both** reserved and non-reserved docks — `Left`/`Right` docks (reserved or non-reserved) clamp their vertical span strictly to `[top_occupied_bottom + gap_px, bottom_occupied_top - gap_px]` across all active `Top`/`Bottom` docks so **no two docks on perpendicular edges ever overlap at corners**.
   - All docks (reserved and non-reserved) receive full `DockOwnershipRegistry` protection so tiling/Auto-Snap never move them.
 
 ### 4.3 Min-Size Constraints, Display Shrink & DPI/Taskbar Changes
@@ -182,22 +188,23 @@ At `da400a1`, `src/api/worker.rs:71–119` synchronizes `set_zones`, `sync_unsna
    - If `state_changed`: `notifier.set_zones(inner.drag_zones())` + broadcast `state-changed` on `sse_tx`.
    - If `state_changed || inner.unsnap_cache.dirty`: dirty-gated `notifier.sync_unsnap_mirror(...)`.
    - Unconditionally if `inner.dock_ownership.is_dirty()`: `notifier.sync_dock_protected(inner.dock_protected_hwnds())` + `mark_synced()`.
-   - Unconditionally if `inner.dock_runtime.native_state_dirty`: `notifier.set_dock_state(tracked_hwnds, watching_show, hooks_needed)` + `mark_native_state_synced()`.
+   - Unconditionally if `inner.dock_runtime.native_state_dirty`: publish tracked-HWND/hook state and producer acks directly into `NativeQueue`'s **overflow-safe out-of-band state** (Section 6.2) + nudge `WM_WAKE`, then `mark_native_state_synced()`.
 2. **Both** the command-handling branch **and** `step_dock_verifications(&mut inner)` call `flush_worker_side_effects(...)`.
 3. **Starvation-Free Worker Loop:** Compute `next_verify_at: Option<Instant>` from `PendingMoveQueue` + pending minimize/restore checks + active startup-match deadlines. Block on `rx.recv()` when `None` (0 idle wakeups); use `rx.recv_timeout(remaining)` when `Some`, and check `if next_verify_at.is_some_and(|t| Instant::now() >= t)` **after every command AND on timeout** so verification deadlines can never starve under sustained command traffic.
 
-### 6.2 Bounded Producer Backpressure (Correcting Unbounded Worker Channel Assumption) — Re-Audit P2 #6
-In `src/bin/screenlayout.rs:112`, `cmd_tx`/`cmd_rx` is an **unbounded** `std::sync::mpsc::channel()` — it cannot drop messages on overflow; instead, unbounded event bursts would bloat memory or flood the worker.
+### 6.2 Overflow-Safe Native Sync & Bounded Backpressure Across ALL Dock Producers (`native/queue.rs:328–346`)
+At `da400a1`, `NativeQueue::push` (`src/platform/native/queue.rs:328–346`) evicts the oldest replaceable `NativeMessage` when `items.len() >= QUEUE_CAP (256)`, and `cmd_tx`/`cmd_rx` (`src/bin/screenlayout.rs:112`) is an unbounded `mpsc::channel()`. Therefore:
 
-**Actual Bounded Backpressure Architecture (Producer-Side on `zoneflow-native`):**
-1. **Store-only bounded callback buffers (`hooks.rs`):**
+1. **Overflow-Safe Out-of-Band Native Sync & Acknowledgements (NEVER in evictable FIFO `items`):**
+   - Store dock native sync state (`tracked_hwnds: HashSet<isize>`, `watching_show: bool`, `hooks_needed: bool`, `state_gen: u64`) and producer acknowledgement generations (`reconcile_ack_gen`, `work_area_ack_gen`, `location_ack_gen: HashMap<isize, u64>`) inside `NativeQueue`'s **independent short-locked out-of-band mutex** (alongside `dock_protection: Mutex<DockProtectionState>`, completely immune to FIFO `QUEUE_CAP` eviction) plus a non-blocking `WM_WAKE` nudge.
+   - `zoneflow-native` reads `state_gen` and ack generations on every wake/drain tick — guaranteeing tracked HWNDs, hook lifetimes, and producer acks can **never** be dropped by FIFO queue overflow.
+2. **Store-Only Bounded Callback Buffers (`hooks.rs`):**
    - `WIN_EVENT_GEOMETRY_PENDING` (cap 512): `EVENT_OBJECT_LOCATIONCHANGE` only, pre-filtered against thread-local `DOCK_TRACKED_HWNDS` (zero locks, zero Win32 calls). Overflow drops oldest geometry entries only.
    - `WIN_EVENT_LIFECYCLE_PENDING` (cap 512): `SHOW`, `DESTROY`, `MOVESIZESTART`, `MOVESIZEEND`, `MINIMIZESTART`, `MINIMIZEEND`. Never evicted by geometry storms.
-2. **Coalesced Drain & In-Flight Backpressure Gate before `cmd_tx.send()`:**
-   - On each native drain, collapse `WIN_EVENT_GEOMETRY_PENDING` to **at most 1 latest event per tracked HWND** and deduplicate lifecycle events per `(hwnd, kind)`.
-   - Maintain a per-kind in-flight gate (`dock_reconcile_in_flight: bool`, cleared on worker ack via `NativeMessage::DockReconcileDone`) so `zoneflow-native` sends at most **1** `DockReconcile` at a time into `cmd_tx`.
-   - If `WIN_EVENT_LIFECYCLE_PENDING` overflows (>512 lifecycle events between drains), set `lifecycle_overflow_resync = true` and emit one gated `CommandPayload::DockReconcile` (`O(active_and_minimized_slots)` inspection — zero full-desktop `EnumWindows` scans, zero polling threads).
-3. **Tracked-HWND Synchronization:** `NativeMessage::SetDockState { tracked_hwnds: Vec<isize>, watching_show: bool, hooks_needed: bool }` (replaceable `(kind, None)`, latest wins) updates thread-local `DOCK_TRACKED_HWNDS` and hook installation synchronously via `flush_worker_side_effects`.
+3. **Bounded Backpressure for ALL Dock Event Producers (Before `cmd_tx.send()`):**
+   - **`DockLocationChanged`:** Coalesced to latest-only per tracked HWND on `zoneflow-native`, gated to **at most 1 in-flight per tracked HWND** until worker advances `location_ack_gen[hwnd]` out-of-band.
+   - **`DockWorkAreaChanged` & `DockReconcile`:** Coalesced latest-wins, each gated to **at most 1 in-flight globally** until worker advances `work_area_ack_gen` / `reconcile_ack_gen` out-of-band.
+   - **`DockLifecycleEvent` & `WindowShown`:** Deduplicated per `(hwnd, kind)` on drain and bounded per drain tick (cap 32 per tick); if `WIN_EVENT_LIFECYCLE_PENDING` overflows (>512 events between drains), set `lifecycle_overflow_resync = true` and trigger the single gated `CommandPayload::DockReconcile` (`O(active_and_minimized_slots)` inspection — zero full-desktop `EnumWindows` scans, zero polling threads).
 
 ### 6.3 Resize-Loop Prevention, Startup Deadlines, Race Elimination & Manual Detach Latch (Re-Audit P2 #5)
 1. **Three-Layer Resize-Loop Prevention (Restored):**
@@ -230,22 +237,24 @@ In `src/bin/screenlayout.rs:112`, `cmd_tx`/`cmd_rx` is an **unbounded** `std::sy
   - `auto_reattach: bool` (`false`), `auto_attach_on_startup: bool` (`false`), `auto_launch_on_startup: bool` (`false`)
   - `target: DockTargetSpec` (`exe_path`, `launch_args: Vec<String>`, `working_dir: Option<String>`, `title_contains: Option<String>`, `class_name: Option<String>`, `launch_mode`)
 
-### 7.2 Four-State Semantics & Atomic Persistence
-- **Draft (`Inner::config` + `Inner::history`):** Editable config; Undo/Redo updates `Draft` (reconciled live when user clicks **Apply**, matching existing zone/profile behavior).
-- **Applied (`Inner::applied_dock_global` + per-slot `Inner::applied_dock_slots: BTreeMap<String, DockSlotConfig>`):** Tracks per-slot applied config so partial `Apply` failures update only succeeded slots while failed slots retain prior applied state.
-- **Saved (`ScreenLayout.json` / `Inner::saved_baseline_config()`):**
-  - **Backup-before-write inside `save_config_to(path, cfg)` (`src/core/config/io.rs:89`):** Covers **every** persistence entry point. Before the first v3 write over an on-disk `schema_version < 3` file, atomically creates `<path>.v2.backup` (`.tmp` → rename) without overwriting an existing backup; **aborts the v3 write with `Err` if backup creation fails**.
-  - **Isolated partial saves (`persist_patched_saved()`):** `save_dock_geometry_only()` (learned drag-edge size & `saved_floating_rect`), `save_hotkey_bindings_only()`, and tray toggles patch only that field in `saved_baseline_config()` without persisting unrelated unsaved draft edits. If a live slot does not yet exist in `saved_baseline_config()`, update `Draft`/`Applied` in memory only (`SkippedUnsavedSlot`) and skip disk write.
-- **Discard (`revert_draft`) / Reload (`reload_from_disk`):** `revert_draft` resets `Draft` to `Saved` without tearing down live docks until **Apply**; `reload_from_disk` reloads `Draft` + `Saved` and reconciles live runtime cleanly.
+### 7.2 Four-State Semantics, Apply/Save Isolation & Atomic Persistence
+- **Explicit Apply vs. Save Isolation:**
+  - **Apply** reconciles `Draft.dock` into `Applied` (`applied_dock_global` + per-slot `applied_dock_slots: BTreeMap<String, DockSlotConfig>`) and `Live Runtime` — **zero disk writes**. Partial `Apply` failures update only succeeded slots in `applied_dock_slots` while failed slots retain prior applied state.
+  - **Save** atomically writes `Draft` → `Saved` (`ScreenLayout.json`) via `save_config_to()` — **zero live window mutations**.
+  - **Undo / Redo (`Inner::history`):** Updates `Draft` only; live runtime reconciles when the user clicks **Apply** (consistent with existing zone/profile behavior).
+  - **Discard (`revert_draft`) / Reload (`reload_from_disk`):** `revert_draft` resets `Draft` to `Saved` without tearing down live docks until **Apply**; `reload_from_disk` reloads `Draft` + `Saved` and reconciles live runtime cleanly.
+- **Backup-Before-Write Inside `save_config_to(path, cfg)` (`src/core/config/io.rs:89`):** Covers **every** persistence entry point. Before the first v3 write over an on-disk `schema_version < 3` file, atomically creates `<path>.v2.backup` (`.tmp` → rename) without overwriting an existing backup; **aborts the v3 write with `Err` if backup creation fails**.
+- **Isolated Partial Saves (`persist_patched_saved()`):** `save_dock_geometry_only()` (learned drag-edge size & `saved_floating_rect`), `save_hotkey_bindings_only()`, and tray toggles patch only that field in `saved_baseline_config()` without persisting unrelated unsaved draft edits. If a live slot does not yet exist in `saved_baseline_config()`, update `Draft`/`Applied` in memory only (`SkippedUnsavedSlot`) and skip disk write.
 
-### 7.3 Shutdown Ordering Across Every Exit Path (`src/bin/screenlayout.rs:293–306`) — Re-Audit Item #7
+### 7.3 Shutdown Ordering & Shutdown Admission Gate (`src/bin/screenlayout.rs:293–306`)
 In `src/bin/screenlayout.rs:293–306`, **every** exit path (Tray Quit, GPUI window/app quit, `ZONEFLOW_SMOKE_EXIT_MS`, GPUI panic `catch_unwind`, native spawn failure) converges on:
-1. `shutdown.trigger()` (stops new native hook/Auto-Snap work; `zoneflow-native` stays alive waiting for `finish_tx`).
-2. `bridge_cmd_tx.take()` + `drop(cmd_tx)` → `zoneflow-worker`'s `rx` disconnects.
-3. **`ShutdownDockRelease` executes inside `zoneflow-worker`'s post-loop teardown** (`src/api/worker.rs:122`, **before** `drop(notifier)` and `drop(sse_tx)`):
-   - Because `zoneflow-native` has not yet run `native.finish()`, `notifier` and `NativeQueue::dock_protection` remain valid.
+1. `shutdown.trigger()` (sets shutdown flag + stops new native hook/Auto-Snap work; `zoneflow-native` stays alive waiting for `finish_tx`).
+2. **Shutdown admission gate:** Once `shutdown.is_triggered()` (or `Inner::shutting_down` is latched), `zoneflow-worker` **rejects all new Attach, Auto-Reattach, Launch, and startup-match commands immediately** — preventing any new dock or child process from starting during teardown.
+3. `bridge_cmd_tx.take()` + `drop(cmd_tx)` → `zoneflow-worker`'s `rx` disconnects.
+4. **`ShutdownDockRelease` executes inside `zoneflow-worker`'s post-loop teardown** (`src/api/worker.rs:122`, **before** `drop(notifier)` and `drop(sse_tx)`):
+   - Because `zoneflow-native` has not yet run `native.finish()`, `notifier` and `NativeQueue`'s out-of-band sync/protection state remain valid.
    - If `dock.restore_on_exit == true`, runs bounded serialized restoration through `PendingMoveQueue` (target budget: 1,500 ms total, 250 ms/window cap; skips hung or unresolved `quarantined`/`active` HWNDs with `tracing::warn!`).
-4. `join_with_timeout(worker, 15s)` → `finish_tx.send(())` → `join_with_timeout(native, 5s)`.
+5. `join_with_timeout(worker, 15s)` → `finish_tx.send(())` → `join_with_timeout(native, 5s)`.
 
 ---
 
@@ -267,10 +276,10 @@ Zero new dependencies in `[dependencies]` or `[dev-dependencies]`: retain `windo
 Each package is independently testable and carries an explicit audit gate before the next begins:
 
 1. **WP-1 — Config Schema v3 & Idempotent Migration** (`src/core/config/{schema,dock,migrate,io}.rs`): Complete `DockConfig`/`DockSlotConfig` defaults & validation; idempotent `migrate()`; backup-before-write inside `save_config_to()` with abort-on-backup-failure. *Tests:* v2→v3 round-trip, idempotency, `.v2.backup` no-clobber, backup-failure abort, default no-dock parity.
-2. **WP-2 — Transaction Coordinator, Quarantine Serialization & Three-Way Identity** (`src/core/dock.rs`, `src/platform/win32/matching.rs`, `src/api/{dock,worker,state/mod}.rs`): `IdentityVerification` (`Match`, `ConfirmedGoneOrReplaced`, `QueryFailure`); `PendingMoveQueue`-serialized Retry/Detach/Disable (zero quarantine bypasses, zero Force Unmanage); extracted `flush_worker_side_effects` shared by commands and verification ticks; starvation-free worker loop. *Tests:* quarantine retry/detach/shutdown serialization tests, `QueryFailure`-retains-ownership test, `NativeMutationGuard` vs `try_claim_dock_protected` test, verification-tick side-effect sync test (`set_zones`/`sse_tx`/`dock_protection`), 500-command starvation test.
-3. **WP-3 — Coordinated Multi-Dock Geometry & Atomic Reservations** (`src/core/dock.rs`, `src/api/{dock,state/mod}.rs`, `src/platform/win32/mover.rs`): `solve_dock_layout()`, `validate_dock_reservation_set()`, atomic `Inner::replace_dock_reservations()`, `layout_generation` stale-rejection, reserved vs. non-reserved non-overlap rules, partial-failure rollback & dependent-slot relayout, min-size & display-shrink handling. *Tests:* atomic replacement & rollback tests, stale `layout_generation` rejection, 4-edge + reserved/non-reserved coexistence, zero progressive shrinking, min-size & display-shrink tests.
-4. **WP-4 — Native Events, Backpressure, Minimize/Restore Verification & Lifecycle** (`src/platform/native/{overlay,hooks,queue,mod}.rs`, `src/platform/launcher.rs`, `src/api/{dock,worker}.rs`): Gated hooks kept alive during `Active`/`Minimized`/`Pending`/`Releasing`/`Quarantined`; store-only `WIN_EVENT_GUARD` split geometry/lifecycle lanes; producer-side coalescing & `dock_reconcile_in_flight` backpressure; `overlay_wndproc` `WM_DISPLAYCHANGE`/`WM_SETTINGCHANGE`/`WM_DPICHANGED`; verified minimize/restore transitions (`IsIconic` + `IsWindowVisible`); 3-layer resize-loop prevention; 10 s bounded startup matching; unified `WindowShown` & `auto_reattach_suppressed` latch. *Tests:* split-lane overflow & backpressure gate, hook lifetime in `Pending`/`Quarantined`, unconfirmed vs. confirmed `MINIMIZESTART`/`MINIMIZEEND`, 150 ms self-move suppression, 10 s startup deadline expiry, Dock-vs-Auto-Snap race, `CompetingSlots` & manual-detach latch.
-5. **WP-5 — Persistence Isolation, Partial Saves & Universal Shutdown** (`src/api/{state/mod,dock,worker}.rs`, `src/bin/screenlayout.rs`): Per-slot `applied_dock_slots`, Undo/Redo/Discard/Reload semantics, `save_dock_geometry_only()` with `SkippedUnsavedSlot`, post-loop `ShutdownDockRelease` inside `zoneflow-worker` covering every exit path without bypassing `PendingMoveQueue`. *Tests:* partial-Apply per-slot state, draft-isolated partial saves, unsaved-slot skip, shutdown across settled/active/quarantined/hung docks.
+2. **WP-2 — Transaction Coordinator, Quarantine Serialization & Three-Way Identity** (`src/core/dock.rs`, `src/platform/win32/matching.rs`, `src/api/{dock,worker,state/mod}.rs`): Full expected state in `QuarantinedMove` (`core/dock.rs:753–757`); identity-scoped queued-intent cleanup on `ConfirmedGoneOrReplaced`; `IdentityVerification` (`Match`, `ConfirmedGoneOrReplaced`, `QueryFailure`); `PendingMoveQueue`-serialized Retry/Detach/Disable (zero quarantine bypasses, zero Force Unmanage); preserved `OriginalWindowState` across rapid transitions; extracted `flush_worker_side_effects`; starvation-free worker loop. *Tests:* `QuarantinedMove` full-state reconciliation test, destroyed-identity cleanup without clearing newer attachment, `OriginalWindowState` preservation across rapid attach→detach→attach, quarantine retry/detach/shutdown serialization, `QueryFailure`-retains-ownership, `NativeMutationGuard` vs `try_claim_dock_protected`, verification-tick side-effect sync, 500-command starvation test.
+3. **WP-3 — Coordinated Multi-Dock Geometry & Atomic Reservations** (`src/core/dock.rs`, `src/api/{dock,state/mod}.rs`, `src/platform/win32/mover.rs`): `solve_dock_layout()`, `validate_dock_reservation_set()`, atomic `Inner::replace_dock_reservations()`, `layout_generation` stale-commit rejection while still settling underlying `PendingMove`s, safe `effective_work_area()` during in-flight relayout and unresolved rollback, same-edge + cross-edge reserved/non-reserved non-overlap rules, min-size & display-shrink handling. *Tests:* stale-generation settlement + promotion of `G+1` without stale commit, unresolved-rollback work-area preservation (prior committed vs initial attach), atomic replacement & rollback, 4-edge cross-edge corner + same-edge reserved/non-reserved coexistence, zero progressive shrinking, min-size & display-shrink tests.
+4. **WP-4 — Native Events, Overflow-Safe Sync, Backpressure & Lifecycle** (`src/platform/native/{overlay,hooks,queue,mod}.rs`, `src/platform/launcher.rs`, `src/api/{dock,worker}.rs`): Out-of-band overflow-safe `NativeQueue` sync & ack generations (immune to FIFO `QUEUE_CAP` eviction); bounded in-flight backpressure for ALL dock producers (`DockLocationChanged`, `DockWorkAreaChanged`, `DockReconcile`, capped `DockLifecycleEvent`/`WindowShown`); gated hooks kept alive during `Active`/`Minimized`/`Pending`/`Releasing`/`Quarantined` (and unhooked cleanly post-cleanup for no-dock parity); store-only `WIN_EVENT_GUARD` split lanes; `overlay_wndproc` `WM_DISPLAYCHANGE`/`WM_SETTINGCHANGE`/`WM_DPICHANGED`; confirmed `IsIconic`/`IsWindowVisible` minimize/restore verification; 3-layer resize-loop prevention; 10 s bounded startup matching; unified `WindowShown` & `auto_reattach_suppressed` latch. *Tests:* FIFO `QUEUE_CAP` flood confirming out-of-band dock state & acks never drop, per-producer backpressure caps (`DockLocationChanged` + `DockWorkAreaChanged` + `DockReconcile`), hook lifetime through `Pending`/`Quarantined` + post-cleanup unhook parity, unconfirmed vs confirmed `MINIMIZESTART`/`MINIMIZEEND`, 150 ms self-move suppression, 10 s startup deadline expiry, Dock-vs-Auto-Snap race, `CompetingSlots` & manual-detach latch.
+5. **WP-5 — Persistence Isolation, Partial Saves & Universal Shutdown** (`src/api/{state/mod,dock,worker}.rs`, `src/bin/screenlayout.rs`): Explicit Apply/Save isolation, per-slot `applied_dock_slots`, Undo/Redo/Discard/Reload semantics, `save_dock_geometry_only()` with `SkippedUnsavedSlot`, shutdown admission gate rejecting new attach/launch after `shutdown.trigger()`, post-loop `ShutdownDockRelease` inside `zoneflow-worker` covering every exit path without bypassing `PendingMoveQueue`. *Tests:* Apply-no-disk-write & Save-no-window-move isolation, partial-Apply per-slot state, draft-isolated partial saves, unsaved-slot skip, shutdown admission gate rejecting attach/launch after trigger, shutdown across settled/active/quarantined/hung docks.
 6. **WP-6 — Native GPUI Dock Page, Hotkeys & Tray** (`src/core/contracts/{ui,hotkeys}.rs`, `src/platform/system/mod.rs`, `src/gui/{shell/mod,dock/mod,hotkeys/mod}.rs`): Complete `View::Dock` page (`gpui_kit` + `ActiveTheme`, collapsible Advanced, ambiguity/competing-slot picker, safe Retry/Release — no Force Unmanage), `"dock_toggle_all"` / `"dock_toggle:<slot_id>"` hotkeys, tray `"dock:<slot_id>"` toggles. *Tests:* GPUI render/state tests, hotkey/tray routing, `tests/layer_boundaries.rs`.
 7. **WP-7 — End-to-End Real-Windows Regression & Performance Verification** (`tests/dock_e2e_win32.rs`, `tests/dock_benchmarks.rs`): Full Section 11 test matrix & benchmark execution on live Windows 11.
 
@@ -282,17 +291,17 @@ Each package is independently testable and carries an explicit audit gate before
 
 ### 11.1 Mandatory Verification Matrix
 1. `NativeMutationGuard` vs. `try_claim_dock_protected` concurrency & `is_dock_protected` read-only checks.
-2. Quarantine Retry/Detach/Disable/Shutdown serialization (confirming zero bypasses of `PendingMoveQueue`).
+2. `QuarantinedMove` full expected-state reconciliation, destroyed-identity queued cleanup without clearing newer attachments, and Retry/Detach/Disable/Shutdown serialization through `PendingMoveQueue`.
 3. `IdentityVerification::QueryFailure` retains ownership vs. `ConfirmedGoneOrReplaced` releases cleanly.
-4. Verification-tick side-effect synchronization (`set_zones`, `sync_unsnap_mirror`, `sync_dock_protected`, `set_dock_state`, `sse_tx` `state-changed`).
-5. Atomic multi-dock `replace_dock_reservations`, stale `layout_generation` rejection, and partial-failure rollback.
-6. Reserved + non-reserved dock coexistence (zero dock-on-dock overlap; zero work-area shrink from non-reserved docks).
-7. Producer-side backpressure (`WIN_EVENT_GEOMETRY_PENDING` / `WIN_EVENT_LIFECYCLE_PENDING` overflow + `dock_reconcile_in_flight`) and hook lifetime during `Pending`/`Quarantined`.
+4. Verification-tick side-effect synchronization (`set_zones`, `sync_unsnap_mirror`, `sync_dock_protected`, out-of-band dock state/acks, `sse_tx` `state-changed`).
+5. Atomic multi-dock `replace_dock_reservations`, stale `layout_generation` settling & promoting `G+1` without stale commit, and safe `effective_work_area()` during in-flight relayout and unresolved rollback.
+6. Reserved + non-reserved dock coexistence across both same-edge and cross-edge corners (zero dock-on-dock overlap; zero work-area shrink from non-reserved docks).
+7. Overflow-safe out-of-band native sync/acks under FIFO `QUEUE_CAP` flood, bounded backpressure across ALL dock producers, and hook lifetime through `Pending`/`Quarantined` + post-cleanup no-dock parity.
 8. Minimize/restore verification (transient `MINIMIZESTART`/`MINIMIZEEND` confirmed via `IsIconic` + `IsWindowVisible` before reservation mutation).
-9. 3-layer resize-loop prevention, 10 s bounded startup-match deadline, `Ambiguous` / `CompetingSlots`, and manual-detach latch.
-10. Verification starvation under 500 sustained rapid commands.
+9. 3-layer resize-loop prevention, preserved `OriginalWindowState` across rapid transitions, 10 s bounded startup-match deadline, `Ambiguous` / `CompetingSlots`, and manual-detach latch.
+10. Verification starvation under 500 sustained rapid commands and shutdown admission gate rejecting new attach/launch after `shutdown.trigger()`.
 11. Real cross-thread Windows apps + frozen-pump hung app + `WM_DISPLAYCHANGE`/`WM_SETTINGCHANGE`/`WM_DPICHANGED` via `overlay_wndproc`.
-12. Migration `.v2.backup` abort-on-failure, `save_dock_geometry_only` isolation, `SkippedUnsavedSlot`, and full no-dock regression parity.
+12. Migration `.v2.backup` abort-on-failure, Apply/Save isolation, `save_dock_geometry_only` isolation, `SkippedUnsavedSlot`, and full no-dock regression parity.
 
 ### 11.2 Achievable Performance Targets (Distinguished From Unconditional OS Guarantees)
 Executed via `cargo test --release --test dock_benchmarks -- --ignored --nocapture` (zero external crates). These are **engineering acceptance targets for responsive desktop windows on unattached input queues**, not unconditional Win32 kernel guarantees (externally attached input queues or severe OS scheduler contention can exceed wall-clock targets):
@@ -322,14 +331,12 @@ Executed via `cargo test --release --test dock_benchmarks -- --ignored --nocaptu
 
 ---
 
-## 13. Summary of Corrections From `668225d`
+## 13. Summary of Targeted Corrections From `575c8a8`
 
-| Re-Audit Finding (`668225d`) | Resolution in This Revision |
+| Audit Finding (`575c8a8`) | Targeted Resolution |
 |---|---|
-| **P1: Quarantine retry/shutdown bypass (`core/dock.rs:787–905`)** | Retry runs read-only probe + `reconcile_quarantined` / `clear_if_identity_gone`; Retry/Detach/Disable/Shutdown **all** serialize through `PendingMoveQueue::enqueue` and never dispatch conflicting mutations on unresolved/quarantined HWNDs. |
-| **P1: Append-only reservation commits (`state/mod.rs:275–287`)** | Replaced with `validate_dock_reservation_set()` + atomic `Inner::replace_dock_reservations()` + monotonic `layout_generation` + deterministic rollback/re-layout of dependent slots. |
-| **P1: Verification ticks bypassing worker sync (`worker.rs:71–119`)** | Extracted shared `flush_worker_side_effects()` called by **both** command handling and `step_dock_verifications()` (keeping `set_zones`, `sync_unsnap_mirror`, `sync_dock_protected`, `set_dock_state`, and `sse_tx` in sync). |
-| **P1: `verify_window_identity` `bool` ambiguity (`matching.rs:529–534`)** | Replaced with 3-way `IdentityVerification::{Match, ConfirmedGoneOrReplaced, QueryFailure}`; only `ConfirmedGoneOrReplaced` may release ownership. |
-| **P2: Weakened resize-loop, startup deadline & config details** | Restored 3-layer resize-loop guard (150 ms suppression + `in_user_movesize` + bounded retries), 10 s bounded startup-match deadline, full `DockConfig`/`DockSlotConfig` defaults, and explicit reserved/non-reserved non-overlap rule. |
-| **P2: Unbounded `cmd_tx` overflow assumption & minimize/restore** | Replaced nonexistent channel-overflow assumption with producer-side coalescing + `dock_reconcile_in_flight` gate; kept hooks alive during `Pending`/`Quarantined`; added confirmed `IsIconic`/`IsWindowVisible` verification on `MINIMIZESTART`/`MINIMIZEEND`. |
-| **Shutdown & Latency Targets** | Anchored `ShutdownDockRelease` in `zoneflow-worker` post-loop teardown (universal across every exit path in `screenlayout.rs:293–306`) and distinguished achievable latency targets from unconditional Win32 guarantees. |
+| **P1: `QuarantinedMove` lacks full expected state (`core/dock.rs:753–757`)** | Extended `QuarantinedMove` to preserve full expected window state (visible frame + show-state + topmost); scoped queued-intent cleanup on `ConfirmedGoneOrReplaced` to the destroyed `WindowIdentity` so newer attachments are never cleared. |
+| **P1: Stale layout generation rejection could stall active transactions (§4.1)** | Separated transaction settlement from reservation commit: superseded generation `G` still settles via `PendingMoveQueue::finish_active` to promote `G+1`, while only `replace_dock_reservations` is gated on `layout_generation == current`. |
+| **P1: Native sync & acks vulnerable to FIFO `QUEUE_CAP` eviction (`native/queue.rs:328–346`)** | Moved tracked-HWND/hook state and producer ack generations into `NativeQueue`'s overflow-safe out-of-band mutex (alongside `dock_protection`), and bounded ALL dock event producers (`DockLocationChanged`, `DockWorkAreaChanged`, `DockReconcile`, capped lifecycle/show). |
+| **P1: Partial relayout / unresolved rollback work-area safety (§4.1)** | Retained last known-good reservations while relayout is in-flight; on unresolved/quarantined rollback, preserved prior committed reservation if the stranded window still occupies it, and never fabricated a reservation for a failed initial attach. |
+| **P2: Restoration, shutdown gate, overlap, Apply/Save & no-dock parity** | Added `shutdown.is_triggered()` admission gate rejecting new attach/launch during teardown; preserved `OriginalWindowState` across rapid transitions until `Idle`; clarified cross-edge horizontal-first corner clamping for non-reserved docks, strict Apply vs. Save isolation, and post-cleanup hook/timer teardown restoring no-dock parity. |
