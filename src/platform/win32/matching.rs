@@ -5,7 +5,9 @@ use crate::core::config::Zone;
 use crate::core::engine_core::{CandidateWindow, Rect};
 use std::collections::HashSet;
 use windows::core::BOOL;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HWND, LPARAM, RECT,
+};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -509,7 +511,7 @@ pub fn capture_window_identity(hwnd: HWND) -> Option<WindowIdentity> {
         }
         let creation_time = process_creation_time(pid)?;
         let exe_path = process_path(pid)?;
-        let mut class_buf = [0u16; 256];
+        let mut class_buf = [0u16; 257];
         let n = GetClassNameW(hwnd, &mut class_buf);
         if n == 0 {
             return None;
@@ -525,10 +527,114 @@ pub fn capture_window_identity(hwnd: HWND) -> Option<WindowIdentity> {
     }
 }
 
+/// Three-way result of verifying a [`WindowIdentity`] against live Win32 state.
+///
+/// Distinguishes a confirmed gone/replaced HWND (`ConfirmedGoneOrReplaced`) from
+/// a transient or permission-limited Win32 query failure (`QueryFailure`) so
+/// quarantine / ownership logic never misclassifies transient query errors as
+/// window destruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityVerification {
+    /// HWND is alive and all 5 captured identity fields match.
+    Match,
+    /// HWND is dead (`!IsWindow`), null, or alive with at least one mismatched
+    /// identity field (e.g. recycled HWND belonging to a different process/class).
+    ConfirmedGoneOrReplaced,
+    /// HWND is alive (`IsWindow == true`) but one or more Win32 metadata queries
+    /// failed (e.g. elevated process access denied or transient error).
+    QueryFailure,
+}
+
+/// Query process creation time, distinguishing a dead PID (`ERROR_INVALID_PARAMETER`)
+/// from an access-denied or transient query failure.
+fn process_creation_time_detailed(pid: u32) -> Result<u64, IdentityVerification> {
+    if pid == 0 {
+        return Err(IdentityVerification::QueryFailure);
+    }
+    // SAFETY: `h` is opened with limited query rights and closed exactly once;
+    // all `FILETIME` outputs are stack locals.
+    unsafe {
+        let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+                return Err(IdentityVerification::ConfirmedGoneOrReplaced);
+            }
+            Err(_) => return Err(IdentityVerification::QueryFailure),
+        };
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let res = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user);
+        let _ = CloseHandle(h);
+        if res.is_err() {
+            return Err(IdentityVerification::QueryFailure);
+        }
+        Ok(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+    }
+}
+
+/// Three-way verification of `id` against live Win32 window/process metadata.
+pub fn verify_window_identity_detailed(id: &WindowIdentity) -> IdentityVerification {
+    let hwnd = HWND(id.hwnd as *mut _);
+    if hwnd.0.is_null() {
+        return IdentityVerification::ConfirmedGoneOrReplaced;
+    }
+    // SAFETY: `hwnd` is null-checked; `IsWindow`, `GetWindowThreadProcessId`,
+    // and `GetClassNameW` write only into local stack buffers.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return IdentityVerification::ConfirmedGoneOrReplaced;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            // Re-check IsWindow to distinguish a raced destruction from a query error.
+            return if !IsWindow(Some(hwnd)).as_bool() {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            } else {
+                IdentityVerification::QueryFailure
+            };
+        }
+        if pid != id.pid {
+            return IdentityVerification::ConfirmedGoneOrReplaced;
+        }
+        let creation_time = match process_creation_time_detailed(pid) {
+            Ok(t) => t,
+            Err(status) => return status,
+        };
+        if creation_time != id.process_creation_time {
+            return IdentityVerification::ConfirmedGoneOrReplaced;
+        }
+        let Some(exe_path) = process_path(pid) else {
+            return if !IsWindow(Some(hwnd)).as_bool() {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            } else {
+                IdentityVerification::QueryFailure
+            };
+        };
+        if normalize_path(&exe_path) != id.exe_path_normalized {
+            return IdentityVerification::ConfirmedGoneOrReplaced;
+        }
+        // Per Win32 WNDCLASS docs, max class name length is 256 UTF-16 units + NUL.
+        let mut class_buf = [0u16; 257];
+        let n = GetClassNameW(hwnd, &mut class_buf);
+        if n == 0 {
+            return if !IsWindow(Some(hwnd)).as_bool() {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            } else {
+                IdentityVerification::QueryFailure
+            };
+        }
+        let class_name = String::from_utf16_lossy(&class_buf[..(n as usize).min(class_buf.len())]);
+        if class_name != id.class_name {
+            return IdentityVerification::ConfirmedGoneOrReplaced;
+        }
+        IdentityVerification::Match
+    }
+}
+
 /// Verify that `id.hwnd` is still alive and matches all 5 captured identity fields.
 pub fn verify_window_identity(id: &WindowIdentity) -> bool {
-    let Some(current) = capture_window_identity(HWND(id.hwnd as *mut _)) else {
-        return false;
-    };
-    current == *id
+    verify_window_identity_detailed(id) == IdentityVerification::Match
 }

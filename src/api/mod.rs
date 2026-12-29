@@ -5,6 +5,7 @@
 //! broadcast.
 
 pub mod commands;
+pub mod dock;
 pub mod dto;
 pub mod last_zones;
 pub mod sidecar;

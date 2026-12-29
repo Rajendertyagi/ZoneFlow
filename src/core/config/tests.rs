@@ -566,7 +566,7 @@ fn migrate_v1_global_gap_fills_every_zone_and_renders_identical() {
         })
         .collect();
     let migrated = migrate(cfg);
-    assert_eq!(migrated.schema_version, 2);
+    assert_eq!(migrated.schema_version, SCHEMA_VERSION);
     assert!(migrated.active().zones.iter().all(|z| z.gap == 8));
     let post = crate::core::engine_core::compute_zones(migrated.active(), area);
     assert_eq!(post.len(), 2);
@@ -661,4 +661,150 @@ fn new_zone_defaults_gap_zero() {
     // Old zone JSON without the field defaults to 0.
     let z: Zone = serde_json::from_str(r#"{"id":1,"label":"A","exe":"a.exe"}"#).unwrap();
     assert_eq!(z.gap, 0);
+}
+
+/* ==================== WP-1: Dock Config v3 & Backup Tests ==================== */
+
+#[test]
+fn dock_config_defaults_preserve_no_dock_parity() {
+    let cfg = default_config();
+    assert_eq!(cfg.schema_version, 3);
+    assert!(!cfg.dock.enabled);
+    assert!(cfg.dock.auto_retile_on_dock_change);
+    assert!(cfg.dock.restore_on_exit);
+    assert_eq!(cfg.dock.drag_undock_threshold_px, 48);
+    assert!(cfg.dock.slots.is_empty());
+
+    let slot = DockSlotConfig::default();
+    assert!(slot.enabled);
+    assert_eq!(slot.side, crate::core::dock::DockSide::Right);
+    assert_eq!(slot.size_value, 360.0);
+    assert_eq!(slot.size_unit, DockSizeUnit::Px);
+    assert_eq!(slot.min_size_px, 200);
+    assert_eq!(slot.max_size_px, 800);
+    assert_eq!(slot.gap_px, 0);
+    assert!(slot.reserve_space);
+    assert!(!slot.always_on_top);
+    assert!(slot.allow_min_size_expand);
+    assert!(slot.drag_to_undock);
+    assert!(slot.learn_size_on_drag);
+    assert!(!slot.remember_floating_rect);
+    assert!(slot.saved_floating_rect.is_none());
+    assert!(!slot.auto_reattach);
+    assert!(!slot.auto_attach_on_startup);
+    assert!(!slot.auto_launch_on_startup);
+}
+
+#[test]
+fn migrate_v2_to_v3_round_trip_and_idempotency() {
+    let v2_json = r#"{"schema_version":2,"profiles":{"Work":{"name":"Work","zones":[{"id":1,"label":"Code","exe":"code.exe","gap":4,"x":0,"y":0,"w":100,"h":100}]}},"active_profile":"Work","gap":8}"#;
+    let parsed: AppConfig = serde_json::from_str(v2_json).unwrap();
+    assert_eq!(parsed.schema_version, 2);
+    assert!(!parsed.dock.enabled);
+
+    let m1 = migrate(parsed);
+    assert_eq!(m1.schema_version, SCHEMA_VERSION);
+    assert!(!m1.dock.enabled);
+    assert!(m1.dock.slots.is_empty());
+    assert_eq!(m1.active().zones[0].gap, 4);
+
+    // Idempotent second migration.
+    let m2 = migrate(m1.clone());
+    assert_eq!(m2.schema_version, SCHEMA_VERSION);
+    assert_eq!(m2.dock, m1.dock);
+
+    // Round-trip serialization preserves dock config.
+    let mut with_slot = m1;
+    with_slot.dock.enabled = true;
+    with_slot.dock.slots.push(DockSlotConfig {
+        id: "notes".into(),
+        name: "Notes".into(),
+        side: crate::core::dock::DockSide::Left,
+        size_value: 320.0,
+        ..DockSlotConfig::default()
+    });
+    let json = serde_json::to_string_pretty(&with_slot).unwrap();
+    let roundtrip: AppConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip.dock, with_slot.dock);
+}
+
+#[test]
+fn dock_config_validate_clamps_bounds_dedups_ids_and_caps_slots() {
+    let mut cfg = default_config();
+    cfg.dock.drag_undock_threshold_px = 999;
+    for i in 0..10 {
+        cfg.dock.slots.push(DockSlotConfig {
+            id: if i < 2 { "dup".into() } else { String::new() },
+            min_size_px: 10,
+            max_size_px: 9999,
+            gap_px: 99,
+            size_value: -50.0,
+            saved_floating_rect: Some(crate::core::contracts::dto::RectDto {
+                x: 10,
+                y: 10,
+                w: 0,
+                h: 500,
+            }),
+            ..DockSlotConfig::default()
+        });
+    }
+    cfg.validate();
+    assert_eq!(cfg.dock.drag_undock_threshold_px, 200);
+    assert_eq!(cfg.dock.slots.len(), MAX_DOCK_SLOTS);
+    let ids: std::collections::HashSet<&str> =
+        cfg.dock.slots.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids.len(), MAX_DOCK_SLOTS, "all slot IDs must be unique");
+    for s in &cfg.dock.slots {
+        assert!(!s.id.is_empty());
+        assert_eq!(s.min_size_px, 120);
+        assert_eq!(s.max_size_px, 1600);
+        assert_eq!(s.gap_px, 32);
+        assert_eq!(s.size_value, 360.0);
+        assert!(s.saved_floating_rect.is_none());
+    }
+}
+
+#[test]
+fn save_config_to_creates_v2_backup_without_clobber_and_aborts_on_backup_failure() {
+    let dir = std::env::temp_dir().join(format!(
+        "zoneflow_wp1_backup_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. First v3 write over v2 file creates `<path>.v2.backup` atomically.
+    let cfg_path = dir.join("ScreenLayout.json");
+    let v2_text = r#"{"schema_version":2,"profiles":{},"active_profile":"Website","gap":8}"#;
+    std::fs::write(&cfg_path, v2_text).unwrap();
+
+    let v3_cfg = default_config();
+    save_config_to(&cfg_path, &v3_cfg).unwrap();
+    let backup = v2_backup_path(&cfg_path);
+    assert!(backup.is_file());
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), v2_text);
+
+    // 2. Existing backup is NEVER clobbered even if a v2 file is written again.
+    std::fs::write(&cfg_path, r#"{"schema_version":2,"gap":4}"#).unwrap();
+    save_config_to(&cfg_path, &v3_cfg).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&backup).unwrap(),
+        v2_text,
+        "existing .v2.backup must not be clobbered"
+    );
+
+    // 3. Backup-creation failure aborts the v3 write and leaves the v2 file untouched.
+    let blocked_path = dir.join("Blocked.json");
+    std::fs::write(&blocked_path, v2_text).unwrap();
+    let blocked_backup = v2_backup_path(&blocked_path);
+    std::fs::create_dir_all(&blocked_backup).unwrap(); // directory blocks backup file creation
+    let err = save_config_to(&blocked_path, &v3_cfg);
+    assert!(err.is_err(), "v3 write must abort when backup creation fails");
+    assert_eq!(
+        std::fs::read_to_string(&blocked_path).unwrap(),
+        v2_text,
+        "original v2 file must remain untouched on backup failure"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

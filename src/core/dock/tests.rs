@@ -1,0 +1,1322 @@
+use super::*;
+use crate::core::engine_core::Rect;
+use std::time::{Duration, Instant};
+
+#[test]
+fn effective_work_area_no_reservations_is_identity() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    assert_eq!(effective_work_area(raw, &[]), raw);
+}
+
+#[test]
+fn effective_work_area_subtracts_all_four_edges() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    let eff = effective_work_area(
+        raw,
+        &[
+            DockReservation {
+                side: DockSide::Left,
+                extent_px: 300,
+            },
+            DockReservation {
+                side: DockSide::Right,
+                extent_px: 400,
+            },
+            DockReservation {
+                side: DockSide::Top,
+                extent_px: 100,
+            },
+            DockReservation {
+                side: DockSide::Bottom,
+                extent_px: 140,
+            },
+        ],
+    );
+    assert_eq!(
+        eff,
+        Rect {
+            x: 300,
+            y: 100,
+            w: 1220,
+            h: 800,
+        }
+    );
+}
+
+#[test]
+fn effective_work_area_enforces_minimum_floor() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 600,
+    };
+    let eff = effective_work_area(
+        raw,
+        &[
+            DockReservation {
+                side: DockSide::Left,
+                extent_px: 700,
+            },
+            DockReservation {
+                side: DockSide::Right,
+                extent_px: 400,
+            },
+            DockReservation {
+                side: DockSide::Bottom,
+                extent_px: 500,
+            },
+        ],
+    );
+    assert_eq!(eff.w, MIN_EFFECTIVE_W);
+    assert_eq!(eff.h, MIN_EFFECTIVE_H);
+    assert_eq!(eff.x, 520);
+    assert_eq!(eff.y, 0);
+}
+
+#[test]
+fn ownership_registry_protects_docked_and_managed_targets() {
+    let mut reg = DockOwnershipRegistry::new();
+    assert!(reg.claim_tentative(100, "slot_a", false).is_ok());
+    assert!(reg.claim_tentative(200, "slot_a", true).is_ok());
+
+    // Tentative claims already protect both windows from tiling.
+    assert!(reg.is_dock_protected(100));
+    assert!(reg.is_dock_protected(200));
+    let protected = reg.protected_hwnds();
+    assert!(protected.contains(&100));
+    assert!(protected.contains(&200));
+
+    // Second slot cannot steal either window.
+    assert_eq!(
+        reg.claim_tentative(100, "slot_b", false),
+        Err("slot_a".to_string())
+    );
+    assert_eq!(
+        reg.claim_tentative(200, "slot_b", false),
+        Err("slot_a".to_string())
+    );
+
+    // Same slot cannot replace role (Docked <-> ManagedTarget) on the same HWND.
+    assert_eq!(
+        reg.claim_tentative(100, "slot_a", true),
+        Err("slot_a:role_conflict".to_string())
+    );
+    assert_eq!(
+        reg.claim_tentative(200, "slot_a", false),
+        Err("slot_a:role_conflict".to_string())
+    );
+    // Dirty flag tracks protected set changes.
+    assert!(reg.is_dirty());
+    reg.mark_synced();
+    assert!(!reg.is_dirty());
+
+    reg.commit_slot("slot_a");
+    assert_eq!(
+        reg.owner(100),
+        WindowOwner::Docked {
+            slot_id: "slot_a".to_string(),
+            tentative: false,
+        }
+    );
+    assert_eq!(
+        reg.owner(200),
+        WindowOwner::ManagedTarget {
+            slot_id: "slot_a".to_string(),
+            tentative: false,
+        }
+    );
+
+    reg.release_slot("slot_a");
+    assert!(reg.is_empty());
+    assert!(reg.is_dirty());
+    assert!(!reg.is_dock_protected(100));
+    assert!(!reg.is_dock_protected(200));
+}
+
+#[test]
+fn validate_dock_reservation_rejects_oversized_and_overlapping_geometry() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 600,
+    };
+    // Oversized reservation (would leave w = 300 < MIN_EFFECTIVE_W = 480) must be rejected,
+    // never silently clamped.
+    let oversized_candidate_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 700,
+        h: 600,
+    };
+    assert_eq!(
+        validate_dock_reservation(
+            raw,
+            &[],
+            DockReservation {
+                side: DockSide::Left,
+                extent_px: 700,
+            },
+            oversized_candidate_rect,
+        ),
+        Err(DockReservationError::ExceedsTilingFloor {
+            side: DockSide::Left,
+            requested_px: 700,
+            max_available_px: 520,
+        })
+    );
+
+    // Reservation fits, but actual landed dock window is wider than reserved (min-width app)
+    // and overlaps the resulting effective work area -> rejected.
+    let oversized_actual = Rect {
+        x: 0,
+        y: 0,
+        w: 500,
+        h: 600,
+    };
+    let expected_eff = Rect {
+        x: 400,
+        y: 0,
+        w: 600,
+        h: 600,
+    };
+    assert_eq!(
+        validate_dock_reservation(
+            raw,
+            &[],
+            DockReservation {
+                side: DockSide::Left,
+                extent_px: 400,
+            },
+            oversized_actual,
+        ),
+        Err(DockReservationError::OverlapsEffectiveWorkArea {
+            dock_rect: oversized_actual,
+            effective_work_area: expected_eff,
+        })
+    );
+
+    // Degenerate/zero-sized actual dock rect must be rejected rather than
+    // silently passing `rects_overlap` as false.
+    let empty_actual = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 600,
+    };
+    assert_eq!(
+        validate_dock_reservation(
+            raw,
+            &[],
+            DockReservation {
+                side: DockSide::Left,
+                extent_px: 400,
+            },
+            empty_actual,
+        ),
+        Err(DockReservationError::InvalidDockRect {
+            dock_rect: empty_actual,
+        })
+    );
+
+    // Off-screen actual dock rect (disjoint from effective_work_area, but
+    // outside the intended monitor edge strip) must be rejected.
+    let offscreen_actual = Rect {
+        x: -500,
+        y: 0,
+        w: 400,
+        h: 600,
+    };
+    let expected_left_strip = Rect {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 600,
+    };
+    assert_eq!(
+        validate_dock_reservation(
+            raw,
+            &[],
+            DockReservation {
+                side: DockSide::Left,
+                extent_px: 400,
+            },
+            offscreen_actual,
+        ),
+        Err(DockReservationError::OutsideReservedStrip {
+            dock_rect: offscreen_actual,
+            reserved_strip: expected_left_strip,
+        })
+    );
+
+    // Wrong-edge actual dock rect sitting inside an existing Right strip
+    // while claiming a Left reservation (disjoint from `next`, but wrong edge)
+    // must be rejected as OutsideReservedStrip.
+    let existing_right = [DockReservation {
+        side: DockSide::Right,
+        extent_px: 200,
+    }];
+    let wrong_edge_actual = Rect {
+        x: 800,
+        y: 0,
+        w: 200,
+        h: 600,
+    };
+    assert_eq!(
+        validate_dock_reservation(
+            raw,
+            &existing_right,
+            DockReservation {
+                side: DockSide::Left,
+                extent_px: 200,
+            },
+            wrong_edge_actual,
+        ),
+        Err(DockReservationError::OutsideReservedStrip {
+            dock_rect: wrong_edge_actual,
+            reserved_strip: Rect {
+                x: 0,
+                y: 0,
+                w: 200,
+                h: 600,
+            },
+        })
+    );
+
+    // Clean dock geometry within the intended left strip succeeds and returns
+    // the new effective work area.
+    let clean_actual = Rect {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 600,
+    };
+    assert_eq!(
+        validate_dock_reservation(
+            raw,
+            &[],
+            DockReservation {
+                side: DockSide::Left,
+                extent_px: 400,
+            },
+            clean_actual,
+        ),
+        Ok(expected_eff)
+    );
+}
+
+#[test]
+fn pending_move_verifies_on_two_stable_reads() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 100,
+        y: 100,
+        w: 600,
+        h: 400,
+    };
+    let desired = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let mut pm = PendingMove::new(1, 42, origin, desired, desired, t0, 3);
+    let interval = Duration::from_millis(30);
+
+    let desired_obs = ObservedWindowState::rect_only(desired);
+    // Before settle interval -> Wait
+    assert_eq!(
+        pm.evaluate_verify(1, t0 + Duration::from_millis(10), desired_obs, interval),
+        PendingMoveOutcome::Wait
+    );
+    // Stale tx_id -> Stale
+    assert_eq!(
+        pm.evaluate_verify(2, t0 + Duration::from_millis(40), desired_obs, interval),
+        PendingMoveOutcome::Stale
+    );
+    // First exact read -> Wait (requires second confirmation)
+    assert_eq!(
+        pm.evaluate_verify(1, t0 + Duration::from_millis(35), desired_obs, interval),
+        PendingMoveOutcome::Wait
+    );
+    // Second exact read -> Verified
+    assert_eq!(
+        pm.evaluate_verify(1, t0 + Duration::from_millis(70), desired_obs, interval),
+        PendingMoveOutcome::Verified
+    );
+}
+
+#[test]
+fn pending_move_never_verifies_at_or_after_deadline() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 100,
+        y: 100,
+        w: 600,
+        h: 400,
+    };
+    let desired = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let mut pm = PendingMove::new(1, 42, origin, desired, desired, t0, 3);
+    let interval = Duration::from_millis(30);
+    let desired_obs = ObservedWindowState::rect_only(desired);
+    // First exact read before deadline succeeds as Wait.
+    assert_eq!(
+        pm.evaluate_verify(1, t0 + Duration::from_millis(35), desired_obs, interval),
+        PendingMoveOutcome::Wait
+    );
+    // Exact read AT or AFTER deadline must return TimedOut, never Verified.
+    assert_eq!(
+        pm.evaluate_verify(1, pm.deadline, desired_obs, interval),
+        PendingMoveOutcome::TimedOut { landed: desired }
+    );
+}
+
+#[test]
+fn pending_move_never_retries_while_placement_unapplied() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 100,
+        y: 100,
+        w: 600,
+        h: 400,
+    };
+    let desired = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let mut pm = PendingMove::new(5, 77, origin, desired, desired, t0, 3);
+    let interval = Duration::from_millis(30);
+    let origin_obs = ObservedWindowState::rect_only(origin);
+
+    // Multiple consecutive reads at `origin` mean the target thread has not
+    // yet processed the posted async move: must stay Wait (never Retry or ClampedByApp).
+    for step in 1..=6 {
+        let now = t0 + Duration::from_millis(step * 35);
+        assert_eq!(
+            pm.evaluate_verify(5, now, origin_obs, interval),
+            PendingMoveOutcome::Wait
+        );
+        assert!(pm.is_pending_apply());
+        assert_eq!(pm.attempt, 1);
+    }
+
+    // At deadline, an unapplied move resolves truthfully to TimedOut.
+    assert_eq!(
+        pm.evaluate_verify(5, pm.deadline, origin_obs, interval),
+        PendingMoveOutcome::TimedOut { landed: origin }
+    );
+}
+
+#[test]
+fn pending_move_waits_for_expected_show_state_and_topmost_even_at_exact_rect() {
+    let t0 = Instant::now();
+    let rect = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    // Window is already at `rect`, but a pending unmaximize + topmost
+    // mutation has not yet executed on the target thread.
+    let mut pm = PendingMove::new(9, 88, rect, rect, rect, t0, 3).with_expected_state(
+        Some(false),
+        Some(false),
+        Some(true),
+    );
+    let interval = Duration::from_millis(30);
+
+    // Exact rect, but still zoomed and not topmost -> MUST Wait across
+    // repeated verify ticks (never premature Verified).
+    for step in 1..=4 {
+        let now = t0 + Duration::from_millis(step * 35);
+        assert_eq!(
+            pm.evaluate_verify(
+                9,
+                now,
+                ObservedWindowState::new(rect, true, false, false),
+                interval,
+            ),
+            PendingMoveOutcome::Wait
+        );
+        assert_eq!(pm.stable_hits, 0);
+    }
+
+    // Unmaximized now, but topmost still pending -> still MUST Wait.
+    assert_eq!(
+        pm.evaluate_verify(
+            9,
+            t0 + Duration::from_millis(175),
+            ObservedWindowState::new(rect, false, false, false),
+            interval,
+        ),
+        PendingMoveOutcome::Wait
+    );
+    assert_eq!(pm.stable_hits, 0);
+
+    // Once both show-state AND topmost match, require two stable hits -> Verified.
+    let full_match = ObservedWindowState::new(rect, false, false, true);
+    assert_eq!(
+        pm.evaluate_verify(9, t0 + Duration::from_millis(210), full_match, interval),
+        PendingMoveOutcome::Wait
+    );
+    assert_eq!(pm.stable_hits, 1);
+    assert_eq!(
+        pm.evaluate_verify(9, t0 + Duration::from_millis(245), full_match, interval),
+        PendingMoveOutcome::Verified
+    );
+
+    // If expected state never arrives before deadline, resolves to TimedOut.
+    let mut pm_timeout = PendingMove::new(10, 88, rect, rect, rect, t0, 3).with_expected_state(
+        None,
+        Some(false),
+        Some(true),
+    );
+    assert_eq!(
+        pm_timeout.evaluate_verify(
+            10,
+            t0 + Duration::from_millis(35),
+            ObservedWindowState::new(rect, false, true, false),
+            interval,
+        ),
+        PendingMoveOutcome::Wait
+    );
+    assert_eq!(
+        pm_timeout.evaluate_verify(
+            10,
+            pm_timeout.deadline,
+            ObservedWindowState::new(rect, false, true, false),
+            interval,
+        ),
+        PendingMoveOutcome::TimedOut { landed: rect }
+    );
+}
+
+#[test]
+fn pending_move_waits_for_settle_before_retry_and_clamp() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 100,
+        y: 100,
+        w: 600,
+        h: 400,
+    };
+    let desired = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let mid_rect = Rect {
+        x: 1460,
+        y: 0,
+        w: 460,
+        h: 1040,
+    };
+    let clamped_rect = Rect {
+        x: 1420,
+        y: 0,
+        w: 500,
+        h: 1040,
+    };
+    let clamped_rect2 = Rect {
+        x: 1418,
+        y: 0,
+        w: 502,
+        h: 1040,
+    };
+    let mut pm = PendingMove::new(7, 99, origin, desired, desired, t0, 2);
+    let interval = Duration::from_millis(30);
+
+    // Moving rect (still transitioning): must Wait, never retry prematurely.
+    assert_eq!(
+        pm.evaluate_verify(
+            7,
+            t0 + Duration::from_millis(35),
+            ObservedWindowState::rect_only(mid_rect),
+            interval
+        ),
+        PendingMoveOutcome::Wait
+    );
+    assert!(!pm.is_pending_apply());
+    // Changed again to clamped_rect: first read at clamped_rect -> Wait.
+    assert_eq!(
+        pm.evaluate_verify(
+            7,
+            t0 + Duration::from_millis(70),
+            ObservedWindowState::rect_only(clamped_rect),
+            interval
+        ),
+        PendingMoveOutcome::Wait
+    );
+    // Second consecutive read at clamped_rect -> settled, issue Retry (attempt 1 -> 2).
+    let r1 = pm.evaluate_verify(
+        7,
+        t0 + Duration::from_millis(105),
+        ObservedWindowState::rect_only(clamped_rect),
+        interval,
+    );
+    assert!(matches!(r1, PendingMoveOutcome::Retry { .. }));
+    assert!(pm.is_pending_apply());
+
+    // Attempt 2: while still at clamped_rect (origin of attempt 2), must Wait.
+    assert_eq!(
+        pm.evaluate_verify(
+            7,
+            t0 + Duration::from_millis(140),
+            ObservedWindowState::rect_only(clamped_rect),
+            interval
+        ),
+        PendingMoveOutcome::Wait
+    );
+    // Attempt 2: moves to clamped_rect2 -> first read Wait, second read ClampedByApp.
+    assert_eq!(
+        pm.evaluate_verify(
+            7,
+            t0 + Duration::from_millis(175),
+            ObservedWindowState::rect_only(clamped_rect2),
+            interval
+        ),
+        PendingMoveOutcome::Wait
+    );
+    let r2 = pm.evaluate_verify(
+        7,
+        t0 + Duration::from_millis(210),
+        ObservedWindowState::rect_only(clamped_rect2),
+        interval,
+    );
+    assert_eq!(
+        r2,
+        PendingMoveOutcome::ClampedByApp {
+            landed: clamped_rect2
+        }
+    );
+}
+
+#[test]
+fn pending_move_queue_serializes_and_coalesces_per_hwnd() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 400,
+    };
+    let r1 = Rect {
+        x: 100,
+        y: 0,
+        w: 400,
+        h: 800,
+    };
+    let r2 = Rect {
+        x: 200,
+        y: 0,
+        w: 400,
+        h: 800,
+    };
+    let r3 = Rect {
+        x: 300,
+        y: 0,
+        w: 400,
+        h: 800,
+    };
+    let mut q = PendingMoveQueue::new();
+
+    // First move for hwnd 42 dispatches immediately.
+    assert_eq!(
+        q.enqueue(PendingMove::new(1, 42, origin, r1, r1, t0, 3))
+            .map(|m| m.tx_id),
+        Some(1)
+    );
+    assert!(q.is_in_flight(42));
+
+    // Conflicting moves for hwnd 42 while active are queued and coalesced (latest wins).
+    assert!(q
+        .enqueue(PendingMove::new(2, 42, origin, r2, r2, t0, 3))
+        .is_none());
+    assert!(q
+        .enqueue(PendingMove::new(3, 42, origin, r3, r3, t0, 3))
+        .is_none());
+    assert_eq!(q.active(42).map(|m| m.tx_id), Some(1));
+
+    // Stale finish_active with wrong tx_id MUST be ignored (cannot remove active tx_id 1).
+    let t_dispatch = t0 + Duration::from_millis(500);
+    assert!(q
+        .finish_active(42, 999, MoveCompletion::Settled, r1, t_dispatch)
+        .is_none());
+    assert_eq!(q.active(42).map(|m| m.tx_id), Some(1));
+
+    // Settling active move (matching tx_id 1) promotes the latest coalesced move (tx_id 3,
+    // skipping 2) and rebases its origin_visible and deadline to the dispatch time.
+    let promoted = q
+        .finish_active(42, 1, MoveCompletion::Settled, r1, t_dispatch)
+        .expect("coalesced move should be promoted after settlement");
+    assert_eq!(promoted.tx_id, 3);
+    assert_eq!(promoted.desired_visible, r3);
+    assert_eq!(
+        promoted.phase,
+        MoveAttemptPhase::PendingApply { origin_visible: r1 }
+    );
+    assert_eq!(
+        promoted.deadline,
+        t_dispatch + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS)
+    );
+    assert_eq!(q.active(42).map(|m| m.desired_visible), Some(r3));
+
+    // Queue another move (tx_id 4) while tx_id 3 is active, then time out tx_id 3:
+    // timeout MUST NOT promote tx_id 4 while the prior OS request may still be queued.
+    assert!(q
+        .enqueue(PendingMove::new(4, 42, r1, r2, r2, t_dispatch, 3))
+        .is_none());
+    let t_timeout = t_dispatch + Duration::from_millis(650);
+    assert!(q
+        .finish_active(42, 3, MoveCompletion::TimedOut, r1, t_timeout)
+        .is_none());
+    assert!(q.is_quarantined(42));
+    assert_eq!(
+        q.quarantine(42),
+        Some(QuarantinedMove {
+            tx_id: 3,
+            desired_visible: r3,
+            expected_zoomed: None,
+            expected_iconic: None,
+            expected_topmost: None,
+            identity_epoch: 0,
+            degraded: true,
+        })
+    );
+    assert!(q.is_in_flight(42));
+    assert!(q.active(42).is_none());
+
+    // New enqueues while quarantined coalesce in `queued` and are NEVER dispatched yet.
+    assert!(q
+        .enqueue(PendingMove::new(5, 42, r1, origin, origin, t_timeout, 3))
+        .is_none());
+    assert!(q.active(42).is_none());
+
+    // Stale tx_id reconciliation and unsettled observations fail closed.
+    let t_reconciled = t_timeout + Duration::from_millis(200);
+    assert!(q
+        .reconcile_quarantined(42, 1, true, r3, t_reconciled)
+        .is_none());
+    assert!(q
+        .reconcile_quarantined(42, 3, false, r1, t_reconciled)
+        .is_none());
+    assert!(q.is_quarantined(42));
+
+    // Matching tx_id with verified full observed state clears quarantine and
+    // promotes the latest coalesced move (tx_id 5) with rebased origin + deadline.
+    let after_reconcile = q
+        .reconcile_quarantined(42, 3, true, r3, t_reconciled)
+        .expect("latest coalesced move should promote once observed state reconciles");
+    assert_eq!(after_reconcile.tx_id, 5);
+    assert_eq!(after_reconcile.desired_visible, origin);
+    assert_eq!(
+        after_reconcile.phase,
+        MoveAttemptPhase::PendingApply { origin_visible: r3 }
+    );
+    assert_eq!(
+        after_reconcile.deadline,
+        t_reconciled + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS)
+    );
+    assert!(!q.is_quarantined(42));
+
+    // Repeated timeout on the promoted move (tx_id 5) quarantines under tx_id 5;
+    // stale tx_id 3 cannot clear it, live identity preserves it, and identity
+    // loss clears it cleanly.
+    let t_timeout2 = t_reconciled + Duration::from_millis(650);
+    assert!(q
+        .finish_active(42, 5, MoveCompletion::TimedOut, r3, t_timeout2)
+        .is_none());
+    assert_eq!(q.quarantine(42).map(|m| m.tx_id), Some(5));
+    assert!(q
+        .reconcile_quarantined(42, 3, true, origin, t_timeout2)
+        .is_none());
+    assert!(!q.clear_if_identity_gone(42, 5, true));
+    assert!(q.is_quarantined(42));
+    // Stale tx_id cleanup MUST NOT clear quarantined tx_id 5 (even if identity_matches is false).
+    assert!(!q.clear_if_identity_gone(42, 3, false));
+    assert!(!q.clear_for_tx(42, 3));
+    assert!(q.is_quarantined(42));
+    // Matching tx_id with identity loss clears it cleanly.
+    assert!(q.clear_if_identity_gone(42, 5, false));
+    assert!(!q.is_quarantined(42));
+    assert!(!q.is_in_flight(42));
+}
+
+#[test]
+fn pending_move_queue_cleanup_never_clears_newer_transactions() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 400,
+    };
+    let r1 = Rect {
+        x: 100,
+        y: 0,
+        w: 400,
+        h: 800,
+    };
+    let r2 = Rect {
+        x: 200,
+        y: 0,
+        w: 400,
+        h: 800,
+    };
+    let mut q = PendingMoveQueue::new();
+
+    // Active tx_id 10 + queued tx_id 11 on hwnd 77.
+    assert!(q
+        .enqueue(PendingMove::new(10, 77, origin, r1, r1, t0, 2))
+        .is_some());
+    assert!(q
+        .enqueue(PendingMove::new(11, 77, origin, r2, r2, t0, 2))
+        .is_none());
+
+    // Stale cleanup for tx_id 9 cannot touch active tx_id 10 or queued tx_id 11.
+    assert!(!q.clear_if_identity_gone(77, 9, false));
+    assert!(!q.clear_for_tx(77, 9));
+    assert_eq!(q.active(77).map(|m| m.tx_id), Some(10));
+
+    // Cleanup scoped to tx_id 10 removes active tx_id 10 while preserving newer queued tx_id 11.
+    assert!(q.clear_if_identity_gone(77, 10, false));
+    assert!(q.active(77).is_none());
+    assert!(!q.clear_for_tx(77, 10));
+    // Scoped cleanup for tx_id 11 clears the remaining queued entry.
+    assert!(q.clear_for_tx(77, 11));
+    assert!(!q.is_in_flight(77));
+}
+
+#[test]
+fn quarantine_preserves_full_expected_state_and_reconciles_only_on_full_match() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 0,
+        y: 0,
+        w: 800,
+        h: 600,
+    };
+    let target = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let follow_up = Rect {
+        x: 1420,
+        y: 0,
+        w: 500,
+        h: 1040,
+    };
+
+    let mut q = PendingMoveQueue::new();
+    let mv1 = PendingMove::new(1, 501, origin, target, target, t0, 2)
+        .with_expected_state(Some(false), Some(false), Some(true))
+        .with_layout_generation(3)
+        .with_identity_epoch(7);
+    assert!(q.enqueue(mv1).is_some());
+
+    let mv2 = PendingMove::new(2, 501, target, follow_up, follow_up, t0, 2)
+        .with_layout_generation(4)
+        .with_identity_epoch(7);
+    assert!(q.enqueue(mv2).is_none());
+
+    // Timeout mv1 -> quarantine must retain full expected_zoomed/iconic/topmost + epoch.
+    let t_timeout = t0 + Duration::from_millis(700);
+    assert!(q
+        .finish_active(501, 1, MoveCompletion::TimedOut, origin, t_timeout)
+        .is_none());
+    let quar = q.quarantine(501).expect("quarantined");
+    assert_eq!(quar.tx_id, 1);
+    assert_eq!(quar.desired_visible, target);
+    assert_eq!(quar.expected_zoomed, Some(false));
+    assert_eq!(quar.expected_iconic, Some(false));
+    assert_eq!(quar.expected_topmost, Some(true));
+    assert_eq!(quar.identity_epoch, 7);
+
+    // Matching geometry with wrong topmost (false instead of true) MUST NOT clear quarantine.
+    let t_rec = t_timeout + Duration::from_millis(100);
+    let wrong_topmost = ObservedWindowState::new(target, false, false, false);
+    assert!(q
+        .reconcile_quarantined_observed(501, 1, wrong_topmost, t_rec)
+        .is_none());
+    assert!(q.is_quarantined(501));
+
+    // Matching geometry with zoomed == true MUST NOT clear quarantine.
+    let wrong_zoomed = ObservedWindowState::new(target, true, false, true);
+    assert!(q
+        .reconcile_quarantined_observed(501, 1, wrong_zoomed, t_rec)
+        .is_none());
+    assert!(q.is_quarantined(501));
+
+    // Full state match clears quarantine and promotes queued mv2.
+    let full_match = ObservedWindowState::new(target, false, false, true);
+    let promoted = q
+        .reconcile_quarantined_observed(501, 1, full_match, t_rec)
+        .expect("mv2 promoted on full expected state match");
+    assert_eq!(promoted.tx_id, 2);
+    assert!(!q.is_quarantined(501));
+}
+
+#[test]
+fn clear_if_identity_gone_scoped_never_clears_newer_attachment() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 0,
+        y: 0,
+        w: 600,
+        h: 600,
+    };
+    let r1 = Rect {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let r2 = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+
+    let mut q = PendingMoveQueue::new();
+    // Active tx_id 10 at identity_epoch 1 + queued tx_id 11 at identity_epoch 2 (recycled HWND).
+    assert!(q
+        .enqueue(PendingMove::new(10, 88, origin, r1, r1, t0, 2).with_identity_epoch(1))
+        .is_some());
+    assert!(q
+        .enqueue(PendingMove::new(11, 88, origin, r2, r2, t0, 2).with_identity_epoch(2))
+        .is_none());
+
+    // Identity-gone cleanup for epoch 1 clears only epoch 1 and preserves epoch 2.
+    assert!(q.clear_if_identity_gone_scoped(88, 10, 1, false));
+    assert!(q.active(88).is_none());
+    assert_eq!(q.queued(88).map(|m| m.tx_id), Some(11)); // queued epoch 2 is still preserved
+
+    // Repeated epoch 1 cleanup is a no-op; epoch 2 cleanup clears the remaining entry.
+    assert!(!q.clear_if_identity_gone_scoped(88, 10, 1, false));
+    assert!(q.clear_if_identity_gone_scoped(88, 11, 2, false));
+    assert!(!q.has_any_pending());
+}
+
+#[test]
+fn clear_all_queued_drops_queued_intents_without_touching_active_or_quarantined() {
+    let t0 = Instant::now();
+    let r1 = Rect {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let r2 = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+
+    let mut q = PendingMoveQueue::new();
+    // HWND 1: active + queued
+    assert!(q.enqueue(PendingMove::new(1, 1, r1, r2, r2, t0, 2)).is_some());
+    assert!(q.enqueue(PendingMove::new(2, 1, r2, r1, r1, t0, 2)).is_none());
+    // HWND 2: quarantined + queued
+    assert!(q.enqueue(PendingMove::new(3, 2, r1, r2, r2, t0, 2)).is_some());
+    assert!(q.enqueue(PendingMove::new(4, 2, r2, r1, r1, t0, 2)).is_none());
+    assert!(q
+        .finish_active(2, 3, MoveCompletion::TimedOut, r1, t0 + Duration::from_secs(1))
+        .is_none());
+
+    q.clear_all_queued();
+
+    // Active tx 1 and quarantined tx 3 remain intact, but finishing them promotes nothing.
+    assert_eq!(q.active(1).map(|m| m.tx_id), Some(1));
+    assert!(q.is_quarantined(2));
+    assert!(q
+        .finish_active(1, 1, MoveCompletion::Settled, r2, t0 + Duration::from_secs(1))
+        .is_none());
+    assert!(q
+        .reconcile_quarantined(2, 3, true, r2, t0 + Duration::from_secs(2))
+        .is_none());
+    assert!(!q.has_any_pending());
+}
+
+#[test]
+fn combined_work_area_defers_tiling_instead_of_clamping_wide_left_to_right_swap() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    // Old committed Left 800px + new in-flight Right 800px leaves only 320px (< MIN_EFFECTIVE_W 480).
+    let committed = [DockReservation {
+        side: DockSide::Left,
+        extent_px: 800,
+    }];
+    let in_flight = [DockReservation {
+        side: DockSide::Right,
+        extent_px: 800,
+    }];
+
+    // Each set is individually valid (1920 - 800 = 1120 >= 480).
+    assert!(combined_work_area(raw, &committed, None, &[]).is_ok());
+    assert!(combined_work_area(raw, &in_flight, None, &[]).is_ok());
+
+    // Combined envelope MUST return Err(ExceedsTilingFloor) rather than clamping occupied space.
+    assert!(matches!(
+        combined_work_area(raw, &committed, Some(&in_flight), &[]),
+        Err(DockReservationError::ExceedsTilingFloor {
+            requested_px: 1600,
+            max_available_px: 1440,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn combined_work_area_preserves_quarantined_exclusions_across_generations() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    let quarantined = [QuarantinedExclusion {
+        slot_id: "slot-q".into(),
+        side: DockSide::Left,
+        extent_px: 400,
+    }];
+    let gen1 = [DockReservation {
+        side: DockSide::Right,
+        extent_px: 400,
+    }];
+    let area_g1 = combined_work_area(raw, &gen1, None, &quarantined).expect("valid gen1");
+    assert_eq!(
+        area_g1,
+        Rect {
+            x: 400,
+            y: 0,
+            w: 1120,
+            h: 1040,
+        }
+    );
+
+    // Next layout generation replaces Right with Top 200px; quarantined Left 400px MUST remain excluded.
+    let gen2 = [DockReservation {
+        side: DockSide::Top,
+        extent_px: 200,
+    }];
+    let area_g2 = combined_work_area(raw, &gen2, None, &quarantined).expect("valid gen2");
+    assert_eq!(
+        area_g2,
+        Rect {
+            x: 400,
+            y: 200,
+            w: 1520,
+            h: 840,
+        }
+    );
+}
+
+#[test]
+fn validate_dock_reservation_set_rejects_overlaps_and_accepts_four_edge_layout() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    let top_res = SlotDockReservation {
+        slot_id: "top".into(),
+        side: DockSide::Top,
+        extent_px: 120,
+        gap_px: 0,
+    };
+    let left_res = SlotDockReservation {
+        slot_id: "left".into(),
+        side: DockSide::Left,
+        extent_px: 300,
+        gap_px: 0,
+    };
+    // Cross-edge corner overlap: left_rect starts at y=0 instead of y=120.
+    let top_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 120,
+    };
+    let bad_left_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 300,
+        h: 1040,
+    };
+    assert!(matches!(
+        validate_dock_reservation_set(
+            raw,
+            &[(top_res.clone(), top_rect), (left_res.clone(), bad_left_rect)],
+            &[],
+        ),
+        Err(DockReservationError::OverlappingDocks { .. })
+    ));
+
+    // Properly corner-clamped left_rect starting at y=120 succeeds.
+    let good_left_rect = Rect {
+        x: 0,
+        y: 120,
+        w: 300,
+        h: 920,
+    };
+    let area = validate_dock_reservation_set(
+        raw,
+        &[(top_res, top_rect), (left_res, good_left_rect)],
+        &[],
+    )
+    .expect("non-overlapping set valid");
+    assert_eq!(
+        area,
+        Rect {
+            x: 300,
+            y: 120,
+            w: 1620,
+            h: 920,
+        }
+    );
+}
+
+#[test]
+fn solve_dock_layout_places_four_edges_reserved_and_non_reserved_without_overlap() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    let reqs = vec![
+        DockLayoutRequest {
+            slot_id: "top-res".into(),
+            side: DockSide::Top,
+            requested_px: 100,
+            min_px: 80,
+            max_px: 300,
+            gap_px: 4,
+            reserve_space: true,
+            is_percent: false,
+        },
+        DockLayoutRequest {
+            slot_id: "bot-res".into(),
+            side: DockSide::Bottom,
+            requested_px: 100,
+            min_px: 80,
+            max_px: 300,
+            gap_px: 4,
+            reserve_space: true,
+            is_percent: false,
+        },
+        DockLayoutRequest {
+            slot_id: "left-res".into(),
+            side: DockSide::Left,
+            requested_px: 300,
+            min_px: 200,
+            max_px: 600,
+            gap_px: 4,
+            reserve_space: true,
+            is_percent: false,
+        },
+        DockLayoutRequest {
+            slot_id: "right-res".into(),
+            side: DockSide::Right,
+            requested_px: 320,
+            min_px: 200,
+            max_px: 600,
+            gap_px: 4,
+            reserve_space: true,
+            is_percent: false,
+        },
+        DockLayoutRequest {
+            slot_id: "top-overlay".into(),
+            side: DockSide::Top,
+            requested_px: 80,
+            min_px: 60,
+            max_px: 200,
+            gap_px: 0,
+            reserve_space: false,
+            is_percent: false,
+        },
+        DockLayoutRequest {
+            slot_id: "left-overlay".into(),
+            side: DockSide::Left,
+            requested_px: 220,
+            min_px: 150,
+            max_px: 400,
+            gap_px: 0,
+            reserve_space: false,
+            is_percent: false,
+        },
+    ];
+
+    let sol = solve_dock_layout(raw, &reqs, &[]).expect("solve 4-edge + overlays");
+    assert!(sol.detached_for_display_shrink.is_empty());
+    assert_eq!(sol.placements.len(), 6);
+    assert_eq!(sol.reservations.len(), 4);
+
+    // Effective work area subtracts only reserved docks (plus their gaps).
+    assert_eq!(
+        sol.effective_work_area,
+        Rect {
+            x: 304,
+            y: 104,
+            w: 1920 - 304 - 324,
+            h: 1040 - 104 - 104,
+        }
+    );
+
+    // Zero dock-on-dock overlap across all 6 placed docks (reserved + non-reserved).
+    for i in 0..sol.placements.len() {
+        for j in (i + 1)..sol.placements.len() {
+            assert!(
+                !rects_overlap(sol.placements[i].rect, sol.placements[j].rect),
+                "docks {} and {} overlapped: {:?} vs {:?}",
+                sol.placements[i].slot_id,
+                sol.placements[j].slot_id,
+                sol.placements[i].rect,
+                sol.placements[j].rect
+            );
+        }
+    }
+}
+
+#[test]
+fn solve_dock_layout_detaches_lowest_priority_on_display_shrink() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1280,
+        h: 720,
+    };
+    // Budget for Left+Right = 1280 - 480 = 800px. Three docks with min_px=350 each (1050 > 800).
+    let reqs = vec![
+        DockLayoutRequest {
+            slot_id: "p0".into(),
+            side: DockSide::Left,
+            requested_px: 400,
+            min_px: 350,
+            max_px: 600,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+        },
+        DockLayoutRequest {
+            slot_id: "p1".into(),
+            side: DockSide::Right,
+            requested_px: 400,
+            min_px: 350,
+            max_px: 600,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+        },
+        DockLayoutRequest {
+            slot_id: "p2-lowest".into(),
+            side: DockSide::Left,
+            requested_px: 400,
+            min_px: 350,
+            max_px: 600,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+        },
+    ];
+
+    let sol = solve_dock_layout(raw, &reqs, &[]).expect("shrink layout");
+    assert_eq!(sol.detached_for_display_shrink, vec!["p2-lowest".to_string()]);
+    assert!(sol.effective_work_area.w >= MIN_EFFECTIVE_W);
+    assert!(sol.effective_work_area.h >= MIN_EFFECTIVE_H);
+}
+
+#[test]
+fn solve_dock_layout_non_reserved_overlays_never_crush_reserved_or_overlap_when_saturated() {
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    let reqs = vec![
+        DockLayoutRequest {
+            slot_id: "left-res".into(),
+            side: DockSide::Left,
+            requested_px: 300,
+            min_px: 200,
+            max_px: 600,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+        },
+        DockLayoutRequest {
+            slot_id: "ov-top-huge".into(),
+            side: DockSide::Top,
+            requested_px: 1040,
+            min_px: 100,
+            max_px: 1600,
+            gap_px: 0,
+            reserve_space: false,
+            is_percent: false,
+        },
+        DockLayoutRequest {
+            slot_id: "ov-bottom-saturated".into(),
+            side: DockSide::Bottom,
+            requested_px: 200,
+            min_px: 100,
+            max_px: 400,
+            gap_px: 0,
+            reserve_space: false,
+            is_percent: false,
+        },
+    ];
+
+    let sol = solve_dock_layout(raw, &reqs, &[]).expect("solve with saturated overlays");
+    // Reserved Left dock keeps full monitor height (never crushed by non-reserved Top overlay).
+    let left = sol
+        .placements
+        .iter()
+        .find(|p| p.slot_id == "left-res")
+        .expect("left-res placed");
+    assert_eq!(left.rect.h, 1040);
+
+    // Saturated Bottom overlay is omitted instead of forced to h=1 off-screen/overlapping.
+    assert!(sol
+        .placements
+        .iter()
+        .all(|p| p.slot_id != "ov-bottom-saturated"));
+
+    // All placed docks stay strictly within `raw` and have zero pairwise overlap.
+    for p in &sol.placements {
+        assert!(rect_contained_in(p.rect, raw, 0));
+    }
+    for i in 0..sol.placements.len() {
+        for j in (i + 1)..sol.placements.len() {
+            assert!(!rects_overlap(sol.placements[i].rect, sol.placements[j].rect));
+        }
+    }
+}

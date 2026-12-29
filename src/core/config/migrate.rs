@@ -29,6 +29,11 @@ pub(super) fn migrate(mut cfg: AppConfig) -> AppConfig {
             cfg.hotkeys
                 .insert("restore".to_string(), "Ctrl+Alt+End".to_string());
         }
+        cfg.schema_version = 2;
+    }
+    if cfg.schema_version < 3 {
+        // v3 adds `AppConfig::dock` with `#[serde(default)]` (`enabled: false`,
+        // zero slots), preserving exact no-dock behavior on upgrade.
         cfg.schema_version = SCHEMA_VERSION;
     }
     cfg.validate();

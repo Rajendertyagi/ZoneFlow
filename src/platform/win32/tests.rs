@@ -2007,3 +2007,64 @@ fn async_verify_waits_for_pending_topmost_on_same_geometry_cross_thread_window()
         "same-geometry topmost mutation must verify only after topmost actually applies"
     );
 }
+
+#[test]
+fn verify_window_identity_detailed_distinguishes_match_and_confirmed_gone() {
+    // Null HWND -> ConfirmedGoneOrReplaced
+    let null_id = WindowIdentity {
+        hwnd: 0,
+        pid: 1,
+        process_creation_time: 1,
+        exe_path_normalized: "c:\\test.exe".into(),
+        class_name: "TestClass".into(),
+    };
+    assert_eq!(
+        verify_window_identity_detailed(&null_id),
+        IdentityVerification::ConfirmedGoneOrReplaced
+    );
+
+    // Invalid/non-existent HWND -> ConfirmedGoneOrReplaced
+    let bogus_id = WindowIdentity {
+        hwnd: 0x00FF_FFFF,
+        pid: 1,
+        process_creation_time: 1,
+        exe_path_normalized: "c:\\test.exe".into(),
+        class_name: "TestClass".into(),
+    };
+    assert_eq!(
+        verify_window_identity_detailed(&bogus_id),
+        IdentityVerification::ConfirmedGoneOrReplaced
+    );
+
+    // Live window -> Match; mutated fields -> ConfirmedGoneOrReplaced
+    let _guard = REAL_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let win = CrossThreadTestWindow::spawn(160, 160, 440, 320, false);
+    let captured = capture_window_identity(win.hwnd()).expect("capture live test window");
+    assert_eq!(
+        verify_window_identity_detailed(&captured),
+        IdentityVerification::Match
+    );
+
+    let mut wrong_class = captured.clone();
+    wrong_class.class_name = "DifferentClass".into();
+    assert_eq!(
+        verify_window_identity_detailed(&wrong_class),
+        IdentityVerification::ConfirmedGoneOrReplaced
+    );
+
+    let mut wrong_pid = captured.clone();
+    wrong_pid.pid = captured.pid.wrapping_add(1).max(1);
+    assert_eq!(
+        verify_window_identity_detailed(&wrong_pid),
+        IdentityVerification::ConfirmedGoneOrReplaced
+    );
+
+    drop(win);
+    // After window destruction -> ConfirmedGoneOrReplaced
+    assert_eq!(
+        verify_window_identity_detailed(&captured),
+        IdentityVerification::ConfirmedGoneOrReplaced
+    );
+}

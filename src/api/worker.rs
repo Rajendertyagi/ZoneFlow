@@ -21,7 +21,180 @@ use tokio::sync::broadcast;
 #[cfg(test)]
 use tokio::sync::oneshot;
 
+use std::time::Instant;
+
 pub use crate::core::contracts::commands::Command;
+
+/// Synchronize worker-derived side effects (`set_zones`, `sync_unsnap_mirror`,
+/// `state-changed` broadcast, and `sync_dock_protected`) to the native thread
+/// and UI subscribers. Shared by both command execution and dock verification
+/// ticks so neither path can drift out of sync.
+pub(crate) fn flush_worker_side_effects(
+    inner: &mut Inner,
+    notifier: &NativeNotifier,
+    sse_tx: &broadcast::Sender<String>,
+    last_synced_applied_zones: &mut Vec<crate::core::contracts::dto::RectDto>,
+    emits_state_change: bool,
+) {
+    if emits_state_change {
+        notifier.set_zones(inner.drag_zones());
+    }
+    if let Some(zones) = if emits_state_change || inner.unsnap_cache.dirty {
+        Some(inner.applied_zone_rects())
+    } else {
+        None
+    } {
+        if inner.unsnap_cache.dirty || zones != *last_synced_applied_zones {
+            notifier.sync_unsnap_mirror(&inner.unsnap_cache, zones.clone());
+            *last_synced_applied_zones = zones;
+            inner.unsnap_cache.mark_synced();
+        }
+    }
+    if emits_state_change {
+        let event = serde_json::json!({
+            "type": "state-changed",
+            "payload": {},
+        });
+        if let Err(e) = sse_tx.send(event.to_string()) {
+            tracing::debug!(error = %e, "no SSE subscribers for state-changed event");
+        }
+    }
+    if inner.dock_ownership.is_dirty() {
+        notifier.sync_dock_protected(inner.dock_protected_hwnds());
+        inner.dock_ownership.mark_synced();
+    }
+}
+
+/// Evaluate one non-blocking dock verification tick on the worker thread,
+/// execute any resulting async placement/retry actions, and flush side effects
+/// if any dock state or reservation changed.
+fn run_dock_verification_tick(
+    inner: &mut Inner,
+    notifier: &NativeNotifier,
+    sse_tx: &broadcast::Sender<String>,
+    last_synced_applied_zones: &mut Vec<crate::core::contracts::dto::RectDto>,
+    now: Instant,
+) {
+    run_dock_verification_tick_with(
+        inner,
+        notifier,
+        sse_tx,
+        last_synced_applied_zones,
+        now,
+        |hwnd| {
+            crate::platform::win32::observe_window_state(windows::Win32::Foundation::HWND(
+                hwnd as *mut _,
+            ))
+        },
+        crate::platform::win32::verify_window_identity_detailed,
+        |hwnd, outer, topmost| {
+            let _ = crate::platform::win32::place_window_once(
+                windows::Win32::Foundation::HWND(hwnd as *mut _),
+                outer,
+                topmost,
+                true,
+            );
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dock_verification_tick_with<FObs, FId, FPlace>(
+    inner: &mut Inner,
+    notifier: &NativeNotifier,
+    sse_tx: &broadcast::Sender<String>,
+    last_synced_applied_zones: &mut Vec<crate::core::contracts::dto::RectDto>,
+    now: Instant,
+    observe: FObs,
+    verify_identity: FId,
+    mut place_async: FPlace,
+) where
+    FObs: FnMut(isize) -> Option<crate::core::dock::ObservedWindowState>,
+    FId: FnMut(&crate::platform::win32::WindowIdentity) -> crate::platform::win32::IdentityVerification,
+    FPlace: FnMut(isize, crate::core::engine_core::Rect, Option<bool>),
+{
+    let raw_area = inner.raw_work_area();
+    let step = super::dock::coordinator::step_verifications(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &mut inner.dock_quarantined_exclusions,
+        now,
+        observe,
+        verify_identity,
+    );
+
+    let mut reservations_changed = false;
+    for action in &step.actions {
+        match action {
+            super::dock::coordinator::DockDispatchAction::DispatchMove(mv) => {
+                place_async(mv.hwnd, mv.last_outer, mv.expected_topmost);
+            }
+            super::dock::coordinator::DockDispatchAction::RetryMove {
+                hwnd, next_outer, ..
+            } => {
+                let topmost = inner
+                    .dock_runtime
+                    .queue
+                    .active(*hwnd)
+                    .and_then(|m| m.expected_topmost);
+                place_async(*hwnd, *next_outer, topmost);
+            }
+            super::dock::coordinator::DockDispatchAction::MoveSettled {
+                hwnd,
+                layout_generation,
+                landed,
+                stale_generation: false,
+                ..
+            } if *layout_generation > 0 => {
+                match super::dock::relayout::record_relayout_settlement(
+                    &mut inner.dock_runtime,
+                    raw_area,
+                    &inner.dock_quarantined_exclusions,
+                    *layout_generation,
+                    *hwnd,
+                    *landed,
+                ) {
+                    super::dock::relayout::RelayoutCommitOutcome::ReadyToCommit {
+                        generation,
+                        next_reservations,
+                        ..
+                    } => {
+                        if inner
+                            .replace_dock_reservations(generation, next_reservations)
+                            .is_ok()
+                        {
+                            reservations_changed = true;
+                        }
+                    }
+                    super::dock::relayout::RelayoutCommitOutcome::RollbackRequired { .. } => {
+                        super::dock::relayout::abort_relayout_keeping_unresolved_protected(
+                            &mut inner.dock_runtime,
+                            raw_area,
+                            &inner.dock_reservations,
+                            &mut inner.dock_in_flight_reservations,
+                            &inner.dock_quarantined_exclusions,
+                            &mut inner.tiling_deferred_for_relayout,
+                            None,
+                        );
+                        reservations_changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if step.state_changed || reservations_changed || inner.dock_ownership.is_dirty() {
+        flush_worker_side_effects(
+            inner,
+            notifier,
+            sse_tx,
+            last_synced_applied_zones,
+            step.state_changed || reservations_changed,
+        );
+    }
+}
 
 /// Spawn the worker. It exits when every `Command` sender is dropped (main
 /// drops its clone at shutdown step 7, after all HTTP handlers have finished).
@@ -50,7 +223,44 @@ pub fn spawn_worker(
             inner.unsnap_cache.mark_synced();
             notifier.sync_dock_protected(inner.dock_protected_hwnds());
             inner.dock_ownership.mark_synced();
-            while let Ok(cmd) = rx.recv() {
+            loop {
+                // Starvation-free scheduling: when dock verification or quarantine
+                // reconciliation is pending, check deadlines BEFORE pulling the next
+                // command so a burst of back-to-back commands never starves verification.
+                let cmd = match inner.dock_runtime.next_verify_at() {
+                    None => match rx.recv() {
+                        Ok(cmd) => cmd,
+                        Err(_) => break,
+                    },
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            run_dock_verification_tick(
+                                &mut inner,
+                                &notifier,
+                                &sse_tx,
+                                &mut last_synced_applied_zones,
+                                now,
+                            );
+                            continue;
+                        }
+                        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+                            Ok(cmd) => cmd,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                run_dock_verification_tick(
+                                    &mut inner,
+                                    &notifier,
+                                    &sse_tx,
+                                    &mut last_synced_applied_zones,
+                                    Instant::now(),
+                                );
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                };
+
                 // Capture before `cmd.payload` is moved into `handle`. Read-only
                 // commands (e.g. StateGet) must not broadcast `state-changed`,
                 // otherwise a client refreshing on that event feeds back into
@@ -69,51 +279,16 @@ pub fn spawn_worker(
                     tracing::debug!("command reply receiver was dropped");
                 }
                 if succeeded {
-                    // Keep the native overlay's cached geometry in sync with
-                    // the authoritative draft (reverse update, §3.3 step 4).
-                    // Same source as the MoveWindow drag-release handler so the
-                    // overlay always shows exactly where a drop will snap.
-                    // Gated on `emits_state_change` (perf H2): drag zones derive
-                    // from the draft + selected profile, which only mutating
-                    // commands can change — `ProfileSelect` is mutating-classified
-                    // precisely because it moves `selected_profile`. Read-only
-                    // commands (StateGet on every broadcast refresh) must not
-                    // recompute + re-push identical geometry.
-                    if emits_state_change {
-                        notifier.set_zones(inner.drag_zones());
-                    }
-                    // F4 Pass 3 + N4: keep the native unsnap mirror in
-                    // sync with the authoritative cache (full-state,
-                    // kind-coalesced; the native loop replaces its mirror
-                    // wholesale) — but only when the cache actually
-                    // changed, not after every successful (incl.
-                    // read-only) command. The payload also carries the
-                    // applied-profile zone rects (N1).
-                    if let Some(zones) = if emits_state_change || inner.unsnap_cache.dirty {
-                        Some(inner.applied_zone_rects())
-                    } else {
-                        None
-                    } {
-                        if inner.unsnap_cache.dirty || zones != last_synced_applied_zones {
-                            notifier.sync_unsnap_mirror(&inner.unsnap_cache, zones.clone());
-                            last_synced_applied_zones = zones;
-                            inner.unsnap_cache.mark_synced();
-                        }
-                    }
-                    if emits_state_change {
-                        let event = serde_json::json!({
-                            "type": "state-changed",
-                            "payload": {},
-                        });
-                        if let Err(e) = sse_tx.send(event.to_string()) {
-                            tracing::debug!(error = %e, "no SSE subscribers for state-changed event");
-                        }
-                    }
-                }
-                // Backstop: even if a command failed or mutated dock_ownership
-                // directly without using Inner's pre-mutation sync helpers,
-                // keep the native thread's authoritative protection set synced.
-                if inner.dock_ownership.is_dirty() {
+                    flush_worker_side_effects(
+                        &mut inner,
+                        &notifier,
+                        &sse_tx,
+                        &mut last_synced_applied_zones,
+                        emits_state_change,
+                    );
+                } else if inner.dock_ownership.is_dirty() {
+                    // Backstop: even if a command failed after mutating dock_ownership,
+                    // keep the native thread's authoritative protection set synced.
                     notifier.sync_dock_protected(inner.dock_protected_hwnds());
                     inner.dock_ownership.mark_synced();
                 }
@@ -590,5 +765,104 @@ mod tests {
             assert_eq!(eff.w, raw.w - 200);
             assert_eq!(inner.effective_work_area(), eff);
         }
+    }
+
+    #[test]
+    fn flush_worker_side_effects_syncs_dock_protected_and_state_changed() {
+        let mut inner = Inner::new(default_config());
+        let (sse_tx, mut sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let mut last_zones = inner.applied_zone_rects();
+
+        inner.dock_ownership.claim_tentative(999, "slot-1", false).unwrap();
+        assert!(inner.dock_ownership.is_dirty());
+
+        flush_worker_side_effects(&mut inner, &notifier, &sse_tx, &mut last_zones, true);
+
+        assert!(!inner.dock_ownership.is_dirty());
+        let event = sse_rx.try_recv().expect("state-changed broadcast");
+        assert!(event.contains("state-changed"));
+    }
+
+    #[test]
+    fn worker_500_command_burst_does_not_starve_dock_verification() {
+        use crate::core::dock::{ObservedWindowState, PendingMove};
+        use crate::core::engine_core::Rect;
+        use std::time::Duration;
+
+        // Seed an active PendingMove whose next_verify_at is already due, then
+        // simulate the worker's starvation-free loop receiving 500 back-to-back
+        // commands: verification MUST run BEFORE draining all 500 commands.
+        let mut inner = Inner::new(default_config());
+        let (sse_tx, mut sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let mut last_zones = inner.applied_zone_rects();
+
+        let target = Rect {
+            x: 1520,
+            y: 0,
+            w: 400,
+            h: 1040,
+        };
+        let t0 = Instant::now() - Duration::from_millis(200);
+        let mv = PendingMove::new(1, 777, Rect { x: 0, y: 0, w: 400, h: 400 }, target, target, t0, 2);
+        assert!(inner.dock_runtime.queue.enqueue(mv).is_some());
+
+        let (tx, rx) = mpsc::channel::<Command>();
+        for _ in 0..500 {
+            let (reply_tx, _reply_rx) = oneshot::channel();
+            tx.send(Command {
+                payload: CommandPayload::StateGet,
+                reply: reply_tx,
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        let mut cmds_processed_before_verify = None;
+        let mut cmds_processed = 0usize;
+        let mut verify_ticks = 0usize;
+        let mut sim_now = t0 + Duration::from_millis(40);
+
+        loop {
+            if let Some(deadline) = inner.dock_runtime.next_verify_at() {
+                if sim_now >= deadline {
+                    run_dock_verification_tick_with(
+                        &mut inner,
+                        &notifier,
+                        &sse_tx,
+                        &mut last_zones,
+                        sim_now,
+                        |_| Some(ObservedWindowState::rect_only(target)),
+                        |_| crate::platform::win32::IdentityVerification::Match,
+                        |_, _, _| {},
+                    );
+                    verify_ticks += 1;
+                    if !inner.dock_runtime.has_pending_work() && cmds_processed_before_verify.is_none() {
+                        cmds_processed_before_verify = Some(cmds_processed);
+                    }
+                    sim_now += Duration::from_millis(40);
+                    continue;
+                }
+            }
+            match rx.try_recv() {
+                Ok(_cmd) => {
+                    cmds_processed += 1;
+                    sim_now += Duration::from_millis(5);
+                }
+                Err(_) => break,
+            }
+        }
+
+        assert_eq!(cmds_processed, 500);
+        assert!(verify_ticks >= 2, "expected at least 2 verification ticks");
+        let before = cmds_processed_before_verify.expect("pending move must settle during burst");
+        assert!(
+            before < 50,
+            "dock verification was starved: settled after {before} commands"
+        );
+        assert!(sse_rx.try_recv().is_ok(), "verification tick must flush state-changed");
     }
 }

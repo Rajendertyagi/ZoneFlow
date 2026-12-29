@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 
 /// Current on-disk schema version. Bump when the structure changes incompatibly.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Clamp a per-zone gap (pixels) to the advertised 0..=20 range. The single
 /// authoritative clamp used by migration, validation, and every worker
@@ -488,6 +488,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub custom_apps: Vec<CustomApp>,
     pub settings: Settings,
+    /// Stage 1 screen-edge dock configuration (schema v3). Defaults to
+    /// `enabled: false` with zero slots so upgrading from v2 preserves exact
+    /// no-dock behavior.
+    #[serde(default)]
+    pub dock: super::dock::DockConfig,
     /// Panic-free fallback for `active()` when the invariant is temporarily broken.
     /// Never serialized; `validate()` repairs the real map on load.
     #[serde(skip)]
@@ -517,6 +522,7 @@ impl Default for AppConfig {
             app_shortcuts: default_app_shortcuts(),
             custom_apps: Vec::new(),
             settings: Settings::default(),
+            dock: super::dock::DockConfig::default(),
             fallback: Profile::default(),
         }
     }
@@ -620,6 +626,7 @@ impl AppConfig {
             }
         }
         self.settings.validate();
+        self.dock.validate();
     }
 
     /// Panic-free: falls back to an in-memory empty profile if the invariant is broken.

@@ -683,3 +683,27 @@ pub fn restore_window_state_async(hwnd: HWND, state: &OriginalWindowState) -> bo
         true
     }
 }
+
+/// Non-blocking snapshot of a live window's DWM visible frame, show-state
+/// (`IsZoomed`, `IsIconic`), and z-order topmost flag (`WS_EX_TOPMOST`).
+///
+/// Returns `None` if `hwnd` is null, no longer a valid window, or its visible
+/// frame cannot be read cleanly.
+pub fn observe_window_state(hwnd: HWND) -> Option<crate::core::dock::ObservedWindowState> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // SAFETY: `hwnd` is null-checked and validated with `IsWindow` before read-only queries.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let visible = read_visible_frame(hwnd).ok()?;
+        let is_zoomed = IsZoomed(hwnd).as_bool();
+        let is_iconic = IsIconic(hwnd).as_bool();
+        let is_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        Some(crate::core::dock::ObservedWindowState::new(
+            visible, is_zoomed, is_iconic, is_topmost,
+        ))
+    }
+}

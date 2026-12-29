@@ -86,12 +86,62 @@ pub(super) fn load_config_from(path: &Path) -> AppConfig {
 /// (the settings snapshot is refreshed by the callers that own that state).
 /// `pub(crate)` so `Inner::save_to` (`api/state.rs`) can reuse the same atomic
 /// write with an explicit path in tests.
+/// Path of the one-time pre-v3 backup created before the first v3 write over
+/// an on-disk `schema_version < 3` config file.
+pub(crate) fn v2_backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".v2.backup");
+    PathBuf::from(os)
+}
+
+/// Before the first v3 write over an existing on-disk `schema_version < 3`
+/// file, atomically create `<path>.v2.backup` (`.tmp` -> rename) without
+/// overwriting an existing backup file. Aborts with `Err` if backup creation
+/// fails so the v3 write never proceeds without a safety net.
+fn ensure_v2_backup_before_v3_write(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+    if cfg.schema_version < 3 || !path.exists() {
+        return Ok(());
+    }
+    let existing_bytes = fs::read(path)?;
+    let existing_version = serde_json::from_slice::<serde_json::Value>(&existing_bytes)
+        .ok()
+        .and_then(|v| v.get("schema_version").and_then(|n| n.as_u64()))
+        .unwrap_or(0);
+    if existing_version >= 3 {
+        return Ok(());
+    }
+    let backup = v2_backup_path(path);
+    if backup.is_file() {
+        return Ok(());
+    }
+    if backup.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("v2 backup path is not a regular file: {}", backup.display()),
+        ));
+    }
+    let mut tmp_os = backup.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let backup_tmp = PathBuf::from(tmp_os);
+    fs::write(&backup_tmp, &existing_bytes)?;
+    if let Err(e) = fs::rename(&backup_tmp, &backup) {
+        let _ = fs::remove_file(&backup_tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub(crate) fn save_config_to(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+    ensure_v2_backup_before_v3_write(path, cfg)?;
     let text = serde_json::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn save_config(cfg: &AppConfig) -> std::io::Result<()> {
