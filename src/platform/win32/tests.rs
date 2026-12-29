@@ -1553,9 +1553,11 @@ impl Drop for CrossThreadTestWindow {
 
 #[test]
 fn async_mover_handles_delayed_cross_thread_window() {
-    use crate::core::dock::{PendingMove, PendingMoveOutcome};
+    use crate::core::dock::{ObservedWindowState, PendingMove, PendingMoveOutcome};
     use std::time::Instant;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, IsIconic, IsZoomed, GWL_EXSTYLE, WS_EX_TOPMOST,
+    };
 
     let _guard = REAL_WINDOW_TEST_LOCK
         .lock()
@@ -1585,8 +1587,20 @@ fn async_mover_handles_delayed_cross_thread_window() {
         started.elapsed()
     );
 
-    // While the owning thread is still stalled, the window remains at origin_visible;
-    // PendingMove must Wait rather than prematurely retrying or misclassifying as clamped.
+    let observe = || -> Option<ObservedWindowState> {
+        let visible = read_visible_frame(hwnd).ok()?;
+        let is_zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+        let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
+        let is_topmost =
+            (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0) != 0;
+        Some(ObservedWindowState::new(
+            visible, is_zoomed, is_iconic, is_topmost,
+        ))
+    };
+
+    // While the owning thread is still stalled, the window remains at origin_visible
+    // and non-topmost; PendingMove must Wait rather than prematurely verifying,
+    // retrying, or misclassifying as clamped.
     let mut pending = PendingMove::new(
         1,
         hwnd.0 as isize,
@@ -1595,8 +1609,9 @@ fn async_mover_handles_delayed_cross_thread_window() {
         outer,
         started,
         3,
-    );
-    let still_origin = read_visible_frame(hwnd).expect("read stalled frame");
+    )
+    .with_expected_state(Some(false), Some(false), Some(true));
+    let still_origin = observe().expect("read stalled state");
     assert_eq!(
         pending.evaluate_verify(
             1,
@@ -1609,21 +1624,22 @@ fn async_mover_handles_delayed_cross_thread_window() {
     );
     assert!(pending.is_pending_apply());
 
-    // Resume the owning thread's message pump and verify the queued async placement lands.
+    // Resume the owning thread's message pump and verify the queued async placement
+    // and topmost flag both land before `PendingMove::evaluate_verify` reports Verified.
     win.set_paused(false);
     let mut verified = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Ok(landed) = read_visible_frame(hwnd) {
+        if let Some(obs) = observe() {
             if matches!(
-                pending.evaluate_verify(1, Instant::now(), landed, Duration::from_millis(20)),
+                pending.evaluate_verify(1, Instant::now(), obs, Duration::from_millis(20)),
                 PendingMoveOutcome::Verified
             ) {
-                let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-                if (ex as u32 & WS_EX_TOPMOST.0) != 0 {
-                    verified = true;
-                    break;
-                }
+                assert!(obs.is_topmost);
+                assert!(!obs.is_zoomed);
+                assert!(!obs.is_iconic);
+                verified = true;
+                break;
             }
         }
         std::thread::sleep(Duration::from_millis(15));
@@ -1646,7 +1662,7 @@ fn async_mover_handles_delayed_cross_thread_window() {
 
 #[test]
 fn async_mover_does_not_block_on_unresponsive_cross_thread_window() {
-    use crate::core::dock::{PendingMove, PendingMoveOutcome};
+    use crate::core::dock::{ObservedWindowState, PendingMove, PendingMoveOutcome};
     use std::time::Instant;
 
     let _guard = REAL_WINDOW_TEST_LOCK
@@ -1676,19 +1692,21 @@ fn async_mover_does_not_block_on_unresponsive_cross_thread_window() {
         t0.elapsed()
     );
 
-    let mut pending = PendingMove::new(2, hwnd.0 as isize, origin_visible, desired, outer, t0, 3);
+    let mut pending = PendingMove::new(2, hwnd.0 as isize, origin_visible, desired, outer, t0, 3)
+        .with_expected_state(Some(false), Some(false), Some(true));
     let stalled_rect = read_visible_frame(hwnd).expect("read stalled frame");
+    let stalled_obs = ObservedWindowState::new(stalled_rect, false, false, false);
     assert_eq!(
         pending.evaluate_verify(
             2,
             t0 + Duration::from_millis(120),
-            stalled_rect,
+            stalled_obs,
             Duration::from_millis(20),
         ),
         PendingMoveOutcome::Wait
     );
     assert!(matches!(
-        pending.evaluate_verify(2, pending.deadline, stalled_rect, Duration::from_millis(20),),
+        pending.evaluate_verify(2, pending.deadline, stalled_obs, Duration::from_millis(20),),
         PendingMoveOutcome::TimedOut { .. }
     ));
 
@@ -1822,12 +1840,13 @@ fn quarantined_cross_thread_move_ignores_wm_null_liveness_and_reconciles_on_obse
     // While paused, move 1 times out and enters degraded quarantine; a newer
     // move (tx_id 11) coalesces in `queued` without dispatching.
     let stalled = read_visible_frame(hwnd).expect("read stalled frame");
+    let stalled_obs = crate::core::dock::ObservedWindowState::new(stalled, false, false, false);
     let deadline = queue.active(hwnd_raw).unwrap().deadline;
     assert!(matches!(
         queue.active_mut(hwnd_raw).unwrap().evaluate_verify(
             10,
             deadline,
-            stalled,
+            stalled_obs,
             Duration::from_millis(20)
         ),
         PendingMoveOutcome::TimedOut { .. }
@@ -1892,10 +1911,99 @@ fn quarantined_cross_thread_move_ignores_wm_null_liveness_and_reconciles_on_obse
     assert_eq!(promoted.tx_id, 11);
     assert!(!queue.is_quarantined(hwnd_raw));
 
-    // Destroy the cross-thread window and verify identity-loss clears in-flight state.
+    // Destroy the cross-thread window and verify stale tx_id cannot clear active
+    // tx_id 11, while matching tx_id 11 with identity-loss clears it cleanly.
     drop(win);
     let still_alive = unsafe { IsWindow(Some(hwnd)).as_bool() };
     assert!(!still_alive);
-    assert!(queue.clear_if_identity_gone(hwnd_raw, still_alive));
+    assert!(!queue.clear_if_identity_gone(hwnd_raw, 10, still_alive));
+    assert!(queue.is_in_flight(hwnd_raw));
+    assert!(queue.clear_if_identity_gone(hwnd_raw, 11, still_alive));
     assert!(!queue.is_in_flight(hwnd_raw));
+}
+
+#[test]
+fn async_verify_waits_for_pending_topmost_on_same_geometry_cross_thread_window() {
+    use crate::core::dock::{ObservedWindowState, PendingMove, PendingMoveOutcome};
+    use std::time::Instant;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, IsIconic, IsZoomed, GWL_EXSTYLE, WS_EX_TOPMOST,
+    };
+
+    let _guard = REAL_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let win = CrossThreadTestWindow::spawn(160, 160, 440, 320, true);
+    let hwnd = win.hwnd();
+
+    let current_visible = read_visible_frame(hwnd).expect("read current visible frame");
+    let outer = compute_outer_for_visible(hwnd, current_visible);
+
+    // Queue an async topmost-only / same-geometry placement while the target
+    // thread is paused: the window is ALREADY at `current_visible`, but
+    // `WS_EX_TOPMOST` has NOT executed yet.
+    let started = Instant::now();
+    place_window_once(hwnd, outer, Some(true), true)
+        .expect("async same-geometry topmost place must queue");
+
+    let observe = || -> Option<ObservedWindowState> {
+        let visible = read_visible_frame(hwnd).ok()?;
+        let is_zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+        let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
+        let is_topmost =
+            (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0) != 0;
+        Some(ObservedWindowState::new(
+            visible, is_zoomed, is_iconic, is_topmost,
+        ))
+    };
+
+    let mut pending = PendingMove::new(
+        21,
+        hwnd.0 as isize,
+        current_visible,
+        current_visible,
+        outer,
+        started,
+        3,
+    )
+    .with_expected_state(Some(false), Some(false), Some(true));
+
+    // Across multiple verify ticks while paused at exact desired geometry,
+    // `evaluate_verify` MUST keep returning `Wait` (never premature `Verified`).
+    for step in 1..=4 {
+        let obs = observe().expect("observe stalled window");
+        assert!(!obs.is_topmost);
+        assert_eq!(
+            pending.evaluate_verify(
+                21,
+                started + Duration::from_millis(step * 40),
+                obs,
+                Duration::from_millis(20),
+            ),
+            PendingMoveOutcome::Wait,
+            "same-geometry move must not verify before pending topmost mutation executes"
+        );
+    }
+
+    // Resume target thread: once topmost actually applies, two stable reads verify.
+    win.set_paused(false);
+    let mut verified = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(obs) = observe() {
+            if matches!(
+                pending.evaluate_verify(21, Instant::now(), obs, Duration::from_millis(20)),
+                PendingMoveOutcome::Verified
+            ) {
+                assert!(obs.is_topmost);
+                verified = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        verified,
+        "same-geometry topmost mutation must verify only after topmost actually applies"
+    );
 }

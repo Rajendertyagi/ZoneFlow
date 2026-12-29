@@ -498,6 +498,38 @@ pub enum MoveAttemptPhase {
     Settling { last_landed: Rect },
 }
 
+/// Full observed runtime state of a window read back during async move
+/// verification (DWM visible frame + show state + z-order topmost flag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedWindowState {
+    pub visible: Rect,
+    pub is_zoomed: bool,
+    pub is_iconic: bool,
+    pub is_topmost: bool,
+}
+
+impl ObservedWindowState {
+    pub const fn new(visible: Rect, is_zoomed: bool, is_iconic: bool, is_topmost: bool) -> Self {
+        Self {
+            visible,
+            is_zoomed,
+            is_iconic,
+            is_topmost,
+        }
+    }
+
+    /// Convenience constructor for geometry-only checks where no show-state
+    /// or topmost transition was requested.
+    pub const fn rect_only(visible: Rect) -> Self {
+        Self {
+            visible,
+            is_zoomed: false,
+            is_iconic: false,
+            is_topmost: false,
+        }
+    }
+}
+
 /// Pure non-blocking verification state for one asynchronous window placement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingMove {
@@ -510,6 +542,12 @@ pub struct PendingMove {
     pub next_verify_at: Instant,
     pub deadline: Instant,
     pub stable_hits: u8,
+    /// Optional expected post-mutation show-state and topmost invariants that
+    /// MUST also be observed before verification can report `Verified` or
+    /// terminal `ClampedByApp`.
+    pub expected_zoomed: Option<bool>,
+    pub expected_iconic: Option<bool>,
+    pub expected_topmost: Option<bool>,
     /// Distinguishes an unapplied async request (`PendingApply`) from a
     /// completed/settling placement (`Settling`).
     pub phase: MoveAttemptPhase,
@@ -535,8 +573,37 @@ impl PendingMove {
             next_verify_at: now + Duration::from_millis(DEFAULT_VERIFY_INTERVAL_MS),
             deadline: now + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS),
             stable_hits: 0,
+            expected_zoomed: None,
+            expected_iconic: None,
+            expected_topmost: None,
             phase: MoveAttemptPhase::PendingApply { origin_visible },
         }
+    }
+
+    /// Attach expected post-mutation show-state and/or topmost invariants that
+    /// must be observed before verification can report completion.
+    pub fn with_expected_state(
+        mut self,
+        expected_zoomed: Option<bool>,
+        expected_iconic: Option<bool>,
+        expected_topmost: Option<bool>,
+    ) -> Self {
+        self.expected_zoomed = expected_zoomed;
+        self.expected_iconic = expected_iconic;
+        self.expected_topmost = expected_topmost;
+        self
+    }
+
+    /// Whether `observed` satisfies all expected show-state and topmost invariants.
+    pub fn observed_state_matches(&self, observed: ObservedWindowState) -> bool {
+        self.expected_zoomed
+            .is_none_or(|expected| observed.is_zoomed == expected)
+            && self
+                .expected_iconic
+                .is_none_or(|expected| observed.is_iconic == expected)
+            && self
+                .expected_topmost
+                .is_none_or(|expected| observed.is_topmost == expected)
     }
 
     /// Rebase a queued move right before dispatching it as the new active move.
@@ -558,24 +625,32 @@ impl PendingMove {
         matches!(self.phase, MoveAttemptPhase::PendingApply { .. })
     }
 
-    /// Evaluate a non-blocking DWM visible-frame read-back at `now`.
+    /// Evaluate a non-blocking window-state read-back at `now` (DWM visible
+    /// frame + show state + z-order topmost flag).
     ///
     /// Guarantees:
     /// - Stale `tx_id` is discarded immediately.
     /// - Once `now >= deadline`, always returns `TimedOut` (never verifies or
     ///   retries after the deadline).
-    /// - While `phase` is `PendingApply { origin_visible }` and `landed_visible == origin_visible`,
-    ///   the prior async request has not yet completed on the target thread: always
-    ///   returns `Wait` (never retries prematurely or misclassifies a slow/hung
-    ///   window as `ClampedByApp`).
-    /// - Once the window moves to a new off-target rect, waits for two consecutive
-    ///   identical reads (`Settling { last_landed }`) before retrying or classifying
-    ///   as `ClampedByApp`.
+    /// - If any expected show-state (`expected_zoomed`, `expected_iconic`) or
+    ///   topmost (`expected_topmost`) invariant does not yet match `observed`,
+    ///   resets `stable_hits` and returns `Wait` (never reports `Verified`,
+    ///   `Retry`, or `ClampedByApp` before pending `ShowWindowAsync` /
+    ///   `SWP_ASYNCWINDOWPOS` state mutations execute — including same-geometry
+    ///   moves).
+    /// - While `phase` is `PendingApply { origin_visible }` and
+    ///   `observed.visible == origin_visible`, the prior async request has not
+    ///   yet completed on the target thread: always returns `Wait` (never
+    ///   retries prematurely or misclassifies a slow/hung window as
+    ///   `ClampedByApp`).
+    /// - Once the window moves to a new off-target rect, waits for two
+    ///   consecutive identical reads (`Settling { last_landed }`) before
+    ///   retrying or classifying as `ClampedByApp`.
     pub fn evaluate_verify(
         &mut self,
         current_tx_id: u64,
         now: Instant,
-        landed_visible: Rect,
+        observed: ObservedWindowState,
         verify_interval: Duration,
     ) -> PendingMoveOutcome {
         if current_tx_id != self.tx_id {
@@ -583,12 +658,18 @@ impl PendingMove {
         }
         if now >= self.deadline {
             return PendingMoveOutcome::TimedOut {
-                landed: landed_visible,
+                landed: observed.visible,
             };
         }
         if now < self.next_verify_at {
             return PendingMoveOutcome::Wait;
         }
+        if !self.observed_state_matches(observed) {
+            self.stable_hits = 0;
+            self.next_verify_at = now + verify_interval;
+            return PendingMoveOutcome::Wait;
+        }
+        let landed_visible = observed.visible;
         if rect_within_tolerance(landed_visible, self.desired_visible, 1) {
             self.stable_hits = self.stable_hits.saturating_add(1);
             if self.stable_hits >= 2 {
@@ -826,23 +907,48 @@ impl PendingMoveQueue {
 
     /// Clear active, queued, and quarantined state for `hwnd` only when the
     /// original window identity is verified gone (`identity_matches == false`,
-    /// e.g. window destroyed or HWND recycled to another process/window).
-    /// Returns `true` if state was cleared.
-    pub fn clear_if_identity_gone(&mut self, hwnd: isize, identity_matches: bool) -> bool {
+    /// e.g. window destroyed or HWND recycled to another process/window) AND
+    /// the tracked entry matches `tx_id`.
+    ///
+    /// Never clears an active, queued, or quarantined entry belonging to a
+    /// different (e.g. newer) `tx_id`. Returns `true` if any state was cleared.
+    pub fn clear_if_identity_gone(
+        &mut self,
+        hwnd: isize,
+        tx_id: u64,
+        identity_matches: bool,
+    ) -> bool {
         if identity_matches {
             return false;
         }
-        let removed_active = self.active.remove(&hwnd).is_some();
-        let removed_queued = self.queued.remove(&hwnd).is_some();
-        let removed_quarantined = self.quarantined.remove(&hwnd).is_some();
-        removed_active || removed_queued || removed_quarantined
+        self.clear_for_tx(hwnd, tx_id)
     }
 
-    /// Drop all active, queued, and quarantined state for `hwnd` unconditionally.
-    pub fn clear_hwnd(&mut self, hwnd: isize) {
-        self.active.remove(&hwnd);
-        self.queued.remove(&hwnd);
-        self.quarantined.remove(&hwnd);
+    /// Drop active, queued, and quarantined state for `hwnd` scoped strictly
+    /// to `tx_id`.
+    ///
+    /// A stale cleanup call from an older transaction can never wipe out a
+    /// newer active, queued, or quarantined transaction on the same HWND
+    /// (including after HWND reuse).
+    pub fn clear_for_tx(&mut self, hwnd: isize, tx_id: u64) -> bool {
+        let mut cleared = false;
+        if self.active.get(&hwnd).is_some_and(|m| m.tx_id == tx_id) {
+            self.active.remove(&hwnd);
+            cleared = true;
+        }
+        if self.queued.get(&hwnd).is_some_and(|m| m.tx_id == tx_id) {
+            self.queued.remove(&hwnd);
+            cleared = true;
+        }
+        if self
+            .quarantined
+            .get(&hwnd)
+            .is_some_and(|q| q.tx_id == tx_id)
+        {
+            self.quarantined.remove(&hwnd);
+            cleared = true;
+        }
+        cleared
     }
 }
 
@@ -1199,24 +1305,25 @@ mod tests {
         let mut pm = PendingMove::new(1, 42, origin, desired, desired, t0, 3);
         let interval = Duration::from_millis(30);
 
+        let desired_obs = ObservedWindowState::rect_only(desired);
         // Before settle interval -> Wait
         assert_eq!(
-            pm.evaluate_verify(1, t0 + Duration::from_millis(10), desired, interval),
+            pm.evaluate_verify(1, t0 + Duration::from_millis(10), desired_obs, interval),
             PendingMoveOutcome::Wait
         );
         // Stale tx_id -> Stale
         assert_eq!(
-            pm.evaluate_verify(2, t0 + Duration::from_millis(40), desired, interval),
+            pm.evaluate_verify(2, t0 + Duration::from_millis(40), desired_obs, interval),
             PendingMoveOutcome::Stale
         );
         // First exact read -> Wait (requires second confirmation)
         assert_eq!(
-            pm.evaluate_verify(1, t0 + Duration::from_millis(35), desired, interval),
+            pm.evaluate_verify(1, t0 + Duration::from_millis(35), desired_obs, interval),
             PendingMoveOutcome::Wait
         );
         // Second exact read -> Verified
         assert_eq!(
-            pm.evaluate_verify(1, t0 + Duration::from_millis(70), desired, interval),
+            pm.evaluate_verify(1, t0 + Duration::from_millis(70), desired_obs, interval),
             PendingMoveOutcome::Verified
         );
     }
@@ -1238,14 +1345,15 @@ mod tests {
         };
         let mut pm = PendingMove::new(1, 42, origin, desired, desired, t0, 3);
         let interval = Duration::from_millis(30);
+        let desired_obs = ObservedWindowState::rect_only(desired);
         // First exact read before deadline succeeds as Wait.
         assert_eq!(
-            pm.evaluate_verify(1, t0 + Duration::from_millis(35), desired, interval),
+            pm.evaluate_verify(1, t0 + Duration::from_millis(35), desired_obs, interval),
             PendingMoveOutcome::Wait
         );
         // Exact read AT or AFTER deadline must return TimedOut, never Verified.
         assert_eq!(
-            pm.evaluate_verify(1, pm.deadline, desired, interval),
+            pm.evaluate_verify(1, pm.deadline, desired_obs, interval),
             PendingMoveOutcome::TimedOut { landed: desired }
         );
     }
@@ -1267,13 +1375,14 @@ mod tests {
         };
         let mut pm = PendingMove::new(5, 77, origin, desired, desired, t0, 3);
         let interval = Duration::from_millis(30);
+        let origin_obs = ObservedWindowState::rect_only(origin);
 
         // Multiple consecutive reads at `origin` mean the target thread has not
         // yet processed the posted async move: must stay Wait (never Retry or ClampedByApp).
         for step in 1..=6 {
             let now = t0 + Duration::from_millis(step * 35);
             assert_eq!(
-                pm.evaluate_verify(5, now, origin, interval),
+                pm.evaluate_verify(5, now, origin_obs, interval),
                 PendingMoveOutcome::Wait
             );
             assert!(pm.is_pending_apply());
@@ -1282,8 +1391,92 @@ mod tests {
 
         // At deadline, an unapplied move resolves truthfully to TimedOut.
         assert_eq!(
-            pm.evaluate_verify(5, pm.deadline, origin, interval),
+            pm.evaluate_verify(5, pm.deadline, origin_obs, interval),
             PendingMoveOutcome::TimedOut { landed: origin }
+        );
+    }
+
+    #[test]
+    fn pending_move_waits_for_expected_show_state_and_topmost_even_at_exact_rect() {
+        let t0 = Instant::now();
+        let rect = Rect {
+            x: 1520,
+            y: 0,
+            w: 400,
+            h: 1040,
+        };
+        // Window is already at `rect`, but a pending unmaximize + topmost
+        // mutation has not yet executed on the target thread.
+        let mut pm = PendingMove::new(9, 88, rect, rect, rect, t0, 3).with_expected_state(
+            Some(false),
+            Some(false),
+            Some(true),
+        );
+        let interval = Duration::from_millis(30);
+
+        // Exact rect, but still zoomed and not topmost -> MUST Wait across
+        // repeated verify ticks (never premature Verified).
+        for step in 1..=4 {
+            let now = t0 + Duration::from_millis(step * 35);
+            assert_eq!(
+                pm.evaluate_verify(
+                    9,
+                    now,
+                    ObservedWindowState::new(rect, true, false, false),
+                    interval,
+                ),
+                PendingMoveOutcome::Wait
+            );
+            assert_eq!(pm.stable_hits, 0);
+        }
+
+        // Unmaximized now, but topmost still pending -> still MUST Wait.
+        assert_eq!(
+            pm.evaluate_verify(
+                9,
+                t0 + Duration::from_millis(175),
+                ObservedWindowState::new(rect, false, false, false),
+                interval,
+            ),
+            PendingMoveOutcome::Wait
+        );
+        assert_eq!(pm.stable_hits, 0);
+
+        // Once both show-state AND topmost match, require two stable hits -> Verified.
+        let full_match = ObservedWindowState::new(rect, false, false, true);
+        assert_eq!(
+            pm.evaluate_verify(9, t0 + Duration::from_millis(210), full_match, interval),
+            PendingMoveOutcome::Wait
+        );
+        assert_eq!(pm.stable_hits, 1);
+        assert_eq!(
+            pm.evaluate_verify(9, t0 + Duration::from_millis(245), full_match, interval),
+            PendingMoveOutcome::Verified
+        );
+
+        // If expected state never arrives before deadline, resolves to TimedOut.
+        let mut pm_timeout = PendingMove::new(10, 88, rect, rect, rect, t0, 3).with_expected_state(
+            None,
+            Some(false),
+            Some(true),
+        );
+        assert_eq!(
+            pm_timeout.evaluate_verify(
+                10,
+                t0 + Duration::from_millis(35),
+                ObservedWindowState::new(rect, false, true, false),
+                interval,
+            ),
+            PendingMoveOutcome::Wait
+        );
+        assert_eq!(
+            pm_timeout.evaluate_verify(
+                10,
+                pm_timeout.deadline,
+                ObservedWindowState::new(rect, false, true, false),
+                interval,
+            ),
+            PendingMoveOutcome::TimedOut { landed: rect }
         );
     }
 
@@ -1325,31 +1518,61 @@ mod tests {
 
         // Moving rect (still transitioning): must Wait, never retry prematurely.
         assert_eq!(
-            pm.evaluate_verify(7, t0 + Duration::from_millis(35), mid_rect, interval),
+            pm.evaluate_verify(
+                7,
+                t0 + Duration::from_millis(35),
+                ObservedWindowState::rect_only(mid_rect),
+                interval
+            ),
             PendingMoveOutcome::Wait
         );
         assert!(!pm.is_pending_apply());
         // Changed again to clamped_rect: first read at clamped_rect -> Wait.
         assert_eq!(
-            pm.evaluate_verify(7, t0 + Duration::from_millis(70), clamped_rect, interval),
+            pm.evaluate_verify(
+                7,
+                t0 + Duration::from_millis(70),
+                ObservedWindowState::rect_only(clamped_rect),
+                interval
+            ),
             PendingMoveOutcome::Wait
         );
         // Second consecutive read at clamped_rect -> settled, issue Retry (attempt 1 -> 2).
-        let r1 = pm.evaluate_verify(7, t0 + Duration::from_millis(105), clamped_rect, interval);
+        let r1 = pm.evaluate_verify(
+            7,
+            t0 + Duration::from_millis(105),
+            ObservedWindowState::rect_only(clamped_rect),
+            interval,
+        );
         assert!(matches!(r1, PendingMoveOutcome::Retry { .. }));
         assert!(pm.is_pending_apply());
 
         // Attempt 2: while still at clamped_rect (origin of attempt 2), must Wait.
         assert_eq!(
-            pm.evaluate_verify(7, t0 + Duration::from_millis(140), clamped_rect, interval),
+            pm.evaluate_verify(
+                7,
+                t0 + Duration::from_millis(140),
+                ObservedWindowState::rect_only(clamped_rect),
+                interval
+            ),
             PendingMoveOutcome::Wait
         );
         // Attempt 2: moves to clamped_rect2 -> first read Wait, second read ClampedByApp.
         assert_eq!(
-            pm.evaluate_verify(7, t0 + Duration::from_millis(175), clamped_rect2, interval),
+            pm.evaluate_verify(
+                7,
+                t0 + Duration::from_millis(175),
+                ObservedWindowState::rect_only(clamped_rect2),
+                interval
+            ),
             PendingMoveOutcome::Wait
         );
-        let r2 = pm.evaluate_verify(7, t0 + Duration::from_millis(210), clamped_rect2, interval);
+        let r2 = pm.evaluate_verify(
+            7,
+            t0 + Duration::from_millis(210),
+            ObservedWindowState::rect_only(clamped_rect2),
+            interval,
+        );
         assert_eq!(
             r2,
             PendingMoveOutcome::ClampedByApp {
@@ -1493,10 +1716,60 @@ mod tests {
         assert!(q
             .reconcile_quarantined(42, 3, true, origin, t_timeout2)
             .is_none());
-        assert!(!q.clear_if_identity_gone(42, true));
+        assert!(!q.clear_if_identity_gone(42, 5, true));
         assert!(q.is_quarantined(42));
-        assert!(q.clear_if_identity_gone(42, false));
+        // Stale tx_id cleanup MUST NOT clear quarantined tx_id 5 (even if identity_matches is false).
+        assert!(!q.clear_if_identity_gone(42, 3, false));
+        assert!(!q.clear_for_tx(42, 3));
+        assert!(q.is_quarantined(42));
+        // Matching tx_id with identity loss clears it cleanly.
+        assert!(q.clear_if_identity_gone(42, 5, false));
         assert!(!q.is_quarantined(42));
         assert!(!q.is_in_flight(42));
+    }
+
+    #[test]
+    fn pending_move_queue_cleanup_never_clears_newer_transactions() {
+        let t0 = Instant::now();
+        let origin = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 400,
+        };
+        let r1 = Rect {
+            x: 100,
+            y: 0,
+            w: 400,
+            h: 800,
+        };
+        let r2 = Rect {
+            x: 200,
+            y: 0,
+            w: 400,
+            h: 800,
+        };
+        let mut q = PendingMoveQueue::new();
+
+        // Active tx_id 10 + queued tx_id 11 on hwnd 77.
+        assert!(q
+            .enqueue(PendingMove::new(10, 77, origin, r1, r1, t0, 2))
+            .is_some());
+        assert!(q
+            .enqueue(PendingMove::new(11, 77, origin, r2, r2, t0, 2))
+            .is_none());
+
+        // Stale cleanup for tx_id 9 cannot touch active tx_id 10 or queued tx_id 11.
+        assert!(!q.clear_if_identity_gone(77, 9, false));
+        assert!(!q.clear_for_tx(77, 9));
+        assert_eq!(q.active(77).map(|m| m.tx_id), Some(10));
+
+        // Cleanup scoped to tx_id 10 removes active tx_id 10 while preserving newer queued tx_id 11.
+        assert!(q.clear_if_identity_gone(77, 10, false));
+        assert!(q.active(77).is_none());
+        assert!(!q.clear_for_tx(77, 10));
+        // Scoped cleanup for tx_id 11 clears the remaining queued entry.
+        assert!(q.clear_for_tx(77, 11));
+        assert!(!q.is_in_flight(77));
     }
 }
