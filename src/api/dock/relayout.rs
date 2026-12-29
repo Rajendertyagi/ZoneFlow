@@ -87,7 +87,7 @@ where
             runtime.slots.get(&r.slot_id).is_some_and(|s| {
                 s.attached_hwnd().is_some_and(|h| {
                     !runtime.is_hwnd_restoring(h) && runtime.queue.quarantine(h).is_none()
-                }) && s.status != DockSlotStatus::Quarantined
+                }) && s.is_relayout_eligible()
             }) && !runtime.occupied_exclusions.contains_key(&r.slot_id)
         })
         .cloned()

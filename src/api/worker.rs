@@ -73,9 +73,8 @@ pub(crate) fn flush_worker_side_effects(
 /// stall permanently (§5.3, §7.2).
 pub(crate) fn publish_dock_native_sync_if_needed(inner: &mut Inner, notifier: &NativeNotifier) {
     if inner.dock_runtime.needs_native_publish() {
-        let (snap, acks) = inner
-            .dock_runtime
-            .build_native_sync_snapshot(&inner.draft.dock);
+        let applied_cfg = inner.applied_dock_config();
+        let (snap, acks) = inner.dock_runtime.build_native_sync_snapshot(&applied_cfg);
         notifier.publish_dock_sync_and_wake(snap, acks);
     }
 }
@@ -121,6 +120,16 @@ trait DockWorkerOps {
         (true, true, false)
     }
     fn run_shutdown_release(&mut self, _inner: &mut Inner) {}
+    fn scan_startup_slot(
+        &mut self,
+        _inner: &mut Inner,
+        _notifier: &NativeNotifier,
+        _shutdown: &ShutdownHandle,
+        _slot_id: &str,
+        _now: Instant,
+    ) -> bool {
+        false
+    }
 }
 
 struct ProdDockWorkerOps;
@@ -230,6 +239,23 @@ impl DockWorkerOps for ProdDockWorkerOps {
             raw_area,
         );
     }
+
+    fn scan_startup_slot(
+        &mut self,
+        inner: &mut Inner,
+        notifier: &NativeNotifier,
+        shutdown: &ShutdownHandle,
+        slot_id: &str,
+        now: Instant,
+    ) -> bool {
+        super::commands::scan_existing_windows_for_dock(
+            inner,
+            notifier,
+            shutdown,
+            Some(slot_id),
+            now,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -338,7 +364,7 @@ fn replan_remaining_healthy_slots<O: DockWorkerOps>(
                 s.attached_hwnd().is_some_and(|h| {
                     !inner.dock_runtime.is_hwnd_restoring(h)
                         && inner.dock_runtime.queue.quarantine(h).is_none()
-                }) && s.status != super::dock::DockSlotStatus::Quarantined
+                }) && s.is_relayout_eligible()
             })
     });
     if !has_healthy {
@@ -569,10 +595,11 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     // Step bounded drag-end recovery probes, delayed visibility transitions,
     // busy-claim retries, and startup deadlines — all gated on live shutdown (§5.3, §6.2, §7.2).
     if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+        let applied_cfg = inner.applied_dock_config();
         let (drag_outcomes, drag_changed) = super::dock::events::step_drag_recovery_probes(
             &mut inner.dock_runtime,
             &mut inner.dock_ownership,
-            &inner.draft.dock,
+            &applied_cfg,
             raw_area,
             now,
             |h| ops.probe_movesize(h),
@@ -591,6 +618,9 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                     axis_extent_px,
                 } => {
                     let _ = inner.save_dock_geometry_only(&slot_id, landed_px, axis_extent_px);
+                    inner
+                        .dock_runtime
+                        .update_slot_requested_px(&slot_id, landed_px);
                     need_replan = true;
                 }
                 UserMoveSizeOutcome::Undocked { .. } | UserMoveSizeOutcome::SnapBack { .. } => {
@@ -645,6 +675,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 Ok(())
             },
         );
+        let mut dispatched_busy = false;
         for mv in busy_moves {
             if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
                 inner.dock_runtime.begin_shutdown();
@@ -655,15 +686,50 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 .original_state(mv.hwnd, mv.identity_epoch)
                 .copied();
             ops.dispatch_move(&mv, orig.as_ref());
+            dispatched_busy = true;
             state_changed = true;
+        }
+        if dispatched_busy
+            && inner.dock_runtime.last_requests.len() > 1
+            && !shutdown.is_shutting_down()
+            && !inner.dock_runtime.is_shutting_down()
+        {
+            replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
+            reservations_changed = true;
         }
     }
 
-    if !shutdown.is_shutting_down()
-        && !inner.dock_runtime.is_shutting_down()
-        && super::dock::events::step_startup_deadlines(&mut inner.dock_runtime, now, |_, _| false)
-    {
-        state_changed = true;
+    if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+        let expired_sids: Vec<String> = inner
+            .dock_runtime
+            .slots
+            .values()
+            .filter(|s| {
+                s.attached_hwnd().is_none() && s.startup_match_deadline.is_some_and(|d| now >= d)
+            })
+            .map(|s| s.slot_id.clone())
+            .collect();
+        let mut pre_claimed = std::collections::HashSet::new();
+        for sid in &expired_sids {
+            if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+                inner.dock_runtime.begin_shutdown();
+                break;
+            }
+            if ops.scan_startup_slot(inner, notifier, shutdown, sid, now) {
+                pre_claimed.insert(sid.clone());
+                state_changed = true;
+            }
+        }
+        if !shutdown.is_shutting_down()
+            && !inner.dock_runtime.is_shutting_down()
+            && super::dock::events::step_startup_deadlines(
+                &mut inner.dock_runtime,
+                now,
+                |_, sid| pre_claimed.contains(sid),
+            )
+        {
+            state_changed = true;
+        }
     }
 
     if !shutdown.is_shutting_down()
@@ -784,12 +850,13 @@ fn run_worker_loop_with<O: DockWorkerOps>(
             tracing::debug!("command reply receiver was dropped");
         }
         if succeeded {
+            let sse_emit = emits_state_change || inner.dock_runtime.take_sse_state_dirty();
             flush_worker_side_effects(
                 &mut inner,
                 &notifier,
                 &sse_tx,
                 &mut last_synced_applied_zones,
-                emits_state_change,
+                sse_emit,
             );
         } else {
             if inner.dock_ownership.is_dirty() {
@@ -3228,6 +3295,183 @@ mod tests {
             release_calls.load(Ordering::SeqCst),
             1,
             "worker exit must invoke run_shutdown_release when slots are attached"
+        );
+    }
+
+    #[test]
+    fn drag_recovery_resize_updates_last_requests_and_pre_timeout_scan_claims_slot() {
+        use crate::api::dock::{DockSlotStatus, ManagedSlotRuntime};
+        use crate::core::config::{DockSizeUnit, DockSlotConfig};
+        use crate::core::dock::{DockLayoutRequest, DockSide, ObservedWindowState};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{MoveSizeProbe, WindowIdentity};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let raw = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        let mut cfg = default_config();
+        cfg.dock.enabled = true;
+        let slot_cfg = DockSlotConfig {
+            id: "s-drag".into(),
+            side: DockSide::Right,
+            size_unit: DockSizeUnit::Px,
+            size_value: 320.0,
+            min_size_px: 200,
+            max_size_px: 700,
+            learn_size_on_drag: true,
+            ..DockSlotConfig::default()
+        };
+        cfg.dock.slots.push(slot_cfg);
+
+        let mut inner = Inner::new(cfg);
+        inner.raw_work_area_override = Some(raw);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+        let (sse_tx, _) = broadcast::channel::<String>(16);
+        let mut last_zones = inner.applied_zone_rects();
+
+        let t0 = Instant::now();
+        // Slot 1: in_user_movesize with 1 prior inactive streak; resized from 320px to 460px.
+        let mut s_drag = ManagedSlotRuntime::new("s-drag", DockSide::Right, true);
+        s_drag.status = DockSlotStatus::Attached;
+        s_drag.identity_epoch = 1;
+        s_drag.attached_identity = Some(WindowIdentity {
+            hwnd: 501,
+            pid: 51,
+            process_creation_time: 1051,
+            exe_path_normalized: "c:\\apps\\dock.exe".into(),
+            class_name: "DockWnd".into(),
+        });
+        s_drag.last_landed_rect = Some(Rect {
+            x: 1600,
+            y: 0,
+            w: 320,
+            h: 1040,
+        });
+        s_drag.in_user_movesize = true;
+        s_drag.movesize_inactive_streak = 1;
+        s_drag.next_movesize_probe_at = Some(t0);
+        inner.dock_runtime.slots.insert("s-drag".into(), s_drag);
+        inner.dock_runtime.last_requests.push(DockLayoutRequest {
+            slot_id: "s-drag".into(),
+            side: DockSide::Right,
+            requested_px: 320,
+            min_px: 200,
+            max_px: 700,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+            allow_min_size_expand: true,
+        });
+
+        // Slot 2: expired startup_match_deadline -> pre-timeout scan must run and claim it.
+        let mut s_start = ManagedSlotRuntime::new("s-start", DockSide::Left, true);
+        s_start.status = DockSlotStatus::Watching;
+        s_start.startup_match_deadline = Some(t0);
+        inner.dock_runtime.slots.insert("s-start".into(), s_start);
+
+        let scan_calls = Arc::new(AtomicUsize::new(0));
+        struct RecoveryAndScanOps {
+            resized_rect: Rect,
+            scan_calls: Arc<AtomicUsize>,
+        }
+        impl DockWorkerOps for RecoveryAndScanOps {
+            fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+                Some(ObservedWindowState::rect_only(self.resized_rect))
+            }
+            fn verify_identity(
+                &self,
+                _id: &WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &crate::core::dock::PendingMove,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: Rect,
+                _topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
+            fn probe_movesize(&self, _hwnd: isize) -> MoveSizeProbe {
+                MoveSizeProbe::Inactive
+            }
+            fn scan_startup_slot(
+                &mut self,
+                inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                slot_id: &str,
+                _now: Instant,
+            ) -> bool {
+                self.scan_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(slot) = inner.dock_runtime.slots.get_mut(slot_id) {
+                    slot.startup_match_deadline = None;
+                    slot.status = DockSlotStatus::Attached;
+                }
+                true
+            }
+        }
+
+        let mut ops = RecoveryAndScanOps {
+            resized_rect: Rect {
+                x: 1460,
+                y: 0,
+                w: 460,
+                h: 1040,
+            },
+            scan_calls: scan_calls.clone(),
+        };
+
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(10),
+            &mut ops,
+        );
+
+        assert_eq!(
+            inner.dock_runtime.last_requests[0].requested_px, 460,
+            "drag-end recovery must update last_requests to the newly learned width"
+        );
+        assert_eq!(
+            scan_calls.load(Ordering::SeqCst),
+            1,
+            "expired startup slot must invoke pre-timeout scan"
+        );
+        assert_eq!(
+            inner.dock_runtime.slots["s-start"].status,
+            DockSlotStatus::Attached,
+            "successful pre-timeout scan must prevent LaunchTimedOut"
         );
     }
 }

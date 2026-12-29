@@ -81,23 +81,20 @@ pub(super) fn is_work_area_setting_change(wp: usize, lp: isize) -> bool {
     if wp == SPI_SETWORKAREA.0 as usize || lp == 0 {
         return true;
     }
+    // String-identified WM_SETTINGCHANGE broadcasts use wParam == 0;
+    // non-zero wParam values other than SPI_SETWORKAREA are unrelated SPI_* actions.
+    if wp != 0 {
+        return false;
+    }
     // SAFETY: Windows passes a null-terminated UTF-16 string in LPARAM for
-    // WM_SETTINGCHANGE when non-zero; we read at most 16 u16 units to compare "WorkArea".
+    // string-identified WM_SETTINGCHANGE broadcasts when wParam == 0 and lp != 0;
+    // we read at most 9 u16 units and stop immediately on first mismatch (including NUL).
     let ptr = lp as *const u16;
-    let target: [u16; 8] = [
-        b'W' as u16,
-        b'o' as u16,
-        b'r' as u16,
-        b'k' as u16,
-        b'A' as u16,
-        b'r' as u16,
-        b'e' as u16,
-        b'a' as u16,
-    ];
+    let target: [u8; 8] = *b"workarea";
     unsafe {
-        for (i, expected) in target.iter().enumerate() {
+        for (i, &expected) in target.iter().enumerate() {
             let ch = *ptr.add(i);
-            if ch != *expected {
+            if ch > 0x7F || (ch as u8).to_ascii_lowercase() != expected {
                 return false;
             }
         }
@@ -854,4 +851,25 @@ pub(super) fn parse_tint(s: &str) -> (u8, u8, u8) {
         }
     }
     (128, 128, 128)
+}
+
+#[cfg(test)]
+mod setting_change_tests {
+    use super::is_work_area_setting_change;
+    use windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA;
+
+    #[test]
+    fn work_area_setting_change_handles_spi_null_and_case_insensitive_string() {
+        assert!(is_work_area_setting_change(SPI_SETWORKAREA.0 as usize, 0));
+        assert!(is_work_area_setting_change(0, 0));
+        // Non-zero unrelated wParam must return false WITHOUT dereferencing lp.
+        assert!(!is_work_area_setting_change(0x1234, 0xDEAD_BEEF_isize));
+
+        let mixed: Vec<u16> = "WorkArea\0".encode_utf16().collect();
+        let lower: Vec<u16> = "workarea\0".encode_utf16().collect();
+        let other: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+        assert!(is_work_area_setting_change(0, mixed.as_ptr() as isize));
+        assert!(is_work_area_setting_change(0, lower.as_ptr() as isize));
+        assert!(!is_work_area_setting_change(0, other.as_ptr() as isize));
+    }
 }

@@ -97,11 +97,11 @@ unsafe extern "system" fn win_event_proc(
     event: u32,
     hwnd: HWND,
     id_object: i32,
-    _id_child: i32,
+    id_child: i32,
     _event_thread: u32,
     _ms: u32,
 ) {
-    if id_object != OBJID_WINDOW.0 || hwnd.0.is_null() {
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.0.is_null() {
         return;
     }
     WIN_EVENT_GUARD.with(|guard| {
@@ -324,23 +324,27 @@ impl DockEventProducer {
     /// Collapses only *consecutive* identical events (never reorders distinct
     /// events); on overflow, evicts oldest non-`Destroyed` if present else
     /// oldest `Destroyed` and latches `lifecycle_overflow`.
-    pub fn record_lifecycle(&mut self, event: DockLifecycleEvent) {
+    pub fn record_lifecycle(&mut self, event: DockLifecycleEvent) -> Option<DockLifecycleEvent> {
         if self.pending_lifecycle.back() == Some(&event) {
-            return;
+            return None;
         }
-        if self.pending_lifecycle.len() >= DOCK_LIFECYCLE_LOCAL_CAP {
-            if let Some(pos) = self
+        let evicted = if self.pending_lifecycle.len() >= DOCK_LIFECYCLE_LOCAL_CAP {
+            let ev = if let Some(pos) = self
                 .pending_lifecycle
                 .iter()
                 .position(|e| !matches!(e, DockLifecycleEvent::Destroyed { .. }))
             {
-                self.pending_lifecycle.remove(pos);
+                self.pending_lifecycle.remove(pos)
             } else {
-                self.pending_lifecycle.pop_front();
-            }
+                self.pending_lifecycle.pop_front()
+            };
             self.pending_reconcile.lifecycle_overflow = true;
-        }
+            ev
+        } else {
+            None
+        };
         self.pending_lifecycle.push_back(event);
+        evicted
     }
 
     /// Emit at most 1 in-flight batch per channel (hard constant `<= 4`
@@ -767,6 +771,9 @@ impl NativeLoop {
             self.snapped.clear();
         }
         self.reconcile_show_hook(false);
+        if enabled && self.show_hook.0.is_null() {
+            self.auto_snap_enabled = false;
+        }
     }
 
     /// Unhook all WinEvent hooks exactly once (handles nulled after the
@@ -968,11 +975,17 @@ impl NativeLoop {
                         if auto_snap_ok {
                             self.attempted.insert(hwnd, now);
                         }
-                        self.dock_producer
-                            .record_lifecycle(DockLifecycleEvent::WindowShown {
-                                hwnd,
-                                auto_snap_eligible: auto_snap_ok,
-                            });
+                        if let Some(DockLifecycleEvent::WindowShown {
+                            hwnd: evicted_hwnd, ..
+                        }) =
+                            self.dock_producer
+                                .record_lifecycle(DockLifecycleEvent::WindowShown {
+                                    hwnd,
+                                    auto_snap_eligible: auto_snap_ok,
+                                })
+                        {
+                            self.attempted.remove(&evicted_hwnd);
+                        }
                     }
                 }
             }
@@ -1095,4 +1108,33 @@ impl NativeLoop {
 pub(super) fn window_alive(hwnd: isize) -> bool {
     // SAFETY: IsWindow takes the handle by value and reads no caller memory.
     unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() }
+}
+
+#[cfg(test)]
+mod lifecycle_eviction_tests {
+    use super::{DockEventProducer, DOCK_LIFECYCLE_LOCAL_CAP};
+    use crate::core::contracts::commands::DockLifecycleEvent;
+
+    #[test]
+    fn lifecycle_overflow_returns_evicted_window_shown_event() {
+        let mut prod = DockEventProducer::default();
+        for i in 0..DOCK_LIFECYCLE_LOCAL_CAP {
+            let evicted = prod.record_lifecycle(DockLifecycleEvent::WindowShown {
+                hwnd: (i + 1) as isize,
+                auto_snap_eligible: true,
+            });
+            assert!(evicted.is_none());
+        }
+        let evicted = prod.record_lifecycle(DockLifecycleEvent::WindowShown {
+            hwnd: 99_999,
+            auto_snap_eligible: true,
+        });
+        assert_eq!(
+            evicted,
+            Some(DockLifecycleEvent::WindowShown {
+                hwnd: 1,
+                auto_snap_eligible: true,
+            })
+        );
+    }
 }

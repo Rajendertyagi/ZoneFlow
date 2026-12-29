@@ -1058,6 +1058,28 @@ impl Inner {
         epoch
     }
 
+    /// Reconstruct the authoritative Applied [`DockConfig`] (isolated from unsaved
+    /// `Draft` edits, §7.2): uses `applied_dock_global` flags with the settled
+    /// per-slot configs from `applied_dock_slots` in deterministic order.
+    pub fn applied_dock_config(&self) -> crate::core::config::DockConfig {
+        let mut cfg = self.dock_runtime.applied_dock_global.clone();
+        let mut slots = Vec::with_capacity(self.dock_runtime.applied_dock_slots.len());
+        let mut seen = std::collections::HashSet::new();
+        for global_slot in &self.dock_runtime.applied_dock_global.slots {
+            if let Some(settled) = self.dock_runtime.applied_dock_slots.get(&global_slot.id) {
+                slots.push(settled.clone());
+                seen.insert(global_slot.id.as_str());
+            }
+        }
+        for (id, settled) in &self.dock_runtime.applied_dock_slots {
+            if !seen.contains(id.as_str()) {
+                slots.push(settled.clone());
+            }
+        }
+        cfg.slots = slots;
+        cfg
+    }
+
     /// Persist ONLY the learned drag geometry for `slot_id`, preserving each
     /// config's (`Saved`, `Applied`, `Draft`) own `size_unit` (`Px` vs `Percent`)
     /// independently and never clobbering newer unsaved `Draft` edits (§7.2).

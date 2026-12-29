@@ -178,6 +178,16 @@ impl ManagedSlotRuntime {
         self.movesize_static_since = None;
         self.next_movesize_probe_at = None;
     }
+
+    /// True when this slot may participate in a coordinated relayout pass:
+    /// excludes Quarantined, Minimized (so relayout never un-minimizes a
+    /// user-minimized dock), and actively user-dragged slots.
+    pub fn is_relayout_eligible(&self) -> bool {
+        !matches!(
+            self.status,
+            DockSlotStatus::Quarantined | DockSlotStatus::Minimized
+        ) && !self.in_user_movesize
+    }
 }
 
 /// In-flight coordinated layout generation awaiting verification of its slot moves.
@@ -278,6 +288,9 @@ pub struct DockRuntime {
     pub ready_apply_txs: BTreeMap<u64, HashMap<String, (u64, u64)>>,
     /// Bounded non-fatal retries for `claim_dock_tentative` busy collisions.
     pub busy_claims: Vec<PendingBusyClaim>,
+    /// True when a dock event command mutated visible dock runtime state and
+    /// the worker should broadcast `state-changed` SSE after the command settles.
+    pub sse_state_dirty: bool,
 }
 
 impl DockRuntime {
@@ -306,6 +319,88 @@ impl DockRuntime {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down
+    }
+
+    pub fn mark_sse_state_dirty(&mut self) {
+        self.sse_state_dirty = true;
+    }
+
+    pub fn take_sse_state_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.sse_state_dirty, false)
+    }
+
+    /// Update `last_requests` for `slot_id` with a newly learned drag thickness
+    /// (clamped to `[min_px, max_px]`) so subsequent relayouts preserve the size.
+    pub fn update_slot_requested_px(&mut self, slot_id: &str, landed_px: i32) {
+        if let Some(req) = self.last_requests.iter_mut().find(|r| r.slot_id == slot_id) {
+            let min_p = req.min_px.max(1);
+            let max_p = req.max_px.max(min_p);
+            req.requested_px = landed_px.clamp(min_p, max_p);
+        }
+    }
+
+    /// Ensure `self.slots` and `self.last_requests` contain an entry for `slot_cfg`
+    /// and return its initial strip rect along `slot_cfg.side` of `raw_work_area`
+    /// (never the full `raw_work_area`).
+    pub fn ensure_slot_and_request(&mut self, slot_cfg: &DockSlotConfig, raw: Rect) -> Rect {
+        self.slots.entry(slot_cfg.id.clone()).or_insert_with(|| {
+            ManagedSlotRuntime::new(slot_cfg.id.clone(), slot_cfg.side, slot_cfg.reserve_space)
+        });
+
+        let axis_span = match slot_cfg.side {
+            DockSide::Left | DockSide::Right => raw.w,
+            DockSide::Top | DockSide::Bottom => raw.h,
+        };
+        let thickness = slot_cfg.resolved_px(axis_span).min(axis_span.max(1));
+        let req = DockLayoutRequest {
+            slot_id: slot_cfg.id.clone(),
+            side: slot_cfg.side,
+            requested_px: thickness,
+            min_px: slot_cfg.min_size_px.clamp(120, 1200),
+            max_px: slot_cfg
+                .max_size_px
+                .clamp(slot_cfg.min_size_px.clamp(120, 1200), 1600),
+            gap_px: slot_cfg.gap_px.clamp(0, 32),
+            reserve_space: slot_cfg.reserve_space,
+            is_percent: slot_cfg.size_unit == crate::core::config::DockSizeUnit::Percent,
+            allow_min_size_expand: true,
+        };
+        if let Some(existing) = self
+            .last_requests
+            .iter_mut()
+            .find(|r| r.slot_id == slot_cfg.id)
+        {
+            *existing = req;
+        } else {
+            self.last_requests.push(req);
+        }
+
+        match slot_cfg.side {
+            DockSide::Left => Rect {
+                x: raw.x,
+                y: raw.y,
+                w: thickness,
+                h: raw.h,
+            },
+            DockSide::Right => Rect {
+                x: raw.x + raw.w - thickness,
+                y: raw.y,
+                w: thickness,
+                h: raw.h,
+            },
+            DockSide::Top => Rect {
+                x: raw.x,
+                y: raw.y,
+                w: raw.w,
+                h: thickness,
+            },
+            DockSide::Bottom => Rect {
+                x: raw.x,
+                y: raw.y + raw.h - thickness,
+                w: raw.w,
+                h: thickness,
+            },
+        }
     }
 
     pub fn begin_shutdown(&mut self) {

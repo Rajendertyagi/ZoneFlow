@@ -4276,3 +4276,138 @@ fn shutdown_dock_release_clears_queued_first_respects_caps_and_skips_quarantined
     assert!(!ops.restored_hwnds.contains(&904));
     assert!(ops.now.saturating_duration_since(t0) <= Duration::from_millis(1_500));
 }
+
+#[test]
+fn relayout_excludes_minimized_and_in_user_movesize_slots() {
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::default();
+    let t0 = Instant::now();
+
+    for (sid, side, hwnd) in [
+        ("left", DockSide::Left, 1001),
+        ("right", DockSide::Right, 1002),
+        ("top", DockSide::Top, 1003),
+    ] {
+        let mut slot = ManagedSlotRuntime::new(sid, side, true);
+        slot.status = DockSlotStatus::Attached;
+        slot.identity_epoch = runtime.next_identity_epoch();
+        slot.attached_identity = Some(test_identity(hwnd, 10 + hwnd as u32));
+        runtime.slots.insert(sid.into(), slot);
+        ownership.claim_tentative(hwnd, sid, false).unwrap();
+    }
+
+    // Mark "left" Minimized and "top" in_user_movesize.
+    runtime.slots.get_mut("left").unwrap().status = DockSlotStatus::Minimized;
+    runtime.slots.get_mut("top").unwrap().in_user_movesize = true;
+
+    let reqs = vec![
+        DockLayoutRequest {
+            slot_id: "left".into(),
+            side: DockSide::Left,
+            requested_px: 300,
+            min_px: 200,
+            max_px: 700,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+            allow_min_size_expand: true,
+        },
+        DockLayoutRequest {
+            slot_id: "right".into(),
+            side: DockSide::Right,
+            requested_px: 320,
+            min_px: 200,
+            max_px: 700,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+            allow_min_size_expand: true,
+        },
+        DockLayoutRequest {
+            slot_id: "top".into(),
+            side: DockSide::Top,
+            requested_px: 200,
+            min_px: 120,
+            max_px: 500,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+            allow_min_size_expand: true,
+        },
+    ];
+
+    let dispatch = plan_and_dispatch_relayout(&mut runtime, RAW_1080P, &reqs, |_| RAW_1080P, t0)
+        .expect("relayout must succeed for remaining healthy slot");
+
+    assert_eq!(
+        dispatch.dispatched_moves.len(),
+        1,
+        "only the healthy non-minimized, non-dragged slot may be dispatched"
+    );
+    assert_eq!(dispatch.dispatched_moves[0].hwnd, 1002);
+    assert_eq!(
+        runtime.slots["left"].status,
+        DockSlotStatus::Minimized,
+        "relayout must never flip a Minimized slot back to RelayoutInFlight"
+    );
+    assert!(
+        runtime.slots["top"].in_user_movesize,
+        "relayout must never disturb a slot actively in user movesize"
+    );
+}
+
+#[test]
+fn ensure_slot_and_request_computes_strip_rect_never_full_work_area() {
+    use crate::core::config::{DockSizeUnit, DockSlotConfig};
+
+    let mut runtime = DockRuntime::new();
+    let cfg = DockSlotConfig {
+        id: "s-right".into(),
+        side: DockSide::Right,
+        size_unit: DockSizeUnit::Px,
+        size_value: 360.0,
+        min_size_px: 200,
+        max_size_px: 800,
+        ..DockSlotConfig::default()
+    };
+
+    let strip = runtime.ensure_slot_and_request(&cfg, RAW_1080P);
+    assert_eq!(strip.w, 360);
+    assert_eq!(strip.h, RAW_1080P.h);
+    assert_eq!(strip.x, RAW_1080P.x + RAW_1080P.w - 360);
+    assert_ne!(strip, RAW_1080P);
+    assert!(runtime.slots.contains_key("s-right"));
+    assert_eq!(runtime.last_requests.len(), 1);
+    assert_eq!(runtime.last_requests[0].requested_px, 360);
+}
+
+#[test]
+fn applied_dock_config_stays_isolated_from_unsaved_draft_edits() {
+    use crate::core::config::DockSlotConfig;
+
+    let mut cfg = crate::core::config::default_config();
+    cfg.dock.enabled = true;
+    cfg.dock.drag_undock_threshold_px = 80;
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Right,
+        size_value: 320.0,
+        ..DockSlotConfig::default()
+    });
+
+    let mut inner = crate::api::state::Inner::new(cfg);
+
+    // Mutate Draft without clicking Apply.
+    inner.draft.dock.enabled = false;
+    inner.draft.dock.drag_undock_threshold_px = 240;
+    inner.draft.dock.slots[0].size_value = 500.0;
+
+    let applied = inner.applied_dock_config();
+    assert!(
+        applied.enabled,
+        "unsaved Draft disable must not leak into Applied runtime config"
+    );
+    assert_eq!(applied.drag_undock_threshold_px, 80);
+    assert_eq!(applied.slots.len(), 1);
+    assert!((applied.slots[0].size_value - 320.0).abs() < 0.01);
+}
