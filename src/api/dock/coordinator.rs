@@ -4,9 +4,10 @@
 
 use super::{DockRuntime, DockSlotStatus, OriginalWindowState, QUARANTINE_RECONCILE_INTERVAL};
 use crate::core::dock::{
-    quarantined_exclusion_from_observed, DockOwnershipRegistry, DockSide, MoveCompletion, MoveKind,
-    ObservedWindowState, PendingMove, PendingMoveOutcome, QuarantinedExclusion,
-    DEFAULT_MOVE_MAX_ATTEMPTS, DEFAULT_VERIFY_INTERVAL_MS,
+    quarantined_exclusion_from_observed, validate_dock_reservation_set, DockOwnershipRegistry,
+    DockSide, MoveCompletion, MoveKind, ObservedWindowState, PendingMove, PendingMoveOutcome,
+    QuarantinedExclusion, SlotDockReservation, DEFAULT_MOVE_MAX_ATTEMPTS,
+    DEFAULT_VERIFY_INTERVAL_MS,
 };
 use crate::core::engine_core::Rect;
 use crate::platform::win32::{IdentityVerification, WindowIdentity};
@@ -56,6 +57,13 @@ pub enum DockDispatchAction {
     QuarantineReconciled {
         slot_id: Option<String>,
         tx_id: u64,
+        hwnd: isize,
+    },
+    /// A quarantined window reconciled to its expected state, but committing its
+    /// reservation directly would conflict with the current committed/exclusion set;
+    /// the worker should trigger a coordinated relayout (`plan_and_dispatch_relayout`).
+    ReconcileRelayoutNeeded {
+        slot_id: Option<String>,
         hwnd: isize,
     },
     /// A managed window was confirmed destroyed or replaced (`ConfirmedGoneOrReplaced`)
@@ -137,7 +145,18 @@ pub fn attach_slot(
     ownership.claim_tentative(hwnd, slot_id, false)?;
     runtime.capture_original_state_once(hwnd, original_state);
 
-    let epoch = runtime.next_identity_epoch();
+    // Preserve the existing identity epoch if re-attaching the exact same window
+    // identity to this slot while prior transactions may still be active; only bump
+    // on first attach or when the window identity actually changes.
+    let epoch = runtime
+        .slots
+        .get(slot_id)
+        .filter(|s| s.attached_identity.as_ref() == Some(&identity) && s.identity_epoch != 0)
+        .map(|s| s.identity_epoch)
+        .unwrap_or_else(|| runtime.next_identity_epoch());
+
+    runtime.record_transaction_identity(hwnd, epoch, slot_id.to_string(), identity.clone());
+
     if let Some(slot) = runtime.slots.get_mut(slot_id) {
         slot.attached_identity = Some(identity);
         slot.identity_epoch = epoch;
@@ -162,6 +181,7 @@ pub fn attach_slot(
         MoveKind::AttachOrRelayout,
         now,
     );
+    runtime.prune_superseded_in_flight();
     Ok(dispatched)
 }
 
@@ -210,14 +230,19 @@ pub fn retry_slot(
 /// Serialized Detach or Rollback restoration for a slot: restores the window to
 /// its preserved [`OriginalWindowState`] via [`PendingMoveQueue`]. Never bypasses
 /// quarantine and never "force unmanages" a quarantined window.
+///
+/// For `reserve_space` slots, records the window's actual observed occupied edge
+/// strip in `pending_restore_exclusions` so its geometry remains protected until
+/// restoration verifies, enters quarantine, or is confirmed gone.
 pub fn detach_slot_with_kind(
     runtime: &mut DockRuntime,
     slot_id: &str,
+    raw_work_area: Rect,
     current_visible: Rect,
     kind: MoveKind,
     now: Instant,
 ) -> Result<Option<PendingMove>, String> {
-    let (hwnd, identity_epoch, orig) = {
+    let (hwnd, identity_epoch, identity, side, reserve_space, orig) = {
         let slot = runtime
             .slots
             .get(slot_id)
@@ -228,8 +253,32 @@ pub fn detach_slot_with_kind(
         let orig = runtime.original_state(hwnd).copied().unwrap_or_else(|| {
             OriginalWindowState::from_visible_rect(current_visible, false, false, false)
         });
-        (hwnd, slot.identity_epoch, orig)
+        (
+            hwnd,
+            slot.identity_epoch,
+            slot.attached_identity.clone(),
+            slot.side,
+            slot.reserve_space,
+            orig,
+        )
     };
+    if let Some(id) = identity {
+        runtime.record_transaction_identity(hwnd, identity_epoch, slot_id.to_string(), id);
+    }
+    if reserve_space {
+        let strip = occupied_strip_for_slot(runtime, slot_id, side, raw_work_area, current_visible);
+        if let Some(ex) = quarantined_exclusion_from_observed(
+            slot_id.to_string(),
+            side,
+            raw_work_area,
+            current_visible,
+            strip,
+        ) {
+            runtime
+                .pending_restore_exclusions
+                .insert(slot_id.to_string(), ex);
+        }
+    }
     // Detach/rollback uses layout_generation 0 (single-window restore).
     let dispatched = enqueue_slot_move(
         runtime,
@@ -245,6 +294,8 @@ pub fn detach_slot_with_kind(
         kind,
         now,
     );
+    runtime.prune_superseded_in_flight();
+    runtime.refresh_tiling_deferred(raw_work_area);
     Ok(dispatched)
 }
 
@@ -253,12 +304,14 @@ pub fn detach_slot_with_kind(
 pub fn detach_slot(
     runtime: &mut DockRuntime,
     slot_id: &str,
+    raw_work_area: Rect,
     current_visible: Rect,
     now: Instant,
 ) -> Result<Option<PendingMove>, String> {
     detach_slot_with_kind(
         runtime,
         slot_id,
+        raw_work_area,
         current_visible,
         MoveKind::DetachRestore,
         now,
@@ -269,6 +322,7 @@ pub fn detach_slot(
 /// every attached slot through [`PendingMoveQueue`] (zero quarantine bypasses).
 pub fn disable_all_slots(
     runtime: &mut DockRuntime,
+    raw_work_area: Rect,
     observe_visible: impl Fn(isize) -> Option<Rect>,
     now: Instant,
 ) -> Vec<PendingMove> {
@@ -292,7 +346,7 @@ pub fn disable_all_slots(
                 w: 800,
                 h: 600,
             });
-        if let Ok(Some(mv)) = detach_slot(runtime, &slot_id, current, now) {
+        if let Ok(Some(mv)) = detach_slot(runtime, &slot_id, raw_work_area, current, now) {
             immediate.push(mv);
         }
     }
@@ -377,6 +431,7 @@ pub fn handle_identity_verification(
                 runtime.take_original_state(hwnd);
                 for sid in &cleared_slot_ids {
                     runtime.quarantined_exclusions.remove(sid);
+                    runtime.pending_restore_exclusions.remove(sid);
                     runtime.committed_reservations.retain(|r| r.slot_id != *sid);
                     let gens: Vec<u64> = runtime.in_flight_by_gen.keys().copied().collect();
                     for g in gens {
@@ -385,6 +440,11 @@ pub fn handle_identity_verification(
                 }
                 runtime.refresh_tiling_deferred(raw_work_area);
             }
+            runtime
+                .transaction_identities
+                .remove(&(hwnd, identity_epoch));
+            runtime.prune_superseded_in_flight();
+            runtime.prune_stale_transaction_identities();
             runtime.clear_quarantine_check_if_empty();
             queue_cleared || slot_cleared
         }
@@ -563,6 +623,8 @@ where
                             }
                         }
                     }
+                    runtime.prune_superseded_in_flight();
+                    runtime.prune_stale_transaction_identities();
                     out.actions.push(DockDispatchAction::MoveSettled {
                         slot_id,
                         tx_id: active_snapshot.tx_id,
@@ -644,10 +706,10 @@ where
                     .queue
                     .reconcile_quarantined_observed(hwnd, quar.tx_id, observed, now)
                     .cloned();
-                if let Some(ref sid) = slot_id {
-                    runtime.quarantined_exclusions.remove(sid);
-                }
                 if quar.kind.is_restore() {
+                    if let Some(ref sid) = slot_id {
+                        runtime.quarantined_exclusions.remove(sid);
+                    }
                     complete_restore_settlement(
                         runtime,
                         ownership,
@@ -664,19 +726,125 @@ where
                         hwnd,
                     });
                 } else {
+                    let mut needs_reconcile_relayout = false;
                     if let Some(ref sid) = slot_id {
-                        if let Some(slot) = runtime.slots.get_mut(sid) {
-                            slot.status = DockSlotStatus::Attached;
-                            slot.last_landed_rect = Some(observed.visible);
-                            slot.last_error = None;
+                        let slot_info = runtime.slots.get(sid).map(|s| (s.side, s.reserve_space));
+                        if let Some((slot_side, reserve_space)) = slot_info {
+                            if promoted.is_some() {
+                                runtime.quarantined_exclusions.remove(sid);
+                                if let Some(slot) = runtime.slots.get_mut(sid) {
+                                    slot.status = DockSlotStatus::RelayoutInFlight;
+                                    slot.last_landed_rect = Some(observed.visible);
+                                    slot.last_error = None;
+                                }
+                            } else if reserve_space {
+                                let strip = occupied_strip_for_slot(
+                                    runtime,
+                                    sid,
+                                    slot_side,
+                                    raw_work_area,
+                                    observed.visible,
+                                );
+                                match quarantined_exclusion_from_observed(
+                                    sid.clone(),
+                                    slot_side,
+                                    raw_work_area,
+                                    observed.visible,
+                                    strip,
+                                ) {
+                                    Some(ex) => {
+                                        let new_res = SlotDockReservation {
+                                            slot_id: sid.clone(),
+                                            side: ex.side,
+                                            extent_px: ex.extent_px,
+                                            gap_px: 0,
+                                        };
+                                        let mut entries: Vec<(SlotDockReservation, Rect)> = runtime
+                                            .committed_reservations
+                                            .iter()
+                                            .filter(|r| r.slot_id != *sid)
+                                            .map(|r| {
+                                                let landed = runtime
+                                                    .slots
+                                                    .get(&r.slot_id)
+                                                    .and_then(|s| s.last_landed_rect)
+                                                    .unwrap_or_else(|| {
+                                                        reservation_strip_rect(raw_work_area, r)
+                                                    });
+                                                (r.clone(), landed)
+                                            })
+                                            .collect();
+                                        entries.push((new_res.clone(), observed.visible));
+                                        let remaining_exclusions: Vec<QuarantinedExclusion> =
+                                            runtime
+                                                .active_exclusions_vec()
+                                                .into_iter()
+                                                .filter(|e| e.slot_id != *sid)
+                                                .collect();
+                                        if validate_dock_reservation_set(
+                                            raw_work_area,
+                                            &entries,
+                                            &remaining_exclusions,
+                                        )
+                                        .is_ok()
+                                        {
+                                            runtime.quarantined_exclusions.remove(sid);
+                                            runtime
+                                                .committed_reservations
+                                                .retain(|r| r.slot_id != *sid);
+                                            runtime.committed_reservations.push(new_res);
+                                            if let Some(slot) = runtime.slots.get_mut(sid) {
+                                                slot.status = DockSlotStatus::Attached;
+                                                slot.last_landed_rect = Some(observed.visible);
+                                                slot.last_error = None;
+                                            }
+                                        } else {
+                                            // Keep occupied edge protected and request coordinated relayout.
+                                            runtime.quarantined_exclusions.insert(sid.clone(), ex);
+                                            if let Some(slot) = runtime.slots.get_mut(sid) {
+                                                slot.status = DockSlotStatus::RelayoutInFlight;
+                                                slot.last_landed_rect = Some(observed.visible);
+                                                slot.last_error = None;
+                                            }
+                                            needs_reconcile_relayout = true;
+                                        }
+                                    }
+                                    None => {
+                                        runtime.quarantined_exclusions.remove(sid);
+                                        runtime
+                                            .committed_reservations
+                                            .retain(|r| r.slot_id != *sid);
+                                        if let Some(slot) = runtime.slots.get_mut(sid) {
+                                            slot.status = DockSlotStatus::Attached;
+                                            slot.last_landed_rect = Some(observed.visible);
+                                            slot.last_error = None;
+                                        }
+                                    }
+                                }
+                            } else {
+                                runtime.quarantined_exclusions.remove(sid);
+                                if let Some(slot) = runtime.slots.get_mut(sid) {
+                                    slot.status = DockSlotStatus::Attached;
+                                    slot.last_landed_rect = Some(observed.visible);
+                                    slot.last_error = None;
+                                }
+                            }
+                        } else {
+                            runtime.quarantined_exclusions.remove(sid);
                         }
                     }
+                    runtime.prune_superseded_in_flight();
+                    runtime.prune_stale_transaction_identities();
                     runtime.refresh_tiling_deferred(raw_work_area);
                     out.actions.push(DockDispatchAction::QuarantineReconciled {
-                        slot_id,
+                        slot_id: slot_id.clone(),
                         tx_id: quar.tx_id,
                         hwnd,
                     });
+                    if needs_reconcile_relayout {
+                        out.actions
+                            .push(DockDispatchAction::ReconcileRelayoutNeeded { slot_id, hwnd });
+                    }
                     if let Some(next_mv) = promoted {
                         out.actions.push(DockDispatchAction::DispatchMove(next_mv));
                     }
@@ -707,7 +875,16 @@ fn complete_restore_settlement(
 ) {
     if let Some(next_mv) = promoted {
         // Rapid detach -> re-attach: keep ownership and preserved OriginalWindowState
-        // intact, and dispatch the promoted move.
+        // intact, clear pending restore exclusion if the next move is not itself a restore,
+        // and dispatch the promoted move.
+        if !next_mv.kind.is_restore() {
+            if let Some(ref sid) = slot_id {
+                runtime.pending_restore_exclusions.remove(sid);
+            }
+        }
+        runtime.prune_superseded_in_flight();
+        runtime.prune_stale_transaction_identities();
+        runtime.refresh_tiling_deferred(raw_work_area);
         out.actions.push(DockDispatchAction::DispatchMove(next_mv));
         out.state_changed = true;
         return;
@@ -716,6 +893,7 @@ fn complete_restore_settlement(
     ownership.release_hwnd(hwnd);
     runtime.take_original_state(hwnd);
     if let Some(ref sid) = slot_id {
+        runtime.pending_restore_exclusions.remove(sid);
         runtime.quarantined_exclusions.remove(sid);
         runtime.committed_reservations.retain(|r| r.slot_id != *sid);
         let gens: Vec<u64> = runtime.in_flight_by_gen.keys().copied().collect();
@@ -723,15 +901,19 @@ fn complete_restore_settlement(
             runtime.prune_in_flight_slot(g, sid);
         }
         if let Some(slot) = runtime.slots.get_mut(sid) {
-            slot.attached_identity = None;
-            slot.last_landed_rect = None;
-            slot.status = match kind {
-                MoveKind::DetachRestore => DockSlotStatus::Disabled,
-                MoveKind::RollbackRestore => DockSlotStatus::Degraded,
-                MoveKind::AttachOrRelayout => DockSlotStatus::Disabled,
-            };
+            if slot.attached_hwnd() == Some(hwnd) {
+                slot.attached_identity = None;
+                slot.last_landed_rect = None;
+                slot.status = match kind {
+                    MoveKind::DetachRestore => DockSlotStatus::Disabled,
+                    MoveKind::RollbackRestore => DockSlotStatus::Degraded,
+                    MoveKind::AttachOrRelayout => DockSlotStatus::Disabled,
+                };
+            }
         }
     }
+    runtime.prune_superseded_in_flight();
+    runtime.prune_stale_transaction_identities();
     runtime.refresh_tiling_deferred(raw_work_area);
     out.actions.push(DockDispatchAction::DetachCompleted {
         slot_id,
@@ -800,10 +982,14 @@ fn timeout_active_move(
         occupied_strip,
     );
     if let Some(ref ex) = exclusion {
-        runtime.quarantined_exclusions.insert(sid_label, ex.clone());
+        runtime
+            .quarantined_exclusions
+            .insert(sid_label.clone(), ex.clone());
     } else {
         runtime.quarantined_exclusions.remove(&sid_label);
     }
+    // Protection has transferred to `quarantined_exclusions` (if occupying edge).
+    runtime.pending_restore_exclusions.remove(&sid_label);
 
     if let Some(ref sid) = slot_id {
         if let Some(slot) = runtime.slots.get_mut(sid) {
@@ -811,6 +997,7 @@ fn timeout_active_move(
             slot.last_error = Some("move_timed_out".into());
         }
     }
+    runtime.prune_superseded_in_flight();
     runtime.refresh_tiling_deferred(raw_work_area);
     runtime.schedule_quarantine_check(now + QUARANTINE_RECONCILE_INTERVAL);
     out.actions.push(DockDispatchAction::MoveQuarantined {
@@ -893,14 +1080,51 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
     }
 }
 
+fn reservation_strip_rect(raw: Rect, res: &SlotDockReservation) -> Rect {
+    let ext = res.extent_px.max(0).saturating_add(res.gap_px.max(0));
+    match res.side {
+        DockSide::Left => Rect {
+            x: raw.x,
+            y: raw.y,
+            w: ext,
+            h: raw.h,
+        },
+        DockSide::Right => Rect {
+            x: raw.x + raw.w - ext,
+            y: raw.y,
+            w: ext,
+            h: raw.h,
+        },
+        DockSide::Top => Rect {
+            x: raw.x,
+            y: raw.y,
+            w: raw.w,
+            h: ext,
+        },
+        DockSide::Bottom => Rect {
+            x: raw.x,
+            y: raw.y + raw.h - ext,
+            w: raw.w,
+            h: ext,
+        },
+    }
+}
+
 fn find_slot_for_hwnd_epoch(
     runtime: &DockRuntime,
     hwnd: isize,
     identity_epoch: u64,
 ) -> Option<(String, Option<WindowIdentity>)> {
-    runtime
+    if let Some(found) = runtime
         .slots
         .values()
         .find(|s| s.attached_hwnd() == Some(hwnd) && s.identity_epoch == identity_epoch)
         .map(|s| (s.slot_id.clone(), s.attached_identity.clone()))
+    {
+        return Some(found);
+    }
+    runtime
+        .transaction_identities
+        .get(&(hwnd, identity_epoch))
+        .map(|(sid, id)| (sid.clone(), Some(id.clone())))
 }

@@ -43,7 +43,11 @@ pub(super) fn apply_profile(
     let area = match inner.effective_work_area_for_tiling() {
         Ok(area) => area,
         Err(reason) => {
-            inner.dock_runtime.deferred_retile_pending = true;
+            inner.dock_runtime.deferred_tiling_op =
+                Some(crate::api::dock::DeferredTilingOp::ApplyProfile {
+                    name: name.to_string(),
+                    launch,
+                });
             inner.log("warn", format!("Deferred profile apply ({name}): {reason}"));
             return Err(bad_request(format!("tiling deferred: {reason}")));
         }
@@ -125,6 +129,34 @@ pub(super) fn apply_profile(
     let result = ApplyResultDto::new(name.to_string(), intent, outcomes);
     inner.record_apply(result.clone());
     Ok(result)
+}
+
+/// Execute a previously deferred profile apply (`Apply` or `LaunchArrange`) once
+/// dock relayout settles and safe effective work area is restored, preserving the
+/// original operation's full semantics (launch flag, `applied_profile`, `last_apply`,
+/// `record_last_zone`, and tray menu refresh).
+pub(crate) fn execute_deferred_profile_apply(
+    inner: &mut Inner,
+    notifier: &crate::platform::native::NativeNotifier,
+    name: &str,
+    launch: bool,
+) -> bool {
+    if !inner.layout_enabled {
+        return false;
+    }
+    match apply_profile(inner, name, launch) {
+        Ok(_) => {
+            notifier.rebuild_menu(inner.tray_menu_state());
+            true
+        }
+        Err(e) => {
+            inner.log(
+                "error",
+                format!("deferred apply profile {name} failed: {e}"),
+            );
+            false
+        }
+    }
 }
 
 pub(super) fn profiles_list(inner: &Inner) -> Result<Value, ApiError> {

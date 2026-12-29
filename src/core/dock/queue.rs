@@ -406,6 +406,33 @@ impl PendingMoveQueue {
         !self.active.is_empty() || !self.quarantined.is_empty() || !self.queued.is_empty()
     }
 
+    /// Whether `hwnd` currently has an active or queued move belonging to `generation`.
+    pub fn has_move_for_generation(&self, generation: u64, hwnd: isize) -> bool {
+        self.active
+            .get(&hwnd)
+            .is_some_and(|m| m.layout_generation == generation)
+            || self
+                .queued
+                .get(&hwnd)
+                .is_some_and(|m| m.layout_generation == generation)
+    }
+
+    /// Whether `hwnd` currently has any active, queued, or quarantined transaction
+    /// belonging to `identity_epoch`.
+    pub fn has_any_for_hwnd_epoch(&self, hwnd: isize, identity_epoch: u64) -> bool {
+        self.active
+            .get(&hwnd)
+            .is_some_and(|m| m.identity_epoch == identity_epoch)
+            || self
+                .queued
+                .get(&hwnd)
+                .is_some_and(|m| m.identity_epoch == identity_epoch)
+            || self
+                .quarantined
+                .get(&hwnd)
+                .is_some_and(|q| q.identity_epoch == identity_epoch)
+    }
+
     /// Earliest next verification tick or deadline across all active moves.
     pub fn next_verify_at(&self) -> Option<Instant> {
         self.active

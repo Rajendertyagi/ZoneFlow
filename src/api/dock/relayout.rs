@@ -78,8 +78,9 @@ pub fn plan_and_dispatch_relayout<FObs>(
 where
     FObs: FnMut(isize) -> Rect,
 {
-    // Only plan for slots that currently have an attached live window so every
-    // planned reservation corresponds 1:1 to a real HWND that must land and verify.
+    // Only plan for slots that currently have an attached live window and are not
+    // quarantined or undergoing an unverified restore, so every planned reservation
+    // corresponds 1:1 to a real HWND that must land and verify.
     let attached_requests: Vec<DockLayoutRequest> = requests
         .iter()
         .filter(|r| {
@@ -89,12 +90,13 @@ where
                 .and_then(|s| s.attached_hwnd())
                 .is_some()
                 && !runtime.quarantined_exclusions.contains_key(&r.slot_id)
+                && !runtime.pending_restore_exclusions.contains_key(&r.slot_id)
         })
         .cloned()
         .collect();
 
-    let quarantined = runtime.quarantined_exclusions_vec();
-    let solution = solve_dock_layout(raw_work_area, &attached_requests, &quarantined)?;
+    let active_exclusions = runtime.active_exclusions_vec();
+    let solution = solve_dock_layout(raw_work_area, &attached_requests, &active_exclusions)?;
     let generation = runtime.bump_layout_generation();
     runtime.last_requests = requests.to_vec();
 
@@ -105,11 +107,6 @@ where
             .in_flight_by_gen
             .insert(generation, solution.reservations.clone());
     }
-
-    // Un-clamped three-source combined envelope check across committed + ALL
-    // unresolved in-flight generations + quarantined exclusions.
-    runtime.refresh_tiling_deferred(raw_work_area);
-    let tiling_deferred = runtime.is_tiling_deferred(raw_work_area);
 
     let mut pending_hwnds = HashMap::new();
     let mut dispatched_moves = Vec::new();
@@ -127,7 +124,7 @@ where
         if let Some(slot) = runtime.slots.get_mut(shrink_slot_id) {
             slot.last_error = Some("detached_display_too_small".into());
         }
-        if let Ok(Some(mv)) = detach_slot(runtime, shrink_slot_id, origin, now) {
+        if let Ok(Some(mv)) = detach_slot(runtime, shrink_slot_id, raw_work_area, origin, now) {
             dispatched_moves.push(mv);
         }
     }
@@ -167,6 +164,10 @@ where
         }
     }
 
+    // Prune any earlier in-flight generation whose queued moves were overwritten by
+    // this newer generation so superseded generations never leak reservations or memory.
+    runtime.prune_superseded_in_flight();
+
     if pending_hwnds.is_empty() {
         runtime.active_relayout = None;
         runtime.in_flight_by_gen.remove(&generation);
@@ -181,13 +182,15 @@ where
             failed_slots: Vec::new(),
             expanded_requests: HashMap::new(),
         });
+        runtime.refresh_tiling_deferred(raw_work_area);
     }
 
+    let tiling_deferred = runtime.is_tiling_deferred(raw_work_area);
     Ok(RelayoutDispatch {
         generation,
         dispatched_moves,
         detached_for_display_shrink: solution.detached_for_display_shrink,
-        tiling_deferred: runtime.is_tiling_deferred(raw_work_area) || tiling_deferred,
+        tiling_deferred,
     })
 }
 
@@ -335,24 +338,32 @@ where
     let mut dispatched = Vec::new();
 
     // 1. Roll back any live, non-quarantined failed slots through PendingMoveQueue.
+    //    `detach_slot_with_kind` records each `reserve_space` slot's actual occupied
+    //    edge strip in `pending_restore_exclusions` BEFORE `failed_generation` is
+    //    pruned or `committed_reservations` is replaced, preserving protection until
+    //    restoration verifies, enters quarantine, or is confirmed gone.
     for sid in failed_slots {
-        runtime.prune_in_flight_slot(failed_generation, sid);
         let is_quarantined = runtime.quarantined_exclusions.contains_key(sid)
             || runtime
                 .slots
                 .get(sid)
                 .is_some_and(|s| s.status == DockSlotStatus::Quarantined);
-        if is_quarantined {
-            continue;
-        }
-        if let Some(hwnd) = runtime.slots.get(sid).and_then(|s| s.attached_hwnd()) {
-            let origin = observe_origin(hwnd);
-            if let Ok(Some(mv)) =
-                detach_slot_with_kind(runtime, sid, origin, MoveKind::RollbackRestore, now)
-            {
-                dispatched.push(mv);
+        if !is_quarantined {
+            if let Some(hwnd) = runtime.slots.get(sid).and_then(|s| s.attached_hwnd()) {
+                let origin = observe_origin(hwnd);
+                if let Ok(Some(mv)) = detach_slot_with_kind(
+                    runtime,
+                    sid,
+                    raw_work_area,
+                    origin,
+                    MoveKind::RollbackRestore,
+                    now,
+                ) {
+                    dispatched.push(mv);
+                }
             }
         }
+        runtime.prune_in_flight_slot(failed_generation, sid);
     }
 
     // 2. Build G+1 requests for remaining healthy attached slots.
@@ -362,6 +373,7 @@ where
         .filter(|r| {
             !failed_slots.contains(&r.slot_id)
                 && !runtime.quarantined_exclusions.contains_key(&r.slot_id)
+                && !runtime.pending_restore_exclusions.contains_key(&r.slot_id)
                 && runtime.slots.get(&r.slot_id).is_some_and(|s| {
                     s.attached_hwnd().is_some() && s.status != DockSlotStatus::Quarantined
                 })
@@ -376,8 +388,10 @@ where
         .collect();
 
     // Drop the drained failed generation's in-flight entry (quarantined slots are
-    // already protected in `quarantined_exclusions`; healthy slots are moving into G+1).
+    // protected in `quarantined_exclusions`; rollback slots are protected in
+    // `pending_restore_exclusions`; healthy slots are moving into G+1).
     runtime.in_flight_by_gen.remove(&failed_generation);
+    runtime.prune_superseded_in_flight();
 
     if next_requests.is_empty() {
         let g_next = runtime.bump_layout_generation();
@@ -391,7 +405,7 @@ where
             dispatched.extend(dispatch.dispatched_moves);
         }
         Err(_) => {
-            // Quarantined exclusions alone exceed the tiling floor: keep tiling
+            // Active exclusions alone exceed the tiling floor: keep tiling
             // cleanly deferred (`WorkAreaConstrainedByQuarantine`) without clamping.
             runtime.refresh_tiling_deferred(raw_work_area);
         }
@@ -433,8 +447,8 @@ fn finalize_drained_relayout(
         };
     }
 
-    let quarantined = runtime.quarantined_exclusions_vec();
-    match validate_dock_reservation_set(raw_work_area, &entries, &quarantined) {
+    let active_exclusions = runtime.active_exclusions_vec();
+    match validate_dock_reservation_set(raw_work_area, &entries, &active_exclusions) {
         Ok(effective_work_area) => RelayoutCommitOutcome::ReadyToCommit {
             generation: active.generation,
             entries,

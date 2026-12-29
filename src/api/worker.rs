@@ -89,7 +89,13 @@ trait DockWorkerOps {
         kind: crate::core::dock::MoveKind,
         original_state: Option<&crate::platform::win32::OriginalWindowState>,
     );
-    fn run_deferred_retile(&mut self, inner: &mut Inner, area: crate::core::engine_core::Rect);
+    fn run_deferred_tiling(
+        &mut self,
+        inner: &mut Inner,
+        notifier: &NativeNotifier,
+        op: crate::api::dock::DeferredTilingOp,
+        area: crate::core::engine_core::Rect,
+    );
 }
 
 struct ProdDockWorkerOps;
@@ -147,18 +153,32 @@ impl DockWorkerOps for ProdDockWorkerOps {
         let _ = crate::platform::win32::place_window_once(h, next_outer, topmost, true);
     }
 
-    fn run_deferred_retile(&mut self, inner: &mut Inner, area: crate::core::engine_core::Rect) {
+    fn run_deferred_tiling(
+        &mut self,
+        inner: &mut Inner,
+        notifier: &NativeNotifier,
+        op: crate::api::dock::DeferredTilingOp,
+        area: crate::core::engine_core::Rect,
+    ) {
         if !inner.layout_enabled {
             return;
         }
-        let mut cfg = inner.draft.clone();
-        cfg.active_profile = inner.selected_profile.clone();
-        crate::platform::win32::retile(
-            &cfg,
-            area,
-            inner.dock_ownership.protected_hwnds(),
-            &mut inner.unsnap_cache,
-        );
+        match op {
+            crate::api::dock::DeferredTilingOp::Retile => {
+                let mut cfg = inner.draft.clone();
+                cfg.active_profile = inner.selected_profile.clone();
+                crate::platform::win32::retile(
+                    &cfg,
+                    area,
+                    inner.dock_ownership.protected_hwnds(),
+                    &mut inner.unsnap_cache,
+                );
+            }
+            crate::api::dock::DeferredTilingOp::ApplyProfile { name, launch } => {
+                let _ =
+                    super::commands::execute_deferred_profile_apply(inner, notifier, &name, launch);
+            }
+        }
     }
 }
 
@@ -326,15 +346,34 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
             | DockDispatchAction::QuarantineReconciled { .. } => {
                 reservations_changed = true;
             }
+            DockDispatchAction::ReconcileRelayoutNeeded { .. } => {
+                let reqs = inner.dock_runtime.last_requests.clone();
+                if !reqs.is_empty() {
+                    if let Ok(dispatch) = super::dock::relayout::plan_and_dispatch_relayout(
+                        &mut inner.dock_runtime,
+                        raw_area,
+                        &reqs,
+                        |h| ops.observe(h).map(|o| o.visible).unwrap_or(raw_area),
+                        now,
+                    ) {
+                        for mv in dispatch.dispatched_moves {
+                            let orig = inner.dock_runtime.original_state(mv.hwnd).copied();
+                            ops.dispatch_move(&mv, orig.as_ref());
+                        }
+                    }
+                }
+                reservations_changed = true;
+            }
             DockDispatchAction::MoveSettled { .. } => {}
         }
     }
 
-    if inner.dock_runtime.deferred_retile_pending {
+    if inner.dock_runtime.deferred_tiling_op.is_some() {
         if let Ok(area) = inner.effective_work_area_for_tiling() {
-            inner.dock_runtime.deferred_retile_pending = false;
-            ops.run_deferred_retile(inner, area);
-            reservations_changed = true;
+            if let Some(op) = inner.dock_runtime.deferred_tiling_op.take() {
+                ops.run_deferred_tiling(inner, notifier, op, area);
+                reservations_changed = true;
+            }
         }
     }
 
@@ -975,7 +1014,10 @@ mod tests {
         observed: std::collections::HashMap<isize, crate::core::dock::ObservedWindowState>,
         identity_result: crate::platform::win32::IdentityVerification,
         dispatched_restores: Vec<(isize, Option<crate::platform::win32::OriginalWindowState>)>,
-        deferred_retiles: Vec<crate::core::engine_core::Rect>,
+        deferred_ops: Vec<(
+            crate::api::dock::DeferredTilingOp,
+            crate::core::engine_core::Rect,
+        )>,
     }
 
     impl MockDockWorkerOps {
@@ -984,7 +1026,7 @@ mod tests {
                 observed: std::collections::HashMap::new(),
                 identity_result: crate::platform::win32::IdentityVerification::Match,
                 dispatched_restores: Vec::new(),
-                deferred_retiles: Vec::new(),
+                deferred_ops: Vec::new(),
             }
         }
     }
@@ -1026,12 +1068,14 @@ mod tests {
             }
         }
 
-        fn run_deferred_retile(
+        fn run_deferred_tiling(
             &mut self,
             _inner: &mut Inner,
+            _notifier: &NativeNotifier,
+            op: crate::api::dock::DeferredTilingOp,
             area: crate::core::engine_core::Rect,
         ) {
-            self.deferred_retiles.push(area);
+            self.deferred_ops.push((op, area));
         }
     }
 
@@ -1123,7 +1167,14 @@ mod tests {
                 _orig: Option<&crate::platform::win32::OriginalWindowState>,
             ) {
             }
-            fn run_deferred_retile(&mut self, _inner: &mut Inner, _area: Rect) {}
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
         }
 
         let handle = std::thread::spawn(move || {
@@ -1262,7 +1313,14 @@ mod tests {
                 _orig: Option<&crate::platform::win32::OriginalWindowState>,
             ) {
             }
-            fn run_deferred_retile(&mut self, _inner: &mut Inner, _area: Rect) {}
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
         }
 
         let handle = std::thread::spawn(move || {
@@ -1349,7 +1407,8 @@ mod tests {
             .unwrap();
 
         let t0 = Instant::now();
-        let mv = detach_slot(&mut inner.dock_runtime, "s1", dock_rect, t0)
+        let raw = inner.raw_work_area();
+        let mv = detach_slot(&mut inner.dock_runtime, "s1", raw, dock_rect, t0)
             .unwrap()
             .expect("detach move dispatched");
         assert!(mv.kind.is_restore());
@@ -1499,7 +1558,7 @@ mod tests {
         assert!(inner.applied_zone_rects().is_empty());
 
         // Simulate deferred retile request while relayout is in flight.
-        inner.dock_runtime.deferred_retile_pending = true;
+        inner.dock_runtime.deferred_tiling_op = Some(crate::api::dock::DeferredTilingOp::Retile);
 
         // Settle the Right move across two verification ticks -> deferral clears
         // and the deferred retile executes with the new safe work area.
@@ -1524,8 +1583,222 @@ mod tests {
         );
 
         assert!(!inner.is_tiling_deferred_for_dock_relayout());
-        assert!(!inner.dock_runtime.deferred_retile_pending);
-        assert_eq!(ops.deferred_retiles.len(), 1);
-        assert_eq!(ops.deferred_retiles[0].w, raw.w - wide_px);
+        assert!(inner.dock_runtime.deferred_tiling_op.is_none());
+        assert_eq!(ops.deferred_ops.len(), 1);
+        assert_eq!(
+            ops.deferred_ops[0].0,
+            crate::api::dock::DeferredTilingOp::Retile
+        );
+        assert_eq!(ops.deferred_ops[0].1.w, raw.w - wide_px);
+    }
+
+    #[test]
+    fn deferred_profile_apply_preserves_launch_semantics_and_metadata_via_production_worker() {
+        use crate::api::dock::relayout::plan_and_dispatch_relayout;
+        use crate::api::dock::{DeferredTilingOp, DockSlotStatus, ManagedSlotRuntime};
+        use crate::api::dto::ApplyIntent;
+        use crate::core::config::Profile;
+        use crate::core::dock::{
+            DockLayoutRequest, DockSide, ObservedWindowState, SlotDockReservation,
+        };
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::WindowIdentity;
+        use std::time::Duration;
+
+        let mut cfg = default_config();
+        cfg.profiles.insert(
+            "Coding".into(),
+            Profile {
+                name: "Coding".into(),
+                hotkey: String::new(),
+                zones: Vec::new(),
+            },
+        );
+        let mut inner = Inner::new(cfg);
+        let raw = inner.raw_work_area();
+        if raw.w < 1000 || raw.h < 600 {
+            return;
+        }
+        let (sse_tx, _sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+
+        let wide_px = ((raw.w - 480) / 2 + 60).min(raw.w - 480);
+        let old_rect = Rect {
+            x: raw.x,
+            y: raw.y,
+            w: wide_px,
+            h: raw.h,
+        };
+        let new_rect = Rect {
+            x: raw.x + raw.w - wide_px,
+            y: raw.y,
+            w: wide_px,
+            h: raw.h,
+        };
+
+        let epoch = inner.dock_runtime.next_identity_epoch();
+        let mut slot = ManagedSlotRuntime::new("wide", DockSide::Left, true);
+        slot.status = DockSlotStatus::Attached;
+        slot.identity_epoch = epoch;
+        slot.attached_identity = Some(WindowIdentity {
+            hwnd: 909,
+            pid: 66,
+            process_creation_time: 1066,
+            exe_path_normalized: "c:\\apps\\wide.exe".into(),
+            class_name: "WideWnd".into(),
+        });
+        inner.dock_runtime.slots.insert("wide".into(), slot);
+        inner
+            .dock_runtime
+            .committed_reservations
+            .push(SlotDockReservation {
+                slot_id: "wide".into(),
+                side: DockSide::Left,
+                extent_px: wide_px,
+                gap_px: 0,
+            });
+
+        let t0 = Instant::now();
+        let reqs = vec![DockLayoutRequest {
+            slot_id: "wide".into(),
+            side: DockSide::Right,
+            requested_px: wide_px,
+            min_px: 200,
+            max_px: wide_px,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+            allow_min_size_expand: false,
+        }];
+        let dispatch =
+            plan_and_dispatch_relayout(&mut inner.dock_runtime, raw, &reqs, |_| old_rect, t0)
+                .expect("wide relayout plan");
+        assert!(dispatch.tiling_deferred);
+
+        // Run through the PRODUCTION `run_worker_loop_with` scheduler with a custom
+        // `DockWorkerOps` that delegates `run_deferred_tiling` to the real
+        // `execute_deferred_profile_apply` path so we verify full end-to-end semantics.
+        struct DeferredApplyProdOps {
+            target: Rect,
+            captured_ops: Arc<std::sync::Mutex<Vec<DeferredTilingOp>>>,
+        }
+        impl DockWorkerOps for DeferredApplyProdOps {
+            fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+                Some(ObservedWindowState::new(self.target, false, false, false))
+            }
+            fn verify_identity(
+                &self,
+                _id: &WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &crate::core::dock::PendingMove,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: Rect,
+                _topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _orig: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                inner: &mut Inner,
+                notifier: &NativeNotifier,
+                op: DeferredTilingOp,
+                _area: Rect,
+            ) {
+                self.captured_ops.lock().unwrap().push(op.clone());
+                if let DeferredTilingOp::ApplyProfile { name, launch } = op {
+                    let _ = crate::api::commands::execute_deferred_profile_apply(
+                        inner, notifier, &name, launch,
+                    );
+                }
+            }
+        }
+
+        let captured_ops = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_clone = captured_ops.clone();
+        let (tx, rx) = mpsc::channel::<Command>();
+        let handle = std::thread::spawn(move || {
+            let mut ops = DeferredApplyProdOps {
+                target: new_rect,
+                captured_ops: captured_clone,
+            };
+            run_worker_loop_with(
+                rx,
+                inner,
+                sse_tx,
+                notifier,
+                shutdown,
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+                &mut ops,
+            )
+        });
+
+        // 1. Select "Coding" profile, then invoke LaunchArrange while relayout is deferred.
+        let (sel_tx, sel_rx) = oneshot::channel();
+        tx.send(Command {
+            payload: CommandPayload::ProfileSelect {
+                name: "Coding".into(),
+                discard_dirty: false,
+            },
+            reply: sel_tx,
+        })
+        .unwrap();
+        assert!(sel_rx.blocking_recv().unwrap().is_ok());
+
+        let (la_tx, la_rx) = oneshot::channel();
+        tx.send(Command {
+            payload: CommandPayload::LaunchArrange {
+                discard_dirty: false,
+            },
+            reply: la_tx,
+        })
+        .unwrap();
+        let la_res = la_rx.blocking_recv().unwrap();
+        assert!(
+            la_res.is_err(),
+            "LaunchArrange must defer while relayout is unsafe"
+        );
+
+        // 2. Wait for production worker verification ticks to settle the dock move
+        //    and execute the deferred ApplyProfile { name: "Coding", launch: true }.
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while captured_ops.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(tx);
+        let final_inner = handle.join().unwrap();
+
+        let ops_ran = captured_ops.lock().unwrap();
+        assert_eq!(
+            *ops_ran,
+            vec![DeferredTilingOp::ApplyProfile {
+                name: "Coding".into(),
+                launch: true,
+            }],
+            "deferred profile apply must preserve target profile name and launch=true semantics"
+        );
+        assert_eq!(final_inner.applied_profile, "Coding");
+        let last_apply = final_inner
+            .last_apply
+            .as_ref()
+            .expect("last_apply recorded after deferred profile apply");
+        assert_eq!(last_apply.profile, "Coding");
+        assert_eq!(last_apply.intent, ApplyIntent::LaunchArrange);
     }
 }

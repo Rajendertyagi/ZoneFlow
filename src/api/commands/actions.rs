@@ -149,7 +149,8 @@ pub(super) fn handle_action(
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
             let Ok(area) = inner.effective_work_area_for_tiling() else {
-                inner.dock_runtime.deferred_retile_pending = true;
+                inner.dock_runtime.deferred_tiling_op =
+                    Some(crate::api::dock::DeferredTilingOp::Retile);
                 inner.log("info", "Deferred retile until dock relayout settles");
                 return ok();
             };

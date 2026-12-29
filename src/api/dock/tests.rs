@@ -245,10 +245,14 @@ fn quarantine_blocks_concurrent_retry_detach_and_disable_until_reconciled() {
     )
     .unwrap()
     .is_none());
-    assert!(detach_slot(&mut runtime, "s1", stranded_right, t_timeout)
-        .unwrap()
-        .is_none());
-    assert!(disable_all_slots(&mut runtime, |_| Some(stranded_right), t_timeout).is_empty());
+    assert!(
+        detach_slot(&mut runtime, "s1", RAW_1080P, stranded_right, t_timeout)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        disable_all_slots(&mut runtime, RAW_1080P, |_| Some(stranded_right), t_timeout).is_empty()
+    );
     assert!(runtime.queue.is_quarantined(202));
 
     // Before quarantine check interval elapses, quarantine polling MUST NOT run.
@@ -502,6 +506,7 @@ fn original_window_state_preserved_across_rapid_relayout_and_reattach() {
     assert!(detach_slot(
         &mut runtime,
         "s1",
+        RAW_1080P,
         dock_rect,
         t0 + Duration::from_millis(10)
     )
@@ -1011,4 +1016,446 @@ fn display_shrink_enqueues_serialized_detach_restore_for_shed_slot() {
         Some("detached_display_too_small")
     );
     let _ = HashMap::<String, i32>::new();
+}
+
+#[test]
+fn superseded_generations_are_pruned_from_in_flight_reservations_without_leaking() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 400,
+        y: 200,
+        w: 600,
+        h: 600,
+    };
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::default();
+    attach_test_slot(
+        &mut runtime,
+        &mut ownership,
+        "wide",
+        610,
+        DockSide::Left,
+        origin,
+    );
+
+    // Gen 1: Left 400px (becomes active).
+    let req_left_400 = vec![DockLayoutRequest {
+        slot_id: "wide".into(),
+        side: DockSide::Left,
+        requested_px: 400,
+        min_px: 200,
+        max_px: 900,
+        gap_px: 0,
+        reserve_space: true,
+        is_percent: false,
+        allow_min_size_expand: false,
+    }];
+    let d1 = plan_and_dispatch_relayout(&mut runtime, RAW_1080P, &req_left_400, |_| origin, t0)
+        .expect("g1 plan");
+
+    // Gen 2: Right 800px (queued while Gen 1 is active).
+    let req_right_800 = vec![DockLayoutRequest {
+        slot_id: "wide".into(),
+        side: DockSide::Right,
+        requested_px: 800,
+        min_px: 200,
+        max_px: 900,
+        gap_px: 0,
+        reserve_space: true,
+        is_percent: false,
+        allow_min_size_expand: false,
+    }];
+    let d2 = plan_and_dispatch_relayout(
+        &mut runtime,
+        RAW_1080P,
+        &req_right_800,
+        |_| origin,
+        t0 + Duration::from_millis(5),
+    )
+    .expect("g2 plan");
+    assert!(runtime.in_flight_by_gen.contains_key(&d1.generation));
+    assert!(runtime.in_flight_by_gen.contains_key(&d2.generation));
+
+    // Gen 3: Left 350px (overwrites Gen 2 in PendingMoveQueue.queued).
+    // Gen 2's Right 800px reservation MUST be pruned immediately so it never leaks.
+    let req_left_350 = vec![DockLayoutRequest {
+        slot_id: "wide".into(),
+        side: DockSide::Left,
+        requested_px: 350,
+        min_px: 200,
+        max_px: 900,
+        gap_px: 0,
+        reserve_space: true,
+        is_percent: false,
+        allow_min_size_expand: false,
+    }];
+    let d3 = plan_and_dispatch_relayout(
+        &mut runtime,
+        RAW_1080P,
+        &req_left_350,
+        |_| origin,
+        t0 + Duration::from_millis(10),
+    )
+    .expect("g3 plan");
+
+    assert!(runtime.in_flight_by_gen.contains_key(&d1.generation));
+    assert!(
+        !runtime.in_flight_by_gen.contains_key(&d2.generation),
+        "superseded Gen 2 must be pruned from in_flight_by_gen"
+    );
+    assert!(runtime.in_flight_by_gen.contains_key(&d3.generation));
+    assert_eq!(
+        runtime.effective_work_area_checked(RAW_1080P).unwrap().w,
+        1920 - 400,
+        "superseded Right 800px must not reduce effective work area"
+    );
+
+    // Rapid burst of 20 replans must keep in_flight_by_gen bounded (at most active + queued = 2).
+    for i in 0..20 {
+        let req = vec![DockLayoutRequest {
+            slot_id: "wide".into(),
+            side: DockSide::Left,
+            requested_px: 300 + (i % 5) * 10,
+            min_px: 200,
+            max_px: 900,
+            gap_px: 0,
+            reserve_space: true,
+            is_percent: false,
+            allow_min_size_expand: false,
+        }];
+        let _ = plan_and_dispatch_relayout(
+            &mut runtime,
+            RAW_1080P,
+            &req,
+            |_| origin,
+            t0 + Duration::from_millis(20 + i as u64),
+        )
+        .expect("burst replan");
+        assert!(
+            runtime.in_flight_by_gen.len() <= 2,
+            "in_flight_by_gen must stay bounded across rapid replans"
+        );
+    }
+}
+
+#[test]
+fn rollback_restore_retains_occupied_geometry_protection_until_verified() {
+    let t0 = Instant::now();
+    let original_floating = Rect {
+        x: 100,
+        y: 100,
+        w: 500,
+        h: 500,
+    };
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::default();
+    attach_test_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        811,
+        DockSide::Right,
+        original_floating,
+    );
+
+    let req = vec![DockLayoutRequest {
+        slot_id: "s1".into(),
+        side: DockSide::Right,
+        requested_px: 300,
+        min_px: 200,
+        max_px: 600,
+        gap_px: 0,
+        reserve_space: true,
+        is_percent: false,
+        allow_min_size_expand: false,
+    }];
+    let d1 = plan_and_dispatch_relayout(&mut runtime, RAW_1080P, &req, |_| original_floating, t0)
+        .expect("plan");
+    let clamped_rect = Rect {
+        x: 1420,
+        y: 0,
+        w: 500,
+        h: 1040,
+    };
+    let _ = runtime.queue.finish_active(
+        811,
+        d1.dispatched_moves[0].tx_id,
+        crate::core::dock::MoveCompletion::Settled,
+        clamped_rect,
+        t0 + Duration::from_millis(80),
+    );
+    let outcome = record_relayout_settlement(
+        &mut runtime,
+        RAW_1080P,
+        d1.generation,
+        811,
+        clamped_rect,
+        true,
+    );
+    let (failed_slots, expanded) = match outcome {
+        RelayoutCommitOutcome::ReplanRequired {
+            failed_slots,
+            expanded_requests,
+            ..
+        } => (failed_slots, expanded_requests),
+        other => panic!("expected ReplanRequired, got {other:?}"),
+    };
+
+    // Roll back while window is still physically occupying Right 500px (1420..1920).
+    let t_rb = t0 + Duration::from_millis(90);
+    let rb_moves = replan_after_partial_failure(
+        &mut runtime,
+        RAW_1080P,
+        d1.generation,
+        &failed_slots,
+        &expanded,
+        |_| clamped_rect,
+        t_rb,
+    );
+    assert_eq!(rb_moves.len(), 1);
+    assert_eq!(rb_moves[0].kind, MoveKind::RollbackRestore);
+
+    // BEFORE restoration is verified, occupied Right 500px MUST remain protected!
+    assert!(runtime.pending_restore_exclusions.contains_key("s1"));
+    assert_eq!(
+        runtime.effective_work_area_checked(RAW_1080P).unwrap().w,
+        1920 - 500,
+        "occupied edge must remain protected while RollbackRestore is unverified"
+    );
+
+    // Once RollbackRestore verifies at original floating rect, protection releases cleanly.
+    let restored_obs = ObservedWindowState::new(original_floating, false, false, false);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t_rb + Duration::from_millis(40),
+        |_| Some(restored_obs),
+        |_| IdentityVerification::Match,
+    );
+    let step2 = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t_rb + Duration::from_millis(80),
+        |_| Some(restored_obs),
+        |_| IdentityVerification::Match,
+    );
+    assert!(step2.actions.iter().any(|a| matches!(
+        a,
+        DockDispatchAction::DetachCompleted {
+            kind: MoveKind::RollbackRestore,
+            ..
+        }
+    )));
+    assert!(runtime.pending_restore_exclusions.is_empty());
+    assert!(!ownership.is_dock_protected(811));
+    assert_eq!(
+        runtime.effective_work_area_checked(RAW_1080P).unwrap().w,
+        1920
+    );
+}
+
+#[test]
+fn quarantine_reconciliation_commits_verified_reservation_for_attached_slot() {
+    let t0 = Instant::now();
+    let stranded_right = Rect {
+        x: 1620,
+        y: 0,
+        w: 300,
+        h: 1040,
+    };
+    let target = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::default();
+    let epoch = attach_test_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        822,
+        DockSide::Right,
+        stranded_right,
+    );
+    let _ = enqueue_slot_move(
+        &mut runtime,
+        822,
+        stranded_right,
+        target,
+        target,
+        Some(false),
+        Some(false),
+        Some(true),
+        1,
+        epoch,
+        MoveKind::AttachOrRelayout,
+        t0,
+    )
+    .expect("dispatched");
+
+    // Timeout enters quarantine with 300px exclusion and zero committed reservations.
+    let t_timeout = t0 + Duration::from_millis(700);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t_timeout,
+        |_| {
+            Some(ObservedWindowState::new(
+                stranded_right,
+                false,
+                false,
+                false,
+            ))
+        },
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.queue.is_quarantined(822));
+    assert!(runtime.committed_reservations.is_empty());
+    assert_eq!(runtime.quarantined_exclusions["s1"].extent_px, 300);
+
+    // Reconcile quarantine at full target rect with no queued follow-up move.
+    let t_rec = t_timeout + QUARANTINE_RECONCILE_INTERVAL + Duration::from_millis(10);
+    let res = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t_rec,
+        |_| Some(ObservedWindowState::new(target, false, false, true)),
+        |_| IdentityVerification::Match,
+    );
+    assert!(res
+        .actions
+        .iter()
+        .any(|a| matches!(a, DockDispatchAction::QuarantineReconciled { .. })));
+    assert!(runtime.quarantined_exclusions.is_empty());
+    assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Attached);
+    assert_eq!(
+        runtime.committed_reservations.len(),
+        1,
+        "reconciled reserve_space dock MUST commit its verified reservation"
+    );
+    assert_eq!(runtime.committed_reservations[0].extent_px, 400);
+    assert_eq!(
+        runtime.effective_work_area_checked(RAW_1080P).unwrap().w,
+        1920 - 400
+    );
+}
+
+#[test]
+fn rapid_reattachment_preserves_identity_verification_for_active_transaction() {
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::default();
+    runtime.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+
+    let orig = OriginalWindowState::from_visible_rect(
+        Rect {
+            x: 100,
+            y: 100,
+            w: 500,
+            h: 500,
+        },
+        false,
+        false,
+        false,
+    );
+    let target = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+
+    // 1. Attach identity A (pid 42).
+    let id_a = test_identity(410, 42);
+    let mv1 = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        id_a.clone(),
+        orig,
+        target,
+        target,
+        None,
+        t0,
+    )
+    .unwrap()
+    .expect("first attach dispatched");
+    let epoch_a = runtime.slots["s1"].identity_epoch;
+    assert_eq!(mv1.identity_epoch, epoch_a);
+
+    // 2. Rapid re-attach of the EXACT same identity A while active MUST preserve epoch_a.
+    assert!(attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        id_a.clone(),
+        orig,
+        target,
+        target,
+        None,
+        t0 + Duration::from_millis(5),
+    )
+    .unwrap()
+    .is_none());
+    assert_eq!(runtime.slots["s1"].identity_epoch, epoch_a);
+
+    // 3. Rapid re-attach of a DIFFERENT identity B on the same HWND (recycled handle)
+    //    bumps slot.identity_epoch to epoch_b while epoch_a is STILL active in the queue.
+    let id_b = test_identity(410, 99);
+    assert!(attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        id_b.clone(),
+        orig,
+        target,
+        target,
+        None,
+        t0 + Duration::from_millis(10),
+    )
+    .unwrap()
+    .is_none());
+    let epoch_b = runtime.slots["s1"].identity_epoch;
+    assert_ne!(epoch_b, epoch_a);
+
+    // 4. Verification tick MUST still look up identity_a for the active epoch_a move,
+    //    confirm it gone, clear ONLY epoch_a's queue entry, and preserve epoch_b's slot attachment.
+    let mut verified_pids = Vec::new();
+    let res = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(40),
+        |_| Some(ObservedWindowState::rect_only(target)),
+        |id| {
+            verified_pids.push(id.pid);
+            if id.pid == 42 {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            } else {
+                IdentityVerification::Match
+            }
+        },
+    );
+    assert_eq!(
+        verified_pids,
+        vec![42],
+        "active prior transaction must still undergo identity verification"
+    );
+    assert!(res
+        .actions
+        .iter()
+        .any(|a| matches!(a, DockDispatchAction::IdentityGone { hwnd: 410, .. })));
+    assert_eq!(runtime.slots["s1"].identity_epoch, epoch_b);
+    assert_eq!(runtime.slots["s1"].attached_identity, Some(id_b));
+    assert!(ownership.is_dock_protected(410));
 }

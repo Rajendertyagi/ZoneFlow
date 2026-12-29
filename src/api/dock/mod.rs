@@ -83,11 +83,21 @@ pub struct ActiveRelayout {
     pub expanded_requests: HashMap<String, i32>,
 }
 
+/// Deferred tiling operation queued while `tiling_deferred_for_relayout` is active,
+/// preserving the exact semantics of the original command (`Retile` vs `Apply` vs
+/// `LaunchArrange`) until safe work area is restored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeferredTilingOp {
+    Retile,
+    ApplyProfile { name: String, launch: bool },
+}
+
 /// Authoritative headless dock runtime owned by [`crate::api::state::Inner`].
 ///
 /// Single source of truth for transactions, slot lifecycles, captured Win32
 /// [`OriginalWindowState`]s, committed reservations, cross-generation in-flight
-/// reservations, quarantined exclusions, and tiling-deferral state.
+/// reservations, quarantined exclusions, pending restore exclusions, and
+/// tiling-deferral state.
 #[derive(Clone, Debug, Default)]
 pub struct DockRuntime {
     pub queue: PendingMoveQueue,
@@ -97,17 +107,25 @@ pub struct DockRuntime {
     /// Authoritative committed slot reservations (mutated ONLY via atomic replacement).
     pub committed_reservations: Vec<SlotDockReservation>,
     /// Unresolved in-flight reservations preserved per layout generation until each slot
-    /// settles, enters quarantine, or is confirmed gone.
+    /// settles, is superseded by a newer generation, enters quarantine, or is confirmed gone.
     pub in_flight_by_gen: BTreeMap<u64, Vec<SlotDockReservation>>,
     /// Exact observed occupied edge strips of live stranded `Quarantined` slots,
     /// preserved across layout generations until reconciled or `ConfirmedGoneOrReplaced`.
     pub quarantined_exclusions: BTreeMap<String, QuarantinedExclusion>,
-    /// True when the un-clamped `(committed + all in_flight + quarantined)` envelope
-    /// temporarily leaves less than `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`, deferring tiling.
+    /// Exact observed occupied edge strips of slots currently undergoing unverified
+    /// `DetachRestore` or `RollbackRestore` so their occupied space remains protected
+    /// until restoration verifies, enters quarantine, or is confirmed gone.
+    pub pending_restore_exclusions: BTreeMap<String, QuarantinedExclusion>,
+    /// Preserved `(slot_id, WindowIdentity)` for active/queued/quarantined transactions
+    /// keyed by `(hwnd, identity_epoch)` so rapid reattachment or epoch transitions
+    /// never lose identity verification or slot attribution for still-active prior moves.
+    pub transaction_identities: HashMap<(isize, u64), (String, WindowIdentity)>,
+    /// True when the un-clamped `(committed + all in_flight + quarantined + pending_restore)`
+    /// envelope temporarily leaves less than `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`, deferring tiling.
     pub tiling_deferred_for_relayout: bool,
-    /// True when a retile/apply was deferred while `tiling_deferred_for_relayout` was set
-    /// and should run once safe work area is restored.
-    pub deferred_retile_pending: bool,
+    /// Deferred tiling operation queued while `tiling_deferred_for_relayout` was set,
+    /// executed with its original semantics once safe work area is restored.
+    pub deferred_tiling_op: Option<DeferredTilingOp>,
     /// Active coordinated multi-dock relayout, if any.
     pub active_relayout: Option<ActiveRelayout>,
     /// Last layout requests used to plan relayout (for G -> G+1 rollback/re-solve).
@@ -182,33 +200,85 @@ impl DockRuntime {
         !self.committed_reservations.is_empty()
             || !self.in_flight_by_gen.is_empty()
             || !self.quarantined_exclusions.is_empty()
+            || !self.pending_restore_exclusions.is_empty()
     }
 
     pub fn quarantined_exclusions_vec(&self) -> Vec<QuarantinedExclusion> {
         self.quarantined_exclusions.values().cloned().collect()
     }
 
-    /// Exact un-clamped three-source combined work area across committed reservations,
-    /// ALL unresolved in-flight generations, and preserved quarantined exclusions.
+    /// Combined active exclusions across `quarantined_exclusions` and unverified
+    /// `pending_restore_exclusions`, deduplicated by `slot_id` (keeping max extent).
+    pub fn active_exclusions_vec(&self) -> Vec<QuarantinedExclusion> {
+        let mut merged: BTreeMap<String, QuarantinedExclusion> =
+            self.quarantined_exclusions.clone();
+        for (sid, ex) in &self.pending_restore_exclusions {
+            merged
+                .entry(sid.clone())
+                .and_modify(|existing| {
+                    if ex.extent_px > existing.extent_px {
+                        *existing = ex.clone();
+                    }
+                })
+                .or_insert_with(|| ex.clone());
+        }
+        merged.into_values().collect()
+    }
+
+    /// Record the `(slot_id, WindowIdentity)` for a transaction `(hwnd, identity_epoch)`.
+    pub fn record_transaction_identity(
+        &mut self,
+        hwnd: isize,
+        identity_epoch: u64,
+        slot_id: String,
+        identity: WindowIdentity,
+    ) {
+        if identity_epoch > 0 {
+            self.transaction_identities
+                .insert((hwnd, identity_epoch), (slot_id, identity));
+        }
+    }
+
+    /// Prune transaction identity entries that are no longer referenced by any active,
+    /// queued, or quarantined move and no longer held by any managed slot.
+    pub fn prune_stale_transaction_identities(&mut self) {
+        let slots = &self.slots;
+        let queue = &self.queue;
+        self.transaction_identities.retain(|&(hwnd, epoch), _| {
+            queue.has_any_for_hwnd_epoch(hwnd, epoch)
+                || slots
+                    .values()
+                    .any(|s| s.attached_hwnd() == Some(hwnd) && s.identity_epoch == epoch)
+        });
+    }
+
+    /// Exact un-clamped combined work area across committed reservations,
+    /// ALL unresolved in-flight generations, quarantined exclusions, and unverified
+    /// pending-restore exclusions.
     pub fn effective_work_area_checked(&self, raw: Rect) -> Result<Rect, DockReservationError> {
         if !self.has_any_reservations() {
             return Ok(raw);
         }
         let in_flight_slices: Vec<&[SlotDockReservation]> =
             self.in_flight_by_gen.values().map(Vec::as_slice).collect();
-        let quar = self.quarantined_exclusions_vec();
-        combined_work_area_slots(raw, &self.committed_reservations, &in_flight_slices, &quar)
+        let active_exclusions = self.active_exclusions_vec();
+        combined_work_area_slots(
+            raw,
+            &self.committed_reservations,
+            &in_flight_slices,
+            &active_exclusions,
+        )
     }
 
     /// Whether affected tiling operations must be deferred because the combined
-    /// `(committed + all in_flight + quarantined)` envelope temporarily leaves
-    /// less than `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`.
+    /// `(committed + all in_flight + quarantined + pending_restore)` envelope
+    /// temporarily leaves less than `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`.
     pub fn is_tiling_deferred(&self, raw: Rect) -> bool {
         self.tiling_deferred_for_relayout || self.effective_work_area_checked(raw).is_err()
     }
 
     /// Re-evaluate and update `tiling_deferred_for_relayout` from the current
-    /// authoritative reservation + in-flight + quarantine envelope.
+    /// authoritative reservation + in-flight + exclusion envelope.
     pub fn refresh_tiling_deferred(&mut self, raw: Rect) {
         self.tiling_deferred_for_relayout = self.effective_work_area_checked(raw).is_err();
     }
@@ -224,13 +294,32 @@ impl DockRuntime {
         }
     }
 
+    /// Prune any `in_flight_by_gen` reservation entries whose slot no longer has an
+    /// active or queued move in [`PendingMoveQueue`] for that layout generation.
+    ///
+    /// Prevents superseded generations (whose queued moves were overwritten by a newer
+    /// generation) from leaking permanent reservations or unbounded memory.
+    pub fn prune_superseded_in_flight(&mut self) {
+        let slots = &self.slots;
+        let queue = &self.queue;
+        self.in_flight_by_gen.retain(|&gen, list| {
+            list.retain(|res| {
+                slots
+                    .get(&res.slot_id)
+                    .and_then(|s| s.attached_hwnd())
+                    .is_some_and(|hwnd| queue.has_move_for_generation(gen, hwnd))
+            });
+            !list.is_empty()
+        });
+    }
+
     /// Atomically validate and replace `committed_reservations` for `generation`.
     ///
     /// Rejects stale generations (`generation < self.layout_generation`), validates
-    /// every reservation against its actual landed visible rect and preserved
-    /// `quarantined_exclusions`, swaps `committed_reservations` all-or-nothing,
-    /// prunes `in_flight_by_gen[generation]` (preserving any older unresolved
-    /// generations), and refreshes `tiling_deferred_for_relayout`.
+    /// every reservation against its actual landed visible rect and preserved active
+    /// exclusions (`quarantined_exclusions` + `pending_restore_exclusions`), swaps
+    /// `committed_reservations` all-or-nothing, prunes `in_flight_by_gen[generation]`
+    /// and any superseded generations, and refreshes `tiling_deferred_for_relayout`.
     pub fn replace_committed_reservations(
         &mut self,
         raw: Rect,
@@ -240,13 +329,14 @@ impl DockRuntime {
         if generation < self.layout_generation {
             return Err("stale_layout_generation".into());
         }
-        let quar = self.quarantined_exclusions_vec();
-        let next_area =
-            validate_dock_reservation_set(raw, &entries, &quar).map_err(|e| format!("{e:?}"))?;
+        let active_exclusions = self.active_exclusions_vec();
+        let next_area = validate_dock_reservation_set(raw, &entries, &active_exclusions)
+            .map_err(|e| format!("{e:?}"))?;
         let next_committed: Vec<SlotDockReservation> =
             entries.into_iter().map(|(r, _)| r).collect();
         self.committed_reservations = next_committed;
         self.in_flight_by_gen.remove(&generation);
+        self.prune_superseded_in_flight();
         self.refresh_tiling_deferred(raw);
         Ok(next_area)
     }

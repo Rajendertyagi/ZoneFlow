@@ -7,6 +7,7 @@
 mod actions;
 mod auto_snap;
 mod profiles;
+pub(crate) use profiles::execute_deferred_profile_apply;
 mod settings;
 mod zones;
 
