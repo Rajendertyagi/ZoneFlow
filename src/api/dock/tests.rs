@@ -1450,8 +1450,8 @@ fn rapid_reattachment_preserves_identity_verification_for_active_transaction() {
     );
     assert_eq!(
         verified_pids,
-        vec![42],
-        "active prior transaction must still undergo identity verification"
+        vec![42, 99],
+        "both active prior transaction (42) and promoted newer transaction (99) must undergo identity verification"
     );
     assert!(res
         .actions
@@ -1829,4 +1829,497 @@ fn recycled_hwnd_restarts_newer_transaction_with_own_captured_original_state() {
     assert_eq!(detach_mv.desired_visible, orig_b.visible_rect);
     assert_eq!(detach_mv.expected_zoomed, Some(orig_b.was_zoomed));
     assert_eq!(detach_mv.expected_topmost, Some(orig_b.was_topmost));
+}
+
+#[test]
+fn superseding_partially_landed_generation_retains_physically_occupied_reservation() {
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    let s1_orig = Rect {
+        x: 500,
+        y: 200,
+        w: 600,
+        h: 500,
+    };
+    let s2_orig = Rect {
+        x: 600,
+        y: 250,
+        w: 600,
+        h: 400,
+    };
+    attach_test_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        501,
+        DockSide::Right,
+        s1_orig,
+    );
+    attach_test_slot(
+        &mut runtime,
+        &mut ownership,
+        "s2",
+        502,
+        DockSide::Bottom,
+        s2_orig,
+    );
+
+    // Gen 1: s1 on Right (300px), s2 on Bottom (200px).
+    let reqs_g1 = vec![
+        DockLayoutRequest {
+            slot_id: "s1".into(),
+            side: DockSide::Right,
+            requested_px: 300,
+            min_px: 150,
+            max_px: 500,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: true,
+            allow_min_size_expand: false,
+        },
+        DockLayoutRequest {
+            slot_id: "s2".into(),
+            side: DockSide::Bottom,
+            requested_px: 200,
+            min_px: 100,
+            max_px: 400,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: true,
+            allow_min_size_expand: false,
+        },
+    ];
+    let d1 = plan_and_dispatch_relayout(
+        &mut runtime,
+        RAW_1080P,
+        &reqs_g1,
+        |h| if h == 501 { s1_orig } else { s2_orig },
+        t0,
+    )
+    .unwrap();
+    let s1_g1_rect = d1
+        .dispatched_moves
+        .iter()
+        .find(|m| m.hwnd == 501)
+        .unwrap()
+        .desired_visible;
+
+    // Physically land s1 in Gen 1 while s2 remains in-flight (not landed yet).
+    let obs_s1_g1 = ObservedWindowState::new(s1_g1_rect, false, false, false);
+    let obs_s2_stuck = ObservedWindowState::new(s2_orig, false, false, false);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(40),
+        |h| Some(if h == 501 { obs_s1_g1 } else { obs_s2_stuck }),
+        |_| IdentityVerification::Match,
+    );
+    let step2 = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(80),
+        |h| Some(if h == 501 { obs_s1_g1 } else { obs_s2_stuck }),
+        |_| IdentityVerification::Match,
+    );
+    assert!(step2.actions.iter().any(|a| matches!(
+        a,
+        DockDispatchAction::MoveSettled {
+            hwnd: 501,
+            clamped: false,
+            ..
+        }
+    )));
+    let out1 = record_relayout_settlement(
+        &mut runtime,
+        RAW_1080P,
+        d1.generation,
+        501,
+        s1_g1_rect,
+        false,
+    );
+    assert!(matches!(
+        out1,
+        RelayoutCommitOutcome::InProgress { remaining: 1 }
+    ));
+    assert!(runtime.committed_reservations.is_empty());
+
+    // Now Gen 2 supersedes Gen 1: s1 moves from Right (300px) to Left (300px), s2 stays Bottom (200px).
+    let reqs_g2 = vec![
+        DockLayoutRequest {
+            slot_id: "s1".into(),
+            side: DockSide::Left,
+            requested_px: 300,
+            min_px: 150,
+            max_px: 500,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: true,
+            allow_min_size_expand: false,
+        },
+        reqs_g1[1].clone(),
+    ];
+    let d2 = plan_and_dispatch_relayout(
+        &mut runtime,
+        RAW_1080P,
+        &reqs_g2,
+        |h| if h == 501 { s1_g1_rect } else { s2_orig },
+        t0 + Duration::from_millis(90),
+    )
+    .unwrap();
+    let s1_g2_rect = d2
+        .dispatched_moves
+        .iter()
+        .find(|m| m.hwnd == 501)
+        .unwrap()
+        .desired_visible;
+
+    // CRITICAL: s1 is STILL physically sitting on the Right (300px) from Gen 1 while Gen 2
+    // is moving it to the Left (300px). Both Right 300px AND Left 300px MUST be protected!
+    let eff_mid = runtime
+        .effective_work_area_checked(RAW_1080P)
+        .expect("effective area valid");
+    assert_eq!(eff_mid.x, 300, "Gen 2 Left 300px must be protected");
+    assert_eq!(
+        eff_mid.w,
+        1920 - 300 - 300,
+        "Gen 1 physically occupied Right 300px must remain protected until Gen 2 lands"
+    );
+
+    // Once s1 physically lands in Gen 2 (Left 300px), Gen 1's Right 300px reservation MUST be pruned!
+    let obs_s1_g2 = ObservedWindowState::new(s1_g2_rect, false, false, false);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(130),
+        |h| Some(if h == 501 { obs_s1_g2 } else { obs_s2_stuck }),
+        |_| IdentityVerification::Match,
+    );
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(170),
+        |h| Some(if h == 501 { obs_s1_g2 } else { obs_s2_stuck }),
+        |_| IdentityVerification::Match,
+    );
+    let _ = record_relayout_settlement(
+        &mut runtime,
+        RAW_1080P,
+        d2.generation,
+        501,
+        s1_g2_rect,
+        false,
+    );
+    let eff_after_s1_g2 = runtime
+        .effective_work_area_checked(RAW_1080P)
+        .expect("effective area valid");
+    assert_eq!(eff_after_s1_g2.x, 300);
+    assert_eq!(
+        eff_after_s1_g2.w,
+        1920 - 300,
+        "Gen 1 Right 300px must be released once s1 has verified landing in Gen 2"
+    );
+}
+
+#[test]
+fn promoted_recycled_hwnd_verifies_newer_identity_before_dispatch() {
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+    let orig_a = OriginalWindowState::from_visible_rect(
+        Rect {
+            x: 100,
+            y: 100,
+            w: 500,
+            h: 500,
+        },
+        false,
+        false,
+        false,
+    );
+    let orig_b = OriginalWindowState::from_visible_rect(
+        Rect {
+            x: 300,
+            y: 200,
+            w: 600,
+            h: 500,
+        },
+        false,
+        false,
+        false,
+    );
+    let target = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+
+    // Case 1: Window A (pid 42) active on HWND 511, Window B (pid 99) queued on recycled HWND 511,
+    // and BOTH A and B are ConfirmedGoneOrReplaced before promotion.
+    runtime.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+    runtime.slots.insert(
+        "s2".into(),
+        ManagedSlotRuntime::new("s2", DockSide::Right, true),
+    );
+    let id_a = test_identity(511, 42);
+    let id_b = test_identity(511, 99);
+    let _ = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        id_a,
+        orig_a,
+        target,
+        target,
+        None,
+        t0,
+    )
+    .unwrap()
+    .expect("A dispatched");
+    assert!(attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        id_b,
+        orig_b,
+        target,
+        target,
+        None,
+        t0 + Duration::from_millis(10),
+    )
+    .unwrap()
+    .is_none());
+
+    let res = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(40),
+        |_| {
+            Some(ObservedWindowState::new(
+                orig_b.visible_rect,
+                false,
+                false,
+                false,
+            ))
+        },
+        |_| IdentityVerification::ConfirmedGoneOrReplaced,
+    );
+    assert!(
+        !res.actions
+            .iter()
+            .any(|a| matches!(a, DockDispatchAction::DispatchMove(mv) if mv.hwnd == 511)),
+        "must NOT dispatch promoted move when newer recycled-HWND identity is ConfirmedGoneOrReplaced"
+    );
+    assert!(runtime.queue.active(511).is_none());
+    assert!(runtime.queue.queued(511).is_none());
+    assert!(!ownership.is_dock_protected(511));
+
+    // Case 2: Window A2 (pid 43) on HWND 512 is ConfirmedGoneOrReplaced, while queued Window B2
+    // (pid 100) fails identity verification with QueryFailure -> MUST fail closed without dispatch!
+    let id_a2 = test_identity(512, 43);
+    let id_b2 = test_identity(512, 100);
+    let _ = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s2",
+        id_a2,
+        orig_a,
+        target,
+        target,
+        None,
+        t0,
+    )
+    .unwrap()
+    .expect("A2 dispatched");
+    assert!(attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s2",
+        id_b2,
+        orig_b,
+        target,
+        target,
+        None,
+        t0 + Duration::from_millis(10),
+    )
+    .unwrap()
+    .is_none());
+
+    let res2 = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(40),
+        |_| {
+            Some(ObservedWindowState::new(
+                orig_b.visible_rect,
+                false,
+                false,
+                false,
+            ))
+        },
+        |id| {
+            if id.pid == 43 {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            } else {
+                IdentityVerification::QueryFailure
+            }
+        },
+    );
+    assert!(
+        !res2
+            .actions
+            .iter()
+            .any(|a| matches!(a, DockDispatchAction::DispatchMove(mv) if mv.hwnd == 512)),
+        "must NOT dispatch promoted move on QueryFailure"
+    );
+    assert!(ownership.is_dock_protected(512));
+    assert_eq!(runtime.slots["s2"].status, DockSlotStatus::Degraded);
+}
+
+#[test]
+fn clamped_restore_retains_ownership_and_occupied_protection() {
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    let orig = OriginalWindowState::from_visible_rect(
+        Rect {
+            x: 100,
+            y: 100,
+            w: 800,
+            h: 600,
+        },
+        false,
+        false,
+        false,
+    );
+    let docked_rect = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+
+    // Attach s1 (Right 400px, HWND 521) and settle it at docked_rect.
+    runtime.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+    let mv = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        test_identity(521, 5210),
+        orig,
+        docked_rect,
+        docked_rect,
+        None,
+        t0,
+    )
+    .unwrap()
+    .expect("attach dispatched");
+    let epoch = mv.identity_epoch;
+    let obs_docked = ObservedWindowState::new(docked_rect, false, false, false);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(40),
+        |_| Some(obs_docked),
+        |_| IdentityVerification::Match,
+    );
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(80),
+        |_| Some(obs_docked),
+        |_| IdentityVerification::Match,
+    );
+    runtime.committed_reservations.push(SlotDockReservation {
+        slot_id: "s1".into(),
+        side: DockSide::Right,
+        extent_px: 400,
+        gap_px: 0,
+    });
+
+    // Initiate DetachRestore to orig (100, 100, 800, 600).
+    let t1 = t0 + Duration::from_millis(100);
+    let _detach_mv = detach_slot(&mut runtime, "s1", RAW_1080P, docked_rect, t1)
+        .unwrap()
+        .expect("detach dispatched");
+
+    // Simulate app clamping/refusing the restore: on each retry attempt the app shifts slightly
+    // (still occupying the Right dock strip!) and settles clamped until ClampedByApp fires.
+    let mut actions = Vec::new();
+    for step in 1..=20u64 {
+        let attempt = runtime
+            .queue
+            .active(521)
+            .map(|m| m.attempt as i32)
+            .unwrap_or(3);
+        let clamped_rect = Rect {
+            x: 1480 - (attempt - 1) * 4,
+            y: 0,
+            w: 440 + (attempt - 1) * 4,
+            h: 1040,
+        };
+        let obs_clamped = ObservedWindowState::new(clamped_rect, false, false, false);
+        let res = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t1 + Duration::from_millis(40 * step),
+            |_| Some(obs_clamped),
+            |_| IdentityVerification::Match,
+        );
+        actions.extend(res.actions);
+        if runtime.queue.active(521).is_none() {
+            break;
+        }
+    }
+
+    assert!(
+        runtime.queue.active(521).is_none(),
+        "restore move must finish settling after ClampedByApp"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, DockDispatchAction::DetachCompleted { hwnd: 521, .. })),
+        "ClampedByApp restore MUST NOT emit DetachCompleted"
+    );
+    assert!(
+        ownership.is_dock_protected(521),
+        "ownership MUST NOT be released when restoration was clamped by app"
+    );
+    assert_eq!(
+        runtime.original_state(521, epoch),
+        Some(&orig),
+        "preserved OriginalWindowState must remain intact after clamped restore"
+    );
+    assert!(
+        runtime.occupied_exclusions.contains_key("s1"),
+        "occupied geometry protection must remain active while clamped window still overlaps dock strip"
+    );
+    let eff = runtime
+        .effective_work_area_checked(RAW_1080P)
+        .expect("effective area valid");
+    assert!(
+        eff.w <= 1920 - 440,
+        "clamped window's actual right strip must remain protected, got eff.w={}",
+        eff.w
+    );
+    assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Degraded);
 }

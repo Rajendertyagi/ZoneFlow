@@ -282,6 +282,9 @@ pub fn detach_slot_with_kind(
     }
     // Transfer protection cleanly for this slot from `in_flight_by_gen` to
     // `occupied_exclusions` without pruning other slots in an active/draining relayout.
+    if let Some(slot) = runtime.slots.get_mut(slot_id) {
+        slot.last_landed_generation = None;
+    }
     let gens: Vec<u64> = runtime.in_flight_by_gen.keys().copied().collect();
     for g in gens {
         runtime.prune_in_flight_slot(g, slot_id);
@@ -432,6 +435,7 @@ pub fn handle_identity_verification(
                 if slot.attached_hwnd() == Some(hwnd) && slot.identity_epoch == identity_epoch {
                     slot.attached_identity = None;
                     slot.last_landed_rect = None;
+                    slot.last_landed_generation = None;
                     slot.status = DockSlotStatus::Watching;
                     slot.last_error = None;
                     cleared_slot_ids.push(slot.slot_id.clone());
@@ -538,9 +542,16 @@ where
                         hwnd,
                         layout_generation: active_snapshot.layout_generation,
                     });
-                    if let Some(next_mv) =
-                        promote_queued_after_identity_gone(runtime, hwnd, &mut observe, now)
-                    {
+                    if let Some(next_mv) = promote_queued_after_identity_gone(
+                        runtime,
+                        ownership,
+                        raw_work_area,
+                        hwnd,
+                        &mut observe,
+                        &mut verify_identity,
+                        now,
+                        &mut out,
+                    ) {
                         out.actions.push(DockDispatchAction::DispatchMove(next_mv));
                         out.state_changed = true;
                     }
@@ -630,27 +641,88 @@ where
                     .cloned();
 
                 if active_snapshot.kind.is_restore() {
-                    complete_restore_settlement(
-                        runtime,
-                        ownership,
-                        raw_work_area,
-                        slot_id,
-                        hwnd,
-                        active_snapshot.identity_epoch,
-                        active_snapshot.kind,
-                        promoted,
-                        &mut out,
-                    );
+                    if !clamped || promoted.is_some() {
+                        complete_restore_settlement(
+                            runtime,
+                            ownership,
+                            raw_work_area,
+                            slot_id,
+                            hwnd,
+                            active_snapshot.identity_epoch,
+                            active_snapshot.kind,
+                            promoted,
+                            &mut out,
+                        );
+                    } else {
+                        // ClampedByApp restoration failed to restore the window to its
+                        // OriginalWindowState: NEVER release ownership or drop
+                        // OriginalWindowState; retain exact occupied geometry protection
+                        // from the observed landed rect and mark the slot Degraded.
+                        let (side, occupied_strip) = match slot_id.as_deref() {
+                            Some(sid) => {
+                                let side = runtime
+                                    .slots
+                                    .get(sid)
+                                    .map(|s| s.side)
+                                    .unwrap_or(DockSide::Right);
+                                let strip = occupied_strip_for_slot(
+                                    runtime,
+                                    sid,
+                                    side,
+                                    raw_work_area,
+                                    landed,
+                                );
+                                (side, strip)
+                            }
+                            None => (DockSide::Right, landed),
+                        };
+                        let sid_label = slot_id.clone().unwrap_or_else(|| format!("hwnd-{hwnd}"));
+                        if let Some(ex) = quarantined_exclusion_from_observed(
+                            sid_label.clone(),
+                            side,
+                            raw_work_area,
+                            landed,
+                            occupied_strip,
+                        ) {
+                            runtime.occupied_exclusions.insert(sid_label, ex);
+                        } else {
+                            runtime.occupied_exclusions.remove(&sid_label);
+                        }
+                        if let Some(ref sid) = slot_id {
+                            if let Some(slot) = runtime.slots.get_mut(sid) {
+                                if slot.attached_hwnd() == Some(hwnd)
+                                    && slot.identity_epoch == active_snapshot.identity_epoch
+                                {
+                                    slot.last_landed_rect = Some(landed);
+                                    slot.status = DockSlotStatus::Degraded;
+                                    slot.last_error = Some("restore_clamped_by_app".into());
+                                }
+                            }
+                        }
+                        runtime.prune_superseded_in_flight();
+                        runtime.prune_stale_transaction_identities();
+                        runtime.refresh_tiling_deferred(raw_work_area);
+                        out.actions.push(DockDispatchAction::MoveSettled {
+                            slot_id,
+                            tx_id: active_snapshot.tx_id,
+                            hwnd,
+                            layout_generation: active_snapshot.layout_generation,
+                            landed,
+                            clamped: true,
+                            stale_generation: false,
+                        });
+                        out.state_changed = true;
+                    }
                 } else {
                     let stale_generation = active_snapshot.layout_generation > 0
                         && active_snapshot.layout_generation < current_gen;
                     if let Some(ref sid) = slot_id {
-                        if stale_generation {
-                            runtime.prune_in_flight_slot(active_snapshot.layout_generation, sid);
-                            runtime.refresh_tiling_deferred(raw_work_area);
-                        }
                         if let Some(slot) = runtime.slots.get_mut(sid) {
                             slot.last_landed_rect = Some(landed);
+                            if active_snapshot.layout_generation > 0 {
+                                slot.last_landed_generation =
+                                    Some(active_snapshot.layout_generation);
+                            }
                             if !stale_generation && slot.status != DockSlotStatus::Quarantined {
                                 slot.status = if clamped {
                                     DockSlotStatus::Degraded
@@ -659,9 +731,26 @@ where
                                 };
                             }
                         }
+                        if stale_generation && clamped {
+                            let side = runtime
+                                .slots
+                                .get(sid)
+                                .map(|s| s.side)
+                                .unwrap_or(DockSide::Right);
+                            let extent_px = match side {
+                                DockSide::Left | DockSide::Right => landed.w,
+                                DockSide::Top | DockSide::Bottom => landed.h,
+                            };
+                            runtime.update_in_flight_extent(
+                                active_snapshot.layout_generation,
+                                sid,
+                                extent_px,
+                            );
+                        }
                     }
                     runtime.prune_superseded_in_flight();
                     runtime.prune_stale_transaction_identities();
+                    runtime.refresh_tiling_deferred(raw_work_area);
                     out.actions.push(DockDispatchAction::MoveSettled {
                         slot_id,
                         tx_id: active_snapshot.tx_id,
@@ -720,9 +809,16 @@ where
                             hwnd,
                             layout_generation: 0,
                         });
-                        if let Some(next_mv) =
-                            promote_queued_after_identity_gone(runtime, hwnd, &mut observe, now)
-                        {
+                        if let Some(next_mv) = promote_queued_after_identity_gone(
+                            runtime,
+                            ownership,
+                            raw_work_area,
+                            hwnd,
+                            &mut observe,
+                            &mut verify_identity,
+                            now,
+                            &mut out,
+                        ) {
                             out.actions.push(DockDispatchAction::DispatchMove(next_mv));
                             out.state_changed = true;
                         }
@@ -959,6 +1055,7 @@ fn complete_restore_settlement(
             if slot.attached_hwnd() == Some(hwnd) && slot.identity_epoch == identity_epoch {
                 slot.attached_identity = None;
                 slot.last_landed_rect = None;
+                slot.last_landed_generation = None;
                 slot.status = match kind {
                     MoveKind::DetachRestore => DockSlotStatus::Disabled,
                     MoveKind::RollbackRestore => DockSlotStatus::Degraded,
@@ -979,28 +1076,96 @@ fn complete_restore_settlement(
 }
 
 /// Promote a queued move belonging to a newer identity epoch on a recycled HWND
-/// after the prior epoch was confirmed gone.
-fn promote_queued_after_identity_gone<FObs>(
+/// after the prior epoch was confirmed gone — ONLY after verifying the newer
+/// window's identity via `verify_identity`.
+#[allow(clippy::too_many_arguments)]
+fn promote_queued_after_identity_gone<FObs, FId>(
     runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    raw_work_area: Rect,
     hwnd: isize,
     observe: &mut FObs,
+    verify_identity: &mut FId,
     now: Instant,
+    out: &mut VerificationStepResult,
 ) -> Option<PendingMove>
 where
     FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
 {
-    let queued_meta = runtime
-        .queue
-        .queued(hwnd)
-        .map(|m| (m.identity_epoch, m.desired_visible))?;
+    let (queued_tx_id, queued_epoch, queued_desired, queued_gen) =
+        runtime.queue.queued(hwnd).map(|m| {
+            (
+                m.tx_id,
+                m.identity_epoch,
+                m.desired_visible,
+                m.layout_generation,
+            )
+        })?;
+
+    let queued_slot_meta = find_slot_for_hwnd_epoch(runtime, hwnd, queued_epoch);
+    let Some((queued_slot_id, Some(queued_identity))) = queued_slot_meta else {
+        // Fail closed: never promote/dispatch without a verifiable window identity.
+        let _ =
+            runtime
+                .queue
+                .clear_if_identity_gone_scoped(hwnd, queued_tx_id, queued_epoch, false);
+        runtime.prune_superseded_in_flight();
+        runtime.prune_stale_transaction_identities();
+        return None;
+    };
+
+    match verify_identity(&queued_identity) {
+        IdentityVerification::Match => {}
+        IdentityVerification::ConfirmedGoneOrReplaced => {
+            let _ = handle_identity_verification(
+                runtime,
+                ownership,
+                raw_work_area,
+                hwnd,
+                queued_epoch,
+                IdentityVerification::ConfirmedGoneOrReplaced,
+            );
+            out.actions.push(DockDispatchAction::IdentityGone {
+                slot_id: Some(queued_slot_id),
+                hwnd,
+                layout_generation: queued_gen,
+            });
+            out.state_changed = true;
+            return None;
+        }
+        IdentityVerification::QueryFailure => {
+            // Fail closed: preserve ownership/reservations, mark slot Degraded,
+            // and drop the un-dispatched queued move so it never dispatches unverified.
+            let _ = handle_identity_verification(
+                runtime,
+                ownership,
+                raw_work_area,
+                hwnd,
+                queued_epoch,
+                IdentityVerification::QueryFailure,
+            );
+            let _ = runtime.queue.clear_if_identity_gone_scoped(
+                hwnd,
+                queued_tx_id,
+                queued_epoch,
+                false,
+            );
+            runtime.prune_superseded_in_flight();
+            runtime.prune_stale_transaction_identities();
+            out.state_changed = true;
+            return None;
+        }
+    }
+
     let origin = observe(hwnd)
         .map(|o| o.visible)
         .or_else(|| {
             runtime
-                .original_state(hwnd, queued_meta.0)
+                .original_state(hwnd, queued_epoch)
                 .map(|s| s.visible_rect)
         })
-        .unwrap_or(queued_meta.1);
+        .unwrap_or(queued_desired);
     runtime
         .queue
         .promote_queued_if_idle(hwnd, origin, now)

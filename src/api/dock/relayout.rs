@@ -205,6 +205,7 @@ pub fn record_relayout_settlement(
     clamped: bool,
 ) -> RelayoutCommitOutcome {
     let mut landed_extent_update: Option<(String, i32)> = None;
+    let mut settled_slot_id: Option<String> = None;
     let remaining = {
         let Some(active) = runtime.active_relayout.as_mut() else {
             return RelayoutCommitOutcome::StaleOrInactive;
@@ -214,6 +215,7 @@ pub fn record_relayout_settlement(
         }
         if let Some(slot_id) = active.pending_hwnds.remove(&hwnd) {
             active.landed_rects.insert(slot_id.clone(), landed);
+            settled_slot_id = Some(slot_id.clone());
 
             if let Some(planned_res) = active
                 .planned_reservations
@@ -250,8 +252,17 @@ pub fn record_relayout_settlement(
         active.pending_hwnds.len()
     };
 
+    if let Some(ref sid) = settled_slot_id {
+        if let Some(slot) = runtime.slots.get_mut(sid) {
+            slot.last_landed_rect = Some(landed);
+            slot.last_landed_generation = Some(generation);
+        }
+    }
     if let Some((sid, extent_px)) = landed_extent_update {
         runtime.update_in_flight_extent(generation, &sid, extent_px);
+    }
+    if settled_slot_id.is_some() {
+        runtime.prune_superseded_in_flight();
         runtime.refresh_tiling_deferred(raw_work_area);
     }
 
@@ -416,7 +427,6 @@ where
 
     match plan_and_dispatch_relayout(runtime, raw_work_area, &next_requests, observe_origin, now) {
         Ok(dispatch) => {
-            runtime.in_flight_by_gen.remove(&failed_generation);
             runtime.prune_superseded_in_flight();
             dispatched.extend(dispatch.dispatched_moves);
         }

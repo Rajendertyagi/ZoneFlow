@@ -45,6 +45,10 @@ pub struct ManagedSlotRuntime {
     pub attached_identity: Option<WindowIdentity>,
     pub identity_epoch: u64,
     pub last_landed_rect: Option<Rect>,
+    /// Layout generation in which this slot most recently physically landed,
+    /// retained until superseded by a newer verified landing, atomic commit,
+    /// detach, or confirmed window disappearance.
+    pub last_landed_generation: Option<u64>,
     pub last_error: Option<String>,
 }
 
@@ -58,6 +62,7 @@ impl ManagedSlotRuntime {
             attached_identity: None,
             identity_epoch: 0,
             last_landed_rect: None,
+            last_landed_generation: None,
             last_error: None,
         }
     }
@@ -324,11 +329,10 @@ impl DockRuntime {
     ///    still participating in `active_relayout` (either still pending or
     ///    already landed awaiting atomic commitment of `gen`), OR
     /// 2. The slot's attached HWND still has an active or queued move for `gen`
-    ///    in [`PendingMoveQueue`].
-    ///
-    /// Preserves every settled slot's occupied geometry during intermediate
-    /// multi-window transitions until atomic commitment or rollback, while still
-    /// pruning superseded generations whose queued moves were overwritten.
+    ///    in [`PendingMoveQueue`], OR
+    /// 3. The slot is still attached with `reserve_space` and physically landed
+    ///    in `gen` (`last_landed_generation == Some(gen)`), preserving occupied
+    ///    geometry across superseded generations until verified replacement.
     pub fn prune_superseded_in_flight(&mut self) {
         let slots = &self.slots;
         let queue = &self.queue;
@@ -344,10 +348,15 @@ impl DockRuntime {
                 if in_active_relayout {
                     return true;
                 }
-                slots
-                    .get(&res.slot_id)
-                    .and_then(|s| s.attached_hwnd())
-                    .is_some_and(|hwnd| queue.has_move_for_generation(gen, hwnd))
+                slots.get(&res.slot_id).is_some_and(|s| {
+                    let has_live_move = s
+                        .attached_hwnd()
+                        .is_some_and(|hwnd| queue.has_move_for_generation(gen, hwnd));
+                    let physically_occupied = s.attached_hwnd().is_some()
+                        && s.reserve_space
+                        && s.last_landed_generation == Some(gen);
+                    has_live_move || physically_occupied
+                })
             });
             !list.is_empty()
         });
@@ -376,6 +385,18 @@ impl DockRuntime {
             entries.into_iter().map(|(r, _)| r).collect();
         self.committed_reservations = next_committed;
         self.in_flight_by_gen.remove(&generation);
+        for slot in self.slots.values_mut() {
+            if slot.last_landed_generation.is_some_and(|g| g <= generation)
+                && (self
+                    .committed_reservations
+                    .iter()
+                    .any(|r| r.slot_id == slot.slot_id)
+                    || !slot.reserve_space
+                    || slot.attached_hwnd().is_none())
+            {
+                slot.last_landed_generation = None;
+            }
+        }
         self.prune_superseded_in_flight();
         self.refresh_tiling_deferred(raw);
         Ok(next_area)
