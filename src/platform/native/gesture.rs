@@ -186,6 +186,9 @@ impl NativeLoop {
         let Some(hwnd) = crate::platform::win32::window_at(x, y) else {
             return;
         };
+        if self.dock_protected.contains(&(hwnd.0 as isize)) {
+            return;
+        }
         let window_pid = crate::platform::win32::window_pid(hwnd);
         let own = is_own_pid(window_pid, std::process::id());
         let blocked = crate::platform::win32::elevation_blocks(hwnd);
@@ -337,6 +340,9 @@ impl NativeLoop {
         let Some(hwnd) = hwnd else {
             return;
         };
+        if self.dock_protected.contains(&hwnd) {
+            return;
+        }
         // B1: never snap/restore ZoneFlow's own window — a drag ending
         // over our own editor/tray-host window is not a drop target.
         // Covers MoveWindow, MoveWindowUnion and RestoreUnsnap alike.

@@ -118,6 +118,12 @@ pub enum NativeMessage {
     /// Hide the snap assist (layout disabled). Full-state,
     /// kind-coalesced — latest wins.
     HideSnapAssist,
+    /// Full-state mirror of dock-protected HWNDs (`Docked` and `ManagedTarget`)
+    /// so native auto-snap and drag-start unsnap restoration never touch
+    /// dock-owned windows. Kind-coalesced — latest wins.
+    SyncDockProtected {
+        hwnds: std::collections::HashSet<isize>,
+    },
     /// Must-not-drop: latches shutdown on the native thread.
     #[allow(dead_code)] // constructed by tests and Phase 5 native triggers
     Shutdown,
@@ -141,6 +147,7 @@ impl NativeMessage {
             Self::UnsnapMirror { .. } => 11,
             Self::ShowSnapAssist { .. } => 13,
             Self::HideSnapAssist => 14,
+            Self::SyncDockProtected { .. } => 15,
             Self::Shutdown => 255,
         }
     }
@@ -415,6 +422,13 @@ impl NativeNotifier {
         });
     }
 
+    /// Push the worker's full dock-protected HWND set to the native thread.
+    /// Full-state and kind-coalesced — latest wins.
+    pub fn sync_dock_protected(&self, hwnds: &std::collections::HashSet<isize>) {
+        self.send(NativeMessage::SyncDockProtected {
+            hwnds: hwnds.clone(),
+        });
+    }
     /// Show the profile HUD (F5) with the profile name and its zone
     /// preview (percent rects). Full-state and kind-coalesced.
     pub fn show_profile_hud(

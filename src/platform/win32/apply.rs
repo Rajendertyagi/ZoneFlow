@@ -602,12 +602,15 @@ pub fn retile(
     }
 }
 
-pub fn maximize_active() {
+pub fn maximize_active(excluded_hwnds: &HashSet<isize>) {
     // SAFETY: `GetForegroundWindow` returns a valid `HWND` or null (checked below);
     // `ShowWindow` takes no caller pointers and the handle is used only here.
     unsafe {
         let h = GetForegroundWindow();
-        if !h.0.is_null() && !ShowWindow(h, SW_MAXIMIZE).as_bool() {
+        if h.0.is_null() || excluded_hwnds.contains(&(h.0 as isize)) {
+            return;
+        }
+        if !ShowWindow(h, SW_MAXIMIZE).as_bool() {
             tracing::debug!("ShowWindow(SW_MAXIMIZE) reported the window was previously hidden");
         }
     }

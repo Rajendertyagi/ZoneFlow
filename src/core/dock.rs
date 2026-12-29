@@ -112,6 +112,13 @@ impl WindowOwner {
 #[derive(Clone, Debug, Default)]
 pub struct DockOwnershipRegistry {
     owners: HashMap<isize, WindowOwner>,
+    /// Cached set of dock-protected HWNDs (`Docked` and `ManagedTarget`) so
+    /// hot tiling/snap/hotkey checks read `&HashSet<isize>` in O(1) without
+    /// rebuilding a set on every command.
+    protected_cache: HashSet<isize>,
+    /// Set whenever `protected_cache` changes so the worker can mirror updates
+    /// to the native thread only when needed.
+    dirty: bool,
 }
 
 impl DockOwnershipRegistry {
@@ -127,22 +134,29 @@ impl DockOwnershipRegistry {
     }
 
     pub fn is_dock_protected(&self, hwnd: isize) -> bool {
-        self.owners
-            .get(&hwnd)
-            .is_some_and(WindowOwner::is_dock_protected)
+        self.protected_cache.contains(&hwnd)
     }
 
-    /// Snapshot of all HWNDs currently protected by docking (both `Docked` and
-    /// `ManagedTarget`, including tentative in-flight transactions).
-    pub fn protected_hwnds(&self) -> HashSet<isize> {
-        self.owners
-            .iter()
-            .filter_map(|(&hwnd, owner)| owner.is_dock_protected().then_some(hwnd))
-            .collect()
+    /// Borrowed set of all HWNDs currently protected by docking (both `Docked`
+    /// and `ManagedTarget`, including tentative in-flight transactions).
+    pub fn protected_hwnds(&self) -> &HashSet<isize> {
+        &self.protected_cache
     }
 
-    /// Claim tentative ownership for `slot_id`. Rejects with the conflicting
-    /// owner's `slot_id` if another dock slot already owns `hwnd`.
+    /// Whether the protected HWND set changed since the last [`Self::mark_synced`].
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn mark_synced(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Claim tentative ownership for `slot_id`.
+    ///
+    /// Rejects if another dock slot already owns `hwnd`, OR if the same slot
+    /// already owns `hwnd` in a different role (`Docked` vs `ManagedTarget`) —
+    /// a single window can never be both a docked window and a Make-Room target.
     pub fn claim_tentative(
         &mut self,
         hwnd: isize,
@@ -150,10 +164,30 @@ impl DockOwnershipRegistry {
         as_target: bool,
     ) -> Result<(), String> {
         if let Some(existing) = self.owners.get(&hwnd) {
-            if let Some(existing_slot) = existing.slot_id() {
-                if existing_slot != slot_id {
-                    return Err(existing_slot.to_string());
+            match existing {
+                WindowOwner::Docked {
+                    slot_id: existing_slot,
+                    ..
+                } => {
+                    if existing_slot != slot_id {
+                        return Err(existing_slot.clone());
+                    }
+                    if as_target {
+                        return Err(format!("{slot_id}:role_conflict"));
+                    }
                 }
+                WindowOwner::ManagedTarget {
+                    slot_id: existing_slot,
+                    ..
+                } => {
+                    if existing_slot != slot_id {
+                        return Err(existing_slot.clone());
+                    }
+                    if !as_target {
+                        return Err(format!("{slot_id}:role_conflict"));
+                    }
+                }
+                WindowOwner::Unmanaged | WindowOwner::Tiled => {}
             }
         }
         let owner = if as_target {
@@ -168,6 +202,9 @@ impl DockOwnershipRegistry {
             }
         };
         self.owners.insert(hwnd, owner);
+        if self.protected_cache.insert(hwnd) {
+            self.dirty = true;
+        }
         Ok(())
     }
 
@@ -192,13 +229,28 @@ impl DockOwnershipRegistry {
 
     /// Release all ownership entries (both docked and managed target) for `slot_id`.
     pub fn release_slot(&mut self, slot_id: &str) {
-        self.owners
-            .retain(|_, owner| owner.slot_id() != Some(slot_id));
+        let mut removed_any = false;
+        self.owners.retain(|&hwnd, owner| {
+            if owner.slot_id() == Some(slot_id) {
+                if self.protected_cache.remove(&hwnd) {
+                    removed_any = true;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if removed_any {
+            self.dirty = true;
+        }
     }
 
     /// Release a single HWND's ownership entry.
     pub fn release_hwnd(&mut self, hwnd: isize) {
         self.owners.remove(&hwnd);
+        if self.protected_cache.remove(&hwnd) {
+            self.dirty = true;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -266,6 +318,10 @@ pub struct PendingMove {
     pub next_verify_at: Instant,
     pub deadline: Instant,
     pub stable_hits: u8,
+    /// Most recent off-target visible rect observed for the current attempt.
+    /// A retry or `ClampedByApp` classification is only emitted after a second
+    /// consecutive identical off-target read confirms the prior async move settled.
+    pub last_landed: Option<Rect>,
 }
 
 impl PendingMove {
@@ -287,10 +343,20 @@ impl PendingMove {
             next_verify_at: now + Duration::from_millis(DEFAULT_VERIFY_INTERVAL_MS),
             deadline: now + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS),
             stable_hits: 0,
+            last_landed: None,
         }
     }
 
     /// Evaluate a non-blocking DWM visible-frame read-back at `now`.
+    ///
+    /// Guarantees:
+    /// - Stale `tx_id` is discarded immediately.
+    /// - Once `now >= deadline`, always returns `TimedOut` (never verifies or
+    ///   retries after the deadline).
+    /// - Off-target reads wait until two consecutive reads match (`settled_off_target >= 2`)
+    ///   before retrying or classifying the window as `ClampedByApp`, so an
+    ///   in-flight async move is neither retried prematurely nor misclassified
+    ///   as clamped while still moving.
     pub fn evaluate_verify(
         &mut self,
         current_tx_id: u64,
@@ -301,10 +367,16 @@ impl PendingMove {
         if current_tx_id != self.tx_id {
             return PendingMoveOutcome::Stale;
         }
+        if now >= self.deadline {
+            return PendingMoveOutcome::TimedOut {
+                landed: landed_visible,
+            };
+        }
         if now < self.next_verify_at {
             return PendingMoveOutcome::Wait;
         }
         if rect_within_tolerance(landed_visible, self.desired_visible, 1) {
+            self.last_landed = None;
             self.stable_hits = self.stable_hits.saturating_add(1);
             if self.stable_hits >= 2 {
                 return PendingMoveOutcome::Verified;
@@ -313,10 +385,10 @@ impl PendingMove {
             return PendingMoveOutcome::Wait;
         }
         self.stable_hits = 0;
-        if now >= self.deadline {
-            return PendingMoveOutcome::TimedOut {
-                landed: landed_visible,
-            };
+        if self.last_landed != Some(landed_visible) {
+            self.last_landed = Some(landed_visible);
+            self.next_verify_at = now + verify_interval;
+            return PendingMoveOutcome::Wait;
         }
         if self.attempt >= self.max_attempts {
             return PendingMoveOutcome::ClampedByApp {
@@ -332,6 +404,7 @@ impl PendingMove {
         };
         self.last_outer = next_outer;
         self.attempt = self.attempt.saturating_add(1);
+        self.last_landed = None;
         self.next_verify_at = now + verify_interval;
         PendingMoveOutcome::Retry { next_outer }
     }
@@ -339,10 +412,19 @@ impl PendingMove {
 
 /// Whether `actual` matches `expected` within `±tol_px` on every edge.
 pub fn rect_within_tolerance(actual: Rect, expected: Rect, tol_px: i32) -> bool {
-    (actual.x - expected.x).abs() <= tol_px
-        && (actual.y - expected.y).abs() <= tol_px
-        && ((actual.x + actual.w) - (expected.x + expected.w)).abs() <= tol_px
-        && ((actual.y + actual.h) - (expected.y + expected.h)).abs() <= tol_px
+    let tol = i64::from(tol_px.max(0));
+    let ax = i64::from(actual.x);
+    let ay = i64::from(actual.y);
+    let ar = ax + i64::from(actual.w);
+    let ab = ay + i64::from(actual.h);
+    let ex = i64::from(expected.x);
+    let ey = i64::from(expected.y);
+    let er = ex + i64::from(expected.w);
+    let eb = ey + i64::from(expected.h);
+    (ax - ex).abs() <= tol
+        && (ay - ey).abs() <= tol
+        && (ar - er).abs() <= tol
+        && (ab - eb).abs() <= tol
 }
 
 #[cfg(test)]
@@ -454,6 +536,20 @@ mod tests {
             Err("slot_a".to_string())
         );
 
+        // Same slot cannot replace role (Docked <-> ManagedTarget) on the same HWND.
+        assert_eq!(
+            reg.claim_tentative(100, "slot_a", true),
+            Err("slot_a:role_conflict".to_string())
+        );
+        assert_eq!(
+            reg.claim_tentative(200, "slot_a", false),
+            Err("slot_a:role_conflict".to_string())
+        );
+        // Dirty flag tracks protected set changes.
+        assert!(reg.is_dirty());
+        reg.mark_synced();
+        assert!(!reg.is_dirty());
+
         reg.commit_slot("slot_a");
         assert_eq!(
             reg.owner(100),
@@ -472,6 +568,7 @@ mod tests {
 
         reg.release_slot("slot_a");
         assert!(reg.is_empty());
+        assert!(reg.is_dirty());
         assert!(!reg.is_dock_protected(100));
         assert!(!reg.is_dock_protected(200));
     }
@@ -511,12 +608,41 @@ mod tests {
     }
 
     #[test]
-    fn pending_move_retries_and_clamps_without_infinite_loop() {
+    fn pending_move_never_verifies_at_or_after_deadline() {
         let t0 = Instant::now();
         let desired = Rect {
             x: 1520,
             y: 0,
             w: 400,
+            h: 1040,
+        };
+        let mut pm = PendingMove::new(1, 42, desired, desired, t0, 3);
+        let interval = Duration::from_millis(30);
+        // First exact read before deadline succeeds as Wait.
+        assert_eq!(
+            pm.evaluate_verify(1, t0 + Duration::from_millis(35), desired, interval),
+            PendingMoveOutcome::Wait
+        );
+        // Exact read AT or AFTER deadline must return TimedOut, never Verified.
+        assert_eq!(
+            pm.evaluate_verify(1, pm.deadline, desired, interval),
+            PendingMoveOutcome::TimedOut { landed: desired }
+        );
+    }
+
+    #[test]
+    fn pending_move_waits_for_settle_before_retry_and_clamp() {
+        let t0 = Instant::now();
+        let desired = Rect {
+            x: 1520,
+            y: 0,
+            w: 400,
+            h: 1040,
+        };
+        let mid_rect = Rect {
+            x: 1460,
+            y: 0,
+            w: 460,
             h: 1040,
         };
         let clamped_rect = Rect {
@@ -528,10 +654,27 @@ mod tests {
         let mut pm = PendingMove::new(7, 99, desired, desired, t0, 2);
         let interval = Duration::from_millis(30);
 
-        let r1 = pm.evaluate_verify(7, t0 + Duration::from_millis(35), clamped_rect, interval);
+        // Moving rect (still transitioning): must Wait, never retry prematurely.
+        assert_eq!(
+            pm.evaluate_verify(7, t0 + Duration::from_millis(35), mid_rect, interval),
+            PendingMoveOutcome::Wait
+        );
+        // Changed again to clamped_rect: first read at clamped_rect -> Wait.
+        assert_eq!(
+            pm.evaluate_verify(7, t0 + Duration::from_millis(70), clamped_rect, interval),
+            PendingMoveOutcome::Wait
+        );
+        // Second consecutive read at clamped_rect -> settled, issue Retry (attempt 1 -> 2).
+        let r1 = pm.evaluate_verify(7, t0 + Duration::from_millis(105), clamped_rect, interval);
         assert!(matches!(r1, PendingMoveOutcome::Retry { .. }));
 
-        let r2 = pm.evaluate_verify(7, t0 + Duration::from_millis(70), clamped_rect, interval);
+        // Attempt 2: first read after retry -> Wait (not falsely clamped yet).
+        assert_eq!(
+            pm.evaluate_verify(7, t0 + Duration::from_millis(140), clamped_rect, interval),
+            PendingMoveOutcome::Wait
+        );
+        // Attempt 2: second settled read at clamped_rect -> ClampedByApp.
+        let r2 = pm.evaluate_verify(7, t0 + Duration::from_millis(175), clamped_rect, interval);
         assert_eq!(
             r2,
             PendingMoveOutcome::ClampedByApp {

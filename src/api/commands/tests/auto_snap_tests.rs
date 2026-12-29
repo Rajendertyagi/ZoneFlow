@@ -1277,6 +1277,73 @@ fn auto_snap_assignment_beats_memory() {
     destroy_worker_test_window(hwnd_h);
 }
 
+#[test]
+fn dock_protected_window_is_skipped_by_auto_snap_move_and_restore_unsnap() {
+    let (mut inner, queue, shutdown, mut cache) = setup();
+    reset_last_zones(&mut inner);
+    seed_two_zones(&mut inner);
+    inner.draft.settings.auto_snap_new_windows = true;
+    inner.draft.settings.restore_unsnap_size = true;
+    let hwnd = 555_123isize;
+    inner
+        .dock_ownership
+        .claim_tentative(hwnd, "slot-1", false)
+        .unwrap();
+    inner.dock_ownership.commit_slot("slot-1");
+    inner.unsnap_cache.insert_first_seen(
+        hwnd,
+        windows::Win32::Foundation::RECT {
+            left: 10,
+            top: 10,
+            right: 410,
+            bottom: 310,
+        },
+    );
+    let mut ctx = test_context(&queue, &shutdown, &mut cache);
+
+    // AutoSnapWindow must report false for a dock-protected window.
+    handle(
+        CommandPayload::AutoSnapWindow { hwnd },
+        &mut inner,
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(drain_auto_snap_result(&queue), Some((hwnd, false)));
+
+    // RestoreUnsnap must be a no-op and must not consume the cache entry.
+    handle(CommandPayload::RestoreUnsnap { hwnd }, &mut inner, &mut ctx).unwrap();
+    assert!(inner.unsnap_cache.contains(hwnd));
+
+    // MoveWindow and MoveWindowUnion must not record last-zone or trigger assist.
+    handle(
+        CommandPayload::MoveWindow {
+            hwnd,
+            zone_id: 1,
+            from_assist: false,
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .unwrap();
+    let zones = inner.drag_zones();
+    let z = zones[0].rect;
+    handle(
+        CommandPayload::MoveWindowUnion {
+            hwnd,
+            rect: RectDto {
+                x: z.x,
+                y: z.y,
+                w: z.w,
+                h: z.h,
+            },
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(inner.last_zones.total_entries(), 0);
+}
+
 // Fix 4 (deferred last-zone persistence): rename/delete mutate the
 // in-memory sidecar immediately but must NOT touch disk until the
 // next successful full Save. The tests below seed memory directly

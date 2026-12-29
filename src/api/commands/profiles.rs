@@ -41,7 +41,6 @@ pub(super) fn apply_profile(
     let mut cfg = inner.draft.clone();
     cfg.active_profile = name.to_string();
     let area = inner.effective_work_area();
-    let excluded = inner.dock_protected_hwnds();
     let zones = crate::core::engine_core::compute_zones(cfg.active(), area);
     // One process snapshot for the whole profile — resolution is per zone but
     // enumeration is not (Decision 5). The snapshot is mutable: when a zone
@@ -73,7 +72,7 @@ pub(super) fn apply_profile(
             &cfg,
             launch,
             &mut running_paths,
-            &excluded,
+            inner.dock_ownership.protected_hwnds(),
             &mut inner.unsnap_cache,
         );
         let status = match &execution {

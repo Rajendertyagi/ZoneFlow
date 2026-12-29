@@ -281,6 +281,7 @@ fn gather_auto_snap_facts(
     min_window_px: i32,
     attempted: &HashMap<isize, Instant>,
     snapped: &HashSet<isize>,
+    dock_protected: &HashSet<isize>,
 ) -> AutoSnapFacts {
     let h = HWND(hwnd as *mut _);
     // SAFETY: `h` is a handle value from a SHOW event moments ago, used
@@ -324,7 +325,7 @@ fn gather_auto_snap_facts(
             elevation_blocked: crate::platform::win32::elevation_blocks(h),
             in_attempted: attempted.contains_key(&hwnd),
             in_snapped: snapped.contains(&hwnd),
-            in_dock_protected: false,
+            in_dock_protected: dock_protected.contains(&hwnd),
             min_window_px,
         }
     }
@@ -485,10 +486,19 @@ impl NativeLoop {
         }
         let min_window_px = crate::core::config::loaded_settings().min_window_px;
         for hwnd in ready {
-            if self.attempted.contains_key(&hwnd) || self.snapped.contains(&hwnd) {
+            if self.attempted.contains_key(&hwnd)
+                || self.snapped.contains(&hwnd)
+                || self.dock_protected.contains(&hwnd)
+            {
                 continue;
             }
-            let facts = gather_auto_snap_facts(hwnd, min_window_px, &self.attempted, &self.snapped);
+            let facts = gather_auto_snap_facts(
+                hwnd,
+                min_window_px,
+                &self.attempted,
+                &self.snapped,
+                &self.dock_protected,
+            );
             if !auto_snap_eligible(&facts) {
                 continue;
             }
@@ -545,7 +555,7 @@ impl NativeLoop {
         // N5: MOVESIZESTART fires system-wide for every window move;
         // bail before any frame-rect read, zone-vec allocation or
         // cursor check when the mirror holds nothing for this hwnd.
-        if !self.unsnap_mirror.contains_key(&hwnd) {
+        if self.dock_protected.contains(&hwnd) || !self.unsnap_mirror.contains_key(&hwnd) {
             return;
         }
         // Current window frame rect for the snapped check. Zone rects are

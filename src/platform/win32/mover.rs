@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsZoomed, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE,
     HWND_NOTOPMOST, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOWMINIMIZED, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOPMOST,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOPMOST,
 };
 
 /// Top-left for a move-only (`SWP_NOSIZE`) placement so the *visible*
@@ -344,7 +344,7 @@ impl UnsnapCache {
 
     /// Insert only when absent (first-seen wins), then evict oldest entries
     /// beyond the cap. Pure (no Win32) so the policy is unit-testable.
-    pub(super) fn insert_first_seen(&mut self, hwnd: isize, rect: RECT) {
+    pub(crate) fn insert_first_seen(&mut self, hwnd: isize, rect: RECT) {
         if self.map.contains_key(&hwnd) {
             return;
         }
@@ -554,8 +554,13 @@ pub fn compute_outer_for_visible(hwnd: HWND, desired_visible: Rect) -> Rect {
     compensate_rect(desired_visible, borders)
 }
 
-/// Issue a single asynchronous `SetWindowPos` (`SWP_ASYNCWINDOWPOS`) placement
-/// for `hwnd`. Never sleeps and never blocks on a hung target thread.
+/// Issue a single `SetWindowPos` (`SWP_ASYNCWINDOWPOS`) placement for `hwnd`
+/// without sleeping.
+///
+/// Per Microsoft Learn, `SWP_ASYNCWINDOWPOS` posts asynchronously when the
+/// calling thread does not own the window (subject to input-queue attachment
+/// conditions); it is not universally non-blocking in all Win32 states, so
+/// callers still check `is_hung_window` first.
 pub fn place_window_once(
     hwnd: HWND,
     target_outer: Rect,
@@ -585,8 +590,8 @@ pub fn place_window_once(
             insert_after,
             target_outer.x,
             target_outer.y,
-            target_outer.w,
-            target_outer.h,
+            target_outer.w.max(1),
+            target_outer.h.max(1),
             flags,
         )
     }
@@ -620,9 +625,11 @@ pub fn capture_window_state(hwnd: HWND) -> Option<OriginalWindowState> {
     }
 }
 
-/// Asynchronously restore `hwnd` to a captured [`OriginalWindowState`] using
+/// Restore `hwnd` to a captured [`OriginalWindowState`] using
 /// `SetWindowPlacement(WPF_ASYNCWINDOWPLACEMENT)`, `ShowWindowAsync`, and
-/// `SWP_ASYNCWINDOWPOS` (never sleeps or blocks on a hung target).
+/// `SetWindowPos(SWP_ASYNCWINDOWPOS)` without sleeping.
+///
+/// Returns `true` only if every required Win32 restoration call succeeds.
 pub fn restore_window_state_async(hwnd: HWND, state: &OriginalWindowState) -> bool {
     if hwnd.0.is_null() || is_hung_window(hwnd) {
         return false;
@@ -640,23 +647,36 @@ pub fn restore_window_state_async(hwnd: HWND, state: &OriginalWindowState) -> bo
             tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "async SetWindowPlacement restore failed");
             return false;
         }
-        if state.was_zoomed {
-            let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        if state.was_zoomed
+            && placement.showCmd != SW_SHOWMAXIMIZED.0 as u32
+            && !ShowWindowAsync(hwnd, SW_MAXIMIZE).as_bool()
+        {
+            tracing::warn!(
+                hwnd = hwnd.0 as isize,
+                "ShowWindowAsync(SW_MAXIMIZE) restore failed"
+            );
+            return false;
         }
-        let insert_after = if state.was_topmost {
-            HWND_TOPMOST
-        } else {
-            HWND_NOTOPMOST
-        };
-        let _ = SetWindowPos(
-            hwnd,
-            Some(insert_after),
-            0,
-            0,
-            0,
-            0,
-            SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        let current_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        if current_topmost != state.was_topmost {
+            let insert_after = if state.was_topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            if let Err(e) = SetWindowPos(
+                hwnd,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            ) {
+                tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "async topmost SetWindowPos restore failed");
+                return false;
+            }
+        }
         true
     }
 }

@@ -109,14 +109,13 @@ pub(super) fn handle_action(
             cfg.active_profile = inner.selected_profile.clone();
             if let Some(z) = cfg.active().zones.get(i).cloned() {
                 let area = inner.effective_work_area();
-                let excluded = inner.dock_protected_hwnds();
                 let rect = crate::core::engine_core::zone_pixels(&z, area);
                 let execution = crate::platform::win32::execute_zone_with_config(
                     &z,
                     rect,
                     &cfg,
                     true,
-                    &excluded,
+                    inner.dock_ownership.protected_hwnds(),
                     &mut inner.unsnap_cache,
                 );
                 // Last-known-zone memory on success, under the SELECTED
@@ -147,8 +146,12 @@ pub(super) fn handle_action(
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
             let area = inner.effective_work_area();
-            let excluded = inner.dock_protected_hwnds();
-            crate::platform::win32::retile(&cfg, area, &excluded, &mut inner.unsnap_cache);
+            crate::platform::win32::retile(
+                &cfg,
+                area,
+                inner.dock_ownership.protected_hwnds(),
+                &mut inner.unsnap_cache,
+            );
             ok()
         }
         Action::CycleNext => {
@@ -159,11 +162,10 @@ pub(super) fn handle_action(
             cfg.active_profile = inner.selected_profile.clone();
             let selected = inner.selected_profile.clone();
             let area = inner.effective_work_area();
-            let excluded = inner.dock_protected_hwnds();
             if let Some((hwnd, zone_id)) = crate::platform::win32::cycle_zone(
                 &cfg,
                 area,
-                &excluded,
+                inner.dock_ownership.protected_hwnds(),
                 true,
                 &mut inner.unsnap_cache,
             ) {
@@ -179,11 +181,10 @@ pub(super) fn handle_action(
             cfg.active_profile = inner.selected_profile.clone();
             let selected = inner.selected_profile.clone();
             let area = inner.effective_work_area();
-            let excluded = inner.dock_protected_hwnds();
             if let Some((hwnd, zone_id)) = crate::platform::win32::cycle_zone(
                 &cfg,
                 area,
-                &excluded,
+                inner.dock_ownership.protected_hwnds(),
                 false,
                 &mut inner.unsnap_cache,
             ) {
@@ -199,11 +200,10 @@ pub(super) fn handle_action(
             cfg.active_profile = inner.selected_profile.clone();
             let selected = inner.selected_profile.clone();
             let area = inner.effective_work_area();
-            let excluded = inner.dock_protected_hwnds();
             if let Some((hwnd, zone_id)) = crate::platform::win32::cycle_zone_axis(
                 &cfg,
                 area,
-                &excluded,
+                inner.dock_ownership.protected_hwnds(),
                 dx,
                 dy,
                 &mut inner.unsnap_cache,
@@ -244,13 +244,17 @@ pub(super) fn handle_action(
             let mut cfg = inner.draft.clone();
             cfg.active_profile = inner.selected_profile.clone();
             let area = inner.effective_work_area();
-            let excluded = inner.dock_protected_hwnds();
-            crate::platform::win32::cycle_window_in_zone(&cfg, area, &excluded, delta);
+            crate::platform::win32::cycle_window_in_zone(
+                &cfg,
+                area,
+                inner.dock_protected_hwnds(),
+                delta,
+            );
             ok()
         }
         Action::Maximize => {
             if inner.layout_enabled {
-                crate::platform::win32::maximize_active();
+                crate::platform::win32::maximize_active(inner.dock_protected_hwnds());
             }
             ok()
         }
@@ -259,11 +263,10 @@ pub(super) fn handle_action(
                 let mut cfg = inner.draft.clone();
                 cfg.active_profile = inner.selected_profile.clone();
                 let area = inner.effective_work_area();
-                let excluded = inner.dock_protected_hwnds();
                 let outcome = crate::platform::win32::restore_active(
                     &cfg,
                     area,
-                    &excluded,
+                    inner.dock_ownership.protected_hwnds(),
                     &mut inner.unsnap_cache,
                 );
                 if outcome == crate::platform::win32::RestoreOutcome::UnsnapRestored {

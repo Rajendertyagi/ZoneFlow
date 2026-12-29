@@ -45,9 +45,11 @@ pub fn spawn_worker(
             // N4 startup sync: seed the native unsnap mirror (and the
             // applied-profile zones it now carries, N1) once, regardless
             // of the dirty flag; later syncs are dirty-gated below.
-            notifier.sync_unsnap_mirror(&inner.unsnap_cache, inner.applied_zone_rects());
+            let mut last_synced_applied_zones = inner.applied_zone_rects();
+            notifier.sync_unsnap_mirror(&inner.unsnap_cache, last_synced_applied_zones.clone());
             inner.unsnap_cache.mark_synced();
-
+            notifier.sync_dock_protected(inner.dock_protected_hwnds());
+            inner.dock_ownership.mark_synced();
             while let Ok(cmd) = rx.recv() {
                 // Capture before `cmd.payload` is moved into `handle`. Read-only
                 // commands (e.g. StateGet) must not broadcast `state-changed`,
@@ -87,14 +89,21 @@ pub fn spawn_worker(
                     // changed, not after every successful (incl.
                     // read-only) command. The payload also carries the
                     // applied-profile zone rects (N1).
-                    if inner.unsnap_cache.dirty {
-                        notifier.sync_unsnap_mirror(
-                            &inner.unsnap_cache,
-                            inner.applied_zone_rects(),
-                        );
-                        inner.unsnap_cache.mark_synced();
+                    if let Some(zones) = if emits_state_change || inner.unsnap_cache.dirty {
+                        Some(inner.applied_zone_rects())
+                    } else {
+                        None
+                    } {
+                        if inner.unsnap_cache.dirty || zones != last_synced_applied_zones {
+                            notifier.sync_unsnap_mirror(&inner.unsnap_cache, zones.clone());
+                            last_synced_applied_zones = zones;
+                            inner.unsnap_cache.mark_synced();
+                        }
                     }
-
+                    if inner.dock_ownership.is_dirty() {
+                        notifier.sync_dock_protected(inner.dock_protected_hwnds());
+                        inner.dock_ownership.mark_synced();
+                    }
                     if emits_state_change {
                         let event = serde_json::json!({
                             "type": "state-changed",
@@ -378,6 +387,91 @@ mod tests {
         assert_eq!(
             zones_pushes, 1,
             "a mutating command must push zones exactly once: {drained:?}"
+        );
+
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn unsnap_mirror_resyncs_when_applied_zones_change_without_cache_mutation() {
+        use crate::platform::native::NativeMessage;
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (sse_tx, _sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let shutdown = ShutdownHandle::new(
+            queue.clone(),
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            tokio::sync::watch::Sender::new(false),
+        );
+        let mut cfg = default_config();
+        let active = cfg.active_profile.clone();
+        if let Some(profile) = cfg.profiles.get_mut(&active) {
+            profile.zones.push(crate::core::config::Zone {
+                id: 1,
+                label: "Main".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 50.0,
+                h: 100.0,
+                gap: 0,
+                ..Default::default()
+            });
+        }
+        let worker = spawn_worker(
+            rx,
+            cfg,
+            sse_tx,
+            notifier,
+            shutdown,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        )
+        .expect("spawn worker");
+
+        fn send(tx: &mpsc::Sender<Command>, payload: CommandPayload) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(Command {
+                payload,
+                reply: reply_tx,
+            })
+            .unwrap();
+            reply_rx.blocking_recv().unwrap().unwrap();
+        }
+
+        // Startup must push both UnsnapMirror and SyncDockProtected.
+        send(&tx, CommandPayload::StateGet);
+        let startup = queue.drain();
+        assert!(
+            startup
+                .iter()
+                .any(|m| matches!(m, NativeMessage::SyncDockProtected { .. })),
+            "startup must push SyncDockProtected: {startup:?}"
+        );
+        let initial_zones = startup.iter().find_map(|m| match m {
+            NativeMessage::UnsnapMirror { applied_zones, .. } => Some(applied_zones.clone()),
+            _ => None,
+        });
+        assert!(initial_zones.is_some(), "startup must push UnsnapMirror");
+
+        // Changing zone gaps mutates applied_zones geometry without touching
+        // unsnap_cache; the worker must still re-push UnsnapMirror with the
+        // updated rectangles so native drag-start unsnap never sees stale zones.
+        send(&tx, CommandPayload::ZoneGapSetAll { gap: 24 });
+        send(&tx, CommandPayload::StateGet); // barrier
+        let after_gap = queue.drain();
+        let updated_zones = after_gap.iter().find_map(|m| match m {
+            NativeMessage::UnsnapMirror { applied_zones, .. } => Some(applied_zones.clone()),
+            _ => None,
+        });
+        assert!(
+            updated_zones.is_some(),
+            "applied_zones change must resync UnsnapMirror even when unsnap_cache is clean: {after_gap:?}"
+        );
+        assert_ne!(
+            updated_zones, initial_zones,
+            "resynced UnsnapMirror must carry the updated applied_zones geometry"
         );
 
         drop(tx);

@@ -407,7 +407,7 @@ pub(super) fn maybe_show_snap_assist(
         just_snapped,
         std::process::id(),
         excluded_ids,
-        &excluded_hwnds,
+        excluded_hwnds,
     ) else {
         return;
     };
@@ -464,6 +464,9 @@ pub(super) fn move_window(
 }
 
 pub(super) fn restore_unsnap(hwnd: isize, inner: &mut Inner) -> Result<Value, ApiError> {
+    if inner.dock_protected_hwnds().contains(&hwnd) {
+        return ok();
+    }
     // F4 drop-outside restore: setting on + cache entry + not
     // elevation-blocked → restore the cached size keeping the
     // current top-left and consume the entry. Every other case

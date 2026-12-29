@@ -67,11 +67,11 @@ Synchronous cross-process `SetWindowPos`, `ShowWindow`, and `GetWindowTextW` sen
 
 #### B. Asynchronous Win32 Primitives (`src/platform/win32/mover.rs`)
 1. **Hung-window pre-check:** Call `IsHungAppWindow(hwnd)` before every mutation. If hung, abort the step without calling placement APIs and surface `DockStatus::TargetUnresponsive`.
-2. **Async positioning (`place_window_once`):** Always include **`SWP_ASYNCWINDOWPOS`** (`SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | ...`) so `SetWindowPos` posts to the target thread's queue and returns immediately without waiting for the target to process `WM_WINDOWPOSCHANGING`.
+2. **Async positioning (`place_window_once`):** Always include **`SWP_ASYNCWINDOWPOS`** (`SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | ...`) so cross-thread `SetWindowPos` posts the request to the target thread's message queue when the calling and target threads do not share an attached input queue (returning without waiting for the target window procedure, though it is not universally non-blocking when input queues are attached).
 3. **Async restoration & show-state changes (`restore_window_state`, `set_window_show_state_async`):**
    - Use **`SetWindowPlacement` with `WPF_ASYNCWINDOWPLACEMENT`** (already imported in `mover.rs`) to restore `rcNormalPosition` and `showCmd`.
    - Use **`ShowWindowAsync`** (never synchronous `ShowWindow`) for minimize, unmaximize, and restore transitions.
-4. **Non-blocking read probes & bounded title discovery:** `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`, `GetWindowRect`, `GetWindowPlacement`, `GetWindowThreadProcessId`, `GetProcessTimes`, `IsWindow`, `IsIconic`, `IsZoomed` do not send blocking messages to the target window procedure. For window titles during explicit discovery/reattach, use `SendMessageTimeoutW(..., WM_GETTEXT, SMTO_ABORTIFHUNG, 50ms)` (falling back to empty string on timeout rather than blocking) — strictly **off the hot worker path** (never called during per-tick geometry/follow events) so the 50 ms cap never undermines the `< 5 ms` worker latency target.
+4. **Non-blocking read probes & standard caption reads:** `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`, `GetWindowRect`, `GetWindowPlacement`, `GetWindowThreadProcessId`, `GetProcessTimes`, `IsWindow`, `IsIconic`, `IsZoomed` do not send blocking messages to the target window procedure. For standard cross-process window captions during explicit discovery/reattach, reuse existing `GetWindowTextW` (which reads the caption directly from the window's internal buffer cross-process without sending `WM_GETTEXT`) — strictly **off the hot worker path** (never called during per-tick geometry/follow events).
 5. **Non-blocking verification (`PendingMove`):** Reuses `invisible_borders`, `compensate_rect`, and `mover_delta`. After an async placement, schedules a 30 ms verify tick (only while `pending_moves` is non-empty):
    - Two consecutive `DWMWA_EXTENDED_FRAME_BOUNDS` reads within `±1 px` → **Verified**.
    - Off by `> 1 px` with `attempt < max_attempts` (default 3) and within the `600 ms` wall-clock deadline → apply `mover_delta`, issue one corrective `SWP_ASYNCWINDOWPOS`.
@@ -210,7 +210,7 @@ Integrates directly with `Inner`'s existing `draft`, `history: Vec<AppConfig>`, 
 - Add `src/core/dock.rs` (`effective_work_area()` + `480×320` floor, `PendingMove`, `DockTransactionPhase`, `WindowOwner`).
 - Unify all 15 production `work_area()` call sites behind `Inner::effective_work_area()`.
 - Thread `excluded_hwnds: &HashSet<isize>` (`dock_protected_hwnds`) through `platform/win32/apply.rs` and `api/commands/auto_snap.rs`.
-- Add non-blocking Win32 primitives (`IsHungAppWindow`, `SWP_ASYNCWINDOWPOS`, `SetWindowPlacement(WPF_ASYNCWINDOWPLACEMENT)`, `ShowWindowAsync`, `WindowIdentity` with `GetProcessTimes`, `SendMessageTimeoutW` title probe) to `platform/win32/{mover,matching}.rs`.
+- Add async Win32 primitives (`IsHungAppWindow`, `SWP_ASYNCWINDOWPOS`, `SetWindowPlacement(WPF_ASYNCWINDOWPLACEMENT)`, `ShowWindowAsync`, `WindowIdentity` with `GetProcessTimes`, reusing `GetWindowTextW`) to `platform/win32/{mover,matching}.rs`.
 - **Exit Gate:** All 549 existing tests + `tests/layer_boundaries.rs` + `cargo clippy --all-targets -- -D warnings` pass with zero behavior changes when 0 docks are configured.
 
 ### Stage 1 — Generic Screen-Edge Dock, Transactional Lifecycle, Schema v3 & GUI (0 new deps)

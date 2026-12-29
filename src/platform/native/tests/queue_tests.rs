@@ -201,13 +201,17 @@ fn message_kinds_are_distinct() {
             applied_zones: Vec::new(),
         }
         .kind(),
+        NativeMessage::SyncDockProtected {
+            hwnds: std::collections::HashSet::new(),
+        }
+        .kind(),
         NativeMessage::Shutdown.kind(),
     ];
     let mut unique = kinds.to_vec();
     unique.sort_unstable();
     unique.dedup();
     assert_eq!(unique.len(), kinds.len());
-    assert_eq!(unique.len(), 14);
+    assert_eq!(unique.len(), 15);
 }
 
 /* ------------------------- reverse updates ------------------------- */

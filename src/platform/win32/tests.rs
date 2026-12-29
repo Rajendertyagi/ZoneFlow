@@ -1299,3 +1299,163 @@ fn hidden_window_missed_by_restoring_lookup() {
     );
     destroy_test_window(hwnd);
 }
+
+#[test]
+fn async_mover_places_captures_and_restores_normal_maximized_and_topmost() {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST};
+
+    let _guard = REAL_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hwnd = create_test_window(120, 120, 460, 340);
+    pump_test_messages();
+
+    // 1) Normal window: capture -> place_window_once (with topmost=true) -> restore_window_state_async.
+    let orig = capture_window_state(hwnd).expect("capture_window_state must succeed");
+    assert!(!orig.was_zoomed);
+    assert!(!orig.was_topmost);
+
+    let desired = Rect {
+        x: 300,
+        y: 220,
+        w: 520,
+        h: 380,
+    };
+    let outer = compute_outer_for_visible(hwnd, desired);
+    place_window_once(hwnd, outer, Some(true), true).expect("place_window_once must succeed");
+    pump_test_messages();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            let is_topmost = (ex as u32 & WS_EX_TOPMOST.0) != 0;
+            read_visible_frame(hwnd)
+                .map(|r| (r.x - desired.x).abs() <= 4 && (r.w - desired.w).abs() <= 4 && is_topmost)
+                .unwrap_or(false)
+        }),
+        "place_window_once must move window and apply topmost"
+    );
+
+    assert!(
+        restore_window_state_async(hwnd, &orig),
+        "restore_window_state_async must succeed for live window"
+    );
+    pump_test_messages();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            (ex as u32 & WS_EX_TOPMOST.0) == 0
+        }),
+        "restore_window_state_async must clear topmost when original was not topmost"
+    );
+
+    // 2) Maximized window: maximize -> capture -> unmaximize/move -> restore -> verify IsZoomed.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+    }
+    pump_test_messages();
+    assert!(wait_until(Duration::from_secs(5), || unsafe {
+        IsZoomed(hwnd)
+    }
+    .as_bool()));
+
+    let max_state = capture_window_state(hwnd).expect("capture maximized state");
+    assert!(max_state.was_zoomed);
+
+    assert!(show_window_async(
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::SW_RESTORE
+    ));
+    pump_test_messages();
+    assert!(wait_until(Duration::from_secs(5), || !unsafe {
+        IsZoomed(hwnd)
+    }
+    .as_bool()));
+
+    assert!(
+        restore_window_state_async(hwnd, &max_state),
+        "restore_window_state_async must restore maximized state"
+    );
+    pump_test_messages();
+    assert!(
+        wait_until(Duration::from_secs(5), || unsafe { IsZoomed(hwnd) }
+            .as_bool()),
+        "window must return to maximized state"
+    );
+
+    destroy_test_window(hwnd);
+}
+
+#[test]
+fn async_restore_and_place_fail_cleanly_on_invalid_hwnd() {
+    let _guard = REAL_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hwnd = create_test_window(150, 150, 400, 300);
+    let captured = capture_window_state(hwnd).expect("capture state");
+    destroy_test_window(hwnd);
+    pump_test_messages();
+
+    assert!(
+        !restore_window_state_async(hwnd, &captured),
+        "restoring a destroyed window must return false"
+    );
+    assert!(
+        place_window_once(
+            HWND(std::ptr::null_mut()),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 200,
+                h: 200,
+            },
+            None,
+            true,
+        )
+        .is_err(),
+        "place_window_once on null HWND must fail"
+    );
+}
+
+#[test]
+fn maximize_active_and_restore_active_skip_dock_protected_windows() {
+    let _guard = REAL_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hwnd = create_test_window(200, 200, 420, 320);
+    let original = test_window_rect(hwnd);
+    let cfg = restore_test_cfg();
+    let area = work_area();
+    let zone_rect = compute_zones(cfg.active(), area)[0].1;
+    let mut cache = UnsnapCache::default();
+    cache.insert_first_seen(hwnd.0 as isize, original);
+    move_window_with_retries(hwnd, zone_rect, 2);
+    pump_test_messages();
+    focus_window_attached(hwnd);
+    pump_test_messages();
+    assert!(wait_until(Duration::from_secs(5), || unsafe {
+        GetForegroundWindow()
+    } == hwnd));
+
+    let mut excluded = std::collections::HashSet::new();
+    excluded.insert(hwnd.0 as isize);
+
+    // Protected foreground window must NOT be maximized by maximize_active.
+    maximize_active(&excluded);
+    pump_test_messages();
+    assert!(
+        !unsafe { IsZoomed(hwnd) }.as_bool(),
+        "maximize_active must skip dock-protected foreground window"
+    );
+
+    // Protected foreground window must NOT be restored or have its cache consumed.
+    let outcome = restore_active(&cfg, area, &excluded, &mut cache);
+    assert_eq!(outcome, RestoreOutcome::Restored);
+    assert!(
+        cache.contains(hwnd.0 as isize),
+        "restore_active must not consume unsnap cache for a dock-protected window"
+    );
+
+    destroy_test_window(hwnd);
+}

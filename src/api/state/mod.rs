@@ -196,9 +196,9 @@ impl Inner {
         crate::core::dock::effective_work_area(self.raw_work_area(), &self.dock_reservations)
     }
 
-    /// Snapshot of all HWNDs currently protected by the dock ownership
+    /// Borrowed set of all HWNDs currently protected by the dock ownership
     /// registry (`Docked` and `ManagedTarget`). Empty when no docks are active.
-    pub fn dock_protected_hwnds(&self) -> std::collections::HashSet<isize> {
+    pub fn dock_protected_hwnds(&self) -> &std::collections::HashSet<isize> {
         self.dock_ownership.protected_hwnds()
     }
 

@@ -5,13 +5,12 @@ use crate::core::config::Zone;
 use crate::core::engine_core::{CandidateWindow, Rect};
 use std::collections::HashSet;
 use windows::core::BOOL;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETTEXT,
 };
 
 /// Normalize a Windows path for case-insensitive comparison: trim surrounding
@@ -512,6 +511,9 @@ pub fn capture_window_identity(hwnd: HWND) -> Option<WindowIdentity> {
         let exe_path = process_path(pid)?;
         let mut class_buf = [0u16; 256];
         let n = GetClassNameW(hwnd, &mut class_buf);
+        if n == 0 {
+            return None;
+        }
         let class_name = String::from_utf16_lossy(&class_buf[..(n as usize).min(class_buf.len())]);
         Some(WindowIdentity {
             hwnd: hwnd.0 as isize,
@@ -529,33 +531,4 @@ pub fn verify_window_identity(id: &WindowIdentity) -> bool {
         return false;
     };
     current == *id
-}
-
-/// Bounded cross-process window title read (`SendMessageTimeoutW` with
-/// `SMTO_ABORTIFHUNG`). Strictly for explicit window discovery/reattach —
-/// never call on the hot geometry/follow worker path.
-pub fn window_title_bounded(hwnd: HWND, timeout_ms: u32) -> String {
-    if hwnd.0.is_null() {
-        return String::new();
-    }
-    // SAFETY: `buf` is a local 512-element UTF-16 buffer; `WM_GETTEXT` writes
-    // at most `buf.len()` code units (including NUL) and returns the count in `result`.
-    unsafe {
-        let mut buf = [0u16; 512];
-        let mut result: usize = 0;
-        let ok = SendMessageTimeoutW(
-            hwnd,
-            WM_GETTEXT,
-            WPARAM(buf.len()),
-            LPARAM(buf.as_mut_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            timeout_ms,
-            Some(&mut result),
-        );
-        if ok.0 == 0 {
-            return String::new();
-        }
-        let n = result.min(buf.len());
-        String::from_utf16_lossy(&buf[..n])
-    }
 }
