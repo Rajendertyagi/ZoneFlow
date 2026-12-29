@@ -102,25 +102,25 @@ pub enum DeferredTilingOp {
 pub struct DockRuntime {
     pub queue: PendingMoveQueue,
     pub slots: HashMap<String, ManagedSlotRuntime>,
-    /// Preserved pre-dock Win32 window state keyed by HWND (captured ONCE per managed lifecycle).
-    pub original_states: HashMap<isize, OriginalWindowState>,
+    /// Preserved pre-dock Win32 window state keyed by `(hwnd, identity_epoch)`
+    /// (captured ONCE per managed window identity so recycled HWNDs always
+    /// capture their own state without overwriting or inheriting a prior window's).
+    pub original_states: HashMap<(isize, u64), OriginalWindowState>,
     /// Authoritative committed slot reservations (mutated ONLY via atomic replacement).
     pub committed_reservations: Vec<SlotDockReservation>,
-    /// Unresolved in-flight reservations preserved per layout generation until each slot
-    /// settles, is superseded by a newer generation, enters quarantine, or is confirmed gone.
+    /// Unresolved in-flight reservations preserved per layout generation until
+    /// atomic commitment, rollback/restore transfer, or `ConfirmedGoneOrReplaced`.
     pub in_flight_by_gen: BTreeMap<u64, Vec<SlotDockReservation>>,
-    /// Exact observed occupied edge strips of live stranded `Quarantined` slots,
-    /// preserved across layout generations until reconciled or `ConfirmedGoneOrReplaced`.
-    pub quarantined_exclusions: BTreeMap<String, QuarantinedExclusion>,
-    /// Exact observed occupied edge strips of slots currently undergoing unverified
-    /// `DetachRestore` or `RollbackRestore` so their occupied space remains protected
-    /// until restoration verifies, enters quarantine, or is confirmed gone.
-    pub pending_restore_exclusions: BTreeMap<String, QuarantinedExclusion>,
+    /// Exact observed occupied edge strips of slots that are currently quarantined,
+    /// undergoing unverified `DetachRestore`/`RollbackRestore`, or awaiting
+    /// reconcile relayout — preserved until atomic commit, verified restoration,
+    /// or `ConfirmedGoneOrReplaced`.
+    pub occupied_exclusions: BTreeMap<String, QuarantinedExclusion>,
     /// Preserved `(slot_id, WindowIdentity)` for active/queued/quarantined transactions
     /// keyed by `(hwnd, identity_epoch)` so rapid reattachment or epoch transitions
     /// never lose identity verification or slot attribution for still-active prior moves.
     pub transaction_identities: HashMap<(isize, u64), (String, WindowIdentity)>,
-    /// True when the un-clamped `(committed + all in_flight + quarantined + pending_restore)`
+    /// True when the un-clamped `(committed + all in_flight + occupied_exclusions)`
     /// envelope temporarily leaves less than `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`, deferring tiling.
     pub tiling_deferred_for_relayout: bool,
     /// Deferred tiling operation queued while `tiling_deferred_for_relayout` was set,
@@ -177,19 +177,31 @@ impl DockRuntime {
         self.queue.clear_all_queued();
     }
 
-    /// Capture `state` for `hwnd` ONLY if not already captured during the current
-    /// managed lifecycle. Rapid dock/relayout/retry transitions never overwrite
-    /// the original pre-dock `WINDOWPLACEMENT` and styles.
-    pub fn capture_original_state_once(&mut self, hwnd: isize, state: OriginalWindowState) {
-        self.original_states.entry(hwnd).or_insert(state);
+    /// Capture `state` for `(hwnd, identity_epoch)` ONLY if not already captured
+    /// for that window identity. Rapid dock/relayout/retry transitions for the
+    /// same window preserve its original pre-dock `WINDOWPLACEMENT` and styles,
+    /// while a recycled HWND with a new `identity_epoch` captures its own state.
+    pub fn capture_original_state_once(
+        &mut self,
+        hwnd: isize,
+        identity_epoch: u64,
+        state: OriginalWindowState,
+    ) {
+        self.original_states
+            .entry((hwnd, identity_epoch))
+            .or_insert(state);
     }
 
-    pub fn original_state(&self, hwnd: isize) -> Option<&OriginalWindowState> {
-        self.original_states.get(&hwnd)
+    pub fn original_state(&self, hwnd: isize, identity_epoch: u64) -> Option<&OriginalWindowState> {
+        self.original_states.get(&(hwnd, identity_epoch))
     }
 
-    pub fn take_original_state(&mut self, hwnd: isize) -> Option<OriginalWindowState> {
-        self.original_states.remove(&hwnd)
+    pub fn take_original_state(
+        &mut self,
+        hwnd: isize,
+        identity_epoch: u64,
+    ) -> Option<OriginalWindowState> {
+        self.original_states.remove(&(hwnd, identity_epoch))
     }
 
     pub fn has_pending_work(&self) -> bool {
@@ -199,30 +211,21 @@ impl DockRuntime {
     pub fn has_any_reservations(&self) -> bool {
         !self.committed_reservations.is_empty()
             || !self.in_flight_by_gen.is_empty()
-            || !self.quarantined_exclusions.is_empty()
-            || !self.pending_restore_exclusions.is_empty()
+            || !self.occupied_exclusions.is_empty()
     }
 
-    pub fn quarantined_exclusions_vec(&self) -> Vec<QuarantinedExclusion> {
-        self.quarantined_exclusions.values().cloned().collect()
+    /// Whether `hwnd` currently has an active, queued, or quarantined restore move.
+    pub fn is_hwnd_restoring(&self, hwnd: isize) -> bool {
+        self.queue.active(hwnd).is_some_and(|m| m.kind.is_restore())
+            || self.queue.queued(hwnd).is_some_and(|m| m.kind.is_restore())
+            || self
+                .queue
+                .quarantine(hwnd)
+                .is_some_and(|q| q.kind.is_restore())
     }
 
-    /// Combined active exclusions across `quarantined_exclusions` and unverified
-    /// `pending_restore_exclusions`, deduplicated by `slot_id` (keeping max extent).
     pub fn active_exclusions_vec(&self) -> Vec<QuarantinedExclusion> {
-        let mut merged: BTreeMap<String, QuarantinedExclusion> =
-            self.quarantined_exclusions.clone();
-        for (sid, ex) in &self.pending_restore_exclusions {
-            merged
-                .entry(sid.clone())
-                .and_modify(|existing| {
-                    if ex.extent_px > existing.extent_px {
-                        *existing = ex.clone();
-                    }
-                })
-                .or_insert_with(|| ex.clone());
-        }
-        merged.into_values().collect()
+        self.occupied_exclusions.values().cloned().collect()
     }
 
     /// Record the `(slot_id, WindowIdentity)` for a transaction `(hwnd, identity_epoch)`.
@@ -239,17 +242,22 @@ impl DockRuntime {
         }
     }
 
-    /// Prune transaction identity entries that are no longer referenced by any active,
-    /// queued, or quarantined move and no longer held by any managed slot.
+    /// Prune transaction identity and captured original-state entries that are
+    /// no longer referenced by any active, queued, or quarantined move and no
+    /// longer held by any managed slot.
     pub fn prune_stale_transaction_identities(&mut self) {
         let slots = &self.slots;
         let queue = &self.queue;
-        self.transaction_identities.retain(|&(hwnd, epoch), _| {
+        let is_live = |hwnd: isize, epoch: u64| {
             queue.has_any_for_hwnd_epoch(hwnd, epoch)
                 || slots
                     .values()
                     .any(|s| s.attached_hwnd() == Some(hwnd) && s.identity_epoch == epoch)
-        });
+        };
+        self.transaction_identities
+            .retain(|&(hwnd, epoch), _| is_live(hwnd, epoch));
+        self.original_states
+            .retain(|&(hwnd, epoch), _| is_live(hwnd, epoch));
     }
 
     /// Exact un-clamped combined work area across committed reservations,
@@ -283,8 +291,9 @@ impl DockRuntime {
         self.tiling_deferred_for_relayout = self.effective_work_area_checked(raw).is_err();
     }
 
-    /// Remove `slot_id` from `in_flight_by_gen[generation]` once that slot's move
-    /// in `generation` has settled, entered quarantine, or been confirmed gone.
+    /// Remove `slot_id` from `in_flight_by_gen[generation]` once that slot's
+    /// geometry protection has transferred to `occupied_exclusions` or been
+    /// confirmed gone.
     pub fn prune_in_flight_slot(&mut self, generation: u64, slot_id: &str) {
         if let Some(list) = self.in_flight_by_gen.get_mut(&generation) {
             list.retain(|r| r.slot_id != slot_id);
@@ -294,16 +303,47 @@ impl DockRuntime {
         }
     }
 
-    /// Prune any `in_flight_by_gen` reservation entries whose slot no longer has an
-    /// active or queued move in [`PendingMoveQueue`] for that layout generation.
+    /// Expand an in-flight reservation's `extent_px` if the slot's actual landed
+    /// visible rect occupies a wider edge strip than planned (e.g. `ClampedByApp`),
+    /// preserving exact occupied geometry during intermediate multi-window states.
+    pub fn update_in_flight_extent(&mut self, generation: u64, slot_id: &str, extent_px: i32) {
+        if let Some(list) = self.in_flight_by_gen.get_mut(&generation) {
+            if let Some(res) = list.iter_mut().find(|r| r.slot_id == slot_id) {
+                if extent_px > res.extent_px {
+                    res.extent_px = extent_px;
+                }
+            }
+        }
+    }
+
+    /// Prune any `in_flight_by_gen` reservation entries that are no longer live
+    /// in the window lifecycle.
     ///
-    /// Prevents superseded generations (whose queued moves were overwritten by a newer
-    /// generation) from leaking permanent reservations or unbounded memory.
+    /// A reservation `(gen, slot_id)` remains live if:
+    /// 1. `gen` is the active coordinated relayout generation AND `slot_id` is
+    ///    still participating in `active_relayout` (either still pending or
+    ///    already landed awaiting atomic commitment of `gen`), OR
+    /// 2. The slot's attached HWND still has an active or queued move for `gen`
+    ///    in [`PendingMoveQueue`].
+    ///
+    /// Preserves every settled slot's occupied geometry during intermediate
+    /// multi-window transitions until atomic commitment or rollback, while still
+    /// pruning superseded generations whose queued moves were overwritten.
     pub fn prune_superseded_in_flight(&mut self) {
         let slots = &self.slots;
         let queue = &self.queue;
+        let active_relayout = self.active_relayout.as_ref();
         self.in_flight_by_gen.retain(|&gen, list| {
+            let is_active_gen = active_relayout.is_some_and(|a| a.generation == gen);
             list.retain(|res| {
+                let in_active_relayout = is_active_gen
+                    && active_relayout.is_some_and(|a| {
+                        a.landed_rects.contains_key(&res.slot_id)
+                            || a.pending_hwnds.values().any(|sid| sid == &res.slot_id)
+                    });
+                if in_active_relayout {
+                    return true;
+                }
                 slots
                     .get(&res.slot_id)
                     .and_then(|s| s.attached_hwnd())
@@ -316,10 +356,10 @@ impl DockRuntime {
     /// Atomically validate and replace `committed_reservations` for `generation`.
     ///
     /// Rejects stale generations (`generation < self.layout_generation`), validates
-    /// every reservation against its actual landed visible rect and preserved active
-    /// exclusions (`quarantined_exclusions` + `pending_restore_exclusions`), swaps
-    /// `committed_reservations` all-or-nothing, prunes `in_flight_by_gen[generation]`
-    /// and any superseded generations, and refreshes `tiling_deferred_for_relayout`.
+    /// every reservation against its actual landed visible rect and preserved
+    /// `occupied_exclusions`, swaps `committed_reservations` all-or-nothing,
+    /// prunes `in_flight_by_gen[generation]` and any superseded generations, and
+    /// refreshes `tiling_deferred_for_relayout`.
     pub fn replace_committed_reservations(
         &mut self,
         raw: Rect,

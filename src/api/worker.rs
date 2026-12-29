@@ -216,7 +216,10 @@ fn handle_relayout_outcome<O: DockWorkerOps>(
                 now,
             );
             for mv in moves {
-                let orig = inner.dock_runtime.original_state(mv.hwnd).copied();
+                let orig = inner
+                    .dock_runtime
+                    .original_state(mv.hwnd, mv.identity_epoch)
+                    .copied();
                 ops.dispatch_move(&mv, orig.as_ref());
             }
             *reservations_changed = true;
@@ -237,12 +240,59 @@ fn handle_relayout_outcome<O: DockWorkerOps>(
                 now,
             );
             for mv in moves {
-                let orig = inner.dock_runtime.original_state(mv.hwnd).copied();
+                let orig = inner
+                    .dock_runtime
+                    .original_state(mv.hwnd, mv.identity_epoch)
+                    .copied();
                 ops.dispatch_move(&mv, orig.as_ref());
             }
             *reservations_changed = true;
         }
         RelayoutCommitOutcome::StaleOrInactive | RelayoutCommitOutcome::InProgress { .. } => {}
+    }
+}
+
+/// Re-solve and dispatch coordinated relayout for any remaining healthy attached
+/// slots after a completed rollback/detach frees previously occupied space.
+fn replan_remaining_healthy_slots<O: DockWorkerOps>(
+    inner: &mut Inner,
+    raw_area: crate::core::engine_core::Rect,
+    now: Instant,
+    ops: &mut O,
+) {
+    if inner.dock_runtime.is_shutting_down() {
+        return;
+    }
+    let has_healthy = inner.dock_runtime.last_requests.iter().any(|r| {
+        !inner
+            .dock_runtime
+            .occupied_exclusions
+            .contains_key(&r.slot_id)
+            && inner.dock_runtime.slots.get(&r.slot_id).is_some_and(|s| {
+                s.attached_hwnd().is_some_and(|h| {
+                    !inner.dock_runtime.is_hwnd_restoring(h)
+                        && inner.dock_runtime.queue.quarantine(h).is_none()
+                }) && s.status != super::dock::DockSlotStatus::Quarantined
+            })
+    });
+    if !has_healthy {
+        return;
+    }
+    let reqs = inner.dock_runtime.last_requests.clone();
+    if let Ok(dispatch) = super::dock::relayout::plan_and_dispatch_relayout(
+        &mut inner.dock_runtime,
+        raw_area,
+        &reqs,
+        |h| ops.observe(h).map(|o| o.visible).unwrap_or(raw_area),
+        now,
+    ) {
+        for mv in dispatch.dispatched_moves {
+            let orig = inner
+                .dock_runtime
+                .original_state(mv.hwnd, mv.identity_epoch)
+                .copied();
+            ops.dispatch_move(&mv, orig.as_ref());
+        }
     }
 }
 
@@ -274,19 +324,25 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     for action in step.actions {
         match action {
             DockDispatchAction::DispatchMove(mv) => {
-                let orig = inner.dock_runtime.original_state(mv.hwnd).copied();
+                let orig = inner
+                    .dock_runtime
+                    .original_state(mv.hwnd, mv.identity_epoch)
+                    .copied();
                 ops.dispatch_move(&mv, orig.as_ref());
             }
             DockDispatchAction::RetryMove {
                 hwnd, next_outer, ..
             } => {
-                let (topmost, kind) = inner
+                let (topmost, kind, identity_epoch) = inner
                     .dock_runtime
                     .queue
                     .active(hwnd)
-                    .map(|m| (m.expected_topmost, m.kind))
-                    .unwrap_or((None, crate::core::dock::MoveKind::AttachOrRelayout));
-                let orig = inner.dock_runtime.original_state(hwnd).copied();
+                    .map(|m| (m.expected_topmost, m.kind, m.identity_epoch))
+                    .unwrap_or((None, crate::core::dock::MoveKind::AttachOrRelayout, 0));
+                let orig = inner
+                    .dock_runtime
+                    .original_state(hwnd, identity_epoch)
+                    .copied();
                 ops.retry_move(hwnd, next_outer, topmost, kind, orig.as_ref());
             }
             DockDispatchAction::MoveSettled {
@@ -342,13 +398,28 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 );
                 reservations_changed = true;
             }
-            DockDispatchAction::DetachCompleted { .. }
-            | DockDispatchAction::QuarantineReconciled { .. } => {
+            DockDispatchAction::DetachCompleted { .. } => {
+                replan_remaining_healthy_slots(inner, raw_area, now, ops);
                 reservations_changed = true;
             }
-            DockDispatchAction::ReconcileRelayoutNeeded { .. } => {
+            DockDispatchAction::QuarantineReconciled { .. } => {
+                reservations_changed = true;
+            }
+            DockDispatchAction::ReconcileRelayoutNeeded { slot_id, hwnd } => {
+                // Temporarily release the reconciled slot's exclusion so
+                // `plan_and_dispatch_relayout` includes it rather than filtering it out.
+                // If planning fails or cannot place the slot, restore the exclusion and
+                // fall back to serialized `RollbackRestore` so quarantine recovery
+                // ALWAYS reaches a terminal outcome.
+                let saved_ex = slot_id
+                    .as_deref()
+                    .and_then(|sid| inner.dock_runtime.occupied_exclusions.remove(sid));
                 let reqs = inner.dock_runtime.last_requests.clone();
-                if !reqs.is_empty() {
+                let reqs_contain_slot = slot_id
+                    .as_deref()
+                    .is_some_and(|sid| reqs.iter().any(|r| r.slot_id == sid));
+                let mut scheduled = false;
+                if reqs_contain_slot {
                     if let Ok(dispatch) = super::dock::relayout::plan_and_dispatch_relayout(
                         &mut inner.dock_runtime,
                         raw_area,
@@ -357,10 +428,41 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                         now,
                     ) {
                         for mv in dispatch.dispatched_moves {
-                            let orig = inner.dock_runtime.original_state(mv.hwnd).copied();
+                            let orig = inner
+                                .dock_runtime
+                                .original_state(mv.hwnd, mv.identity_epoch)
+                                .copied();
+                            ops.dispatch_move(&mv, orig.as_ref());
+                        }
+                        scheduled = inner.dock_runtime.queue.active(hwnd).is_some()
+                            || inner.dock_runtime.queue.queued(hwnd).is_some();
+                    }
+                }
+                if !scheduled {
+                    if let (Some(sid), Some(ex)) = (slot_id.as_ref(), saved_ex) {
+                        inner
+                            .dock_runtime
+                            .occupied_exclusions
+                            .insert(sid.clone(), ex);
+                    }
+                    if let Some(sid) = slot_id.as_deref() {
+                        let current = ops.observe(hwnd).map(|o| o.visible).unwrap_or(raw_area);
+                        if let Ok(Some(mv)) = super::dock::coordinator::detach_slot_with_kind(
+                            &mut inner.dock_runtime,
+                            sid,
+                            raw_area,
+                            current,
+                            crate::core::dock::MoveKind::RollbackRestore,
+                            now,
+                        ) {
+                            let orig = inner
+                                .dock_runtime
+                                .original_state(mv.hwnd, mv.identity_epoch)
+                                .copied();
                             ops.dispatch_move(&mv, orig.as_ref());
                         }
                     }
+                    inner.dock_runtime.refresh_tiling_deferred(raw_area);
                 }
                 reservations_changed = true;
             }
@@ -1401,7 +1503,7 @@ mod tests {
         inner.dock_runtime.slots.insert("s1".into(), slot);
         inner
             .dock_runtime
-            .capture_original_state_once(777, orig_state);
+            .capture_original_state_once(777, epoch, orig_state);
         inner
             .claim_dock_tentative(777, "s1", false, &notifier)
             .unwrap();
@@ -1468,7 +1570,7 @@ mod tests {
 
         assert!(!inner.dock_ownership.is_dock_protected(777));
         assert!(!queue.is_dock_protected(777));
-        assert!(inner.dock_runtime.original_state(777).is_none());
+        assert!(inner.dock_runtime.original_state(777, epoch).is_none());
         assert_eq!(
             inner.dock_runtime.slots["s1"].status,
             DockSlotStatus::Disabled
@@ -1800,5 +1902,511 @@ mod tests {
             .expect("last_apply recorded after deferred profile apply");
         assert_eq!(last_apply.profile, "Coding");
         assert_eq!(last_apply.intent, ApplyIntent::LaunchArrange);
+    }
+
+    #[test]
+    fn worker_quarantine_reconciliation_conflict_reaches_terminal_outcome() {
+        use super::super::dock::coordinator::enqueue_slot_move;
+        use super::super::dock::{
+            DockSlotStatus, ManagedSlotRuntime, QUARANTINE_RECONCILE_INTERVAL,
+        };
+        use crate::core::dock::{
+            DockLayoutRequest, DockSide, MoveKind, ObservedWindowState, SlotDockReservation,
+        };
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{OriginalWindowState, WindowIdentity};
+        use std::time::Duration;
+
+        // Case A: Conflict with existing committed reservation -> ReconcileRelayoutNeeded
+        // MUST include the reconciled slot in plan_and_dispatch_relayout and drive it to a
+        // terminal state (Attached or Disabled) rather than stranding it in RelayoutInFlight.
+        let mut inner = Inner::new(default_config());
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue, Arc::new(std::sync::OnceLock::new()));
+        let (sse_tx, _) = broadcast::channel::<String>(16);
+        let mut last_zones = inner.applied_zone_rects();
+        let raw = inner.raw_work_area();
+        // Choose two side widths whose sum leaves < MIN_EFFECTIVE_W (640px)
+        // on any host monitor resolution, guaranteeing a real conflict.
+        let conflict_w = ((raw.w - 640) / 2 + 100).max(400);
+
+        let s2_rect = Rect {
+            x: raw.x,
+            y: raw.y,
+            w: conflict_w,
+            h: raw.h,
+        };
+        let s1_target = Rect {
+            x: raw.x + raw.w - conflict_w,
+            y: raw.y,
+            w: conflict_w,
+            h: raw.h,
+        };
+        let s1_orig = Rect {
+            x: raw.x + 200,
+            y: raw.y + 200,
+            w: 500,
+            h: 400,
+        };
+
+        let mut slot2 = ManagedSlotRuntime::new("s2", DockSide::Left, true);
+        slot2.status = DockSlotStatus::Attached;
+        slot2.identity_epoch = inner.dock_runtime.next_identity_epoch();
+        slot2.attached_identity = Some(WindowIdentity {
+            hwnd: 912,
+            pid: 12,
+            process_creation_time: 1012,
+            exe_path_normalized: "c:\\apps\\s2.exe".into(),
+            class_name: "S2".into(),
+        });
+        slot2.last_landed_rect = Some(s2_rect);
+        inner.dock_runtime.slots.insert("s2".into(), slot2);
+        inner
+            .dock_runtime
+            .committed_reservations
+            .push(SlotDockReservation {
+                slot_id: "s2".into(),
+                side: DockSide::Left,
+                extent_px: conflict_w,
+                gap_px: 0,
+            });
+
+        let epoch1 = inner.dock_runtime.next_identity_epoch();
+        let mut slot1 = ManagedSlotRuntime::new("s1", DockSide::Right, true);
+        slot1.status = DockSlotStatus::RelayoutInFlight;
+        slot1.identity_epoch = epoch1;
+        slot1.attached_identity = Some(WindowIdentity {
+            hwnd: 911,
+            pid: 11,
+            process_creation_time: 1011,
+            exe_path_normalized: "c:\\apps\\s1.exe".into(),
+            class_name: "S1".into(),
+        });
+        inner.dock_runtime.slots.insert("s1".into(), slot1);
+        inner.dock_runtime.capture_original_state_once(
+            911,
+            epoch1,
+            OriginalWindowState::from_visible_rect(s1_orig, false, false, false),
+        );
+        inner
+            .claim_dock_tentative(911, "s1", false, &notifier)
+            .unwrap();
+        inner
+            .claim_dock_tentative(912, "s2", false, &notifier)
+            .unwrap();
+        inner.dock_runtime.last_requests = vec![
+            DockLayoutRequest {
+                slot_id: "s2".into(),
+                side: DockSide::Left,
+                requested_px: conflict_w,
+                min_px: conflict_w,
+                max_px: conflict_w,
+                gap_px: 0,
+                is_percent: false,
+                reserve_space: true,
+                allow_min_size_expand: false,
+            },
+            DockLayoutRequest {
+                slot_id: "s1".into(),
+                side: DockSide::Right,
+                requested_px: conflict_w,
+                min_px: conflict_w,
+                max_px: conflict_w,
+                gap_px: 0,
+                is_percent: false,
+                reserve_space: true,
+                allow_min_size_expand: false,
+            },
+        ];
+
+        let t0 = Instant::now();
+        let _ = enqueue_slot_move(
+            &mut inner.dock_runtime,
+            911,
+            s1_orig,
+            s1_target,
+            s1_target,
+            Some(false),
+            Some(false),
+            None,
+            0,
+            epoch1,
+            MoveKind::AttachOrRelayout,
+            t0,
+        )
+        .expect("enqueued");
+
+        let mut ops = MockDockWorkerOps::new();
+        ops.observed.insert(
+            911,
+            ObservedWindowState::new(
+                Rect {
+                    x: raw.x + raw.w - 300,
+                    y: raw.y,
+                    w: 300,
+                    h: raw.h,
+                },
+                false,
+                false,
+                false,
+            ),
+        );
+        ops.observed
+            .insert(912, ObservedWindowState::new(s2_rect, false, false, false));
+
+        // 1. Timeout s1 into quarantine.
+        let t_timeout = t0 + Duration::from_millis(700);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t_timeout,
+            &mut ops,
+        );
+        assert!(inner.dock_runtime.queue.is_quarantined(911));
+
+        // 2. Reconcile s1 at conflict_w -> conflicts with s2's conflict_w (< 640px left).
+        //    Worker MUST handle ReconcileRelayoutNeeded and schedule a move for s1 (shed via
+        //    display-shrink DetachRestore because s1 is lower priority).
+        ops.observed.insert(
+            911,
+            ObservedWindowState::new(s1_target, false, false, false),
+        );
+        let t_rec = t_timeout + QUARANTINE_RECONCILE_INTERVAL + Duration::from_millis(10);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t_rec,
+            &mut ops,
+        );
+        assert!(
+            inner.dock_runtime.queue.active(911).is_some(),
+            "reconciled conflicting slot MUST NOT be stranded without an active move"
+        );
+        assert!(inner
+            .dock_runtime
+            .queue
+            .active(911)
+            .unwrap()
+            .kind
+            .is_restore());
+
+        // 3. Verify restore completes cleanly to terminal Disabled state with no leftover exclusion.
+        ops.observed
+            .insert(911, ObservedWindowState::new(s1_orig, false, false, false));
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t_rec + Duration::from_millis(40),
+            &mut ops,
+        );
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t_rec + Duration::from_millis(80),
+            &mut ops,
+        );
+        assert_eq!(
+            inner.dock_runtime.slots["s1"].status,
+            DockSlotStatus::Disabled
+        );
+        assert!(!inner.dock_runtime.occupied_exclusions.contains_key("s1"));
+        assert!(!inner.dock_ownership.is_dock_protected(911));
+        assert_eq!(
+            inner.effective_work_area_checked().unwrap().w,
+            raw.w - conflict_w
+        );
+    }
+
+    #[test]
+    fn worker_completed_rollback_triggers_relayout_for_remaining_healthy_slots() {
+        use super::super::dock::relayout::plan_and_dispatch_relayout;
+        use super::super::dock::{DockSlotStatus, ManagedSlotRuntime};
+        use crate::core::dock::{DockLayoutRequest, DockSide, ObservedWindowState};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{OriginalWindowState, WindowIdentity};
+        use std::time::Duration;
+
+        let mut inner = Inner::new(default_config());
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue, Arc::new(std::sync::OnceLock::new()));
+        let (sse_tx, _) = broadcast::channel::<String>(16);
+        let mut last_zones = inner.applied_zone_rects();
+        let raw = inner.raw_work_area();
+
+        let orig_s1 = Rect {
+            x: raw.x + 100,
+            y: raw.y + 100,
+            w: 500,
+            h: 400,
+        };
+        let orig_s2 = Rect {
+            x: raw.x + 650,
+            y: raw.y + 100,
+            w: 400,
+            h: 400,
+        };
+
+        // Top owns horizontal corners; Left yields the top corner (`y = raw.y + top_h`).
+        let epoch1 = inner.dock_runtime.next_identity_epoch();
+        let mut slot1 = ManagedSlotRuntime::new("s1", DockSide::Top, true);
+        slot1.status = DockSlotStatus::Attached;
+        slot1.identity_epoch = epoch1;
+        slot1.attached_identity = Some(WindowIdentity {
+            hwnd: 921,
+            pid: 21,
+            process_creation_time: 1021,
+            exe_path_normalized: "c:\\apps\\s1.exe".into(),
+            class_name: "S1".into(),
+        });
+        inner.dock_runtime.slots.insert("s1".into(), slot1);
+        inner.dock_runtime.capture_original_state_once(
+            921,
+            epoch1,
+            OriginalWindowState::from_visible_rect(orig_s1, false, false, false),
+        );
+        inner
+            .claim_dock_tentative(921, "s1", false, &notifier)
+            .unwrap();
+
+        let epoch2 = inner.dock_runtime.next_identity_epoch();
+        let mut slot2 = ManagedSlotRuntime::new("s2", DockSide::Left, true);
+        slot2.status = DockSlotStatus::Attached;
+        slot2.identity_epoch = epoch2;
+        slot2.attached_identity = Some(WindowIdentity {
+            hwnd: 922,
+            pid: 22,
+            process_creation_time: 1022,
+            exe_path_normalized: "c:\\apps\\s2.exe".into(),
+            class_name: "S2".into(),
+        });
+        inner.dock_runtime.slots.insert("s2".into(), slot2);
+        inner.dock_runtime.capture_original_state_once(
+            922,
+            epoch2,
+            OriginalWindowState::from_visible_rect(orig_s2, false, false, false),
+        );
+        inner
+            .claim_dock_tentative(922, "s2", false, &notifier)
+            .unwrap();
+
+        let reqs = vec![
+            DockLayoutRequest {
+                slot_id: "s1".into(),
+                side: DockSide::Top,
+                requested_px: 160,
+                min_px: 120,
+                max_px: 240,
+                gap_px: 0,
+                is_percent: false,
+                reserve_space: true,
+                allow_min_size_expand: false,
+            },
+            DockLayoutRequest {
+                slot_id: "s2".into(),
+                side: DockSide::Left,
+                requested_px: 260,
+                min_px: 200,
+                max_px: 400,
+                gap_px: 0,
+                is_percent: false,
+                reserve_space: true,
+                allow_min_size_expand: false,
+            },
+        ];
+
+        let t0 = Instant::now();
+        let d1 = plan_and_dispatch_relayout(
+            &mut inner.dock_runtime,
+            raw,
+            &reqs,
+            |h| if h == 921 { orig_s1 } else { orig_s2 },
+            t0,
+        )
+        .unwrap();
+        let target_s2_g1 = d1
+            .dispatched_moves
+            .iter()
+            .find(|m| m.hwnd == 922)
+            .unwrap()
+            .desired_visible;
+        assert_eq!(target_s2_g1.y, raw.y + 160);
+        assert_eq!(target_s2_g1.h, raw.h - 160);
+
+        // 1. s1 clamps to 280px tall (exceeds 160px, allow_min_size_expand=false -> blocked_min_size)
+        //    while s2 lands cleanly at target_s2_g1.
+        let clamped_s1 = Rect {
+            x: raw.x,
+            y: raw.y,
+            w: raw.w,
+            h: 280,
+        };
+        let mut ops = MockDockWorkerOps::new();
+        ops.observed.insert(
+            921,
+            ObservedWindowState::new(clamped_s1, false, false, false),
+        );
+        ops.observed.insert(
+            922,
+            ObservedWindowState::new(target_s2_g1, false, false, false),
+        );
+
+        // Drive s1 through max attempts until ClampedByApp settles at h=280 and drains Gen 1.
+        // Each retry posts a new async move; simulate the app responding and re-clamping
+        // around its 280px minimum height on each attempt (282 -> 281 -> 280).
+        let clamp_heights = [282, 281, 280];
+        let mut t = t0;
+        for &h in &clamp_heights {
+            let rect = Rect {
+                x: raw.x,
+                y: raw.y,
+                w: raw.w,
+                h,
+            };
+            ops.observed
+                .insert(921, ObservedWindowState::new(rect, false, false, false));
+            for _ in 0..2 {
+                t += Duration::from_millis(40);
+                run_dock_verification_tick_with(
+                    &mut inner,
+                    &notifier,
+                    &sse_tx,
+                    &mut last_zones,
+                    t,
+                    &mut ops,
+                );
+            }
+            if inner.dock_runtime.occupied_exclusions.contains_key("s1") {
+                break;
+            }
+        }
+        // Intermediate state: s1 is undergoing RollbackRestore with 280px exclusion,
+        // and G+1 placed s2 AROUND s1's 280px top strip (y = raw.y + 280, h = raw.h - 280)!
+        assert!(inner.dock_runtime.occupied_exclusions.contains_key("s1"));
+        assert_eq!(inner.dock_runtime.occupied_exclusions["s1"].extent_px, 280);
+        let s2_g2_move = inner
+            .dock_runtime
+            .queue
+            .active(922)
+            .expect("s2 G+1 move active")
+            .clone();
+        assert_eq!(s2_g2_move.desired_visible.y, raw.y + 280);
+        assert_eq!(s2_g2_move.desired_visible.h, raw.h - 280);
+
+        // Settle s2 at its G+1 shrunk placement while s1 is still restoring.
+        ops.observed.insert(
+            922,
+            ObservedWindowState::new(s2_g2_move.desired_visible, false, false, false),
+        );
+        t += Duration::from_millis(40);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t,
+            &mut ops,
+        );
+        t += Duration::from_millis(40);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t,
+            &mut ops,
+        );
+        assert!(inner.dock_runtime.active_relayout.is_none());
+        assert_eq!(
+            inner.dock_runtime.slots["s2"].last_landed_rect,
+            Some(s2_g2_move.desired_visible)
+        );
+
+        // 2. Now s1's RollbackRestore completes at orig_s1!
+        //    Worker MUST automatically trigger a new relayout so healthy s2 reclaims y=raw.y, h=raw.h!
+        ops.observed
+            .insert(921, ObservedWindowState::new(orig_s1, false, false, false));
+        t += Duration::from_millis(40);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t,
+            &mut ops,
+        );
+        t += Duration::from_millis(40);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t,
+            &mut ops,
+        );
+
+        assert_eq!(
+            inner.dock_runtime.slots["s1"].status,
+            DockSlotStatus::Degraded
+        );
+        assert!(inner.dock_runtime.occupied_exclusions.is_empty());
+        let s2_reclaim = inner
+            .dock_runtime
+            .queue
+            .active(922)
+            .expect("completed rollback MUST trigger relayout for healthy s2")
+            .clone();
+        assert_eq!(s2_reclaim.desired_visible.x, raw.x);
+        assert_eq!(s2_reclaim.desired_visible.y, raw.y);
+        assert_eq!(s2_reclaim.desired_visible.w, 260);
+        assert_eq!(s2_reclaim.desired_visible.h, raw.h);
+
+        // 3. Settle s2 at its reclaimed full-height left strip -> commits cleanly!
+        ops.observed.insert(
+            922,
+            ObservedWindowState::new(s2_reclaim.desired_visible, false, false, false),
+        );
+        t += Duration::from_millis(40);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t,
+            &mut ops,
+        );
+        t += Duration::from_millis(40);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &sse_tx,
+            &mut last_zones,
+            t,
+            &mut ops,
+        );
+
+        assert_eq!(
+            inner.dock_runtime.slots["s2"].status,
+            DockSlotStatus::Attached
+        );
+        assert_eq!(inner.dock_runtime.committed_reservations.len(), 1);
+        assert_eq!(inner.dock_runtime.committed_reservations[0].slot_id, "s2");
+        assert!(inner.dock_runtime.in_flight_by_gen.is_empty());
+        assert_eq!(
+            inner.effective_work_area_checked().unwrap(),
+            Rect {
+                x: raw.x + 260,
+                y: raw.y,
+                w: raw.w - 260,
+                h: raw.h,
+            }
+        );
     }
 }

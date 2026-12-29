@@ -55,6 +55,7 @@ fn attach_test_slot(
     runtime.slots.insert(slot_id.into(), slot);
     runtime.capture_original_state_once(
         hwnd,
+        epoch,
         OriginalWindowState::from_visible_rect(origin, false, false, false),
     );
     ownership.claim_tentative(hwnd, slot_id, false).unwrap();
@@ -230,8 +231,8 @@ fn quarantine_blocks_concurrent_retry_detach_and_disable_until_reconciled() {
             if *tx_id == mv.tx_id && ex.extent_px == 300 && ex.side == DockSide::Right
     )));
     assert!(runtime.queue.is_quarantined(202));
-    assert_eq!(runtime.quarantined_exclusions.len(), 1);
-    assert_eq!(runtime.quarantined_exclusions["s1"].extent_px, 300);
+    assert_eq!(runtime.occupied_exclusions.len(), 1);
+    assert_eq!(runtime.occupied_exclusions["s1"].extent_px, 300);
 
     // Retry, Detach, and Disable while quarantined MUST ALL queue (never dispatch concurrently).
     assert!(retry_slot(
@@ -296,7 +297,7 @@ fn quarantine_blocks_concurrent_retry_detach_and_disable_until_reconciled() {
         |_| IdentityVerification::Match,
     );
     assert!(!runtime.queue.is_quarantined(202));
-    assert!(runtime.quarantined_exclusions.is_empty());
+    assert!(runtime.occupied_exclusions.is_empty());
     assert!(reconciled
         .actions
         .iter()
@@ -365,7 +366,7 @@ fn floating_timed_out_window_produces_zero_phantom_quarantine_exclusion() {
             ..
         }
     )));
-    assert!(runtime.quarantined_exclusions.is_empty());
+    assert!(runtime.occupied_exclusions.is_empty());
 }
 
 #[test]
@@ -387,7 +388,7 @@ fn three_way_identity_query_failure_fails_closed_and_advances_timer_while_confir
 
     let mut runtime = DockRuntime::new();
     let mut ownership = DockOwnershipRegistry::default();
-    runtime.quarantined_exclusions.insert(
+    runtime.occupied_exclusions.insert(
         "s1".into(),
         QuarantinedExclusion {
             slot_id: "s1".into(),
@@ -431,7 +432,7 @@ fn three_way_identity_query_failure_fails_closed_and_advances_timer_while_confir
     );
     assert!(ownership.is_dock_protected(303));
     assert!(runtime.queue.is_in_flight(303));
-    assert_eq!(runtime.quarantined_exclusions.len(), 1);
+    assert_eq!(runtime.occupied_exclusions.len(), 1);
     assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Degraded);
     assert!(
         runtime.next_verify_at().unwrap() > t1,
@@ -460,8 +461,8 @@ fn three_way_identity_query_failure_fails_closed_and_advances_timer_while_confir
     ));
     assert!(!ownership.is_dock_protected(303));
     assert!(!runtime.queue.is_in_flight(303));
-    assert!(runtime.original_state(303).is_none());
-    assert!(runtime.quarantined_exclusions.is_empty());
+    assert!(runtime.original_state(303, epoch1).is_none());
+    assert!(runtime.occupied_exclusions.is_empty());
 }
 
 #[test]
@@ -527,7 +528,8 @@ fn original_window_state_preserved_across_rapid_relayout_and_reattach() {
     .unwrap()
     .is_none());
 
-    assert_eq!(runtime.original_state(404), Some(&initial));
+    let epoch = runtime.slots["s1"].identity_epoch;
+    assert_eq!(runtime.original_state(404, epoch), Some(&initial));
 }
 
 #[test]
@@ -1216,7 +1218,7 @@ fn rollback_restore_retains_occupied_geometry_protection_until_verified() {
     assert_eq!(rb_moves[0].kind, MoveKind::RollbackRestore);
 
     // BEFORE restoration is verified, occupied Right 500px MUST remain protected!
-    assert!(runtime.pending_restore_exclusions.contains_key("s1"));
+    assert!(runtime.occupied_exclusions.contains_key("s1"));
     assert_eq!(
         runtime.effective_work_area_checked(RAW_1080P).unwrap().w,
         1920 - 500,
@@ -1248,7 +1250,7 @@ fn rollback_restore_retains_occupied_geometry_protection_until_verified() {
             ..
         }
     )));
-    assert!(runtime.pending_restore_exclusions.is_empty());
+    assert!(runtime.occupied_exclusions.is_empty());
     assert!(!ownership.is_dock_protected(811));
     assert_eq!(
         runtime.effective_work_area_checked(RAW_1080P).unwrap().w,
@@ -1317,7 +1319,7 @@ fn quarantine_reconciliation_commits_verified_reservation_for_attached_slot() {
     );
     assert!(runtime.queue.is_quarantined(822));
     assert!(runtime.committed_reservations.is_empty());
-    assert_eq!(runtime.quarantined_exclusions["s1"].extent_px, 300);
+    assert_eq!(runtime.occupied_exclusions["s1"].extent_px, 300);
 
     // Reconcile quarantine at full target rect with no queued follow-up move.
     let t_rec = t_timeout + QUARANTINE_RECONCILE_INTERVAL + Duration::from_millis(10);
@@ -1333,7 +1335,7 @@ fn quarantine_reconciliation_commits_verified_reservation_for_attached_slot() {
         .actions
         .iter()
         .any(|a| matches!(a, DockDispatchAction::QuarantineReconciled { .. })));
-    assert!(runtime.quarantined_exclusions.is_empty());
+    assert!(runtime.occupied_exclusions.is_empty());
     assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Attached);
     assert_eq!(
         runtime.committed_reservations.len(),
@@ -1458,4 +1460,373 @@ fn rapid_reattachment_preserves_identity_verification_for_active_transaction() {
     assert_eq!(runtime.slots["s1"].identity_epoch, epoch_b);
     assert_eq!(runtime.slots["s1"].attached_identity, Some(id_b));
     assert!(ownership.is_dock_protected(410));
+}
+
+#[test]
+fn multi_window_relayout_preserves_settled_slot_geometry_during_intermediate_state() {
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::default();
+    let orig_a = Rect {
+        x: 50,
+        y: 50,
+        w: 400,
+        h: 400,
+    };
+    let orig_b = Rect {
+        x: 600,
+        y: 50,
+        w: 400,
+        h: 400,
+    };
+    attach_test_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        901,
+        DockSide::Left,
+        orig_a,
+    );
+    attach_test_slot(
+        &mut runtime,
+        &mut ownership,
+        "s2",
+        902,
+        DockSide::Top,
+        orig_b,
+    );
+
+    let reqs = vec![
+        DockLayoutRequest {
+            slot_id: "s1".into(),
+            side: DockSide::Left,
+            requested_px: 300,
+            min_px: 200,
+            max_px: 500,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: true,
+            allow_min_size_expand: false,
+        },
+        DockLayoutRequest {
+            slot_id: "s2".into(),
+            side: DockSide::Top,
+            requested_px: 200,
+            min_px: 150,
+            max_px: 400,
+            gap_px: 0,
+            is_percent: false,
+            reserve_space: true,
+            allow_min_size_expand: false,
+        },
+    ];
+
+    let dispatch = plan_and_dispatch_relayout(
+        &mut runtime,
+        RAW_1080P,
+        &reqs,
+        |h| if h == 901 { orig_a } else { orig_b },
+        t0,
+    )
+    .unwrap();
+    assert_eq!(dispatch.dispatched_moves.len(), 2);
+    let target_s1 = dispatch
+        .dispatched_moves
+        .iter()
+        .find(|m| m.hwnd == 901)
+        .unwrap()
+        .desired_visible;
+    let target_s2 = dispatch
+        .dispatched_moves
+        .iter()
+        .find(|m| m.hwnd == 902)
+        .unwrap()
+        .desired_visible;
+
+    // Intermediate state: s1 settles FIRST while s2 has not moved yet!
+    let obs_s1_settled = ObservedWindowState::new(target_s1, false, false, false);
+    let obs_s2_pending = ObservedWindowState::new(orig_b, false, false, false);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(40),
+        |h| {
+            Some(if h == 901 {
+                obs_s1_settled
+            } else {
+                obs_s2_pending
+            })
+        },
+        |_| IdentityVerification::Match,
+    );
+    let step2 = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(80),
+        |h| {
+            Some(if h == 901 {
+                obs_s1_settled
+            } else {
+                obs_s2_pending
+            })
+        },
+        |_| IdentityVerification::Match,
+    );
+    let settled_s1 = step2
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            DockDispatchAction::MoveSettled {
+                hwnd: 901,
+                layout_generation,
+                landed,
+                clamped,
+                ..
+            } => Some((*layout_generation, *landed, *clamped)),
+            _ => None,
+        })
+        .expect("s1 must settle first");
+
+    // Even AFTER s1 left queue.active and BEFORE record_relayout_settlement / s2 settling,
+    // s1's occupied Left 300px MUST remain protected in in_flight_by_gen!
+    assert!(runtime.queue.active(901).is_none());
+    assert!(runtime.committed_reservations.is_empty());
+    let mid_area_before_record = runtime.effective_work_area_checked(RAW_1080P).unwrap();
+    assert_eq!(mid_area_before_record.x, 300);
+    assert_eq!(mid_area_before_record.w, 1920 - 300);
+    assert_eq!(mid_area_before_record.y, 200);
+    assert_eq!(mid_area_before_record.h, 1040 - 200);
+
+    let outcome1 = record_relayout_settlement(
+        &mut runtime,
+        RAW_1080P,
+        settled_s1.0,
+        901,
+        settled_s1.1,
+        settled_s1.2,
+    );
+    assert_eq!(outcome1, RelayoutCommitOutcome::InProgress { remaining: 1 });
+
+    // Triggering prune_superseded_in_flight() in the intermediate state MUST NOT drop s1!
+    runtime.prune_superseded_in_flight();
+    let mid_area_after_prune = runtime.effective_work_area_checked(RAW_1080P).unwrap();
+    assert_eq!(mid_area_after_prune.x, 300);
+    assert_eq!(mid_area_after_prune.w, 1920 - 300);
+    assert_eq!(mid_area_after_prune.y, 200);
+    assert_eq!(mid_area_after_prune.h, 1040 - 200);
+
+    // Now s2 settles -> atomic commitment replaces committed_reservations and clears in_flight_by_gen.
+    let obs_s2_settled = ObservedWindowState::new(target_s2, false, false, false);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(120),
+        |_| Some(obs_s2_settled),
+        |_| IdentityVerification::Match,
+    );
+    let step4 = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(160),
+        |_| Some(obs_s2_settled),
+        |_| IdentityVerification::Match,
+    );
+    let settled_s2 = step4
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            DockDispatchAction::MoveSettled {
+                hwnd: 902,
+                layout_generation,
+                landed,
+                clamped,
+                ..
+            } => Some((*layout_generation, *landed, *clamped)),
+            _ => None,
+        })
+        .expect("s2 must settle");
+
+    match record_relayout_settlement(
+        &mut runtime,
+        RAW_1080P,
+        settled_s2.0,
+        902,
+        settled_s2.1,
+        settled_s2.2,
+    ) {
+        RelayoutCommitOutcome::ReadyToCommit {
+            generation,
+            entries,
+            ..
+        } => {
+            let final_area = runtime
+                .replace_committed_reservations(RAW_1080P, generation, entries)
+                .unwrap();
+            assert_eq!(final_area.x, 300);
+            assert_eq!(final_area.y, 200);
+            assert_eq!(final_area.w, 1920 - 300);
+            assert_eq!(final_area.h, 1040 - 200);
+        }
+        other => panic!("expected ReadyToCommit, got {other:?}"),
+    }
+    assert!(runtime.in_flight_by_gen.is_empty());
+    assert_eq!(runtime.committed_reservations.len(), 2);
+}
+
+#[test]
+fn recycled_hwnd_restarts_newer_transaction_with_own_captured_original_state() {
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::default();
+    runtime.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+
+    let orig_a = OriginalWindowState::from_visible_rect(
+        Rect {
+            x: 100,
+            y: 100,
+            w: 500,
+            h: 500,
+        },
+        true,
+        false,
+        false,
+    );
+    let orig_b = OriginalWindowState::from_visible_rect(
+        Rect {
+            x: 320,
+            y: 180,
+            w: 720,
+            h: 640,
+        },
+        false,
+        false,
+        true,
+    );
+    let target = Rect {
+        x: 1520,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+
+    // 1. Attach Window A (pid 42) on HWND 411.
+    let id_a = test_identity(411, 42);
+    let mv_a = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        id_a,
+        orig_a,
+        target,
+        target,
+        None,
+        t0,
+    )
+    .unwrap()
+    .expect("A dispatched");
+    let epoch_a = mv_a.identity_epoch;
+
+    // 2. While A is still active, Window B (pid 99) recycles HWND 411 with distinct OriginalWindowState.
+    let id_b = test_identity(411, 99);
+    assert!(attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        id_b.clone(),
+        orig_b,
+        target,
+        target,
+        None,
+        t0 + Duration::from_millis(10),
+    )
+    .unwrap()
+    .is_none());
+    let epoch_b = runtime.slots["s1"].identity_epoch;
+    assert_ne!(epoch_a, epoch_b);
+
+    // Both epochs preserve their own distinct OriginalWindowState!
+    assert_eq!(runtime.original_state(411, epoch_a), Some(&orig_a));
+    assert_eq!(runtime.original_state(411, epoch_b), Some(&orig_b));
+
+    // 3. Identity verification confirms Window A gone: MUST clear epoch_a AND
+    //    immediately promote + emit DispatchMove for Window B's queued transaction!
+    let res = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(40),
+        |_| {
+            Some(ObservedWindowState::new(
+                orig_b.visible_rect,
+                false,
+                false,
+                true,
+            ))
+        },
+        |id| {
+            if id.pid == 42 {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            } else {
+                IdentityVerification::Match
+            }
+        },
+    );
+    assert!(res
+        .actions
+        .iter()
+        .any(|a| matches!(a, DockDispatchAction::IdentityGone { hwnd: 411, .. })));
+    let promoted = res
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            DockDispatchAction::DispatchMove(mv) if mv.hwnd == 411 => Some(mv.clone()),
+            _ => None,
+        })
+        .expect("newer epoch_b transaction MUST be promoted and dispatched");
+    assert_eq!(promoted.identity_epoch, epoch_b);
+    assert!(runtime
+        .queue
+        .active(411)
+        .is_some_and(|m| m.identity_epoch == epoch_b));
+    assert!(runtime.queue.queued(411).is_none());
+    assert!(runtime.original_state(411, epoch_a).is_none());
+    assert_eq!(runtime.original_state(411, epoch_b), Some(&orig_b));
+
+    // 4. Settle Window B at target, then detach Window B -> MUST restore to orig_b, not orig_a!
+    let obs_target = ObservedWindowState::new(target, false, false, false);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(80),
+        |_| Some(obs_target),
+        |_| IdentityVerification::Match,
+    );
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(120),
+        |_| Some(obs_target),
+        |_| IdentityVerification::Match,
+    );
+    let detach_mv = detach_slot(
+        &mut runtime,
+        "s1",
+        RAW_1080P,
+        target,
+        t0 + Duration::from_millis(140),
+    )
+    .unwrap()
+    .expect("detach dispatched");
+    assert_eq!(detach_mv.desired_visible, orig_b.visible_rect);
+    assert_eq!(detach_mv.expected_zoomed, Some(orig_b.was_zoomed));
+    assert_eq!(detach_mv.expected_topmost, Some(orig_b.was_topmost));
 }

@@ -587,6 +587,23 @@ impl PendingMoveQueue {
         }
         cleared
     }
+    /// If `hwnd` has neither an active nor a quarantined move, promote any
+    /// queued move (e.g. a newer attachment on a recycled HWND after the prior
+    /// identity was confirmed gone) to active and rebase it for dispatch.
+    pub fn promote_queued_if_idle(
+        &mut self,
+        hwnd: isize,
+        current_visible: Rect,
+        now: Instant,
+    ) -> Option<&PendingMove> {
+        if self.active.contains_key(&hwnd) || self.quarantined.contains_key(&hwnd) {
+            return None;
+        }
+        let mut next = self.queued.remove(&hwnd)?;
+        next.rebase_for_dispatch(current_visible, now);
+        self.active.insert(hwnd, next);
+        self.active.get(&hwnd)
+    }
 
     pub fn clear_for_tx(&mut self, hwnd: isize, tx_id: u64) -> bool {
         let mut cleared = false;

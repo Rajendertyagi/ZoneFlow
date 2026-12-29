@@ -230,7 +230,7 @@ impl Inner {
     ) -> Result<crate::core::engine_core::Rect, &'static str> {
         let raw = self.raw_work_area();
         if self.dock_runtime.is_tiling_deferred(raw) {
-            return Err(if !self.dock_runtime.quarantined_exclusions.is_empty() {
+            return Err(if !self.dock_runtime.queue.quarantined_hwnds().is_empty() {
                 "work_area_constrained_by_quarantine"
             } else {
                 "dock_relayout_deferred"

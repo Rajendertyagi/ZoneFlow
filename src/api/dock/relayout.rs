@@ -79,18 +79,16 @@ where
     FObs: FnMut(isize) -> Rect,
 {
     // Only plan for slots that currently have an attached live window and are not
-    // quarantined or undergoing an unverified restore, so every planned reservation
-    // corresponds 1:1 to a real HWND that must land and verify.
+    // quarantined, restoring, or holding an unresolved occupied exclusion, so every
+    // planned reservation corresponds 1:1 to a real HWND that must land and verify.
     let attached_requests: Vec<DockLayoutRequest> = requests
         .iter()
         .filter(|r| {
-            runtime
-                .slots
-                .get(&r.slot_id)
-                .and_then(|s| s.attached_hwnd())
-                .is_some()
-                && !runtime.quarantined_exclusions.contains_key(&r.slot_id)
-                && !runtime.pending_restore_exclusions.contains_key(&r.slot_id)
+            runtime.slots.get(&r.slot_id).is_some_and(|s| {
+                s.attached_hwnd().is_some_and(|h| {
+                    !runtime.is_hwnd_restoring(h) && runtime.queue.quarantine(h).is_none()
+                }) && s.status != DockSlotStatus::Quarantined
+            }) && !runtime.occupied_exclusions.contains_key(&r.slot_id)
         })
         .cloned()
         .collect();
@@ -164,10 +162,6 @@ where
         }
     }
 
-    // Prune any earlier in-flight generation whose queued moves were overwritten by
-    // this newer generation so superseded generations never leak reservations or memory.
-    runtime.prune_superseded_in_flight();
-
     if pending_hwnds.is_empty() {
         runtime.active_relayout = None;
         runtime.in_flight_by_gen.remove(&generation);
@@ -182,6 +176,9 @@ where
             failed_slots: Vec::new(),
             expanded_requests: HashMap::new(),
         });
+        // Prune any earlier in-flight generation whose queued moves were overwritten by
+        // this newer generation so superseded generations never leak reservations or memory.
+        runtime.prune_superseded_in_flight();
         runtime.refresh_tiling_deferred(raw_work_area);
     }
 
@@ -207,17 +204,17 @@ pub fn record_relayout_settlement(
     landed: Rect,
     clamped: bool,
 ) -> RelayoutCommitOutcome {
-    let Some(active) = runtime.active_relayout.as_mut() else {
-        return RelayoutCommitOutcome::StaleOrInactive;
-    };
-    if generation != active.generation {
-        return RelayoutCommitOutcome::StaleOrInactive;
-    }
-    if let Some(slot_id) = active.pending_hwnds.remove(&hwnd) {
-        active.landed_rects.insert(slot_id.clone(), landed);
+    let mut landed_extent_update: Option<(String, i32)> = None;
+    let remaining = {
+        let Some(active) = runtime.active_relayout.as_mut() else {
+            return RelayoutCommitOutcome::StaleOrInactive;
+        };
+        if generation != active.generation {
+            return RelayoutCommitOutcome::StaleOrInactive;
+        }
+        if let Some(slot_id) = active.pending_hwnds.remove(&hwnd) {
+            active.landed_rects.insert(slot_id.clone(), landed);
 
-        if clamped {
-            // Check app-enforced minimum size against the planned reserved strip.
             if let Some(planned_res) = active
                 .planned_reservations
                 .iter()
@@ -227,7 +224,10 @@ pub fn record_relayout_settlement(
                     DockSide::Left | DockSide::Right => landed.w,
                     DockSide::Top | DockSide::Bottom => landed.h,
                 };
-                if landed_thickness > planned_res.extent_px + 1 {
+                if landed_thickness > planned_res.extent_px {
+                    landed_extent_update = Some((slot_id.clone(), landed_thickness));
+                }
+                if clamped && landed_thickness > planned_res.extent_px + 1 {
                     let req = runtime.last_requests.iter().find(|r| r.slot_id == slot_id);
                     let can_expand = req.is_some_and(|r| {
                         r.allow_min_size_expand && landed_thickness <= r.max_px.max(r.min_px)
@@ -247,11 +247,16 @@ pub fn record_relayout_settlement(
                 }
             }
         }
+        active.pending_hwnds.len()
+    };
+
+    if let Some((sid, extent_px)) = landed_extent_update {
+        runtime.update_in_flight_extent(generation, &sid, extent_px);
+        runtime.refresh_tiling_deferred(raw_work_area);
     }
-    if !active.pending_hwnds.is_empty() {
-        return RelayoutCommitOutcome::InProgress {
-            remaining: active.pending_hwnds.len(),
-        };
+
+    if remaining > 0 {
+        return RelayoutCommitOutcome::InProgress { remaining };
     }
 
     let active = runtime.active_relayout.take().expect("checked Some");
@@ -269,7 +274,19 @@ pub fn record_relayout_slot_failed(
     slot_id: Option<&str>,
 ) -> RelayoutCommitOutcome {
     let matches_active = runtime.active_relayout.as_ref().is_some_and(|a| {
-        (generation == 0 || a.generation == generation)
+        let gen_ok = if generation == 0 {
+            // Quarantine-originated IdentityGone (generation == 0) only fails an
+            // active relayout if the slot is actually detached or quarantined —
+            // never when a newer identity epoch on a recycled HWND is actively moving.
+            slot_id.is_none_or(|sid| {
+                runtime.slots.get(sid).is_none_or(|s| {
+                    s.attached_hwnd().is_none() || s.status == DockSlotStatus::Quarantined
+                })
+            })
+        } else {
+            a.generation == generation
+        };
+        gen_ok
             && (a.pending_hwnds.contains_key(&hwnd)
                 || slot_id.is_some_and(|sid| a.planned_placements.iter().any(|p| p.slot_id == sid)))
     });
@@ -339,15 +356,15 @@ where
 
     // 1. Roll back any live, non-quarantined failed slots through PendingMoveQueue.
     //    `detach_slot_with_kind` records each `reserve_space` slot's actual occupied
-    //    edge strip in `pending_restore_exclusions` BEFORE `failed_generation` is
-    //    pruned or `committed_reservations` is replaced, preserving protection until
+    //    edge strip in `occupied_exclusions` BEFORE `failed_generation` is pruned or
+    //    `committed_reservations` is replaced, preserving protection until
     //    restoration verifies, enters quarantine, or is confirmed gone.
     for sid in failed_slots {
-        let is_quarantined = runtime.quarantined_exclusions.contains_key(sid)
-            || runtime
-                .slots
-                .get(sid)
-                .is_some_and(|s| s.status == DockSlotStatus::Quarantined);
+        let is_quarantined = runtime.slots.get(sid).is_some_and(|s| {
+            s.status == DockSlotStatus::Quarantined
+                || s.attached_hwnd()
+                    .is_some_and(|h| runtime.queue.quarantine(h).is_some())
+        });
         if !is_quarantined {
             if let Some(hwnd) = runtime.slots.get(sid).and_then(|s| s.attached_hwnd()) {
                 let origin = observe_origin(hwnd);
@@ -372,10 +389,11 @@ where
         .iter()
         .filter(|r| {
             !failed_slots.contains(&r.slot_id)
-                && !runtime.quarantined_exclusions.contains_key(&r.slot_id)
-                && !runtime.pending_restore_exclusions.contains_key(&r.slot_id)
+                && !runtime.occupied_exclusions.contains_key(&r.slot_id)
                 && runtime.slots.get(&r.slot_id).is_some_and(|s| {
-                    s.attached_hwnd().is_some() && s.status != DockSlotStatus::Quarantined
+                    s.attached_hwnd().is_some_and(|h| {
+                        !runtime.is_hwnd_restoring(h) && runtime.queue.quarantine(h).is_none()
+                    }) && s.status != DockSlotStatus::Quarantined
                 })
         })
         .cloned()
@@ -387,13 +405,9 @@ where
         })
         .collect();
 
-    // Drop the drained failed generation's in-flight entry (quarantined slots are
-    // protected in `quarantined_exclusions`; rollback slots are protected in
-    // `pending_restore_exclusions`; healthy slots are moving into G+1).
-    runtime.in_flight_by_gen.remove(&failed_generation);
-    runtime.prune_superseded_in_flight();
-
     if next_requests.is_empty() {
+        runtime.in_flight_by_gen.remove(&failed_generation);
+        runtime.prune_superseded_in_flight();
         let g_next = runtime.bump_layout_generation();
         let _ = runtime.replace_committed_reservations(raw_work_area, g_next, Vec::new());
         runtime.refresh_tiling_deferred(raw_work_area);
@@ -402,11 +416,15 @@ where
 
     match plan_and_dispatch_relayout(runtime, raw_work_area, &next_requests, observe_origin, now) {
         Ok(dispatch) => {
+            runtime.in_flight_by_gen.remove(&failed_generation);
+            runtime.prune_superseded_in_flight();
             dispatched.extend(dispatch.dispatched_moves);
         }
         Err(_) => {
-            // Active exclusions alone exceed the tiling floor: keep tiling
-            // cleanly deferred (`WorkAreaConstrainedByQuarantine`) without clamping.
+            // Active exclusions alone exceed the tiling floor: preserve remaining
+            // healthy slots' `in_flight_by_gen[failed_generation]` entries and keep
+            // tiling cleanly deferred until rollback/quarantine clears and triggers
+            // the follow-up relayout.
             runtime.refresh_tiling_deferred(raw_work_area);
         }
     }
