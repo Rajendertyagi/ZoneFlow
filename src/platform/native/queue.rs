@@ -13,10 +13,10 @@ use super::{parse_tint, AssistCandidate, DragSnapOptions, OverlayZone, WM_STOP, 
 use crate::core::contracts::commands::TrayMenuState;
 use crate::core::contracts::dto::RectDto;
 use crate::core::engine_core::Rect;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::watch;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::SetEvent;
@@ -167,14 +167,55 @@ struct QueueInner {
     accepting: bool,
 }
 
+/// Authoritative dock-protection set and per-HWND active native mutation
+/// reference counts.
+///
+/// The lock around this state is strictly short-lived (hash lookups/inserts
+/// only) and is NEVER held across external Win32 calls, sleeps, or waits.
+#[derive(Default)]
+struct DockProtectionState {
+    protected: HashSet<isize>,
+    native_busy: HashMap<isize, u32>,
+}
+
+/// RAII guard marking `hwnd` as undergoing an active native-thread Win32
+/// mutation or drag-transparency lifecycle (begin → end cleanup).
+///
+/// Acquired under a short lock via [`NativeQueue::try_begin_native_mutation`]
+/// and released on drop so the shared lock is never held across OS calls, while
+/// worker-thread dock claims on `hwnd` safely defer without blocking claims on
+/// unrelated windows or ordinary worker commands.
+pub struct NativeMutationGuard {
+    queue: Arc<NativeQueue>,
+    hwnd: isize,
+}
+
+impl Drop for NativeMutationGuard {
+    fn drop(&mut self) {
+        let mut g = self
+            .queue
+            .dock_protection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = g.native_busy.get_mut(&self.hwnd) {
+            *count -= 1;
+            if *count == 0 {
+                g.native_busy.remove(&self.hwnd);
+            }
+        }
+    }
+}
+
 /// Bounded, coalescing payload queue shared between the worker and main.
 ///
-/// Also holds the authoritative dock-protected HWND set behind an independent
-/// `RwLock` so ownership updates are published synchronously before any Win32
-/// mutation and can never be discarded by FIFO queue overflow.
+/// Also holds the authoritative dock-protected HWND set and per-HWND native
+/// mutation markers behind an independent short-locked `Mutex` so ownership
+/// updates are published synchronously before any Win32 mutation, can never be
+/// discarded by FIFO queue overflow, and never block unrelated worker claims
+/// while native Win32 operations run.
 pub struct NativeQueue {
     inner: Mutex<QueueInner>,
-    dock_protected: RwLock<HashSet<isize>>,
+    dock_protection: Mutex<DockProtectionState>,
 }
 
 impl NativeQueue {
@@ -184,7 +225,7 @@ impl NativeQueue {
                 items: VecDeque::new(),
                 accepting: true,
             }),
-            dock_protected: RwLock::new(HashSet::new()),
+            dock_protection: Mutex::new(DockProtectionState::default()),
         }
     }
 
@@ -193,49 +234,88 @@ impl NativeQueue {
     /// is completely immune to FIFO queue overflow.
     pub fn set_dock_protected(&self, hwnds: &HashSet<isize>) {
         let mut g = self
-            .dock_protected
-            .write()
+            .dock_protection
+            .lock()
             .unwrap_or_else(|e| e.into_inner());
-        g.clear();
-        g.extend(hwnds.iter().copied());
+        g.protected.clear();
+        g.protected.extend(hwnds.iter().copied());
+    }
+
+    /// Non-blocking pre-mutation claim for a single `hwnd` from the worker
+    /// thread.
+    ///
+    /// Returns `false` immediately (without blocking) if a native-thread
+    /// mutation or drag-transparency cleanup is currently in progress on
+    /// `hwnd`, allowing the worker to defer claiming `hwnd` while continuing
+    /// to process ordinary commands and claims for unrelated windows.
+    /// Returns `true` and marks `hwnd` dock-protected when idle, preventing
+    /// any new native mutation on `hwnd` from starting.
+    pub fn try_claim_dock_protected(&self, hwnd: isize) -> bool {
+        let mut g = self
+            .dock_protection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.native_busy.get(&hwnd).copied().unwrap_or(0) > 0 {
+            return false;
+        }
+        g.protected.insert(hwnd);
+        true
     }
 
     /// Fast read-only check used by native hooks and gesture handlers to skip
     /// dock-owned (`Docked` / `ManagedTarget`) windows.
     pub fn is_dock_protected(&self, hwnd: isize) -> bool {
-        self.dock_protected
-            .read()
+        self.dock_protection
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .protected
             .contains(&hwnd)
     }
 
-    /// Run `f` while holding the `dock_protected` read guard if and only if
-    /// `hwnd` is NOT dock-protected.
+    /// Whether a native mutation or gesture-cleanup guard is currently active
+    /// on `hwnd` (diagnostics / tests).
+    #[allow(dead_code)]
+    pub fn is_native_mutation_in_progress(&self, hwnd: isize) -> bool {
+        self.dock_protection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .native_busy
+            .get(&hwnd)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    /// Atomically verify that `hwnd` is NOT dock-protected and register an
+    /// active native mutation guard for `hwnd`, then immediately release the
+    /// lock BEFORE any Win32 call runs.
     ///
-    /// Because worker-thread `set_dock_protected` acquires the write lock
-    /// synchronously before any dock attachment mutates a window, holding this
-    /// read guard across both the ownership check and a native window mutation
-    /// (such as drag-start unsnap restore or drag transparency) prevents a
-    /// concurrent dock attachment from starting between check and mutation.
-    ///
-    /// Returns `None` if `hwnd` is dock-protected, or `Some(f())` otherwise.
-    pub fn with_unprotected_window<R>(&self, hwnd: isize, f: impl FnOnce() -> R) -> Option<R> {
-        let g = self
-            .dock_protected
-            .read()
+    /// Returns `None` if `hwnd` is already dock-protected. While the returned
+    /// [`NativeMutationGuard`] is alive, worker claims on `hwnd` return
+    /// non-blocking `false` from [`Self::try_claim_dock_protected`] while
+    /// unrelated HWNDs remain completely unblocked.
+    pub fn try_begin_native_mutation(self: &Arc<Self>, hwnd: isize) -> Option<NativeMutationGuard> {
+        let mut g = self
+            .dock_protection
+            .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if g.contains(&hwnd) {
+        if g.protected.contains(&hwnd) {
             return None;
         }
-        Some(f())
+        *g.native_busy.entry(hwnd).or_insert(0) += 1;
+        Some(NativeMutationGuard {
+            queue: Arc::clone(self),
+            hwnd,
+        })
     }
 
     /// Snapshot of the current dock-protected HWND set (diagnostics / tests).
     #[allow(dead_code)]
     pub fn dock_protected_snapshot(&self) -> HashSet<isize> {
-        self.dock_protected
-            .read()
+        self.dock_protection
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .protected
             .clone()
     }
 
@@ -477,6 +557,14 @@ impl NativeNotifier {
     /// Win32 mutation and cannot be lost to FIFO queue overflow.
     pub fn sync_dock_protected(&self, hwnds: &HashSet<isize>) {
         self.queue.set_dock_protected(hwnds);
+    }
+
+    /// Non-blocking single-HWND protection claim before a dock attachment
+    /// mutates `hwnd`. Returns `false` if a native mutation or drag-transparency
+    /// cleanup is currently in progress on `hwnd` (caller should defer without
+    /// blocking unrelated windows).
+    pub fn try_claim_dock_protected(&self, hwnd: isize) -> bool {
+        self.queue.try_claim_dock_protected(hwnd)
     }
     /// Show the profile HUD (F5) with the profile name and its zone
     /// preview (percent rects). Full-state and kind-coalesced.

@@ -503,7 +503,29 @@ mod tests {
         inner.release_dock_slot("slot-0", &notifier);
         assert!(!queue.is_dock_protected(777));
 
-        // Reservation validation rejects oversized and overlapping dock geometry.
+        // Non-blocking per-HWND busy deferral: while native mutation is active
+        // on 888, claiming 888 defers immediately while claiming 999 succeeds.
+        let native_guard = queue
+            .try_begin_native_mutation(888)
+            .expect("unprotected hwnd 888 must acquire native guard");
+        assert_eq!(
+            inner.claim_dock_tentative(888, "slot-busy", false, &notifier),
+            Err("native_mutation_in_progress".to_string())
+        );
+        assert!(!inner.dock_ownership.is_dock_protected(888));
+        assert!(!queue.is_dock_protected(888));
+        inner
+            .claim_dock_tentative(999, "slot-other", false, &notifier)
+            .expect("unrelated hwnd 999 must claim immediately while 888 is busy");
+        assert!(queue.is_dock_protected(999));
+        drop(native_guard);
+        inner
+            .claim_dock_tentative(888, "slot-busy", false, &notifier)
+            .expect("hwnd 888 must claim once native mutation guard drops");
+        inner.release_dock_slot("slot-busy", &notifier);
+        inner.release_dock_slot("slot-other", &notifier);
+
+        // Reservation validation rejects oversized, overlapping, and off-strip dock geometry.
         let raw = inner.raw_work_area();
         if raw.w >= 800 && raw.h >= 600 {
             let oversized = DockReservation {
@@ -541,7 +563,21 @@ mod tests {
             ));
             assert!(inner.dock_reservations.is_empty());
 
-            // Non-overlapping actual dock rect commits cleanly and updates effective_work_area.
+            // Off-screen actual dock rect (disjoint from tiling area, but not in reserved strip)
+            // must be rejected so phantom reservations cannot be committed.
+            let offscreen_actual = Rect {
+                x: raw.x - 400,
+                y: raw.y,
+                w: 200,
+                h: raw.h,
+            };
+            assert!(matches!(
+                inner.commit_dock_reservation(candidate, offscreen_actual),
+                Err(DockReservationError::OutsideReservedStrip { .. })
+            ));
+            assert!(inner.dock_reservations.is_empty());
+
+            // Valid actual dock rect within the intended right strip commits cleanly.
             let valid_actual = Rect {
                 x: raw.x + raw.w - 200,
                 y: raw.y,

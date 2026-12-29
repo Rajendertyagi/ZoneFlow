@@ -1466,6 +1466,7 @@ fn maximize_active_and_restore_active_skip_dock_protected_windows() {
 struct CrossThreadTestWindow {
     hwnd: isize,
     paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    service_sent_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -1474,10 +1475,15 @@ impl CrossThreadTestWindow {
     fn spawn(x: i32, y: i32, w: i32, h: i32, start_paused: bool) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{mpsc, Arc};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PeekMessageW, MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE,
+        };
 
         let paused = Arc::new(AtomicBool::new(start_paused));
+        let service_sent_only = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let paused_bg = paused.clone();
+        let sent_bg = service_sent_only.clone();
         let stop_bg = stop.clone();
         let (tx, rx) = mpsc::channel::<isize>();
 
@@ -1488,6 +1494,15 @@ impl CrossThreadTestWindow {
 
             while !stop_bg.load(Ordering::Acquire) {
                 if paused_bg.load(Ordering::Acquire) {
+                    if sent_bg.load(Ordering::Acquire) {
+                        // Service inter-thread sent messages (e.g. WM_NULL) without
+                        // dequeuing posted async placements.
+                        let mut msg = MSG::default();
+                        unsafe {
+                            let _ =
+                                PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+                        }
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                 } else {
                     pump_test_messages();
@@ -1504,6 +1519,7 @@ impl CrossThreadTestWindow {
         Self {
             hwnd,
             paused,
+            service_sent_only,
             stop,
             thread: Some(thread),
         }
@@ -1516,6 +1532,11 @@ impl CrossThreadTestWindow {
     fn set_paused(&self, paused: bool) {
         self.paused
             .store(paused, std::sync::atomic::Ordering::Release);
+    }
+
+    fn set_service_sent_only(&self, enabled: bool) {
+        self.service_sent_only
+            .store(enabled, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1682,9 +1703,9 @@ fn async_mover_does_not_block_on_unresponsive_cross_thread_window() {
 
 #[test]
 fn async_restore_clears_queued_topmost_on_delayed_cross_thread_window() {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use crate::core::dock::rect_within_tolerance;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SendMessageW, GWL_EXSTYLE, WM_NULL, WS_EX_TOPMOST,
+        GetWindowLongPtrW, IsZoomed, GWL_EXSTYLE, WS_EX_TOPMOST,
     };
 
     let _guard = REAL_WINDOW_TEST_LOCK
@@ -1694,7 +1715,9 @@ fn async_restore_clears_queued_topmost_on_delayed_cross_thread_window() {
     let hwnd = win.hwnd();
 
     let orig = capture_window_state(hwnd).expect("capture cross-thread window state");
+    let orig_visible = read_visible_frame(hwnd).expect("read original visible frame");
     assert!(!orig.was_topmost);
+    assert!(!orig.was_zoomed);
 
     let desired = Rect {
         x: 260,
@@ -1704,50 +1727,175 @@ fn async_restore_clears_queued_topmost_on_delayed_cross_thread_window() {
     };
     let outer = compute_outer_for_visible(hwnd, desired);
 
-    // Queue an async topmost placement and immediately queue rollback while the
-    // owning thread is STILL paused (so GWL_EXSTYLE still reads non-topmost).
+    // Phase 1: Prove topmost placement actually takes effect on the cross-thread
+    // window, then pause and roll back via `restore_window_state_async` verifying
+    // full observed state (frame, show state, and z-order) without relying on WM_NULL.
     place_window_once(hwnd, outer, Some(true), true)
         .expect("async cross-thread topmost placement must queue");
-    assert!(
-        restore_window_state_async(hwnd, &orig),
-        "async rollback must queue HWND_NOTOPMOST unconditionally"
-    );
-
-    // Resume the message pump and synchronize with the target thread's queue
-    // via WM_NULL so both queued async operations have been processed.
     win.set_paused(false);
-    let _ = unsafe { SendMessageW(hwnd, WM_NULL, Some(WPARAM(0)), Some(LPARAM(0))) };
     assert!(
         wait_until(Duration::from_secs(5), || {
             let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-            (ex as u32 & WS_EX_TOPMOST.0) == 0
+            let frame = read_visible_frame(hwnd).unwrap_or_default();
+            (ex as u32 & WS_EX_TOPMOST.0) != 0 && rect_within_tolerance(frame, desired, 2)
         }),
-        "window must not remain stuck WS_EX_TOPMOST after queued rollback drains"
+        "cross-thread topmost placement must apply both geometry and WS_EX_TOPMOST"
+    );
+
+    // Phase 2: Pause, queue a second topmost placement AND immediate async rollback
+    // while paused (testing both queued-behind-paused and active-topmost rollback).
+    win.set_paused(true);
+    let desired2 = Rect {
+        x: 300,
+        y: 220,
+        w: 480,
+        h: 340,
+    };
+    let outer2 = compute_outer_for_visible(hwnd, desired2);
+    place_window_once(hwnd, outer2, Some(true), true)
+        .expect("second async topmost placement must queue");
+    assert!(
+        restore_window_state_async(hwnd, &orig),
+        "async rollback must queue placement + HWND_NOTOPMOST unconditionally"
+    );
+
+    // Resume and verify full observed post-rollback state (frame, non-zoomed,
+    // and non-topmost) — never trusting WM_NULL as a queue-drain barrier.
+    win.set_paused(false);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+            let frame = read_visible_frame(hwnd).unwrap_or_default();
+            (ex as u32 & WS_EX_TOPMOST.0) == 0
+                && !zoomed
+                && rect_within_tolerance(frame, orig_visible, 2)
+        }),
+        "rollback must restore original geometry, non-zoomed state, and clear WS_EX_TOPMOST"
     );
 }
 
 #[test]
-fn probe_window_queue_drained_distinguishes_paused_and_resumed_threads() {
+fn quarantined_cross_thread_move_ignores_wm_null_liveness_and_reconciles_on_observed_state() {
+    use crate::core::dock::{
+        rect_within_tolerance, MoveCompletion, PendingMove, PendingMoveOutcome, PendingMoveQueue,
+    };
+    use std::time::Instant;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, IsWindow, SendMessageTimeoutW, GWL_EXSTYLE, SMTO_ABORTIFHUNG,
+        SMTO_NORMAL, WM_NULL, WS_EX_TOPMOST,
+    };
+
     let _guard = REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let win = CrossThreadTestWindow::spawn(160, 160, 420, 300, true);
     let hwnd = win.hwnd();
+    let hwnd_raw = hwnd.0 as isize;
+    let origin = read_visible_frame(hwnd).expect("read initial frame");
 
-    // While the owning thread's message pump is paused, a short bounded probe
-    // must return false without blocking indefinitely.
+    let desired1 = Rect {
+        x: 280,
+        y: 200,
+        w: 460,
+        h: 320,
+    };
+    let desired2 = Rect {
+        x: 320,
+        y: 240,
+        w: 480,
+        h: 340,
+    };
+    let outer1 = compute_outer_for_visible(hwnd, desired1);
+    let outer2 = compute_outer_for_visible(hwnd, desired2);
+
+    let mut queue = PendingMoveQueue::new();
+    let t0 = Instant::now();
+    assert!(queue
+        .enqueue(PendingMove::new(
+            10, hwnd_raw, origin, desired1, outer1, t0, 2
+        ))
+        .is_some());
+    place_window_once(hwnd, outer1, Some(true), true).expect("async move 1 must queue");
+
+    // While paused, move 1 times out and enters degraded quarantine; a newer
+    // move (tx_id 11) coalesces in `queued` without dispatching.
+    let stalled = read_visible_frame(hwnd).expect("read stalled frame");
+    let deadline = queue.active(hwnd_raw).unwrap().deadline;
+    assert!(matches!(
+        queue.active_mut(hwnd_raw).unwrap().evaluate_verify(
+            10,
+            deadline,
+            stalled,
+            Duration::from_millis(20)
+        ),
+        PendingMoveOutcome::TimedOut { .. }
+    ));
+    assert!(queue
+        .enqueue(PendingMove::new(
+            11, hwnd_raw, stalled, desired2, outer2, deadline, 2
+        ))
+        .is_none());
+    assert!(queue
+        .finish_active(hwnd_raw, 10, MoveCompletion::TimedOut, stalled, deadline)
+        .is_none());
+    assert!(queue.is_quarantined(hwnd_raw));
+    assert!(queue.quarantine(hwnd_raw).unwrap().degraded);
+
+    // Allow the target thread to service sent messages (WM_NULL) independently
+    // of posted/queued placements: WM_NULL returns nonzero (liveness!) even
+    // though the queued async move has NOT settled, proving liveness cannot
+    // release quarantine.
+    win.set_service_sent_only(true);
+    let wm_null_alive = wait_until(Duration::from_secs(2), || unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            50,
+            None,
+        )
+        .0 != 0
+    });
     assert!(
-        !probe_window_queue_drained(hwnd, 40),
-        "paused cross-thread window must report queue NOT drained"
+        wm_null_alive,
+        "sent WM_NULL must succeed while target thread services sent messages only"
     );
+    let observed_now = read_visible_frame(hwnd).unwrap_or(stalled);
+    let observed_topmost =
+        (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0) != 0;
+    let observed_settled = rect_within_tolerance(observed_now, desired1, 2) && observed_topmost;
+    assert!(!observed_settled);
+    assert!(queue
+        .reconcile_quarantined(hwnd_raw, 10, observed_settled, observed_now, Instant::now())
+        .is_none());
+    assert!(queue.is_quarantined(hwnd_raw));
 
-    // Once the pump resumes, the probe must succeed and confirm queued async
-    // messages have drained.
+    // Resume target thread and wait until full observed state (geometry + topmost)
+    // settles; only then may quarantine clear and promote tx_id 11.
     win.set_paused(false);
     assert!(
         wait_until(Duration::from_secs(5), || {
-            probe_window_queue_drained(hwnd, 100)
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            let frame = read_visible_frame(hwnd).unwrap_or_default();
+            (ex as u32 & WS_EX_TOPMOST.0) != 0 && rect_within_tolerance(frame, desired1, 2)
         }),
-        "resumed cross-thread window must report queue drained"
+        "resumed cross-thread window must settle to desired1 + topmost"
     );
+    let settled_frame = read_visible_frame(hwnd).expect("read settled frame");
+    let promoted = queue
+        .reconcile_quarantined(hwnd_raw, 10, true, settled_frame, Instant::now())
+        .expect("matching tx_id with verified observed state must promote tx_id 11");
+    assert_eq!(promoted.tx_id, 11);
+    assert!(!queue.is_quarantined(hwnd_raw));
+
+    // Destroy the cross-thread window and verify identity-loss clears in-flight state.
+    drop(win);
+    let still_alive = unsafe { IsWindow(Some(hwnd)).as_bool() };
+    assert!(!still_alive);
+    assert!(queue.clear_if_identity_gone(hwnd_raw, still_alive));
+    assert!(!queue.is_in_flight(hwnd_raw));
 }

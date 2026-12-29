@@ -48,7 +48,7 @@ use overlay::{
     blit_rect, loop_timeout_ms, overlay_wndproc, overlay_zone_at, parse_tint, truncate_label,
     OVERLAY_CLASS,
 };
-use queue::WND_QUEUE;
+use queue::{NativeMutationGuard, WND_QUEUE};
 use snap_assist::assist_hide;
 
 use crate::core::config::AppConfig;
@@ -479,9 +479,11 @@ pub struct NativeLoop {
     /// Feature A: deadline until which the zones stay flashed after a
     /// profile switch; `None` when no flash is showing.
     flash_until: Option<Instant>,
-    /// Feature B: saved state of the window made transparent for the
-    /// current drag; `None` when transparency is not applied.
-    drag_transparency: Option<DragTransparency>,
+    /// Feature B: saved state + per-HWND native mutation guard of the window
+    /// made transparent for the current drag; `None` when transparency is not
+    /// applied. The guard stays alive until `restore_drag_transparency`
+    /// completes cleanup.
+    drag_transparency: Option<(DragTransparency, NativeMutationGuard)>,
     /// Perf H1: cached overlay DIB (memory DC + bitmap + bits), created
     /// lazily on first paint and reused across frames while shown; released
     /// on hide (idle RAM) and recreated lazily on the next paint, or when

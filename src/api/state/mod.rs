@@ -205,6 +205,11 @@ impl Inner {
     /// Tentatively claim `hwnd` for `slot_id` (`Docked` or `ManagedTarget`)
     /// and publish the updated protection set synchronously to the native
     /// thread BEFORE any Win32 window mutation occurs.
+    ///
+    /// Non-blocking: if a native-thread Win32 mutation or drag-transparency
+    /// cleanup is currently in progress on `hwnd`, returns
+    /// `Err("native_mutation_in_progress")` immediately without blocking claims
+    /// on unrelated windows or ordinary worker commands.
     #[allow(dead_code)] // Stage 1 dock attach entry point; exercised by Stage 0 tests
     pub fn claim_dock_tentative(
         &mut self,
@@ -213,10 +218,22 @@ impl Inner {
         as_target: bool,
         notifier: &crate::platform::native::NativeNotifier,
     ) -> Result<(), String> {
+        let was_dirty = self.dock_ownership.is_dirty();
+        let prev_protected = self.dock_ownership.is_dock_protected(hwnd);
         self.dock_ownership
             .claim_tentative(hwnd, slot_id, as_target)?;
-        notifier.sync_dock_protected(self.dock_ownership.protected_hwnds());
-        self.dock_ownership.mark_synced();
+        if !notifier.try_claim_dock_protected(hwnd) {
+            if !prev_protected {
+                self.dock_ownership.release_hwnd(hwnd);
+                if !was_dirty {
+                    self.dock_ownership.mark_synced();
+                }
+            }
+            return Err("native_mutation_in_progress".to_string());
+        }
+        if !was_dirty {
+            self.dock_ownership.mark_synced();
+        }
         Ok(())
     }
 

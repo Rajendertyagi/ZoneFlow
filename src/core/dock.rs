@@ -55,6 +55,12 @@ pub enum DockReservationError {
         dock_rect: Rect,
         effective_work_area: Rect,
     },
+    /// Actual landed dock window geometry does not lie within the intended
+    /// monitor edge strip (e.g., off-screen, wrong edge, or another monitor).
+    OutsideReservedStrip {
+        dock_rect: Rect,
+        reserved_strip: Rect,
+    },
 }
 
 /// Whether two axis-aligned rectangles have a positive-area intersection.
@@ -153,23 +159,64 @@ pub fn validate_dock_reservation(
             max_available_px,
         });
     }
-    let mut next = current;
-    match candidate.side {
-        DockSide::Left => {
-            next.x += candidate.extent_px;
-            next.w -= candidate.extent_px;
-        }
-        DockSide::Right => {
-            next.w -= candidate.extent_px;
-        }
-        DockSide::Top => {
-            next.y += candidate.extent_px;
-            next.h -= candidate.extent_px;
-        }
-        DockSide::Bottom => {
-            next.h -= candidate.extent_px;
-        }
-    }
+    let (reserved_strip, next) = match candidate.side {
+        DockSide::Left => (
+            Rect {
+                x: current.x,
+                y: current.y,
+                w: candidate.extent_px,
+                h: current.h,
+            },
+            Rect {
+                x: current.x + candidate.extent_px,
+                y: current.y,
+                w: current.w - candidate.extent_px,
+                h: current.h,
+            },
+        ),
+        DockSide::Right => (
+            Rect {
+                x: current.x + current.w - candidate.extent_px,
+                y: current.y,
+                w: candidate.extent_px,
+                h: current.h,
+            },
+            Rect {
+                x: current.x,
+                y: current.y,
+                w: current.w - candidate.extent_px,
+                h: current.h,
+            },
+        ),
+        DockSide::Top => (
+            Rect {
+                x: current.x,
+                y: current.y,
+                w: current.w,
+                h: candidate.extent_px,
+            },
+            Rect {
+                x: current.x,
+                y: current.y + candidate.extent_px,
+                w: current.w,
+                h: current.h - candidate.extent_px,
+            },
+        ),
+        DockSide::Bottom => (
+            Rect {
+                x: current.x,
+                y: current.y + current.h - candidate.extent_px,
+                w: current.w,
+                h: candidate.extent_px,
+            },
+            Rect {
+                x: current.x,
+                y: current.y,
+                w: current.w,
+                h: current.h - candidate.extent_px,
+            },
+        ),
+    };
     if actual_dock_rect.w <= 0 || actual_dock_rect.h <= 0 {
         return Err(DockReservationError::InvalidDockRect {
             dock_rect: actual_dock_rect,
@@ -181,7 +228,33 @@ pub fn validate_dock_reservation(
             effective_work_area: next,
         });
     }
+    // Verify the actual landed window genuinely occupies the intended monitor
+    // edge strip (allowing ±1 px DWM frame rounding), rejecting off-screen,
+    // wrong-edge, or other-monitor windows that would create phantom space.
+    if !rect_contained_in(actual_dock_rect, reserved_strip, 1) {
+        return Err(DockReservationError::OutsideReservedStrip {
+            dock_rect: actual_dock_rect,
+            reserved_strip,
+        });
+    }
     Ok(next)
+}
+
+/// Whether `inner` lies completely inside `outer` within `±tol_px` on each edge.
+pub fn rect_contained_in(inner: Rect, outer: Rect, tol_px: i32) -> bool {
+    if inner.w <= 0 || inner.h <= 0 || outer.w <= 0 || outer.h <= 0 {
+        return false;
+    }
+    let tol = i64::from(tol_px.max(0));
+    let ix1 = i64::from(inner.x);
+    let iy1 = i64::from(inner.y);
+    let ix2 = ix1 + i64::from(inner.w);
+    let iy2 = iy1 + i64::from(inner.h);
+    let ox1 = i64::from(outer.x);
+    let oy1 = i64::from(outer.y);
+    let ox2 = ox1 + i64::from(outer.w);
+    let oy2 = oy1 + i64::from(outer.h);
+    ix1 >= ox1 - tol && iy1 >= oy1 - tol && ix2 <= ox2 + tol && iy2 <= oy2 + tol
 }
 
 /// Exclusive ownership state of a top-level window HWND.
@@ -579,27 +652,43 @@ pub enum MoveCompletion {
     /// was observed to have been applied, so a coalesced queued move may be
     /// promoted and dispatched immediately.
     Settled,
-    /// Wall-clock deadline elapsed (`TimedOut`) or the transaction was
-    /// superseded before settlement: the prior OS async request may still be
-    /// queued on the target thread. Promotion and new dispatch for this HWND
-    /// are quarantined until [`PendingMoveQueue::confirm_drained`] (after a
-    /// Win32 queue-drain probe) or [`PendingMoveQueue::clear_hwnd`] is called.
+    /// Wall-clock deadline elapsed (`TimedOut`) before settlement: the prior
+    /// OS async request may still be queued on the target thread. Promotion
+    /// and new dispatch for this HWND are quarantined (fail closed) until
+    /// full observed window state reconciles for this exact `tx_id` via
+    /// [`PendingMoveQueue::reconcile_quarantined`] or the original window
+    /// identity is confirmed gone via [`PendingMoveQueue::clear_if_identity_gone`].
     TimedOut,
+}
+
+/// Quarantined state for an HWND whose active async move timed out before
+/// settlement.
+///
+/// Ownership must be retained (fail closed) while an HWND is quarantined.
+/// `WM_NULL` liveness is NOT sufficient to clear quarantine: callers must
+/// verify full observed post-move state (frame, show state, and z-order) or
+/// confirm the original window identity no longer exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuarantinedMove {
+    pub tx_id: u64,
+    pub desired_visible: Rect,
+    pub degraded: bool,
 }
 
 /// Serializes async window placements per HWND so a new move request never
 /// overlaps an in-flight or unconfirmed OS placement for the same window.
 ///
 /// At most one active [`PendingMove`] runs per HWND, and at most one latest
-/// replacement request is coalesced in `queued`. If an active move times out,
-/// the HWND enters `draining` quarantine and no queued or newly enqueued move
-/// can be dispatched until [`Self::confirm_drained`] confirms the target
-/// window's thread queue has processed the prior OS request.
+/// replacement request is coalesced in `queued`. Every terminal or quarantine
+/// transition requires matching `tx_id` so stale signals can never affect a
+/// newer transaction. If an active move times out, the HWND enters degraded
+/// `quarantined` state (fail closed) until observed state reconciles for that
+/// exact `tx_id` or the original window identity is gone.
 #[derive(Clone, Debug, Default)]
 pub struct PendingMoveQueue {
     active: HashMap<isize, PendingMove>,
     queued: HashMap<isize, PendingMove>,
-    draining: HashSet<isize>,
+    quarantined: HashMap<isize, QuarantinedMove>,
 }
 
 impl PendingMoveQueue {
@@ -610,13 +699,13 @@ impl PendingMoveQueue {
     /// Enqueue a placement for `pm.hwnd`.
     ///
     /// Returns `Some(&PendingMove)` when the move can be dispatched immediately
-    /// (no active move in flight and no timed-out request awaiting drain for
-    /// that HWND). Returns `None` when an active move is in flight or the HWND
-    /// is quarantined in `draining` — the new request is coalesced (latest
-    /// wins) and will only be promoted once the prior move settles or drains.
+    /// (no active move in flight and no timed-out request quarantined for that
+    /// HWND). Returns `None` when an active move is in flight or the HWND is
+    /// quarantined — the new request is coalesced (latest wins) and will only
+    /// be promoted once the prior move settles or reconciles.
     pub fn enqueue(&mut self, pm: PendingMove) -> Option<&PendingMove> {
         let hwnd = pm.hwnd;
-        if self.draining.contains(&hwnd) || self.active.contains_key(&hwnd) {
+        if self.quarantined.contains_key(&hwnd) || self.active.contains_key(&hwnd) {
             self.queued.insert(hwnd, pm);
             return None;
         }
@@ -632,31 +721,44 @@ impl PendingMoveQueue {
         self.active.get_mut(&hwnd)
     }
 
-    /// Whether `hwnd` has an active move or a timed-out OS request awaiting drain.
+    /// Whether `hwnd` has an active move or a timed-out OS request in quarantine.
     pub fn is_in_flight(&self, hwnd: isize) -> bool {
-        self.active.contains_key(&hwnd) || self.draining.contains(&hwnd)
+        self.active.contains_key(&hwnd) || self.quarantined.contains_key(&hwnd)
     }
 
-    /// Whether `hwnd` is quarantined after a timeout waiting for OS queue drain.
-    pub fn is_draining(&self, hwnd: isize) -> bool {
-        self.draining.contains(&hwnd)
+    /// Whether `hwnd` is quarantined in a degraded state after a timeout.
+    pub fn is_quarantined(&self, hwnd: isize) -> bool {
+        self.quarantined.contains_key(&hwnd)
     }
 
-    /// Finish the active move for `hwnd` with its terminal [`MoveCompletion`].
+    /// Inspect the quarantined transaction record for `hwnd`, if any.
+    pub fn quarantine(&self, hwnd: isize) -> Option<QuarantinedMove> {
+        self.quarantined.get(&hwnd).copied()
+    }
+
+    /// Finish the active move for `(hwnd, tx_id)` with its terminal [`MoveCompletion`].
+    ///
+    /// If no active move exists for `hwnd` or the active move's `tx_id` does
+    /// not match `tx_id`, this stale signal is ignored and returns `None`
+    /// without mutating queue or quarantine state.
     ///
     /// - [`MoveCompletion::Settled`]: promotes any coalesced queued move,
     ///   rebasing its `origin_visible` and deadlines to `(current_visible, now)`.
-    /// - [`MoveCompletion::TimedOut`]: quarantines `hwnd` in `draining` and
-    ///   returns `None` so a new move is never dispatched while the prior OS
-    ///   request may still be queued on the target thread.
+    /// - [`MoveCompletion::TimedOut`]: quarantines `(hwnd, tx_id)` in a
+    ///   degraded fail-closed state and returns `None`.
     pub fn finish_active(
         &mut self,
         hwnd: isize,
+        tx_id: u64,
         completion: MoveCompletion,
         current_visible: Rect,
         now: Instant,
     ) -> Option<&PendingMove> {
-        self.active.remove(&hwnd);
+        let matches_active = self.active.get(&hwnd).is_some_and(|pm| pm.tx_id == tx_id);
+        if !matches_active {
+            return None;
+        }
+        let finished = self.active.remove(&hwnd)?;
         match completion {
             MoveCompletion::Settled => {
                 if let Some(mut next) = self.queued.remove(&hwnd) {
@@ -668,24 +770,51 @@ impl PendingMoveQueue {
                 }
             }
             MoveCompletion::TimedOut => {
-                self.draining.insert(hwnd);
+                self.quarantined.insert(
+                    hwnd,
+                    QuarantinedMove {
+                        tx_id: finished.tx_id,
+                        desired_visible: finished.desired_visible,
+                        degraded: true,
+                    },
+                );
                 None
             }
         }
     }
 
-    /// Confirm that a previously timed-out `hwnd` has drained its OS message
-    /// queue (e.g., via `probe_window_queue_drained`), clearing quarantine and
-    /// promoting any coalesced queued move with rebased `(current_visible, now)`.
-    pub fn confirm_drained(
+    /// Reconcile a quarantined `(hwnd, tx_id)` once the caller has verified
+    /// full observed post-move state (visible frame, show state, and z-order)
+    /// — never based on `WM_NULL` liveness alone.
+    ///
+    /// Rejects stale `tx_id` (leaves quarantine untouched). When `tx_id`
+    /// matches and `observed_settled` is `false`, fails closed and keeps
+    /// `hwnd` quarantined. When `tx_id` matches and `observed_settled` is
+    /// `true`, clears quarantine and promotes any coalesced queued move with
+    /// rebased `(current_visible, now)`.
+    ///
+    /// Note: observed geometry alone cannot distinguish a no-op geometry or
+    /// z-order-only mutation; callers must include show state and z-order
+    /// verification in `observed_settled` or remain quarantined.
+    pub fn reconcile_quarantined(
         &mut self,
         hwnd: isize,
+        tx_id: u64,
+        observed_settled: bool,
         current_visible: Rect,
         now: Instant,
     ) -> Option<&PendingMove> {
-        if !self.draining.remove(&hwnd) || self.active.contains_key(&hwnd) {
+        if !observed_settled || self.active.contains_key(&hwnd) {
             return None;
         }
+        let matches_quarantine = self
+            .quarantined
+            .get(&hwnd)
+            .is_some_and(|q| q.tx_id == tx_id);
+        if !matches_quarantine {
+            return None;
+        }
+        self.quarantined.remove(&hwnd);
         if let Some(mut next) = self.queued.remove(&hwnd) {
             next.rebase_for_dispatch(current_visible, now);
             self.active.insert(hwnd, next);
@@ -695,11 +824,25 @@ impl PendingMoveQueue {
         }
     }
 
-    /// Drop all active, queued, and draining state for `hwnd` (e.g., on window close).
+    /// Clear active, queued, and quarantined state for `hwnd` only when the
+    /// original window identity is verified gone (`identity_matches == false`,
+    /// e.g. window destroyed or HWND recycled to another process/window).
+    /// Returns `true` if state was cleared.
+    pub fn clear_if_identity_gone(&mut self, hwnd: isize, identity_matches: bool) -> bool {
+        if identity_matches {
+            return false;
+        }
+        let removed_active = self.active.remove(&hwnd).is_some();
+        let removed_queued = self.queued.remove(&hwnd).is_some();
+        let removed_quarantined = self.quarantined.remove(&hwnd).is_some();
+        removed_active || removed_queued || removed_quarantined
+    }
+
+    /// Drop all active, queued, and quarantined state for `hwnd` unconditionally.
     pub fn clear_hwnd(&mut self, hwnd: isize) {
         self.active.remove(&hwnd);
         self.queued.remove(&hwnd);
-        self.draining.remove(&hwnd);
+        self.quarantined.remove(&hwnd);
     }
 }
 
@@ -952,7 +1095,72 @@ mod tests {
             })
         );
 
-        // Clean non-overlapping dock geometry succeeds and returns the new effective work area.
+        // Off-screen actual dock rect (disjoint from effective_work_area, but
+        // outside the intended monitor edge strip) must be rejected.
+        let offscreen_actual = Rect {
+            x: -500,
+            y: 0,
+            w: 400,
+            h: 600,
+        };
+        let expected_left_strip = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 600,
+        };
+        assert_eq!(
+            validate_dock_reservation(
+                raw,
+                &[],
+                DockReservation {
+                    side: DockSide::Left,
+                    extent_px: 400,
+                },
+                offscreen_actual,
+            ),
+            Err(DockReservationError::OutsideReservedStrip {
+                dock_rect: offscreen_actual,
+                reserved_strip: expected_left_strip,
+            })
+        );
+
+        // Wrong-edge actual dock rect sitting inside an existing Right strip
+        // while claiming a Left reservation (disjoint from `next`, but wrong edge)
+        // must be rejected as OutsideReservedStrip.
+        let existing_right = [DockReservation {
+            side: DockSide::Right,
+            extent_px: 200,
+        }];
+        let wrong_edge_actual = Rect {
+            x: 800,
+            y: 0,
+            w: 200,
+            h: 600,
+        };
+        assert_eq!(
+            validate_dock_reservation(
+                raw,
+                &existing_right,
+                DockReservation {
+                    side: DockSide::Left,
+                    extent_px: 200,
+                },
+                wrong_edge_actual,
+            ),
+            Err(DockReservationError::OutsideReservedStrip {
+                dock_rect: wrong_edge_actual,
+                reserved_strip: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 200,
+                    h: 600,
+                },
+            })
+        );
+
+        // Clean dock geometry within the intended left strip succeeds and returns
+        // the new effective work area.
         let clean_actual = Rect {
             x: 0,
             y: 0,
@@ -1196,11 +1404,17 @@ mod tests {
             .is_none());
         assert_eq!(q.active(42).map(|m| m.tx_id), Some(1));
 
-        // Settling active move after 500ms promotes the latest coalesced move (tx_id 3,
-        // skipping 2) and rebases its origin_visible and deadline to the dispatch time.
+        // Stale finish_active with wrong tx_id MUST be ignored (cannot remove active tx_id 1).
         let t_dispatch = t0 + Duration::from_millis(500);
+        assert!(q
+            .finish_active(42, 999, MoveCompletion::Settled, r1, t_dispatch)
+            .is_none());
+        assert_eq!(q.active(42).map(|m| m.tx_id), Some(1));
+
+        // Settling active move (matching tx_id 1) promotes the latest coalesced move (tx_id 3,
+        // skipping 2) and rebases its origin_visible and deadline to the dispatch time.
         let promoted = q
-            .finish_active(42, MoveCompletion::Settled, r1, t_dispatch)
+            .finish_active(42, 1, MoveCompletion::Settled, r1, t_dispatch)
             .expect("coalesced move should be promoted after settlement");
         assert_eq!(promoted.tx_id, 3);
         assert_eq!(promoted.desired_visible, r3);
@@ -1221,40 +1435,68 @@ mod tests {
             .is_none());
         let t_timeout = t_dispatch + Duration::from_millis(650);
         assert!(q
-            .finish_active(42, MoveCompletion::TimedOut, r1, t_timeout)
+            .finish_active(42, 3, MoveCompletion::TimedOut, r1, t_timeout)
             .is_none());
-        assert!(q.is_draining(42));
+        assert!(q.is_quarantined(42));
+        assert_eq!(
+            q.quarantine(42),
+            Some(QuarantinedMove {
+                tx_id: 3,
+                desired_visible: r3,
+                degraded: true,
+            })
+        );
         assert!(q.is_in_flight(42));
         assert!(q.active(42).is_none());
 
-        // New enqueues while draining coalesce in `queued` and are NEVER dispatched yet.
+        // New enqueues while quarantined coalesce in `queued` and are NEVER dispatched yet.
         assert!(q
             .enqueue(PendingMove::new(5, 42, r1, origin, origin, t_timeout, 3))
             .is_none());
         assert!(q.active(42).is_none());
 
-        // Once OS queue drain is confirmed, the latest coalesced move (tx_id 5) is promoted
-        // with rebased origin_visible and fresh deadline.
-        let t_drained = t_timeout + Duration::from_millis(200);
-        let after_drain = q
-            .confirm_drained(42, r3, t_drained)
-            .expect("latest coalesced move should promote once drained");
-        assert_eq!(after_drain.tx_id, 5);
-        assert_eq!(after_drain.desired_visible, origin);
+        // Stale tx_id reconciliation and unsettled observations fail closed.
+        let t_reconciled = t_timeout + Duration::from_millis(200);
+        assert!(q
+            .reconcile_quarantined(42, 1, true, r3, t_reconciled)
+            .is_none());
+        assert!(q
+            .reconcile_quarantined(42, 3, false, r1, t_reconciled)
+            .is_none());
+        assert!(q.is_quarantined(42));
+
+        // Matching tx_id with verified full observed state clears quarantine and
+        // promotes the latest coalesced move (tx_id 5) with rebased origin + deadline.
+        let after_reconcile = q
+            .reconcile_quarantined(42, 3, true, r3, t_reconciled)
+            .expect("latest coalesced move should promote once observed state reconciles");
+        assert_eq!(after_reconcile.tx_id, 5);
+        assert_eq!(after_reconcile.desired_visible, origin);
         assert_eq!(
-            after_drain.phase,
+            after_reconcile.phase,
             MoveAttemptPhase::PendingApply { origin_visible: r3 }
         );
         assert_eq!(
-            after_drain.deadline,
-            t_drained + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS)
+            after_reconcile.deadline,
+            t_reconciled + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS)
         );
-        assert!(!q.is_draining(42));
+        assert!(!q.is_quarantined(42));
 
-        // Settling the promoted move clears in-flight state.
+        // Repeated timeout on the promoted move (tx_id 5) quarantines under tx_id 5;
+        // stale tx_id 3 cannot clear it, live identity preserves it, and identity
+        // loss clears it cleanly.
+        let t_timeout2 = t_reconciled + Duration::from_millis(650);
         assert!(q
-            .finish_active(42, MoveCompletion::Settled, origin, t_drained)
+            .finish_active(42, 5, MoveCompletion::TimedOut, r3, t_timeout2)
             .is_none());
+        assert_eq!(q.quarantine(42).map(|m| m.tx_id), Some(5));
+        assert!(q
+            .reconcile_quarantined(42, 3, true, origin, t_timeout2)
+            .is_none());
+        assert!(!q.clear_if_identity_gone(42, true));
+        assert!(q.is_quarantined(42));
+        assert!(q.clear_if_identity_gone(42, false));
+        assert!(!q.is_quarantined(42));
         assert!(!q.is_in_flight(42));
     }
 }

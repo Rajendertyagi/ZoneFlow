@@ -203,18 +203,23 @@ impl NativeLoop {
             }
             return;
         }
-        // Hold the dock-protection read guard across both the ownership re-check
-        // and the Win32 layered-style mutation so a worker-thread dock attach
-        // cannot claim `hwnd` between check and mutation.
-        let applied = self.queue.with_unprotected_window(hwnd.0 as isize, || {
-            // SAFETY: `hwnd` came from `window_at` (WindowFromPoint +
-            // GetAncestor) on this thread and is null-checked there; every
-            // call below takes it by value and reads no caller memory beyond
-            // the out-params declared here. `IsWindow` guards reuse.
-            unsafe {
-                if !IsWindow(Some(hwnd)).as_bool() {
-                    return None;
-                }
+        // Atomically verify `hwnd` is unprotected and register a per-HWND
+        // native mutation guard under a short lock, then release the lock
+        // BEFORE any Win32 call runs. The guard stays alive until
+        // `restore_drag_transparency` completes cleanup so a dock claim on
+        // this HWND cannot interleave with transparency begin→end, without
+        // blocking unrelated worker commands or claims.
+        let Some(guard) = self.queue.try_begin_native_mutation(hwnd.0 as isize) else {
+            return;
+        };
+        // SAFETY: `hwnd` came from `window_at` (WindowFromPoint +
+        // GetAncestor) on this thread and is null-checked there; every
+        // call below takes it by value and reads no caller memory beyond
+        // the out-params declared here. `IsWindow` guards reuse.
+        let applied = unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                None
+            } else {
                 let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 let was_layered = (exstyle as u32 & WS_EX_LAYERED.0) != 0;
                 let mut prev_alpha = 255u8;
@@ -250,50 +255,48 @@ impl NativeLoop {
                         hwnd = hwnd.0 as isize,
                         "SetWindowLongPtr(WS_EX_LAYERED) failed; drag proceeds opaque"
                     );
-                    return None;
-                }
-                if let Err(e) = SetLayeredWindowAttributes(
-                    hwnd,
-                    COLORREF(0),
-                    DRAG_TRANSPARENT_ALPHA,
-                    LWA_ALPHA,
-                ) {
+                    None
+                } else if let Err(e) =
+                    SetLayeredWindowAttributes(hwnd, COLORREF(0), DRAG_TRANSPARENT_ALPHA, LWA_ALPHA)
+                {
                     tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "SetLayeredWindowAttributes failed; rolling back exstyle");
                     if !was_layered {
                         let cleared = transparency_clear_exstyle(new_exstyle);
                         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cleared);
                     }
-                    return None;
+                    None
+                } else {
+                    Some(DragTransparency {
+                        hwnd: hwnd.0 as isize,
+                        was_layered,
+                        prev_colorkey,
+                        prev_alpha,
+                        prev_flags,
+                    })
                 }
-                Some(DragTransparency {
-                    hwnd: hwnd.0 as isize,
-                    was_layered,
-                    prev_colorkey,
-                    prev_alpha,
-                    prev_flags,
-                })
             }
-        });
-        if let Some(Some(state)) = applied {
+        };
+        if let Some(state) = applied {
             tracing::debug!(
                 hwnd = state.hwnd,
                 was_layered = state.was_layered,
                 prev_alpha = state.prev_alpha,
                 "drag window made transparent"
             );
-            self.drag_transparency = Some(state);
+            self.drag_transparency = Some((state, guard));
         }
     }
 
     /// Feature B: restore the dragged window's layered state. Guarded by
     /// `IsWindow`; failures are logged, never panicked on.
     pub(super) fn restore_drag_transparency(&mut self) {
-        let Some(state) = self.drag_transparency.take() else {
+        let Some((state, _guard)) = self.drag_transparency.take() else {
             return;
         };
         let hwnd = HWND(state.hwnd as *mut _);
         // SAFETY: `state.hwnd` was a live window when saved; `IsWindow`
-        // re-validates it before any other call touches it.
+        // re-validates it before any other call touches it. `_guard` stays
+        // alive until cleanup completes so no dock claim can interleave.
         unsafe {
             if !IsWindow(Some(hwnd)).as_bool() {
                 tracing::debug!(

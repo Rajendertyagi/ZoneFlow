@@ -247,60 +247,73 @@ fn dock_protected_sync_is_immediate_and_survives_queue_overflow() {
 }
 
 #[test]
-fn with_unprotected_window_serializes_native_mutation_against_ownership_claim() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn per_hwnd_native_mutation_gate_defers_same_hwnd_without_blocking_unrelated_claims() {
     use std::sync::mpsc;
 
     let queue = Arc::new(NativeQueue::new());
     let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
-    let hwnd: isize = 0x5555;
+    let hwnd_a: isize = 0x5555;
+    let hwnd_b: isize = 0x6666;
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    let claim_completed = Arc::new(AtomicBool::new(false));
 
-    // Native thread enters `with_unprotected_window` and simulates a Win32 mutation.
+    // Native thread acquires a per-HWND mutation guard for A, then pauses
+    // simulating a slow Win32 restore / drag-transparency lifecycle.
     let q_native = queue.clone();
     let native_handle = std::thread::spawn(move || {
-        q_native.with_unprotected_window(hwnd, || {
-            entered_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            true
-        })
+        let _guard = q_native
+            .try_begin_native_mutation(hwnd_a)
+            .expect("unprotected hwnd_a must acquire native mutation guard");
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        true
     });
 
-    // Wait until native thread holds the read guard inside the mutation.
     entered_rx.recv().unwrap();
+    assert!(queue.is_native_mutation_in_progress(hwnd_a));
+    assert!(!queue.is_native_mutation_in_progress(hwnd_b));
 
-    // Worker thread attempts to claim `hwnd` via `sync_dock_protected`: must block
-    // until the native mutation finishes (no attachment between check and mutation).
-    let claim_done = claim_completed.clone();
-    let worker_handle = std::thread::spawn(move || {
-        let mut protected = std::collections::HashSet::new();
-        protected.insert(hwnd);
-        notifier.sync_dock_protected(&protected);
-        claim_done.store(true, Ordering::SeqCst);
-    });
-
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    // Worker claiming unrelated HWND B must succeed immediately without waiting.
+    let t_b = std::time::Instant::now();
     assert!(
-        !claim_completed.load(Ordering::SeqCst),
-        "dock ownership claim must wait for in-flight native mutation guard to exit"
+        notifier.try_claim_dock_protected(hwnd_b),
+        "claim for unrelated hwnd_b must succeed immediately while hwnd_a is mutating"
     );
+    assert!(t_b.elapsed() < std::time::Duration::from_millis(50));
+    assert!(queue.is_dock_protected(hwnd_b));
 
-    // Release the native mutation; now the worker claim completes cleanly.
+    // Ordinary native FIFO commands also proceed immediately while A is mutating.
+    notifier.flash_zones();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.drain().len(), 1);
+
+    // Worker claiming HWND A while A's native mutation/cleanup is active must
+    // return false immediately (non-blocking defer), never stalling the worker
+    // and never marking A protected prematurely.
+    let t_a = std::time::Instant::now();
+    assert!(
+        !notifier.try_claim_dock_protected(hwnd_a),
+        "claim for hwnd_a must defer non-blockingly while native mutation is active"
+    );
+    assert!(t_a.elapsed() < std::time::Duration::from_millis(50));
+    assert!(!queue.is_dock_protected(hwnd_a));
+
+    // Release A's native mutation guard; now worker claim on A succeeds.
     release_tx.send(()).unwrap();
-    assert_eq!(native_handle.join().unwrap(), Some(true));
-    worker_handle.join().unwrap();
-    assert!(claim_completed.load(Ordering::SeqCst));
+    assert!(native_handle.join().unwrap());
+    assert!(!queue.is_native_mutation_in_progress(hwnd_a));
+    assert!(
+        notifier.try_claim_dock_protected(hwnd_a),
+        "claim for hwnd_a must succeed once native mutation guard drops"
+    );
+    assert!(queue.is_dock_protected(hwnd_a));
 
-    // Subsequent native mutation attempt on the now-claimed hwnd must be skipped.
-    let mut ran = false;
-    let res = queue.with_unprotected_window(hwnd, || {
-        ran = true;
-    });
-    assert!(res.is_none());
-    assert!(!ran);
+    // No new native mutation may start on A once it is dock-protected.
+    assert!(
+        queue.try_begin_native_mutation(hwnd_a).is_none(),
+        "protected hwnd_a must reject subsequent native mutation attempts"
+    );
 }
 
 /* ------------------------- reverse updates ------------------------- */
