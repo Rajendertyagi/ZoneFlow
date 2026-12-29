@@ -203,72 +203,85 @@ impl NativeLoop {
             }
             return;
         }
-        // SAFETY: `hwnd` came from `window_at` (WindowFromPoint +
-        // GetAncestor) on this thread and is null-checked there; every
-        // call below takes it by value and reads no caller memory beyond
-        // the out-params declared here. `IsWindow` guards reuse.
-        unsafe {
-            if !IsWindow(Some(hwnd)).as_bool() {
-                return;
-            }
-            let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let was_layered = (exstyle as u32 & WS_EX_LAYERED.0) != 0;
-            let mut prev_alpha = 255u8;
-            let mut prev_colorkey = 0u32;
-            let mut prev_flags = LWA_ALPHA.0;
-            if was_layered {
-                let mut alpha = 255u8;
-                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-                let mut key = COLORREF(0);
-                match GetLayeredWindowAttributes(
+        // Hold the dock-protection read guard across both the ownership re-check
+        // and the Win32 layered-style mutation so a worker-thread dock attach
+        // cannot claim `hwnd` between check and mutation.
+        let applied = self.queue.with_unprotected_window(hwnd.0 as isize, || {
+            // SAFETY: `hwnd` came from `window_at` (WindowFromPoint +
+            // GetAncestor) on this thread and is null-checked there; every
+            // call below takes it by value and reads no caller memory beyond
+            // the out-params declared here. `IsWindow` guards reuse.
+            unsafe {
+                if !IsWindow(Some(hwnd)).as_bool() {
+                    return None;
+                }
+                let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let was_layered = (exstyle as u32 & WS_EX_LAYERED.0) != 0;
+                let mut prev_alpha = 255u8;
+                let mut prev_colorkey = 0u32;
+                let mut prev_flags = LWA_ALPHA.0;
+                if was_layered {
+                    let mut alpha = 255u8;
+                    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                    let mut key = COLORREF(0);
+                    match GetLayeredWindowAttributes(
+                        hwnd,
+                        Some(&mut key),
+                        Some(&mut alpha),
+                        Some(&mut flags),
+                    ) {
+                        Ok(()) => {
+                            prev_alpha = alpha;
+                            prev_colorkey = key.0;
+                            prev_flags = flags.0;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "GetLayeredWindowAttributes failed; assuming opaque alpha");
+                        }
+                    }
+                }
+                let new_exstyle = transparency_apply_exstyle(exstyle);
+                windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::WIN32_ERROR(
+                    0,
+                ));
+                let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_exstyle);
+                if prev == 0 && windows::Win32::Foundation::GetLastError().0 != 0 {
+                    tracing::warn!(
+                        hwnd = hwnd.0 as isize,
+                        "SetWindowLongPtr(WS_EX_LAYERED) failed; drag proceeds opaque"
+                    );
+                    return None;
+                }
+                if let Err(e) = SetLayeredWindowAttributes(
                     hwnd,
-                    Some(&mut key),
-                    Some(&mut alpha),
-                    Some(&mut flags),
+                    COLORREF(0),
+                    DRAG_TRANSPARENT_ALPHA,
+                    LWA_ALPHA,
                 ) {
-                    Ok(()) => {
-                        prev_alpha = alpha;
-                        prev_colorkey = key.0;
-                        prev_flags = flags.0;
+                    tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "SetLayeredWindowAttributes failed; rolling back exstyle");
+                    if !was_layered {
+                        let cleared = transparency_clear_exstyle(new_exstyle);
+                        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cleared);
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "GetLayeredWindowAttributes failed; assuming opaque alpha");
-                    }
+                    return None;
                 }
+                Some(DragTransparency {
+                    hwnd: hwnd.0 as isize,
+                    was_layered,
+                    prev_colorkey,
+                    prev_alpha,
+                    prev_flags,
+                })
             }
-            let new_exstyle = transparency_apply_exstyle(exstyle);
-            windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::WIN32_ERROR(0));
-            let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_exstyle);
-            if prev == 0 && windows::Win32::Foundation::GetLastError().0 != 0 {
-                tracing::warn!(
-                    hwnd = hwnd.0 as isize,
-                    "SetWindowLongPtr(WS_EX_LAYERED) failed; drag proceeds opaque"
-                );
-                return;
-            }
-            if let Err(e) =
-                SetLayeredWindowAttributes(hwnd, COLORREF(0), DRAG_TRANSPARENT_ALPHA, LWA_ALPHA)
-            {
-                tracing::warn!(error = %e, hwnd = hwnd.0 as isize, "SetLayeredWindowAttributes failed; rolling back exstyle");
-                if !was_layered {
-                    let cleared = transparency_clear_exstyle(new_exstyle);
-                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cleared);
-                }
-                return;
-            }
-            self.drag_transparency = Some(DragTransparency {
-                hwnd: hwnd.0 as isize,
-                was_layered,
-                prev_colorkey,
-                prev_alpha,
-                prev_flags,
-            });
+        });
+        if let Some(Some(state)) = applied {
             tracing::debug!(
-                hwnd = hwnd.0 as isize,
-                was_layered,
-                prev_alpha,
+                hwnd = state.hwnd,
+                was_layered = state.was_layered,
+                prev_alpha = state.prev_alpha,
                 "drag window made transparent"
             );
+            self.drag_transparency = Some(state);
         }
     }
 

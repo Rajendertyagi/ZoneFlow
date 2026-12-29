@@ -3,17 +3,18 @@
 use super::window::invisible_borders;
 use crate::core::engine_core::{compensate_rect, mover_delta, Rect};
 use std::collections::{BTreeMap, VecDeque};
-use windows::Win32::Foundation::{ERROR_TIMEOUT, HWND, RECT};
+use windows::Win32::Foundation::{ERROR_TIMEOUT, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
-    IsZoomed, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOPMOST,
+    IsZoomed, SendMessageTimeoutW, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
+    GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT,
+    WM_NULL, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOPMOST,
 };
 
 /// Top-left for a move-only (`SWP_NOSIZE`) placement so the *visible*
@@ -681,5 +682,34 @@ pub fn restore_window_state_async(hwnd: HWND, state: &OriginalWindowState) -> bo
             return false;
         }
         true
+    }
+}
+
+/// Non-blocking / bounded probe verifying that `hwnd`'s owning thread has
+/// drained all previously posted async placement/restoration messages.
+///
+/// Uses `SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG | SMTO_NORMAL)` so a
+/// stalled or hung target window never blocks the caller beyond `timeout_ms`.
+/// Returns `true` only when the target thread actively processed `WM_NULL`.
+pub fn probe_window_queue_drained(hwnd: HWND, timeout_ms: u32) -> bool {
+    if hwnd.0.is_null() || is_hung_window(hwnd) {
+        return false;
+    }
+    // SAFETY: `hwnd` is non-null; `SendMessageTimeoutW` with `WM_NULL` passes
+    // no pointers and returns 0 on timeout/failure without blocking hung apps.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let res = SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            timeout_ms,
+            None,
+        );
+        res.0 != 0
     }
 }

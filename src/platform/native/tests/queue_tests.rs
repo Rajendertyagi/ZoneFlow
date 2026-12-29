@@ -246,6 +246,63 @@ fn dock_protected_sync_is_immediate_and_survives_queue_overflow() {
     assert!(queue.dock_protected_snapshot().is_empty());
 }
 
+#[test]
+fn with_unprotected_window_serializes_native_mutation_against_ownership_claim() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    let queue = Arc::new(NativeQueue::new());
+    let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
+    let hwnd: isize = 0x5555;
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let claim_completed = Arc::new(AtomicBool::new(false));
+
+    // Native thread enters `with_unprotected_window` and simulates a Win32 mutation.
+    let q_native = queue.clone();
+    let native_handle = std::thread::spawn(move || {
+        q_native.with_unprotected_window(hwnd, || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            true
+        })
+    });
+
+    // Wait until native thread holds the read guard inside the mutation.
+    entered_rx.recv().unwrap();
+
+    // Worker thread attempts to claim `hwnd` via `sync_dock_protected`: must block
+    // until the native mutation finishes (no attachment between check and mutation).
+    let claim_done = claim_completed.clone();
+    let worker_handle = std::thread::spawn(move || {
+        let mut protected = std::collections::HashSet::new();
+        protected.insert(hwnd);
+        notifier.sync_dock_protected(&protected);
+        claim_done.store(true, Ordering::SeqCst);
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(
+        !claim_completed.load(Ordering::SeqCst),
+        "dock ownership claim must wait for in-flight native mutation guard to exit"
+    );
+
+    // Release the native mutation; now the worker claim completes cleanly.
+    release_tx.send(()).unwrap();
+    assert_eq!(native_handle.join().unwrap(), Some(true));
+    worker_handle.join().unwrap();
+    assert!(claim_completed.load(Ordering::SeqCst));
+
+    // Subsequent native mutation attempt on the now-claimed hwnd must be skipped.
+    let mut ran = false;
+    let res = queue.with_unprotected_window(hwnd, || {
+        ran = true;
+    });
+    assert!(res.is_none());
+    assert!(!ran);
+}
+
 /* ------------------------- reverse updates ------------------------- */
 
 #[test]

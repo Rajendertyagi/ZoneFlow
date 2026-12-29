@@ -117,17 +117,19 @@ pub fn effective_work_area(raw: Rect, reservations: &[DockReservation]) -> Rect 
     area
 }
 
-/// Validate a candidate [`DockReservation`] and (optionally) the actual landed
-/// dock window geometry before committing it to the active reservation list.
+/// Validate a candidate [`DockReservation`] against the raw work area,
+/// existing reservations, and the window's actual landed visible rect before
+/// committing it to the active reservation list.
 ///
 /// Unlike [`effective_work_area`] (which defensively clamps on read), this
-/// rejects oversized reservations that would violate `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`
-/// and rejects any actual dock rect that overlaps the resulting tiling area.
+/// rejects oversized reservations that would violate `MIN_EFFECTIVE_W × MIN_EFFECTIVE_H`,
+/// rejects degenerate/empty actual dock rects, and rejects any actual dock rect
+/// that overlaps the resulting tiling area.
 pub fn validate_dock_reservation(
     raw: Rect,
     existing: &[DockReservation],
     candidate: DockReservation,
-    actual_dock_rect: Option<Rect>,
+    actual_dock_rect: Rect,
 ) -> Result<Rect, DockReservationError> {
     if raw.w <= 0 || raw.h <= 0 {
         return Err(DockReservationError::InvalidWorkArea);
@@ -168,16 +170,16 @@ pub fn validate_dock_reservation(
             next.h -= candidate.extent_px;
         }
     }
-    if let Some(dock_rect) = actual_dock_rect {
-        if dock_rect.w <= 0 || dock_rect.h <= 0 {
-            return Err(DockReservationError::InvalidDockRect { dock_rect });
-        }
-        if rects_overlap(dock_rect, next) {
-            return Err(DockReservationError::OverlapsEffectiveWorkArea {
-                dock_rect,
-                effective_work_area: next,
-            });
-        }
+    if actual_dock_rect.w <= 0 || actual_dock_rect.h <= 0 {
+        return Err(DockReservationError::InvalidDockRect {
+            dock_rect: actual_dock_rect,
+        });
+    }
+    if rects_overlap(actual_dock_rect, next) {
+        return Err(DockReservationError::OverlapsEffectiveWorkArea {
+            dock_rect: actual_dock_rect,
+            effective_work_area: next,
+        });
     }
     Ok(next)
 }
@@ -570,16 +572,34 @@ impl PendingMove {
     }
 }
 
+/// Terminal outcome of an active async move reported to [`PendingMoveQueue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveCompletion {
+    /// Target window settled (`Verified` or `ClampedByApp`): the OS request
+    /// was observed to have been applied, so a coalesced queued move may be
+    /// promoted and dispatched immediately.
+    Settled,
+    /// Wall-clock deadline elapsed (`TimedOut`) or the transaction was
+    /// superseded before settlement: the prior OS async request may still be
+    /// queued on the target thread. Promotion and new dispatch for this HWND
+    /// are quarantined until [`PendingMoveQueue::confirm_drained`] (after a
+    /// Win32 queue-drain probe) or [`PendingMoveQueue::clear_hwnd`] is called.
+    TimedOut,
+}
+
 /// Serializes async window placements per HWND so a new move request never
-/// overlaps an in-flight placement for the same window.
+/// overlaps an in-flight or unconfirmed OS placement for the same window.
 ///
 /// At most one active [`PendingMove`] runs per HWND, and at most one latest
-/// replacement request is coalesced in `queued` to be dispatched once the
-/// active move completes (verified, clamped, timed out, or superseded).
+/// replacement request is coalesced in `queued`. If an active move times out,
+/// the HWND enters `draining` quarantine and no queued or newly enqueued move
+/// can be dispatched until [`Self::confirm_drained`] confirms the target
+/// window's thread queue has processed the prior OS request.
 #[derive(Clone, Debug, Default)]
 pub struct PendingMoveQueue {
     active: HashMap<isize, PendingMove>,
     queued: HashMap<isize, PendingMove>,
+    draining: HashSet<isize>,
 }
 
 impl PendingMoveQueue {
@@ -590,18 +610,18 @@ impl PendingMoveQueue {
     /// Enqueue a placement for `pm.hwnd`.
     ///
     /// Returns `Some(&PendingMove)` when the move can be dispatched immediately
-    /// (no active move in flight for that HWND). Returns `None` when an active
-    /// move is already in flight — the new request is coalesced (latest wins)
-    /// and will be returned by [`Self::complete_active`] once the active move finishes.
+    /// (no active move in flight and no timed-out request awaiting drain for
+    /// that HWND). Returns `None` when an active move is in flight or the HWND
+    /// is quarantined in `draining` — the new request is coalesced (latest
+    /// wins) and will only be promoted once the prior move settles or drains.
     pub fn enqueue(&mut self, pm: PendingMove) -> Option<&PendingMove> {
         let hwnd = pm.hwnd;
-        match self.active.entry(hwnd) {
-            std::collections::hash_map::Entry::Occupied(_) => {
-                self.queued.insert(hwnd, pm);
-                None
-            }
-            std::collections::hash_map::Entry::Vacant(e) => Some(&*e.insert(pm)),
+        if self.draining.contains(&hwnd) || self.active.contains_key(&hwnd) {
+            self.queued.insert(hwnd, pm);
+            return None;
         }
+        self.active.insert(hwnd, pm);
+        self.active.get(&hwnd)
     }
 
     pub fn active(&self, hwnd: isize) -> Option<&PendingMove> {
@@ -612,20 +632,60 @@ impl PendingMoveQueue {
         self.active.get_mut(&hwnd)
     }
 
+    /// Whether `hwnd` has an active move or a timed-out OS request awaiting drain.
     pub fn is_in_flight(&self, hwnd: isize) -> bool {
-        self.active.contains_key(&hwnd)
+        self.active.contains_key(&hwnd) || self.draining.contains(&hwnd)
     }
 
-    /// Finish the active move for `hwnd` and promote any coalesced queued move,
-    /// rebasing its `origin_visible` and deadlines to `(current_visible, now)`.
-    /// Returns the promoted move that the caller should now dispatch, if any.
-    pub fn complete_active(
+    /// Whether `hwnd` is quarantined after a timeout waiting for OS queue drain.
+    pub fn is_draining(&self, hwnd: isize) -> bool {
+        self.draining.contains(&hwnd)
+    }
+
+    /// Finish the active move for `hwnd` with its terminal [`MoveCompletion`].
+    ///
+    /// - [`MoveCompletion::Settled`]: promotes any coalesced queued move,
+    ///   rebasing its `origin_visible` and deadlines to `(current_visible, now)`.
+    /// - [`MoveCompletion::TimedOut`]: quarantines `hwnd` in `draining` and
+    ///   returns `None` so a new move is never dispatched while the prior OS
+    ///   request may still be queued on the target thread.
+    pub fn finish_active(
+        &mut self,
+        hwnd: isize,
+        completion: MoveCompletion,
+        current_visible: Rect,
+        now: Instant,
+    ) -> Option<&PendingMove> {
+        self.active.remove(&hwnd);
+        match completion {
+            MoveCompletion::Settled => {
+                if let Some(mut next) = self.queued.remove(&hwnd) {
+                    next.rebase_for_dispatch(current_visible, now);
+                    self.active.insert(hwnd, next);
+                    self.active.get(&hwnd)
+                } else {
+                    None
+                }
+            }
+            MoveCompletion::TimedOut => {
+                self.draining.insert(hwnd);
+                None
+            }
+        }
+    }
+
+    /// Confirm that a previously timed-out `hwnd` has drained its OS message
+    /// queue (e.g., via `probe_window_queue_drained`), clearing quarantine and
+    /// promoting any coalesced queued move with rebased `(current_visible, now)`.
+    pub fn confirm_drained(
         &mut self,
         hwnd: isize,
         current_visible: Rect,
         now: Instant,
     ) -> Option<&PendingMove> {
-        self.active.remove(&hwnd);
+        if !self.draining.remove(&hwnd) || self.active.contains_key(&hwnd) {
+            return None;
+        }
         if let Some(mut next) = self.queued.remove(&hwnd) {
             next.rebase_for_dispatch(current_visible, now);
             self.active.insert(hwnd, next);
@@ -635,10 +695,11 @@ impl PendingMoveQueue {
         }
     }
 
-    /// Drop all active and queued moves for `hwnd` (e.g., on window close).
+    /// Drop all active, queued, and draining state for `hwnd` (e.g., on window close).
     pub fn clear_hwnd(&mut self, hwnd: isize) {
         self.active.remove(&hwnd);
         self.queued.remove(&hwnd);
+        self.draining.remove(&hwnd);
     }
 }
 
@@ -815,6 +876,12 @@ mod tests {
         };
         // Oversized reservation (would leave w = 300 < MIN_EFFECTIVE_W = 480) must be rejected,
         // never silently clamped.
+        let oversized_candidate_rect = Rect {
+            x: 0,
+            y: 0,
+            w: 700,
+            h: 600,
+        };
         assert_eq!(
             validate_dock_reservation(
                 raw,
@@ -823,7 +890,7 @@ mod tests {
                     side: DockSide::Left,
                     extent_px: 700,
                 },
-                None,
+                oversized_candidate_rect,
             ),
             Err(DockReservationError::ExceedsTilingFloor {
                 side: DockSide::Left,
@@ -854,7 +921,7 @@ mod tests {
                     side: DockSide::Left,
                     extent_px: 400,
                 },
-                Some(oversized_actual),
+                oversized_actual,
             ),
             Err(DockReservationError::OverlapsEffectiveWorkArea {
                 dock_rect: oversized_actual,
@@ -878,7 +945,7 @@ mod tests {
                     side: DockSide::Left,
                     extent_px: 400,
                 },
-                Some(empty_actual),
+                empty_actual,
             ),
             Err(DockReservationError::InvalidDockRect {
                 dock_rect: empty_actual,
@@ -900,7 +967,7 @@ mod tests {
                     side: DockSide::Left,
                     extent_px: 400,
                 },
-                Some(clean_actual),
+                clean_actual,
             ),
             Ok(expected_eff)
         );
@@ -1129,12 +1196,12 @@ mod tests {
             .is_none());
         assert_eq!(q.active(42).map(|m| m.tx_id), Some(1));
 
-        // Completing active move after 500ms promotes the latest coalesced move (tx_id 3,
+        // Settling active move after 500ms promotes the latest coalesced move (tx_id 3,
         // skipping 2) and rebases its origin_visible and deadline to the dispatch time.
         let t_dispatch = t0 + Duration::from_millis(500);
         let promoted = q
-            .complete_active(42, r1, t_dispatch)
-            .expect("coalesced move should be promoted");
+            .finish_active(42, MoveCompletion::Settled, r1, t_dispatch)
+            .expect("coalesced move should be promoted after settlement");
         assert_eq!(promoted.tx_id, 3);
         assert_eq!(promoted.desired_visible, r3);
         assert_eq!(
@@ -1147,8 +1214,47 @@ mod tests {
         );
         assert_eq!(q.active(42).map(|m| m.desired_visible), Some(r3));
 
-        // Completing promoted move clears in-flight state.
-        assert!(q.complete_active(42, r3, t_dispatch).is_none());
+        // Queue another move (tx_id 4) while tx_id 3 is active, then time out tx_id 3:
+        // timeout MUST NOT promote tx_id 4 while the prior OS request may still be queued.
+        assert!(q
+            .enqueue(PendingMove::new(4, 42, r1, r2, r2, t_dispatch, 3))
+            .is_none());
+        let t_timeout = t_dispatch + Duration::from_millis(650);
+        assert!(q
+            .finish_active(42, MoveCompletion::TimedOut, r1, t_timeout)
+            .is_none());
+        assert!(q.is_draining(42));
+        assert!(q.is_in_flight(42));
+        assert!(q.active(42).is_none());
+
+        // New enqueues while draining coalesce in `queued` and are NEVER dispatched yet.
+        assert!(q
+            .enqueue(PendingMove::new(5, 42, r1, origin, origin, t_timeout, 3))
+            .is_none());
+        assert!(q.active(42).is_none());
+
+        // Once OS queue drain is confirmed, the latest coalesced move (tx_id 5) is promoted
+        // with rebased origin_visible and fresh deadline.
+        let t_drained = t_timeout + Duration::from_millis(200);
+        let after_drain = q
+            .confirm_drained(42, r3, t_drained)
+            .expect("latest coalesced move should promote once drained");
+        assert_eq!(after_drain.tx_id, 5);
+        assert_eq!(after_drain.desired_visible, origin);
+        assert_eq!(
+            after_drain.phase,
+            MoveAttemptPhase::PendingApply { origin_visible: r3 }
+        );
+        assert_eq!(
+            after_drain.deadline,
+            t_drained + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS)
+        );
+        assert!(!q.is_draining(42));
+
+        // Settling the promoted move clears in-flight state.
+        assert!(q
+            .finish_active(42, MoveCompletion::Settled, origin, t_drained)
+            .is_none());
         assert!(!q.is_in_flight(42));
     }
 }

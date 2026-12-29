@@ -1725,3 +1725,29 @@ fn async_restore_clears_queued_topmost_on_delayed_cross_thread_window() {
         "window must not remain stuck WS_EX_TOPMOST after queued rollback drains"
     );
 }
+
+#[test]
+fn probe_window_queue_drained_distinguishes_paused_and_resumed_threads() {
+    let _guard = REAL_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let win = CrossThreadTestWindow::spawn(160, 160, 420, 300, true);
+    let hwnd = win.hwnd();
+
+    // While the owning thread's message pump is paused, a short bounded probe
+    // must return false without blocking indefinitely.
+    assert!(
+        !probe_window_queue_drained(hwnd, 40),
+        "paused cross-thread window must report queue NOT drained"
+    );
+
+    // Once the pump resumes, the probe must succeed and confirm queued async
+    // messages have drained.
+    win.set_paused(false);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            probe_window_queue_drained(hwnd, 100)
+        }),
+        "resumed cross-thread window must report queue drained"
+    );
+}

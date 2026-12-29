@@ -577,11 +577,25 @@ impl NativeLoop {
         ) {
             DragStartAction::None => {}
             DragStartAction::Restore(rect) => {
-                let restored = crate::platform::win32::restore_window_size_keep_top_left(
-                    HWND(hwnd as *mut _),
-                    rect,
-                );
-                tracing::info!(hwnd, restored, "drag-start unsnap restore");
+                // Hold the dock-protection read guard across both the ownership
+                // re-check and the Win32 restore so a worker-thread dock attach
+                // cannot claim `hwnd` between check and mutation.
+                match self.queue.with_unprotected_window(hwnd, || {
+                    crate::platform::win32::restore_window_size_keep_top_left(
+                        HWND(hwnd as *mut _),
+                        rect,
+                    )
+                }) {
+                    Some(restored) => {
+                        tracing::info!(hwnd, restored, "drag-start unsnap restore");
+                    }
+                    None => {
+                        tracing::info!(
+                            hwnd,
+                            "drag-start unsnap restore skipped: window became dock-protected"
+                        );
+                    }
+                }
             }
             DragStartAction::Stale => {
                 tracing::info!(

@@ -251,14 +251,14 @@ impl Inner {
     }
 
     /// Validate a candidate dock reservation against the current raw work area,
-    /// existing reservations, and the window's actual landed visible rect, then
-    /// commit it only if the tiling floor holds and the dock does not overlap
-    /// the resulting effective work area.
+    /// existing reservations, and the window's required actual landed visible
+    /// rect, then commit it only if the tiling floor holds and the dock does
+    /// not overlap the resulting effective work area.
     #[allow(dead_code)] // Stage 1 dock commit entry point; exercised by Stage 0 tests
     pub fn commit_dock_reservation(
         &mut self,
         candidate: crate::core::dock::DockReservation,
-        actual_dock_rect: Option<crate::core::engine_core::Rect>,
+        actual_dock_rect: crate::core::engine_core::Rect,
     ) -> Result<crate::core::engine_core::Rect, crate::core::dock::DockReservationError> {
         let effective = crate::core::dock::validate_dock_reservation(
             self.raw_work_area(),

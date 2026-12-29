@@ -513,12 +513,12 @@ mod tests {
             assert!(matches!(
                 inner.commit_dock_reservation(
                     oversized,
-                    Some(Rect {
+                    Rect {
                         x: raw.x,
                         y: raw.y,
                         w: raw.w,
                         h: raw.h,
-                    })
+                    }
                 ),
                 Err(DockReservationError::ExceedsTilingFloor { .. })
             ));
@@ -536,7 +536,7 @@ mod tests {
                 h: raw.h,
             };
             assert!(matches!(
-                inner.commit_dock_reservation(candidate, Some(overlapping_actual)),
+                inner.commit_dock_reservation(candidate, overlapping_actual),
                 Err(DockReservationError::OverlapsEffectiveWorkArea { .. })
             ));
             assert!(inner.dock_reservations.is_empty());
@@ -549,7 +549,7 @@ mod tests {
                 h: raw.h,
             };
             let eff = inner
-                .commit_dock_reservation(candidate, Some(valid_actual))
+                .commit_dock_reservation(candidate, valid_actual)
                 .expect("valid dock reservation must commit");
             assert_eq!(eff.w, raw.w - 200);
             assert_eq!(inner.effective_work_area(), eff);

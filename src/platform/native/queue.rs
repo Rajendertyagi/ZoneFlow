@@ -209,6 +209,27 @@ impl NativeQueue {
             .contains(&hwnd)
     }
 
+    /// Run `f` while holding the `dock_protected` read guard if and only if
+    /// `hwnd` is NOT dock-protected.
+    ///
+    /// Because worker-thread `set_dock_protected` acquires the write lock
+    /// synchronously before any dock attachment mutates a window, holding this
+    /// read guard across both the ownership check and a native window mutation
+    /// (such as drag-start unsnap restore or drag transparency) prevents a
+    /// concurrent dock attachment from starting between check and mutation.
+    ///
+    /// Returns `None` if `hwnd` is dock-protected, or `Some(f())` otherwise.
+    pub fn with_unprotected_window<R>(&self, hwnd: isize, f: impl FnOnce() -> R) -> Option<R> {
+        let g = self
+            .dock_protected
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.contains(&hwnd) {
+            return None;
+        }
+        Some(f())
+    }
+
     /// Snapshot of the current dock-protected HWND set (diagnostics / tests).
     #[allow(dead_code)]
     pub fn dock_protected_snapshot(&self) -> HashSet<isize> {
