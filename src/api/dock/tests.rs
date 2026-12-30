@@ -3628,15 +3628,14 @@ fn window_shown_dock_before_auto_snap_and_competing_slots() {
     };
     dock_cfg.slots.push(DockSlotConfig {
         id: "s1".into(),
-        auto_attach_on_startup: true,
+        auto_reattach: true,
         ..Default::default()
     });
     dock_cfg.slots.push(DockSlotConfig {
         id: "s2".into(),
-        auto_attach_on_startup: true,
+        auto_reattach: true,
         ..Default::default()
     });
-
     let mut runtime = DockRuntime::new();
     let ownership = DockOwnershipRegistry::new();
     runtime.slots.insert(
@@ -4604,8 +4603,14 @@ fn dock_window_matching_enforces_title_class_and_rejects_ambiguous_multi_window(
             rect: RAW_1080P,
         },
     ];
-    let picked =
-        select_unambiguous_dock_matches(&dock_cfg, &mut runtime, &ownership, &two_matching, None);
+    let picked = select_unambiguous_dock_matches(
+        &dock_cfg,
+        &mut runtime,
+        &ownership,
+        &two_matching,
+        None,
+        true,
+    );
     assert!(
         picked.is_empty(),
         "ambiguous multi-window match must never pick first window"
@@ -4619,8 +4624,14 @@ fn dock_window_matching_enforces_title_class_and_rejects_ambiguous_multi_window(
     // Narrow title filter -> unique 1-to-1 match succeeds.
     slot.target.title_contains = Some("Workspace B".into());
     dock_cfg.slots[0] = slot.clone();
-    let picked_unique =
-        select_unambiguous_dock_matches(&dock_cfg, &mut runtime, &ownership, &two_matching, None);
+    let picked_unique = select_unambiguous_dock_matches(
+        &dock_cfg,
+        &mut runtime,
+        &ownership,
+        &two_matching,
+        None,
+        true,
+    );
     assert_eq!(picked_unique, vec![("s-chat".to_string(), 1002)]);
 }
 
@@ -5265,6 +5276,7 @@ fn reaudit_p1_startup_target_slot_and_window_shown_reject_ambiguous_and_competin
         &ownership,
         std::slice::from_ref(&cand1),
         Some("s1"),
+        true,
     );
     assert!(
         selected.is_empty(),
@@ -5274,9 +5286,11 @@ fn reaudit_p1_startup_target_slot_and_window_shown_reject_ambiguous_and_competin
     assert_eq!(runtime.slots["s2"].status, DockSlotStatus::CompetingSlots);
 
     // Part 2: WindowShown with another matching visible window must be rejected as Ambiguous.
+    let mut s1_reattach = s1;
+    s1_reattach.auto_reattach = true;
     let single_cfg = DockConfig {
         enabled: true,
-        slots: vec![s1],
+        slots: vec![s1_reattach],
         ..DockConfig::default()
     };
     let mut rt2 = DockRuntime::new();
@@ -6881,5 +6895,412 @@ fn reaudit9b_work_area_change_preserves_pending_apply_slot_config_and_removals()
             .iter()
             .any(|r| r.slot_id == "s2"),
         "work-area refresh must not re-add slot pending Apply removal"
+    );
+}
+
+#[test]
+fn reaudit0e_p1_failed_attachment_and_launch_never_promote_rejected_apply_config() {
+    use crate::api::commands::{
+        finalize_unattached_apply_slot_outcome, reconcile_live_docks_for_config,
+    };
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, DockConfig, DockSlotConfig, DockTargetSpec};
+    use crate::platform::native::{
+        HwndSend, NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle,
+    };
+    use std::sync::Arc;
+
+    let t0 = Instant::now();
+    let mut cfg = default_config();
+    let mut s1_old = DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Left,
+        enabled: true,
+        size_value: 20.0,
+        auto_launch_on_startup: true,
+        ..DockSlotConfig::default()
+    };
+    s1_old.target = DockTargetSpec {
+        exe_path: "old_app.exe".into(),
+        ..DockTargetSpec::default()
+    };
+    cfg.dock = DockConfig {
+        enabled: true,
+        slots: vec![s1_old.clone()],
+        ..DockConfig::default()
+    };
+
+    let mut inner = Inner::new(cfg);
+    let raw = inner.raw_work_area();
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert("s1".into(), s1_old.clone());
+    let _ = inner.dock_runtime.ensure_slot_and_request(&s1_old, raw);
+
+    // Part 1: Failed attachment (`ExistingBlocked`) during Apply must NOT promote candidate config.
+    let mut s1_bad_attach = s1_old.clone();
+    s1_bad_attach.size_value = 40.0;
+    s1_bad_attach.target.exe_path = "blocked_app.exe".into();
+    let cfg_bad_attach = DockConfig {
+        enabled: true,
+        slots: vec![s1_bad_attach.clone()],
+        ..DockConfig::default()
+    };
+    let epoch1 = inner.begin_dock_apply_epoch(&cfg_bad_attach);
+    let _ = inner
+        .dock_runtime
+        .ensure_slot_and_request(&s1_bad_attach, raw);
+    finalize_unattached_apply_slot_outcome(&mut inner.dock_runtime, "s1", raw, epoch1, true);
+    assert_eq!(
+        inner.dock_runtime.applied_dock_slots["s1"].target.exe_path, "old_app.exe",
+        "rejected attachment must retain prior applied_dock_slots entry"
+    );
+    assert!(
+        !inner.dock_runtime.pending_apply_slots.contains_key("s1"),
+        "failed Apply slot must be cleared from pending_apply_slots"
+    );
+
+    // Part 2: Failed launch in `reconcile_live_docks_for_config` must NOT promote candidate config.
+    let mut s1_bad_launch = s1_old;
+    s1_bad_launch.size_value = 35.0;
+    s1_bad_launch.target.exe_path = "Z:\\__zoneflow_nonexistent_dir__\\missing_app.exe".into();
+    let cfg_bad_launch = DockConfig {
+        enabled: true,
+        slots: vec![s1_bad_launch],
+        ..DockConfig::default()
+    };
+    let queue = Arc::new(NativeQueue::new());
+    let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+    let (sse_stop_tx, _sse_stop_rx) = tokio::sync::watch::channel(false);
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+        sse_stop_tx,
+    );
+    reconcile_live_docks_for_config(
+        &mut inner,
+        &notifier,
+        &shutdown,
+        &cfg_bad_launch,
+        true,
+        t0,
+        true,
+    );
+    assert_eq!(
+        inner.dock_runtime.applied_dock_slots["s1"].target.exe_path, "old_app.exe",
+        "failed launch during Apply must NOT promote rejected config"
+    );
+    assert!(
+        inner.dock_runtime.slots["s1"].last_error.is_some(),
+        "failed launch must record last_error"
+    );
+}
+
+#[test]
+fn reaudit0e_p1_minimize_during_active_transaction_is_preserved_and_applied_on_settle() {
+    use super::coordinator::step_verifications;
+    use super::events::{handle_dock_lifecycle_batch, step_visibility_transitions};
+    use crate::core::config::DockConfig;
+    use crate::core::contracts::commands::DockLifecycleEvent;
+    use crate::core::dock::PendingMove;
+
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let dock_cfg = DockConfig {
+        enabled: true,
+        ..DockConfig::default()
+    };
+    let id = test_identity(9501, 6101);
+    let epoch = runtime.next_identity_epoch();
+    let target_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 320,
+        h: 1040,
+    };
+
+    let mut slot = ManagedSlotRuntime::new("s1", DockSide::Left, true);
+    slot.status = DockSlotStatus::RelayoutInFlight;
+    slot.attached_identity = Some(id.clone());
+    slot.identity_epoch = epoch;
+    runtime.slots.insert("s1".into(), slot);
+    runtime
+        .transaction_identities
+        .insert((9501, epoch), ("s1".into(), id.clone()));
+    runtime.committed_reservations.push(SlotDockReservation {
+        slot_id: "s1".into(),
+        side: DockSide::Left,
+        extent_px: 320,
+        gap_px: 0,
+    });
+    ownership.claim_tentative(9501, "s1", false).unwrap();
+
+    let tx_id = runtime.next_tx_id();
+    let mut mv = PendingMove::new(tx_id, 9501, target_rect, target_rect, target_rect, t0, 3);
+    mv.identity_epoch = epoch;
+    mv.layout_generation = 1;
+    mv.deadline = t0 + Duration::from_secs(2);
+    let _ = runtime.queue.enqueue(mv);
+
+    // MinimizeStart arrives while the AttachOrRelayout transaction is still active.
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeStart {
+            hwnd: 9501,
+            binding_epoch: epoch,
+        }],
+        t0 + Duration::from_millis(10),
+        |_| Some(ObservedWindowState::rect_only(target_rect)),
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.slots["s1"].pending_visibility.is_some());
+
+    // Visibility poll fires while transaction is active (even past the original 600 ms deadline):
+    // must NOT clear pending_visibility and must NOT mutate slot status while active.
+    let (rel1, ch1) = step_visibility_transitions(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(700),
+        |_| (true, true, true),
+        |_| IdentityVerification::Match,
+    );
+    assert!(!rel1 && !ch1);
+    assert!(
+        runtime.slots["s1"].pending_visibility.is_some(),
+        "minimize event must NOT be discarded while an active transaction is in flight"
+    );
+    assert_ne!(runtime.slots["s1"].status, DockSlotStatus::Minimized);
+
+    // Now the active transaction lands (2 stable reads) and settles.
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(710),
+        |_| Some(ObservedWindowState::rect_only(target_rect)),
+        |_| IdentityVerification::Match,
+    );
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(740),
+        |_| Some(ObservedWindowState::rect_only(target_rect)),
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.queue.active(9501).is_none());
+
+    // Next visibility poll applies the preserved minimize transition cleanly.
+    let (rel2, ch2) = step_visibility_transitions(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_millis(780),
+        |_| (true, true, true),
+        |_| IdentityVerification::Match,
+    );
+    assert!(rel2 && ch2);
+    assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Minimized);
+    assert!(runtime.slots["s1"].pending_visibility.is_none());
+    assert!(runtime.committed_reservations.is_empty());
+}
+
+#[test]
+fn reaudit0e_p1_shutdown_never_dispatches_or_retries_restore_when_restore_on_exit_false() {
+    use super::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    runtime.applied_dock_global.restore_on_exit = false;
+
+    let docked_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 320,
+        h: 1040,
+    };
+    let orig_state = OriginalWindowState::from_visible_rect(
+        Rect {
+            x: 200,
+            y: 120,
+            w: 800,
+            h: 600,
+        },
+        false,
+        false,
+        false,
+    );
+
+    let mut slot = ManagedSlotRuntime::new("s_rest", DockSide::Left, true);
+    slot.status = DockSlotStatus::Attached;
+    slot.attached_identity = Some(test_identity(9601, 6201));
+    slot.identity_epoch = 1;
+    runtime.slots.insert("s_rest".into(), slot);
+    runtime.original_states.insert((9601, 1), orig_state);
+    ownership.claim_tentative(9601, "s_rest", false).unwrap();
+
+    // Enqueue an active DetachRestore whose observed rect moved away from docked_rect
+    // to a wrong rect (not orig_state.visible_rect -> step_verifications emits RetryMove).
+    let wrong_landed_rect = Rect {
+        x: 120,
+        y: 80,
+        w: 800,
+        h: 600,
+    };
+    let _ = super::coordinator::detach_slot_with_kind(
+        &mut runtime,
+        "s_rest",
+        RAW_1080P,
+        docked_rect,
+        MoveKind::DetachRestore,
+        t0,
+    )
+    .unwrap();
+
+    struct NoRetryOps {
+        now: Instant,
+        observed_rect: Rect,
+        dispatch_restore_calls: usize,
+    }
+    impl ShutdownRestoreOps for NoRetryOps {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, dur: Duration) {
+            self.now += dur;
+        }
+        fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+            Some(ObservedWindowState::rect_only(self.observed_rect))
+        }
+        fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+            IdentityVerification::Match
+        }
+        fn dispatch_restore(
+            &mut self,
+            _hwnd: isize,
+            _original: Option<&OriginalWindowState>,
+            _target: Rect,
+        ) {
+            self.dispatch_restore_calls += 1;
+        }
+    }
+
+    let mut ops = NoRetryOps {
+        now: t0,
+        observed_rect: wrong_landed_rect,
+        dispatch_restore_calls: 0,
+    };
+    let summary = run_shutdown_dock_release_with(&mut runtime, &mut ownership, RAW_1080P, &mut ops);
+
+    assert_eq!(
+        ops.dispatch_restore_calls, 0,
+        "shutdown MUST NEVER dispatch or retry restores when restore_on_exit == false"
+    );
+    assert!(summary.skipped >= 1);
+    assert!(
+        ownership.is_dock_protected(9601),
+        "unresolved active restore must preserve ownership rather than dropping serialization"
+    );
+}
+
+#[test]
+fn reaudit0e_p2_startup_only_slot_ineligible_after_startup_and_watching_show_clears() {
+    use super::events::{evaluate_window_shown_for_dock, WindowShownDecision};
+    use crate::api::commands::select_unambiguous_dock_matches;
+    use crate::core::config::{DockConfig, DockSlotConfig, DockTargetSpec};
+    use crate::core::engine_core::CandidateWindow;
+
+    let slot_cfg = DockSlotConfig {
+        id: "s_startup_only".into(),
+        side: DockSide::Left,
+        enabled: true,
+        auto_attach_on_startup: true,
+        auto_launch_on_startup: false,
+        auto_reattach: false,
+        target: DockTargetSpec {
+            exe_path: "startup_app.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let dock_cfg = DockConfig {
+        enabled: true,
+        slots: vec![slot_cfg],
+        ..DockConfig::default()
+    };
+    let mut runtime = DockRuntime::new();
+    runtime.slots.insert(
+        "s_startup_only".into(),
+        ManagedSlotRuntime::new("s_startup_only", DockSide::Left, true),
+    );
+    let ownership = DockOwnershipRegistry::new();
+    let cand = CandidateWindow {
+        hwnd: 9701,
+        pid: 6301,
+        class: "StartupClass".into(),
+        process_path: "C:\\Apps\\startup_app.exe".into(),
+        title: "Startup App".into(),
+        rect: RAW_1080P,
+    };
+
+    // During startup scan (`include_startup_only = true`), startup-only slot IS eligible.
+    let during_startup = select_unambiguous_dock_matches(
+        &dock_cfg,
+        &mut runtime,
+        &ownership,
+        std::slice::from_ref(&cand),
+        None,
+        true,
+    );
+    assert_eq!(during_startup, vec![("s_startup_only".into(), 9701)]);
+
+    // After startup completes (`include_startup_only = false`, no startup_match_deadline):
+    // startup-only slot is NOT eligible for scans, WindowShown, or watching_show.
+    let post_startup = select_unambiguous_dock_matches(
+        &dock_cfg,
+        &mut runtime,
+        &ownership,
+        std::slice::from_ref(&cand),
+        None,
+        false,
+    );
+    assert!(post_startup.is_empty());
+    assert_eq!(
+        evaluate_window_shown_for_dock(&mut runtime, &ownership, &dock_cfg, 9701, true, |_| true),
+        WindowShownDecision::RunAutoSnap,
+        "startup-only slot must NOT match WindowShown after startup"
+    );
+    runtime.mark_native_sync_dirty();
+    let (sync_after, _) = runtime.build_native_sync_snapshot(&dock_cfg);
+    assert!(
+        !sync_after.expect("sync snapshot").2,
+        "watching_show must be false after startup for startup-only slots"
+    );
+
+    // While `startup_match_deadline` is armed (e.g. post-launch wait), WindowShown & watching_show ARE active.
+    runtime
+        .slots
+        .get_mut("s_startup_only")
+        .unwrap()
+        .startup_match_deadline = Some(Instant::now() + Duration::from_secs(5));
+    assert_eq!(
+        evaluate_window_shown_for_dock(&mut runtime, &ownership, &dock_cfg, 9701, true, |_| true),
+        WindowShownDecision::ClaimSlot {
+            slot_id: "s_startup_only".into()
+        }
+    );
+    runtime.mark_native_sync_dirty();
+    let (sync_armed, _) = runtime.build_native_sync_snapshot(&dock_cfg);
+    assert!(
+        sync_armed.expect("sync snapshot").2,
+        "watching_show must remain true while startup_match_deadline is armed"
     );
 }

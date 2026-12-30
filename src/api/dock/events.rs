@@ -704,9 +704,36 @@ where
             continue;
         }
 
-        // Reached target state OR 600 ms deadline expired: clear poll (zero wakeup leak)
-        // and reconcile from actual observed `effectively_hidden` via the shared
+        // Reached target state OR 600 ms deadline expired: reconcile via the shared
         // quarantine-safe visibility transition helper.
+        //
+        // Never discard a minimize/restore event while an active transaction is in
+        // flight on `hwnd`: keep `pending_visibility` armed until the bounded active
+        // transaction settles (or enters quarantine / confirms gone).
+        let is_quarantined = runtime.queue.is_quarantined(hwnd)
+            || runtime
+                .slots
+                .get(&slot_id)
+                .is_some_and(|s| s.status == DockSlotStatus::Quarantined);
+        if is_quarantined {
+            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                slot.pending_visibility = None;
+            }
+            continue;
+        }
+        if runtime.queue.active(hwnd).is_some() {
+            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                if let Some(ref mut cur) = slot.pending_visibility {
+                    let next_poll = now + VISIBILITY_POLL_INTERVAL;
+                    cur.next_poll_at = next_poll;
+                    if cur.deadline < next_poll {
+                        cur.deadline = next_poll;
+                    }
+                }
+            }
+            continue;
+        }
+
         if let Some(slot) = runtime.slots.get_mut(&slot_id) {
             slot.pending_visibility = None;
         }
@@ -942,6 +969,37 @@ where
     )
 }
 
+/// Authoritative slot match eligibility rule shared by startup scans, Apply
+/// reconciliation, `DockReconcile`, and runtime `WindowShown` (§6.2).
+///
+/// Startup-only flags (`auto_attach_on_startup` / `auto_launch_on_startup`) are
+/// eligible ONLY during explicit startup/initial-attach scans (`include_startup_only == true`)
+/// or while `startup_match_deadline` is armed after launch. After startup completes,
+/// only `auto_reattach` (when not suppressed) remains eligible.
+pub fn is_slot_match_eligible(
+    slot_cfg: &DockSlotConfig,
+    slot_rt: Option<&super::ManagedSlotRuntime>,
+    include_startup_only: bool,
+) -> bool {
+    if !slot_cfg.enabled {
+        return false;
+    }
+    if slot_rt
+        .is_some_and(|s| s.attached_hwnd().is_some() || s.status == DockSlotStatus::Quarantined)
+    {
+        return false;
+    }
+    if slot_rt.is_some_and(|s| s.startup_match_deadline.is_some()) {
+        return true;
+    }
+    if slot_rt.is_some_and(|s| s.auto_reattach_suppressed) {
+        return false;
+    }
+    slot_cfg.auto_reattach
+        || (include_startup_only
+            && (slot_cfg.auto_attach_on_startup || slot_cfg.auto_launch_on_startup))
+}
+
 /// Evaluate a newly shown window against armed dock slots BEFORE Auto-Snap (§6.2).
 ///
 /// `matches_slot(slot_cfg)` returns whether the window matches that slot's matcher.
@@ -962,21 +1020,8 @@ where
     if dock_cfg.enabled {
         let mut matched_slots = Vec::new();
         for slot_cfg in &dock_cfg.slots {
-            if !slot_cfg.enabled {
-                continue;
-            }
             let slot_rt = runtime.slots.get(&slot_cfg.id);
-            if slot_rt.is_some_and(|s| s.attached_hwnd().is_some()) {
-                continue;
-            }
-            let armed_startup = slot_rt.is_some_and(|s| s.startup_match_deadline.is_some());
-            let suppressed = slot_rt.is_some_and(|s| s.auto_reattach_suppressed);
-            let eligible = armed_startup
-                || (!suppressed
-                    && (slot_cfg.auto_reattach
-                        || slot_cfg.auto_attach_on_startup
-                        || slot_cfg.auto_launch_on_startup));
-            if !eligible {
+            if !is_slot_match_eligible(slot_cfg, slot_rt, false) {
                 continue;
             }
             if matches_slot(slot_cfg) {

@@ -440,6 +440,7 @@ fn select_dock_matches_with_status(
     ownership: &crate::core::dock::DockOwnershipRegistry,
     candidates: &[crate::core::engine_core::CandidateWindow],
     target_slot_id: Option<&str>,
+    include_startup_only: bool,
 ) -> (Vec<(String, isize)>, std::collections::HashSet<String>) {
     if !dock_cfg.enabled {
         return (Vec::new(), std::collections::HashSet::new());
@@ -460,26 +461,14 @@ fn select_dock_matches_with_status(
             .unwrap_or("")
             .to_string();
         for slot_cfg in &dock_cfg.slots {
-            if !slot_cfg.enabled {
-                continue;
-            }
             // Always evaluate ALL eligible enabled slots globally before filtering by
             // `target_slot_id` so cross-slot `CompetingSlots` conflicts are never hidden.
             let slot_rt = runtime.slots.get(&slot_cfg.id);
-            if slot_rt.is_some_and(|s| {
-                s.attached_hwnd().is_some()
-                    || s.status == crate::api::dock::DockSlotStatus::Quarantined
-            }) {
-                continue;
-            }
-            let armed_startup = slot_rt.is_some_and(|s| s.startup_match_deadline.is_some());
-            let suppressed = slot_rt.is_some_and(|s| s.auto_reattach_suppressed);
-            let eligible = armed_startup
-                || (!suppressed
-                    && (slot_cfg.auto_reattach
-                        || slot_cfg.auto_attach_on_startup
-                        || slot_cfg.auto_launch_on_startup));
-            if !eligible {
+            if !crate::api::dock::events::is_slot_match_eligible(
+                slot_cfg,
+                slot_rt,
+                include_startup_only,
+            ) {
                 continue;
             }
             if dock_slot_matches_window(slot_cfg, &exe_norm, &exe_base, &cand.title, &cand.class) {
@@ -552,8 +541,17 @@ pub(crate) fn select_unambiguous_dock_matches(
     ownership: &crate::core::dock::DockOwnershipRegistry,
     candidates: &[crate::core::engine_core::CandidateWindow],
     target_slot_id: Option<&str>,
+    include_startup_only: bool,
 ) -> Vec<(String, isize)> {
-    select_dock_matches_with_status(dock_cfg, runtime, ownership, candidates, target_slot_id).0
+    select_dock_matches_with_status(
+        dock_cfg,
+        runtime,
+        ownership,
+        candidates,
+        target_slot_id,
+        include_startup_only,
+    )
+    .0
 }
 
 /// Verify that a `WindowShown` candidate `(slot_id, shown)` is globally unambiguous
@@ -572,8 +570,14 @@ pub(crate) fn verify_window_shown_unambiguous_in_candidates(
     if !windows.iter().any(|w| w.hwnd == hwnd) {
         windows.push(shown);
     }
-    let selected =
-        select_unambiguous_dock_matches(dock_cfg, runtime, ownership, &windows, Some(slot_id));
+    let selected = select_unambiguous_dock_matches(
+        dock_cfg,
+        runtime,
+        ownership,
+        &windows,
+        Some(slot_id),
+        false,
+    );
     selected.iter().any(|(sid, h)| sid == slot_id && *h == hwnd)
 }
 
@@ -693,6 +697,7 @@ pub(crate) fn scan_existing_windows_for_dock_detailed(
     dock_cfg: &crate::core::config::DockConfig,
     target_slot_id: Option<&str>,
     now: Instant,
+    include_startup_only: bool,
 ) -> std::collections::HashMap<String, DockScanSlotOutcome> {
     let mut outcomes = std::collections::HashMap::new();
     if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() || !dock_cfg.enabled {
@@ -707,6 +712,7 @@ pub(crate) fn scan_existing_windows_for_dock_detailed(
         &inner.dock_ownership,
         &windows,
         target_slot_id,
+        include_startup_only,
     );
     for sid in matched_slots {
         outcomes.insert(sid, DockScanSlotOutcome::ExistingBlocked);
@@ -727,7 +733,8 @@ pub(crate) fn scan_existing_windows_for_dock_detailed(
     outcomes
 }
 
-/// Scan existing windows for a single slot using the authoritative Applied dock config.
+/// Scan existing windows for a single slot using the authoritative Applied dock config
+/// (used during startup initialization and pre-timeout startup deadline scans).
 pub(crate) fn scan_existing_windows_for_dock_slot(
     inner: &mut Inner,
     notifier: &crate::platform::native::NativeNotifier,
@@ -743,6 +750,7 @@ pub(crate) fn scan_existing_windows_for_dock_slot(
         &dock_cfg,
         Some(slot_id),
         now,
+        true,
     )
     .remove(slot_id)
     .unwrap_or(DockScanSlotOutcome::NoMatch)
@@ -763,9 +771,34 @@ pub(crate) fn scan_existing_windows_for_dock(
         &dock_cfg,
         target_slot_id,
         now,
+        false,
     )
     .values()
     .any(|o| *o == DockScanSlotOutcome::Claimed)
+}
+
+/// Finalize an unattached, non-busy pending Apply slot after scanning (and optional launch).
+///
+/// Rejected/ambiguous/competing attachments (`ExistingBlocked`) and failed launches
+/// MUST NEVER promote the candidate config into `applied_dock_slots`: they fail the
+/// pending Apply entry and restore `last_requests` from the prior applied config.
+pub(crate) fn finalize_unattached_apply_slot_outcome(
+    runtime: &mut crate::api::dock::DockRuntime,
+    slot_id: &str,
+    raw: crate::core::engine_core::Rect,
+    epoch: u64,
+    failed_or_blocked: bool,
+) {
+    if failed_or_blocked {
+        runtime.fail_pending_apply_slot(slot_id, epoch, 0);
+        if let Some(prev_cfg) = runtime.applied_dock_slots.get(slot_id).cloned() {
+            let _ = runtime.ensure_slot_and_request(&prev_cfg, raw);
+        } else {
+            runtime.last_requests.retain(|r| r.slot_id != slot_id);
+        }
+    } else {
+        let _ = runtime.settle_pending_apply_slot(slot_id, epoch, 0);
+    }
 }
 
 /// Reconcile live docks against `next_dock` for explicit Apply / LaunchArrange /
@@ -940,13 +973,22 @@ pub(crate) fn reconcile_live_docks_for_config(
         //    are still in `pending_apply_slots`, so any immediate attach binds its
         //    `apply_epoch` and `originating_tx_id`.
         let scan_outcomes = scan_existing_windows_for_dock_detailed(
-            inner, notifier, shutdown, next_dock, None, now,
+            inner,
+            notifier,
+            shutdown,
+            next_dock,
+            None,
+            now,
+            allow_launch,
         );
 
         // 4. For slots that are still unattached and NOT awaiting a PendingBusyClaim
-        //    retry, launch ONLY when `scan_outcome == NoMatch` (never launching a
-        //    duplicate app when a matching window was ambiguous, competing, busy, or
-        //    rejected), and promote their watching config so `WindowShown` can match them.
+        //    retry:
+        //    - NEVER promote rejected/ambiguous/competing attachments (`ExistingBlocked`)
+        //      or failed launches into `applied_dock_slots`: call `fail_pending_apply_slot`
+        //      and restore `last_requests` from the prior applied config instead.
+        //    - Launch ONLY when `scan_outcome == NoMatch`, and immediately run a
+        //      post-launch matching check so fast-starting apps attach right away.
         for slot_cfg in &next_dock.slots {
             if !slot_cfg.enabled {
                 continue;
@@ -966,6 +1008,18 @@ pub(crate) fn reconcile_live_docks_for_config(
                 .copied()
                 .unwrap_or(DockScanSlotOutcome::NoMatch);
             if !is_attached && !has_pending_busy {
+                if scan_outcome == DockScanSlotOutcome::ExistingBlocked {
+                    finalize_unattached_apply_slot_outcome(
+                        &mut inner.dock_runtime,
+                        &slot_cfg.id,
+                        raw,
+                        epoch,
+                        true,
+                    );
+                    continue;
+                }
+                let mut launch_failed = false;
+                let mut post_launch_outcome = DockScanSlotOutcome::NoMatch;
                 if allow_launch
                     && slot_cfg.auto_launch_on_startup
                     && scan_outcome == DockScanSlotOutcome::NoMatch
@@ -977,8 +1031,20 @@ pub(crate) fn reconcile_live_docks_for_config(
                                     Some(now + crate::api::dock::STARTUP_MATCH_DEADLINE);
                                 slot.last_error = None;
                             }
+                            post_launch_outcome = scan_existing_windows_for_dock_detailed(
+                                inner,
+                                notifier,
+                                shutdown,
+                                next_dock,
+                                Some(&slot_cfg.id),
+                                now,
+                                true,
+                            )
+                            .remove(&slot_cfg.id)
+                            .unwrap_or(DockScanSlotOutcome::NoMatch);
                         }
                         Err(e) => {
+                            launch_failed = true;
                             if let Some(slot) = inner.dock_runtime.slots.get_mut(&slot_cfg.id) {
                                 slot.last_error = Some(e.clone());
                             }
@@ -986,9 +1052,26 @@ pub(crate) fn reconcile_live_docks_for_config(
                         }
                     }
                 }
-                let _ = inner
+                let now_attached = inner
                     .dock_runtime
-                    .settle_pending_apply_slot(&slot_cfg.id, epoch, 0);
+                    .slots
+                    .get(&slot_cfg.id)
+                    .is_some_and(|s| s.attached_hwnd().is_some());
+                let now_pending_busy = inner
+                    .dock_runtime
+                    .busy_claims
+                    .iter()
+                    .any(|b| b.slot_id == slot_cfg.id);
+                if !now_attached && !now_pending_busy {
+                    finalize_unattached_apply_slot_outcome(
+                        &mut inner.dock_runtime,
+                        &slot_cfg.id,
+                        raw,
+                        epoch,
+                        launch_failed
+                            || post_launch_outcome == DockScanSlotOutcome::ExistingBlocked,
+                    );
+                }
             }
         }
 

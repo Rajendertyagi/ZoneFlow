@@ -305,6 +305,10 @@ pub struct DockRuntime {
     /// immediate undock (drag-to-undock or external maximize) of an
     /// `always_on_top` slot whose original window was not topmost.
     pub pending_topmost_clears: Vec<isize>,
+    /// True only while initial startup dock scanning/launching is in progress,
+    /// keeping `EVENT_OBJECT_SHOW` armed before startup launches without leaving
+    /// startup-only slots permanently watching after startup completes.
+    startup_scan_active: bool,
 }
 
 impl DockRuntime {
@@ -333,6 +337,13 @@ impl DockRuntime {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down
+    }
+
+    pub fn set_startup_scan_active(&mut self, active: bool) {
+        if self.startup_scan_active != active {
+            self.startup_scan_active = active;
+            self.native_state_dirty = true;
+        }
     }
 
     pub fn mark_sse_state_dirty(&mut self) {
@@ -742,13 +753,15 @@ impl DockRuntime {
                 .values()
                 .any(|s| s.startup_match_deadline.is_some());
             let watching_show = !self.shutting_down
-                && (has_startup_deadline
+                && (self.startup_scan_active
+                    || has_startup_deadline
                     || (dock_cfg.enabled
                         && dock_cfg.slots.iter().any(|s| {
                             s.enabled
-                                && (s.auto_attach_on_startup
-                                    || s.auto_launch_on_startup
-                                    || s.auto_reattach)
+                                && s.auto_reattach
+                                && self.slots.get(&s.id).is_none_or(|rt| {
+                                    rt.attached_hwnd().is_none() && !rt.auto_reattach_suppressed
+                                })
                         })));
             Some((
                 tracked_hwnds,

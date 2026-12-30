@@ -840,7 +840,7 @@ fn initialize_dock_startup_with<O: DockWorkerOps>(
     }
     // Arm `EVENT_OBJECT_SHOW` BEFORE scanning/launching startup targets so fast-starting
     // applications launched below cannot race ahead of hook installation (§6.2).
-    inner.dock_runtime.mark_native_sync_dirty();
+    inner.dock_runtime.set_startup_scan_active(true);
     publish_dock_native_sync_if_needed(inner, notifier);
 
     for slot_cfg in &applied_cfg.slots {
@@ -873,6 +873,10 @@ fn initialize_dock_startup_with<O: DockWorkerOps>(
                             Some(now + super::dock::STARTUP_MATCH_DEADLINE);
                         slot.last_error = None;
                     }
+                    // Immediate post-launch matching check so fast-starting apps whose
+                    // window already appeared are claimed without waiting for the 10 s
+                    // pre-timeout scan.
+                    let _ = ops.scan_startup_slot(inner, notifier, shutdown, &slot_cfg.id, now);
                 }
                 Err(e) => {
                     if let Some(slot) = inner.dock_runtime.slots.get_mut(&slot_cfg.id) {
@@ -883,6 +887,7 @@ fn initialize_dock_startup_with<O: DockWorkerOps>(
             }
         }
     }
+    inner.dock_runtime.set_startup_scan_active(false);
     inner.dock_runtime.mark_native_sync_dirty();
     inner.dock_runtime.mark_sse_state_dirty();
 }
@@ -4300,5 +4305,131 @@ mod tests {
         assert!(inner.dock_runtime.slots["s_busy"]
             .startup_match_deadline
             .is_none());
+    }
+
+    #[test]
+    fn reaudit0e_p2_startup_runs_immediate_post_launch_matching_check() {
+        use crate::api::commands::DockScanSlotOutcome;
+        use crate::core::config::{DockConfig, DockSlotConfig, DockTargetSpec};
+        use crate::core::dock::DockSide;
+        use crate::core::engine_core::Rect;
+        use crate::platform::native::{HwndSend, NativeQueue, SharedEvent};
+
+        let mut cfg = default_config();
+        let s_fast = DockSlotConfig {
+            id: "s_fast".into(),
+            side: DockSide::Left,
+            enabled: true,
+            auto_attach_on_startup: false,
+            auto_launch_on_startup: true,
+            auto_reattach: false,
+            target: DockTargetSpec {
+                exe_path: "fast_app.exe".into(),
+                ..DockTargetSpec::default()
+            },
+            ..DockSlotConfig::default()
+        };
+        cfg.dock = DockConfig {
+            enabled: true,
+            slots: vec![s_fast],
+            ..DockConfig::default()
+        };
+
+        let mut inner = Inner::new(cfg);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let (sse_stop_tx, _sse_stop_rx) = tokio::sync::watch::channel(false);
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            sse_stop_tx,
+        );
+
+        struct PostLaunchScanOps {
+            events: Vec<String>,
+            launched: bool,
+        }
+        impl DockWorkerOps for PostLaunchScanOps {
+            fn observe(&self, _: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+            fn verify_identity(
+                &self,
+                _: &crate::platform::win32::WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _: &crate::core::dock::PendingMove,
+                _: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _: isize,
+                _: Rect,
+                _: Option<bool>,
+                _: crate::core::dock::MoveKind,
+                _: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _: &mut Inner,
+                _: &NativeNotifier,
+                _: crate::api::dock::DeferredTilingOp,
+                _: Rect,
+            ) {
+            }
+            fn scan_startup_slot(
+                &mut self,
+                inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                slot_id: &str,
+                _now: Instant,
+            ) -> DockScanSlotOutcome {
+                if !self.launched {
+                    self.events.push(format!("pre_scan:{slot_id}"));
+                    DockScanSlotOutcome::NoMatch
+                } else {
+                    self.events.push(format!("post_scan:{slot_id}"));
+                    if let Some(slot) = inner.dock_runtime.slots.get_mut(slot_id) {
+                        slot.startup_match_deadline = None;
+                    }
+                    DockScanSlotOutcome::Claimed
+                }
+            }
+            fn launch_dock_slot(&mut self, slot: &DockSlotConfig) -> Result<(), String> {
+                self.launched = true;
+                self.events.push(format!("launch:{}", slot.id));
+                Ok(())
+            }
+        }
+
+        let mut ops = PostLaunchScanOps {
+            events: Vec::new(),
+            launched: false,
+        };
+        initialize_dock_startup_with(&mut inner, &notifier, &shutdown, Instant::now(), &mut ops);
+
+        assert_eq!(
+            ops.events,
+            vec![
+                "pre_scan:s_fast".to_string(),
+                "launch:s_fast".to_string(),
+                "post_scan:s_fast".to_string(),
+            ],
+            "startup must perform an immediate post-launch matching scan right after launching"
+        );
+        // After startup finishes and post-launch scan claimed the slot, watching_show must be false.
+        let applied = inner.applied_dock_config();
+        let (sync, _) = inner.dock_runtime.build_native_sync_snapshot(&applied);
+        assert!(
+            !sync.expect("native sync snapshot").2,
+            "watching_show must clear once startup scan finishes and no deadline/auto_reattach remains"
+        );
     }
 }

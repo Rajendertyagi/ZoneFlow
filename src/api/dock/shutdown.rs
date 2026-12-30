@@ -139,8 +139,15 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
         for action in q_step.actions {
             match action {
                 DockDispatchAction::DispatchMove(mv) if mv.kind.is_restore() => {
-                    let orig = runtime.original_state(mv.hwnd, mv.identity_epoch).copied();
-                    ops.dispatch_restore(mv.hwnd, orig.as_ref(), mv.desired_visible);
+                    if restore_on_exit {
+                        let orig = runtime.original_state(mv.hwnd, mv.identity_epoch).copied();
+                        ops.dispatch_restore(mv.hwnd, orig.as_ref(), mv.desired_visible);
+                    } else if terminals
+                        .insert(mv.hwnd, ShutdownTerminal::Skipped)
+                        .is_none()
+                    {
+                        summary.skipped += 1;
+                    }
                 }
                 DockDispatchAction::DetachCompleted {
                     hwnd: done_hwnd, ..
@@ -358,23 +365,36 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
             for action in step.actions {
                 match action {
                     DockDispatchAction::DispatchMove(mv) if mv.kind.is_restore() => {
-                        let orig = runtime.original_state(mv.hwnd, mv.identity_epoch).copied();
-                        ops.dispatch_restore(mv.hwnd, orig.as_ref(), mv.desired_visible);
+                        if restore_on_exit {
+                            let orig = runtime.original_state(mv.hwnd, mv.identity_epoch).copied();
+                            ops.dispatch_restore(mv.hwnd, orig.as_ref(), mv.desired_visible);
+                        } else {
+                            terminals
+                                .entry(mv.hwnd)
+                                .or_insert(ShutdownTerminal::Skipped);
+                        }
                     }
                     DockDispatchAction::RetryMove {
                         hwnd: retry_hwnd,
                         next_outer,
                         ..
                     } => {
-                        // Shutdown MUST NEVER retry non-restore moves; only active restore
-                        // transactions may be retried while draining.
-                        if let Some(active) = runtime.queue.active(retry_hwnd) {
-                            if active.kind.is_restore() {
-                                let orig = runtime
-                                    .original_state(retry_hwnd, active.identity_epoch)
-                                    .copied();
-                                ops.dispatch_restore(retry_hwnd, orig.as_ref(), next_outer);
+                        // Shutdown MUST NEVER retry non-restore moves, and when
+                        // `restore_on_exit == false` it MUST NEVER dispatch or retry
+                        // any restoration moves (stop waiting and preserve ownership).
+                        if restore_on_exit {
+                            if let Some(active) = runtime.queue.active(retry_hwnd) {
+                                if active.kind.is_restore() {
+                                    let orig = runtime
+                                        .original_state(retry_hwnd, active.identity_epoch)
+                                        .copied();
+                                    ops.dispatch_restore(retry_hwnd, orig.as_ref(), next_outer);
+                                }
                             }
+                        } else {
+                            terminals
+                                .entry(retry_hwnd)
+                                .or_insert(ShutdownTerminal::Skipped);
                         }
                     }
                     DockDispatchAction::MoveQuarantined { hwnd: q_hwnd, .. } => {
