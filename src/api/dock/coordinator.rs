@@ -632,6 +632,26 @@ pub fn handle_identity_verification(
     identity_epoch: u64,
     result: IdentityVerification,
 ) -> bool {
+    handle_identity_verification_with_tx_meta(
+        runtime,
+        ownership,
+        raw_work_area,
+        hwnd,
+        identity_epoch,
+        result,
+        None,
+    )
+}
+
+fn handle_identity_verification_with_tx_meta(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    raw_work_area: Rect,
+    hwnd: isize,
+    identity_epoch: u64,
+    result: IdentityVerification,
+    fallback_tx_meta: Option<(u64, u64)>,
+) -> bool {
     match result {
         IdentityVerification::Match => false,
         IdentityVerification::QueryFailure => {
@@ -648,7 +668,7 @@ pub fn handle_identity_verification(
             false
         }
         IdentityVerification::ConfirmedGoneOrReplaced => {
-            let matching_tx_meta = runtime
+            let queue_tx_meta = runtime
                 .queue
                 .active(hwnd)
                 .filter(|m| m.identity_epoch == identity_epoch)
@@ -667,13 +687,14 @@ pub fn handle_identity_verification(
                         .filter(|m| m.identity_epoch == identity_epoch)
                         .map(|m| (m.tx_id, m.apply_epoch))
                 });
-            let queue_cleared = matching_tx_meta
+            let queue_cleared = queue_tx_meta
                 .map(|(tx_id, _)| {
                     runtime
                         .queue
                         .clear_if_identity_gone_scoped(hwnd, tx_id, identity_epoch, false)
                 })
                 .unwrap_or(false);
+            let matching_tx_meta = queue_tx_meta.or(fallback_tx_meta);
             let old_tx_slot_id = runtime
                 .transaction_identities
                 .remove(&(hwnd, identity_epoch))
@@ -728,6 +749,10 @@ pub fn handle_identity_verification(
                     for g in gens {
                         runtime.prune_in_flight_slot(g, sid);
                     }
+                    if let Some((tx_id, apply_epoch)) = matching_tx_meta {
+                        let _ = runtime.settle_pending_apply_removal(sid, apply_epoch, tx_id);
+                        runtime.fail_pending_apply_slot(sid, apply_epoch, tx_id);
+                    }
                 }
                 runtime.refresh_tiling_deferred(raw_work_area);
             } else if let Some(ref sid) = old_tx_slot_id {
@@ -764,7 +789,7 @@ pub fn handle_identity_verification(
             runtime.prune_superseded_in_flight();
             runtime.prune_stale_transaction_identities();
             runtime.clear_quarantine_check_if_empty();
-            queue_cleared || slot_cleared
+            queue_cleared || slot_cleared || !cleared_relative_ids.is_empty()
         }
     }
 }
@@ -790,7 +815,6 @@ where
 {
     let mut out = VerificationStepResult::default();
     let verify_interval = Duration::from_millis(DEFAULT_VERIFY_INTERVAL_MS);
-    let current_gen = runtime.layout_generation();
 
     // 1. Evaluate active moves.
     let active_hwnds = runtime.queue.active_hwnds();
@@ -825,34 +849,20 @@ where
                     }
                 }
                 IdentityVerification::ConfirmedGoneOrReplaced => {
-                    if handle_identity_verification(
+                    complete_identity_gone(
                         runtime,
                         ownership,
                         raw_work_area,
-                        hwnd,
-                        active_snapshot.identity_epoch,
-                        id_res,
-                    ) {
-                        out.state_changed = true;
-                    }
-                    out.actions.push(DockDispatchAction::IdentityGone {
                         slot_id,
                         hwnd,
-                        layout_generation: active_snapshot.layout_generation,
-                    });
-                    if let Some(next_mv) = promote_queued_after_identity_gone(
-                        runtime,
-                        ownership,
-                        raw_work_area,
-                        hwnd,
+                        active_snapshot.identity_epoch,
+                        active_snapshot.layout_generation,
+                        Some((active_snapshot.tx_id, active_snapshot.apply_epoch)),
                         &mut observe,
                         &mut verify_identity,
                         now,
                         &mut out,
-                    ) {
-                        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
-                        out.state_changed = true;
-                    }
+                    );
                     continue;
                 }
                 IdentityVerification::QueryFailure => {
@@ -993,7 +1003,10 @@ where
                             active_snapshot.kind,
                             clamped,
                             landed,
-                            promoted,
+                            promoted.map_or(
+                                PromotedMoveDispatch::None,
+                                PromotedMoveDispatch::DispatchNow,
+                            ),
                             &mut out,
                         );
                     } else {
@@ -1063,87 +1076,19 @@ where
                         out.state_changed = true;
                     }
                 } else {
-                    let stale_generation = active_snapshot.layout_generation > 0
-                        && active_snapshot.layout_generation < current_gen;
-                    if let Some(ref sid) = slot_id {
-                        if let Some(slot) = runtime.slots.get_mut(sid) {
-                            slot.last_landed_rect = Some(landed);
-                            if active_snapshot.layout_generation > 0 {
-                                slot.last_landed_generation =
-                                    Some(active_snapshot.layout_generation);
-                            }
-                            if !stale_generation && slot.status != DockSlotStatus::Quarantined {
-                                slot.status = if clamped {
-                                    DockSlotStatus::Degraded
-                                } else {
-                                    DockSlotStatus::Attached
-                                };
-                            }
-                        }
-                        if !stale_generation && runtime.queue.quarantine(hwnd).is_none() {
-                            // Verified non-restore settlement resolves any prior clamped-restore
-                            // occupied exclusion for this slot (geometry protection continues via
-                            // `committed_reservations` / `in_flight_by_gen` and unblocks relayout).
-                            runtime.occupied_exclusions.remove(sid);
-                        }
-                        if stale_generation && clamped {
-                            let side = runtime
-                                .slots
-                                .get(sid)
-                                .map(|s| s.side)
-                                .unwrap_or(DockSide::Right);
-                            let extent_px = match side {
-                                DockSide::Left | DockSide::Right => landed.w,
-                                DockSide::Top | DockSide::Bottom => landed.h,
-                            };
-                            runtime.update_in_flight_extent(
-                                active_snapshot.layout_generation,
-                                sid,
-                                extent_px,
-                            );
-                        }
-                    }
-                    if let Some(ref sid) = slot_id {
-                        if !stale_generation {
-                            if active_snapshot.layout_generation == 0 {
-                                // Stage 2 group moves are promoted atomically ONLY when the
-                                // entire `ActiveGroupTransaction` commits — never promote an
-                                // individual Relative slot early from `step_verifications`.
-                                if !runtime
-                                    .is_tracked_by_active_group_tx(hwnd, active_snapshot.tx_id)
-                                {
-                                    let _ = runtime.settle_pending_apply_slot(
-                                        sid,
-                                        active_snapshot.apply_epoch,
-                                        active_snapshot.tx_id,
-                                    );
-                                }
-                            } else if let Some(active) = runtime.active_relayout.as_mut() {
-                                if active.generation == active_snapshot.layout_generation {
-                                    active.settled_apply_txs.insert(
-                                        sid.clone(),
-                                        (active_snapshot.apply_epoch, active_snapshot.tx_id),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    runtime.prune_superseded_in_flight();
-                    runtime.prune_stale_transaction_identities();
-                    runtime.refresh_tiling_deferred(raw_work_area);
-                    out.actions.push(DockDispatchAction::MoveSettled {
+                    complete_non_restore_settlement(
+                        runtime,
+                        raw_work_area,
                         slot_id,
-                        tx_id: active_snapshot.tx_id,
                         hwnd,
-                        layout_generation: active_snapshot.layout_generation,
+                        active_snapshot.apply_epoch,
+                        active_snapshot.tx_id,
+                        active_snapshot.layout_generation,
                         landed,
                         clamped,
-                        stale_generation,
-                    });
-                    if let Some(next_mv) = promoted {
-                        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
-                    }
-                    out.state_changed = true;
+                        promoted,
+                        &mut out,
+                    );
                 }
             }
             PendingMoveOutcome::TimedOut { landed } => {
@@ -1174,34 +1119,20 @@ where
                 match id_res {
                     IdentityVerification::Match => {}
                     IdentityVerification::ConfirmedGoneOrReplaced => {
-                        if handle_identity_verification(
+                        complete_identity_gone(
                             runtime,
                             ownership,
                             raw_work_area,
-                            hwnd,
-                            quar.identity_epoch,
-                            id_res,
-                        ) {
-                            out.state_changed = true;
-                        }
-                        out.actions.push(DockDispatchAction::IdentityGone {
                             slot_id,
                             hwnd,
-                            layout_generation: 0,
-                        });
-                        if let Some(next_mv) = promote_queued_after_identity_gone(
-                            runtime,
-                            ownership,
-                            raw_work_area,
-                            hwnd,
+                            quar.identity_epoch,
+                            0,
+                            Some((quar.tx_id, runtime.apply_epoch)),
                             &mut observe,
                             &mut verify_identity,
                             now,
                             &mut out,
-                        ) {
-                            out.actions.push(DockDispatchAction::DispatchMove(next_mv));
-                            out.state_changed = true;
-                        }
+                        );
                         continue;
                     }
                     IdentityVerification::QueryFailure => {
@@ -1241,7 +1172,10 @@ where
                         quar.kind,
                         false,
                         observed.visible,
-                        promoted,
+                        promoted.map_or(
+                            PromotedMoveDispatch::None,
+                            PromotedMoveDispatch::DispatchNow,
+                        ),
                         &mut out,
                     );
                     out.actions.push(DockDispatchAction::QuarantineReconciled {
@@ -1385,6 +1319,156 @@ where
     out
 }
 
+/// Controls how `complete_restore_settlement` handles a promoted follow-up move.
+pub(crate) enum PromotedMoveDispatch {
+    /// Emit `DockDispatchAction::DispatchMove(next_mv)` immediately.
+    DispatchNow(PendingMove),
+    /// Caller verifies the promoted move's identity before dispatching (e.g. post-resume).
+    CallerVerifies { kind: MoveKind, identity_epoch: u64 },
+    /// No promoted follow-up move.
+    None,
+}
+
+/// Complete coordinator-level bookkeeping for a settled non-restore move
+/// (used by both normal `step_verifications` and post-resume reconciliation).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_non_restore_settlement(
+    runtime: &mut DockRuntime,
+    raw_work_area: Rect,
+    slot_id: Option<String>,
+    hwnd: isize,
+    apply_epoch: u64,
+    tx_id: u64,
+    layout_generation: u64,
+    landed: Rect,
+    clamped: bool,
+    promoted: Option<PendingMove>,
+    out: &mut VerificationStepResult,
+) {
+    let current_gen = runtime.layout_generation();
+    let stale_generation = layout_generation > 0 && layout_generation < current_gen;
+    if let Some(ref sid) = slot_id {
+        if let Some(slot) = runtime.slots.get_mut(sid) {
+            slot.last_landed_rect = Some(landed);
+            if layout_generation > 0 {
+                slot.last_landed_generation = Some(layout_generation);
+            }
+            if !stale_generation && slot.status != DockSlotStatus::Quarantined {
+                slot.status = if clamped {
+                    DockSlotStatus::Degraded
+                } else {
+                    DockSlotStatus::Attached
+                };
+            }
+        }
+        if !stale_generation && runtime.queue.quarantine(hwnd).is_none() {
+            // Verified non-restore settlement resolves any prior clamped-restore
+            // occupied exclusion for this slot (geometry protection continues via
+            // `committed_reservations` / `in_flight_by_gen` and unblocks relayout).
+            runtime.occupied_exclusions.remove(sid);
+        }
+        if stale_generation && clamped {
+            let side = runtime
+                .slots
+                .get(sid)
+                .map(|s| s.side)
+                .unwrap_or(DockSide::Right);
+            let extent_px = match side {
+                DockSide::Left | DockSide::Right => landed.w,
+                DockSide::Top | DockSide::Bottom => landed.h,
+            };
+            runtime.update_in_flight_extent(layout_generation, sid, extent_px);
+        }
+    }
+    if let Some(ref sid) = slot_id {
+        if !stale_generation {
+            if layout_generation == 0 {
+                // Stage 2 group moves are promoted atomically ONLY when the
+                // entire `ActiveGroupTransaction` commits — never promote an
+                // individual Relative slot early from `step_verifications` or
+                // post-resume reconciliation.
+                if !runtime.is_tracked_by_active_group_tx(hwnd, tx_id) {
+                    let _ = runtime.settle_pending_apply_slot(sid, apply_epoch, tx_id);
+                }
+            } else if let Some(active) = runtime.active_relayout.as_mut() {
+                if active.generation == layout_generation {
+                    active
+                        .settled_apply_txs
+                        .insert(sid.clone(), (apply_epoch, tx_id));
+                }
+            }
+        }
+    }
+    runtime.prune_superseded_in_flight();
+    runtime.prune_stale_transaction_identities();
+    runtime.refresh_tiling_deferred(raw_work_area);
+    out.actions.push(DockDispatchAction::MoveSettled {
+        slot_id,
+        tx_id,
+        hwnd,
+        layout_generation,
+        landed,
+        clamped,
+        stale_generation,
+    });
+    if let Some(next_mv) = promoted {
+        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
+    }
+    out.state_changed = true;
+}
+
+/// Complete coordinator-level cleanup and queued follow-up promotion when a window
+/// identity is confirmed gone or replaced (used by both `step_verifications` and
+/// post-resume reconciliation).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_identity_gone<FObs, FId>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    raw_work_area: Rect,
+    slot_id: Option<String>,
+    hwnd: isize,
+    identity_epoch: u64,
+    layout_generation: u64,
+    fallback_tx_meta: Option<(u64, u64)>,
+    mut observe: FObs,
+    mut verify_identity: FId,
+    now: Instant,
+    out: &mut VerificationStepResult,
+) where
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
+    if handle_identity_verification_with_tx_meta(
+        runtime,
+        ownership,
+        raw_work_area,
+        hwnd,
+        identity_epoch,
+        IdentityVerification::ConfirmedGoneOrReplaced,
+        fallback_tx_meta,
+    ) {
+        out.state_changed = true;
+    }
+    out.actions.push(DockDispatchAction::IdentityGone {
+        slot_id,
+        hwnd,
+        layout_generation,
+    });
+    if let Some(next_mv) = promote_queued_after_identity_gone(
+        runtime,
+        ownership,
+        raw_work_area,
+        hwnd,
+        &mut observe,
+        &mut verify_identity,
+        now,
+        out,
+    ) {
+        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
+        out.state_changed = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn complete_restore_settlement(
     runtime: &mut DockRuntime,
@@ -1398,12 +1482,22 @@ pub(crate) fn complete_restore_settlement(
     kind: MoveKind,
     clamped: bool,
     landed: Rect,
-    promoted: Option<PendingMove>,
+    promoted: PromotedMoveDispatch,
     out: &mut VerificationStepResult,
 ) {
-    if let Some(next_mv) = promoted {
+    let (next_kind, next_epoch, dispatch_now) = match promoted {
+        PromotedMoveDispatch::DispatchNow(next_mv) => {
+            (Some(next_mv.kind), next_mv.identity_epoch, Some(next_mv))
+        }
+        PromotedMoveDispatch::CallerVerifies {
+            kind: next_kind,
+            identity_epoch: next_epoch,
+        } => (Some(next_kind), next_epoch, None),
+        PromotedMoveDispatch::None => (None, 0, None),
+    };
+    if let Some(next_kind) = next_kind {
         // Rapid detach -> re-attach: keep ownership and preserved OriginalWindowState
-        // intact for the same epoch, and dispatch the promoted move.
+        // intact for the same epoch, and dispatch the promoted move (when requested).
         // If restoration was ClampedByApp, the window did NOT leave the dock strip:
         // retain/update exact occupied geometry protection from `landed` until the
         // promoted reattachment actually verifies settlement.
@@ -1432,12 +1526,12 @@ pub(crate) fn complete_restore_settlement(
             } else {
                 runtime.occupied_exclusions.remove(&sid_label);
             }
-        } else if !next_mv.kind.is_restore() {
+        } else if !next_kind.is_restore() {
             if let Some(ref sid) = slot_id {
                 runtime.occupied_exclusions.remove(sid);
             }
         }
-        if next_mv.identity_epoch != identity_epoch {
+        if next_epoch != identity_epoch {
             runtime.take_original_state(hwnd, identity_epoch);
             runtime
                 .transaction_identities
@@ -1446,7 +1540,9 @@ pub(crate) fn complete_restore_settlement(
         runtime.prune_superseded_in_flight();
         runtime.prune_stale_transaction_identities();
         runtime.refresh_tiling_deferred(raw_work_area);
-        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
+        if let Some(next_mv) = dispatch_now {
+            out.actions.push(DockDispatchAction::DispatchMove(next_mv));
+        }
         out.state_changed = true;
         return;
     }
