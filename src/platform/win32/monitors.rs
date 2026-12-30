@@ -39,7 +39,9 @@ fn monitor_info_from_hmonitor(hmon: HMONITOR) -> Option<MonitorInfo> {
     // SAFETY: `ex` is a local `MONITORINFOEXW` with `monitorInfo.cbSize` initialized to
     // `size_of::<MONITORINFOEXW>() as u32`. Win32 `GetMonitorInfoW` inspects `cbSize`
     // and writes the extended `MONITORINFOEXW` fields into `ex`. No pointer escapes.
-    let ok = unsafe { GetMonitorInfoW(hmon, &mut ex.monitorInfo as *mut MONITORINFO) }.as_bool();
+    let ok =
+        unsafe { GetMonitorInfoW(hmon, (&mut ex as *mut MONITORINFOEXW).cast::<MONITORINFO>()) }
+            .as_bool();
     if !ok {
         return None;
     }

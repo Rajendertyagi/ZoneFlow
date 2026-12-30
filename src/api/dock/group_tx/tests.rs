@@ -1812,3 +1812,289 @@ fn next_verify_at_does_not_spin_while_suspended_locked_or_topology_settling() {
         .settle_at;
     assert_eq!(rt.next_verify_at(), Some(expected_settle));
 }
+
+#[test]
+fn in_flight_screen_edge_reservation_blocks_overlapping_relative_reconcile() {
+    use crate::core::config::{
+        AnchorMaximizePolicy, DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement,
+        DockSlotConfig, DockTargetSpec, EdgeAlignment, EdgeRelation, EdgeSpan, MonitorSelector,
+        RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::{MonitorInfo, SlotDockReservation};
+
+    let t0 = Instant::now();
+    let mut rt = DockRuntime::new();
+    let mut own = DockOwnershipRegistry::new();
+
+    // Primary-monitor ScreenEdge slot is in-flight (not yet committed) on the left 300px strip.
+    rt.in_flight_by_gen.insert(
+        1,
+        vec![SlotDockReservation {
+            slot_id: "edge_left".into(),
+            side: DockSide::Left,
+            extent_px: 300,
+            gap_px: 0,
+        }],
+    );
+
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: rect(0, 0, 1920, 1080),
+        work_area: rect(0, 0, 1920, 1040),
+        is_primary: true,
+    }];
+
+    let mut cfg = DockConfig {
+        enabled: true,
+        ..DockConfig::default()
+    };
+    cfg.slots.push(DockSlotConfig {
+        id: "rel_overlap".into(),
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: "tool.exe".into(),
+            ..Default::default()
+        },
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor {
+                selector: MonitorSelector::Primary,
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Left,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(250),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::default(),
+            min_width_px: 120,
+            min_height_px: 120,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    // Pass full work_area (0,0,1920,1040) so only in_flight_by_gen blocks the left 300px strip.
+    let moves = reconcile_relative_groups_for_config(
+        &mut rt,
+        &mut own,
+        &cfg,
+        0,
+        &monitors,
+        Some(rect(0, 0, 1920, 1040)),
+        |_| None,
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8101),
+                identity_epoch: 0,
+                current_rect: rect(600, 100, 400, 400),
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| IdentityVerification::Match,
+        t0,
+    );
+    assert!(
+        moves.is_empty(),
+        "in-flight ScreenEdge reservation must block overlapping Relative slot before dispatch"
+    );
+    assert!(rt.active_group_transactions.is_empty());
+}
+
+#[test]
+fn make_room_persists_accepted_envelope_and_never_reshrinks_on_reapply() {
+    use crate::core::config::{
+        AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockAnchorTargetSpec,
+        DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig, DockTargetSpec,
+        EdgeAlignment, EdgeRelation, EdgeSpan, MakeRoomSplitPrecedence, RelativeDestination,
+        RelativeGeometry,
+    };
+    use crate::core::dock::MonitorInfo;
+
+    let t0 = Instant::now();
+    let mut rt = DockRuntime::new();
+    let mut own = DockOwnershipRegistry::new();
+
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: rect(0, 0, 1920, 1080),
+        work_area: rect(0, 0, 1920, 1040),
+        is_primary: true,
+    }];
+
+    let mut cfg = DockConfig {
+        enabled: true,
+        ..DockConfig::default()
+    };
+    cfg.app_anchors.push(AppAnchorConfig {
+        id: "ide".into(),
+        name: "IDE".into(),
+        matcher: DockAnchorTargetSpec {
+            exe_path: "code.exe".into(),
+            ..Default::default()
+        },
+        mode: AppAnchorMode::MakeRoom,
+        split_precedence: MakeRoomSplitPrecedence::LeftRightFirst,
+        min_target_width_px: 300,
+        min_target_height_px: 300,
+    });
+    cfg.slots.push(DockSlotConfig {
+        id: "sidecar".into(),
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: "term.exe".into(),
+            ..Default::default()
+        },
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "ide".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::default(),
+            min_width_px: 120,
+            min_height_px: 120,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let outer_envelope = rect(100, 100, 1000, 800);
+    let expected_interior = rect(100, 100, 700, 800);
+    let expected_comp = rect(800, 100, 300, 800);
+
+    // 1. Initial reconcile: identity_epoch == 0 auto-allocates distinct monotonic epochs.
+    let w0 = reconcile_relative_groups_for_config(
+        &mut rt,
+        &mut own,
+        &cfg,
+        0,
+        &monitors,
+        Some(rect(0, 0, 1920, 1040)),
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8201),
+                identity_epoch: 0,
+                current_rect: outer_envelope,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8202),
+                identity_epoch: 0,
+                current_rect: rect(1200, 100, 300, 800),
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| IdentityVerification::Match,
+        t0,
+    );
+    assert_eq!(w0.len(), 1);
+    assert_eq!(w0[0].hwnd, 8201);
+    assert_eq!(w0[0].desired_visible, expected_interior);
+    assert!(w0[0].identity_epoch > 0);
+    let target_epoch = w0[0].identity_epoch;
+
+    // Settle Wave 0 (target shrinks to 700x800) -> dispatches Wave 1 (companion).
+    let _ = rt.queue.finish_active(
+        8201,
+        w0[0].tx_id,
+        MoveCompletion::Settled,
+        expected_interior,
+        t0,
+    );
+    let (matched0, w1) = advance_active_group_tx_on_settled(
+        &mut rt,
+        &mut own,
+        8201,
+        w0[0].tx_id,
+        expected_interior,
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(expected_interior),
+        t0,
+    );
+    assert!(matched0);
+    assert_eq!(w1.len(), 1);
+    assert_eq!(w1[0].hwnd, 8202);
+    assert_ne!(
+        w1[0].identity_epoch, target_epoch,
+        "each participant must receive a distinct monotonic identity_epoch"
+    );
+    assert_eq!(w1[0].desired_visible, expected_comp);
+
+    // Settle Wave 1 -> transaction commits and persists outer_envelope.
+    let _ = rt.queue.finish_active(
+        8202,
+        w1[0].tx_id,
+        MoveCompletion::Settled,
+        expected_comp,
+        t0,
+    );
+    let (matched1, more) = advance_active_group_tx_on_settled(
+        &mut rt,
+        &mut own,
+        8202,
+        w1[0].tx_id,
+        expected_comp,
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(expected_comp),
+        t0,
+    );
+    assert!(matched1);
+    assert!(more.is_empty());
+    assert_eq!(
+        rt.make_room_accepted_envelopes.get("ide"),
+        Some(&outer_envelope)
+    );
+
+    // 2. Re-apply while live target rect is the already-shrunk 700x800 interior:
+    //    MUST solve against persisted outer_envelope (1000x800), NOT re-shrink to 400x800!
+    let re_moves = reconcile_relative_groups_for_config(
+        &mut rt,
+        &mut own,
+        &cfg,
+        0,
+        &monitors,
+        Some(rect(0, 0, 1920, 1040)),
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8201),
+                identity_epoch: 0,
+                current_rect: expected_interior,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8202),
+                identity_epoch: 0,
+                current_rect: expected_comp,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| IdentityVerification::Match,
+        t0,
+    );
+    let target_mv = re_moves
+        .iter()
+        .find(|m| m.hwnd == 8201)
+        .expect("target move dispatched");
+    assert_eq!(
+        target_mv.desired_visible, expected_interior,
+        "re-applying must keep 700x800 interior from persisted 1000x800 envelope, never re-shrink to 400x800"
+    );
+}

@@ -390,6 +390,10 @@ pub struct DockRuntime {
     /// (preserves prior committed rects until verified settlement and retains quarantined rects
     /// across rollback; primary-monitor entries participate in bidirectional `ScreenEdge` gating).
     pub relative_occupancy: BTreeMap<String, RelativeOccupancyEntry>,
+    /// Committed outer `accepted_envelope` per `MakeRoom` anchor ID (updated atomically
+    /// only on verified `GroupTxPhase::Committed` so re-applying never re-shrinks an
+    /// already-shrunk live target interior).
+    pub make_room_accepted_envelopes: BTreeMap<String, Rect>,
     /// Identity- & transaction-scoped visibility-follow tokens keyed by companion `slot_id`.
     pub visibility_tokens: HashMap<String, VisibilityFollowToken>,
     /// Per-slot `anchor_visibility_gen` manual override guard so ZoneFlow never fights user hides/restores.

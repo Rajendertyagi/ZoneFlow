@@ -327,6 +327,22 @@ pub fn handle(
 
 fn dispatch_dock_move_prod(inner: &Inner, mv: &crate::core::dock::PendingMove) {
     let h = windows::Win32::Foundation::HWND(mv.hwnd as *mut _);
+    if mv.kind == crate::core::dock::MoveKind::MinimizeFollow {
+        let _ = crate::platform::win32::show_window_async(
+            h,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE,
+        );
+        return;
+    }
+    if mv.kind == crate::core::dock::MoveKind::RestoreFollow {
+        let _ = crate::platform::win32::show_window_async(
+            h,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+        );
+        let _ =
+            crate::platform::win32::place_window_once(h, mv.last_outer, mv.expected_topmost, true);
+        return;
+    }
     if mv.kind.is_restore() {
         if let Some(orig) = inner
             .dock_runtime
@@ -335,10 +351,15 @@ fn dispatch_dock_move_prod(inner: &Inner, mv: &crate::core::dock::PendingMove) {
             let _ = crate::platform::win32::restore_window_state_async(h, orig);
             return;
         }
-    } else if mv.expected_zoomed == Some(false) || mv.expected_iconic == Some(false) {
+    } else if (mv.expected_zoomed == Some(false) || mv.expected_iconic == Some(false))
+        && crate::platform::win32::observe_window_state(h)
+            .is_some_and(|obs| obs.is_zoomed || obs.is_iconic)
+    {
+        // Non-activating restore (`SW_SHOWNOACTIVATE`) prevents focus stealing on
+        // group moves and rollbacks while un-maximizing/un-minimizing when needed.
         let _ = crate::platform::win32::show_window_async(
             h,
-            windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
         );
     }
     let _ = crate::platform::win32::place_window_once(h, mv.last_outer, mv.expected_topmost, true);
@@ -390,7 +411,6 @@ fn resolve_unambiguous_relative_window(
     exe_path: &str,
     title_contains: Option<&str>,
     class_name: Option<&str>,
-    identity_epoch: u64,
 ) -> Option<crate::api::dock::group_tx::ResolvedRelativeWindow> {
     let mut matched = windows
         .iter()
@@ -402,11 +422,16 @@ fn resolve_unambiguous_relative_window(
     let h = windows::Win32::Foundation::HWND(first.hwnd as *mut _);
     let identity = crate::platform::win32::capture_window_identity(h)?;
     let observed = crate::platform::win32::observe_window_state(h)?;
+    // Skip minimized or hidden windows so iconic sentinel rects (-32000, -32000)
+    // never enter the relative geometry solver.
+    if observed.is_iconic || !observed.is_visible {
+        return None;
+    }
     let origin_monitor =
         crate::platform::win32::monitors::monitor_display_name_for_hwnd(first.hwnd);
     Some(crate::api::dock::group_tx::ResolvedRelativeWindow {
         identity,
-        identity_epoch,
+        identity_epoch: 0,
         current_rect: observed.visible,
         origin_monitor,
     })
@@ -453,7 +478,6 @@ fn reconcile_relative_groups_prod(
                 &anchor_cfg.matcher.exe_path,
                 anchor_cfg.matcher.title_contains.as_deref(),
                 anchor_cfg.matcher.class_name.as_deref(),
-                apply_epoch.max(1),
             )
         },
         |slot_cfg| {
@@ -462,12 +486,26 @@ fn reconcile_relative_groups_prod(
                 &slot_cfg.target.exe_path,
                 slot_cfg.target.title_contains.as_deref(),
                 slot_cfg.target.class_name.as_deref(),
-                apply_epoch.max(1),
             )
         },
         crate::platform::win32::verify_window_identity_detailed,
         now,
     );
+    for mv in &moves {
+        if inner
+            .dock_runtime
+            .original_state(mv.hwnd, mv.identity_epoch)
+            .is_none()
+        {
+            if let Some(orig) = crate::platform::win32::capture_window_state(
+                windows::Win32::Foundation::HWND(mv.hwnd as *mut _),
+            ) {
+                inner
+                    .dock_runtime
+                    .capture_original_state_once(mv.hwnd, mv.identity_epoch, orig);
+            }
+        }
+    }
     for mv in moves {
         if shutdown.is_shutting_down() {
             break;
@@ -1162,12 +1200,63 @@ pub(crate) fn reconcile_live_docks_for_config(
                 } else if let Some(rt) = inner.dock_runtime.slots.get_mut(&sid) {
                     rt.status = crate::api::dock::DockSlotStatus::Disabled;
                 }
+                inner.dock_runtime.relative_occupancy.remove(&sid);
+                inner
+                    .dock_ownership
+                    .release_owner(&crate::core::dock::DockOwnerKey::Slot(sid.clone()));
                 inner
                     .dock_runtime
                     .committed_reservations
                     .retain(|r| r.slot_id != sid);
                 inner.dock_runtime.occupied_exclusions.remove(&sid);
             }
+        }
+    }
+
+    // 1a. Reconcile removed / disabled Stage 2 app anchors so `pending_apply_anchor_removals`,
+    //     `relative_occupancy`, `make_room_accepted_envelopes`, and `MakeRoomTarget` ownership
+    //     never stay orphaned after an Apply or global dock disable.
+    let anchor_removal_ids: Vec<String> = if stage_epoch {
+        inner
+            .dock_runtime
+            .pending_apply_anchor_removals
+            .keys()
+            .cloned()
+            .collect()
+    } else if !next_dock.enabled {
+        inner
+            .dock_runtime
+            .applied_dock_anchors
+            .keys()
+            .chain(inner.dock_runtime.make_room_accepted_envelopes.keys())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for aid in anchor_removal_ids {
+        let has_active_tx = inner
+            .dock_runtime
+            .active_group_transactions
+            .contains_key(&aid)
+            || inner
+                .dock_runtime
+                .transaction_identities
+                .values()
+                .any(|(tx_owner, _)| tx_owner == &aid);
+        if !has_active_tx {
+            if stage_epoch {
+                let _ = inner
+                    .dock_runtime
+                    .settle_pending_apply_anchor_removal(&aid, epoch, 0);
+            }
+            inner.dock_runtime.relative_occupancy.remove(&aid);
+            inner.dock_runtime.make_room_accepted_envelopes.remove(&aid);
+            inner
+                .dock_ownership
+                .release_owner(&crate::core::dock::DockOwnerKey::AnchorGroup(aid));
         }
     }
     // 1b. Detach any already-attached enabled slot whose target identity changed
@@ -1264,7 +1353,7 @@ pub(crate) fn reconcile_live_docks_for_config(
         //    - Launch ONLY when `scan_outcome == NoMatch`, and immediately run a
         //      post-launch matching check so fast-starting apps attach right away.
         for slot_cfg in &next_dock.slots {
-            if !slot_cfg.enabled {
+            if !slot_cfg.enabled || !slot_cfg.is_screen_edge() {
                 continue;
             }
             let is_attached = inner

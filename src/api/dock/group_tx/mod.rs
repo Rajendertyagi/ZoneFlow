@@ -335,6 +335,20 @@ where
                 allow_overlap: false,
             })
         })
+        .chain(
+            runtime
+                .in_flight_by_gen
+                .values()
+                .flat_map(|list| list.iter())
+                .filter_map(|r| {
+                    let rect = edge_strip_rect(r.side, r.extent_px)?;
+                    Some(OccupiedRegion {
+                        owner_id: r.slot_id.clone(),
+                        rect,
+                        allow_overlap: false,
+                    })
+                }),
+        )
         .chain(runtime.occupied_exclusions.iter().filter_map(|(sid, ex)| {
             let rect = edge_strip_rect(ex.side, ex.extent_px)?;
             Some(OccupiedRegion {
@@ -379,13 +393,19 @@ where
         let Some(anchor_cfg) = next_dock.app_anchors.iter().find(|a| a.id == anchor_id) else {
             continue;
         };
-        let Some(anchor_win) = resolve_anchor_window(anchor_cfg) else {
+        let Some(mut anchor_win) = resolve_anchor_window(anchor_cfg) else {
             continue;
         };
+        if anchor_win.identity_epoch == 0 {
+            anchor_win.identity_epoch = runtime.next_identity_epoch();
+        }
 
         let mut resolved_companions: Vec<(&DockSlotConfig, ResolvedRelativeWindow)> = Vec::new();
         for slot_cfg in group_slots {
-            if let Some(win) = resolve_slot_window(slot_cfg) {
+            if let Some(mut win) = resolve_slot_window(slot_cfg) {
+                if win.identity_epoch == 0 {
+                    win.identity_epoch = runtime.next_identity_epoch();
+                }
                 resolved_companions.push((slot_cfg, win));
             }
         }
@@ -432,10 +452,15 @@ where
                         DockPlacement::ScreenEdge => None,
                     })
                     .collect();
+                let prior_accepted = runtime
+                    .make_room_accepted_envelopes
+                    .get(&anchor_id)
+                    .copied();
+                let accepted_envelope = prior_accepted.unwrap_or(anchor_win.current_rect);
                 let Ok(sol) = solve_make_room_group(
                     &MakeRoomGroupInput {
                         anchor_id: anchor_id.clone(),
-                        accepted_envelope: anchor_win.current_rect,
+                        accepted_envelope,
                         split_precedence: anchor_cfg.split_precedence,
                         min_target_width_px: anchor_cfg.min_target_width_px,
                         min_target_height_px: anchor_cfg.min_target_height_px,
@@ -459,7 +484,7 @@ where
                     identity: anchor_win.identity.clone(),
                     identity_epoch: anchor_win.identity_epoch,
                     pre_tx_rect: anchor_win.current_rect,
-                    pre_tx_accepted_envelope: Some(anchor_win.current_rect),
+                    pre_tx_accepted_envelope: prior_accepted,
                     target_rect: sol.target_interior,
                     expected_topmost: None,
                     cross_monitor: target_cross,
@@ -496,7 +521,7 @@ where
                         });
                     }
                 }
-                (Some(anchor_win.current_rect), Some(anchor_win.current_rect))
+                (prior_accepted, Some(accepted_envelope))
             }
             AppAnchorMode::Observe => {
                 let mut group_env = env;
@@ -605,9 +630,12 @@ where
         else {
             continue;
         };
-        let Some(win) = resolve_slot_window(slot_cfg) else {
+        let Some(mut win) = resolve_slot_window(slot_cfg) else {
             continue;
         };
+        if win.identity_epoch == 0 {
+            win.identity_epoch = runtime.next_identity_epoch();
+        }
         let other_relative_occupied: Vec<OccupiedRegion> =
             all_relative_occupied_regions(&runtime.relative_occupancy)
                 .into_iter()

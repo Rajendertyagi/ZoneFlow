@@ -217,10 +217,15 @@ impl DockWorkerOps for ProdDockWorkerOps {
                 let _ = crate::platform::win32::restore_window_state_async(h, orig);
                 return;
             }
-        } else if mv.expected_zoomed == Some(false) || mv.expected_iconic == Some(false) {
+        } else if (mv.expected_zoomed == Some(false) || mv.expected_iconic == Some(false))
+            && crate::platform::win32::observe_window_state(h)
+                .is_some_and(|obs| obs.is_zoomed || obs.is_iconic)
+        {
+            // Non-activating restore (`SW_SHOWNOACTIVATE`) avoids focus stealing
+            // while un-maximizing/un-minimizing before async placement.
             let _ = crate::platform::win32::show_window_async(
                 h,
-                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
             );
         }
         let _ =

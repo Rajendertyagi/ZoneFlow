@@ -793,6 +793,15 @@ impl ActiveGroupTransaction {
                                 }
                             }
                         }
+                        if let (
+                            GroupParticipantRole::MakeRoomTarget { anchor_id },
+                            Some(env_rect),
+                        ) = (&p.role, self.proposed_accepted_envelope)
+                        {
+                            runtime
+                                .make_room_accepted_envelopes
+                                .insert(anchor_id.clone(), env_rect);
+                        }
                     }
                     self.phase = GroupTxPhase::Committed;
                     GroupTxStepOutcome::Committed {
