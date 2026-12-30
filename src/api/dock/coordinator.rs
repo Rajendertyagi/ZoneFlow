@@ -747,6 +747,19 @@ pub fn handle_identity_verification(
                     }
                     runtime.refresh_tiling_deferred(raw_work_area);
                 }
+                let held_by_newer = runtime
+                    .slots
+                    .values()
+                    .any(|s| s.attached_hwnd() == Some(hwnd))
+                    || runtime.relative_bindings.values().any(|b| b.hwnd == hwnd)
+                    || runtime.queue.active(hwnd).is_some()
+                    || runtime.queue.queued(hwnd).is_some()
+                    || runtime.queue.quarantine(hwnd).is_some()
+                    || runtime.queue.is_suspended_pending_verify(hwnd);
+                if !held_by_newer {
+                    ownership.release_hwnd(hwnd);
+                    runtime.mark_native_sync_dirty();
+                }
             }
             runtime.prune_superseded_in_flight();
             runtime.prune_stale_transaction_identities();

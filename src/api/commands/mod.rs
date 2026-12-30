@@ -458,7 +458,7 @@ fn resolve_unambiguous_relative_window(
     })
 }
 
-fn reconcile_relative_groups_prod(
+pub(crate) fn reconcile_relative_groups_prod(
     inner: &mut Inner,
     notifier: &crate::platform::native::NativeNotifier,
     shutdown: &ShutdownHandle,
@@ -473,11 +473,12 @@ fn reconcile_relative_groups_prod(
     {
         return;
     }
-    let has_relative = next_dock
-        .slots
-        .iter()
-        .any(|s| s.enabled && !s.is_screen_edge());
-    if !has_relative {
+    let has_relative_or_anchors = !next_dock.app_anchors.is_empty()
+        || next_dock
+            .slots
+            .iter()
+            .any(|s| s.enabled && !s.is_screen_edge());
+    if !has_relative_or_anchors {
         return;
     }
     let monitors = crate::platform::win32::monitors::enumerate_monitors();
