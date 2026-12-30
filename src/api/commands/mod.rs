@@ -853,6 +853,14 @@ pub(super) fn claim_and_attach_dock_identity(
     raw: crate::core::engine_core::Rect,
     now: Instant,
 ) -> DockScanSlotOutcome {
+    if inner
+        .dock_runtime
+        .relative_bindings
+        .get(slot_id)
+        .is_some_and(|b| inner.dock_runtime.is_hwnd_restoring(b.hwnd))
+    {
+        return DockScanSlotOutcome::NoMatch;
+    }
     let cur_epoch = inner.dock_runtime.apply_epoch();
     let active_target = inner
         .dock_runtime
@@ -1208,9 +1216,11 @@ pub(crate) fn reconcile_live_docks_for_config(
             .unwrap_or(raw);
             if let Some(mv) = crate::api::dock::coordinator::detach_relative_binding(
                 &mut inner.dock_runtime,
+                &mut inner.dock_ownership,
                 &sid,
                 current,
                 if stage_epoch { epoch } else { 0 },
+                crate::platform::win32::verify_window_identity_detailed,
                 now,
             ) {
                 dispatch_dock_move_prod(inner, &mv);
@@ -1290,9 +1300,11 @@ pub(crate) fn reconcile_live_docks_for_config(
             .unwrap_or(raw);
             if let Some(mv) = crate::api::dock::coordinator::detach_relative_binding(
                 &mut inner.dock_runtime,
+                &mut inner.dock_ownership,
                 &aid,
                 current,
                 if stage_epoch { epoch } else { 0 },
+                crate::platform::win32::verify_window_identity_detailed,
                 now,
             ) {
                 dispatch_dock_move_prod(inner, &mv);
@@ -1341,7 +1353,24 @@ pub(crate) fn reconcile_live_docks_for_config(
                     .applied_dock_slots
                     .get(&slot_cfg.id)
                     .is_some_and(|prev| prev.target != slot_cfg.target);
-            if !target_changed {
+            let placement_mode_changed = inner
+                .dock_runtime
+                .applied_dock_slots
+                .get(&slot_cfg.id)
+                .is_some_and(|prev| prev.is_screen_edge() != slot_cfg.is_screen_edge())
+                || (slot_cfg.is_screen_edge()
+                    && inner
+                        .dock_runtime
+                        .relative_bindings
+                        .contains_key(&slot_cfg.id))
+                || (!slot_cfg.is_screen_edge()
+                    && inner
+                        .dock_runtime
+                        .slots
+                        .get(&slot_cfg.id)
+                        .and_then(|s| s.attached_hwnd())
+                        .is_some());
+            if !target_changed && !placement_mode_changed {
                 continue;
             }
             if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_cfg.id) {
@@ -1382,8 +1411,66 @@ pub(crate) fn reconcile_live_docks_for_config(
                         );
                     }
                 }
+            } else if let Some(binding) = inner
+                .dock_runtime
+                .relative_bindings
+                .get(&slot_cfg.id)
+                .cloned()
+            {
+                let current = crate::platform::win32::observe_window_state(
+                    windows::Win32::Foundation::HWND(binding.hwnd as *mut _),
+                )
+                .map(|o| o.visible)
+                .unwrap_or(raw);
+                if let Some(mv) = crate::api::dock::coordinator::detach_relative_binding(
+                    &mut inner.dock_runtime,
+                    &mut inner.dock_ownership,
+                    &slot_cfg.id,
+                    current,
+                    0,
+                    crate::platform::win32::verify_window_identity_detailed,
+                    now,
+                ) {
+                    dispatch_dock_move_prod(inner, &mv);
+                }
             }
         }
+        for anchor_cfg in &next_dock.app_anchors {
+            let anchor_changed = inner
+                .dock_runtime
+                .applied_dock_anchors
+                .get(&anchor_cfg.id)
+                .is_some_and(|prev| {
+                    prev.matcher != anchor_cfg.matcher || prev.mode != anchor_cfg.mode
+                });
+            if !anchor_changed {
+                continue;
+            }
+            if let Some(binding) = inner
+                .dock_runtime
+                .relative_bindings
+                .get(&anchor_cfg.id)
+                .cloned()
+            {
+                let current = crate::platform::win32::observe_window_state(
+                    windows::Win32::Foundation::HWND(binding.hwnd as *mut _),
+                )
+                .map(|o| o.visible)
+                .unwrap_or(raw);
+                if let Some(mv) = crate::api::dock::coordinator::detach_relative_binding(
+                    &mut inner.dock_runtime,
+                    &mut inner.dock_ownership,
+                    &anchor_cfg.id,
+                    current,
+                    0,
+                    crate::platform::win32::verify_window_identity_detailed,
+                    now,
+                ) {
+                    dispatch_dock_move_prod(inner, &mv);
+                }
+            }
+        }
+        notifier.sync_dock_protected(inner.dock_ownership.protected_hwnds());
     }
 
     // 2. Seed/update enabled slots and requests.

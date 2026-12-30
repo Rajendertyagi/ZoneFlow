@@ -108,8 +108,12 @@ pub enum SuspendedReconcileAction {
     ReleasedGone { hwnd: isize },
     /// Identity query failed: moved to bounded quarantine while preserving ownership.
     Quarantined { hwnd: isize, tx_id: u64 },
-    /// Prior async move already settled: queue slot is now clear.
-    PriorSettled { hwnd: isize, tx_id: u64 },
+    /// Prior async move already settled: queue slot is now clear (or promoted to a queued follow-up).
+    PriorSettled {
+        hwnd: isize,
+        tx_id: u64,
+        promoted: Option<PendingMove>,
+    },
     /// Prior async move still pending: extended one bounded observation window without redispatching.
     ExtendedObservation { hwnd: isize, tx_id: u64 },
     /// Not found or stale tx_id.
@@ -151,8 +155,12 @@ pub fn reconcile_suspended_move_after_resume(
                 return SuspendedReconcileAction::NoOp;
             };
             match queue.resume_suspended_move(hwnd, obs, now) {
-                SuspendedResumeOutcome::AlreadySettled { tx_id } => {
-                    SuspendedReconcileAction::PriorSettled { hwnd, tx_id }
+                SuspendedResumeOutcome::AlreadySettled { tx_id, promoted } => {
+                    SuspendedReconcileAction::PriorSettled {
+                        hwnd,
+                        tx_id,
+                        promoted,
+                    }
                 }
                 SuspendedResumeOutcome::ExtendedObservation { tx_id } => {
                     SuspendedReconcileAction::ExtendedObservation { hwnd, tx_id }
@@ -428,9 +436,20 @@ where
             .any(|m| m.display_name == name && m.is_primary)
     };
 
+    let mut failed_anchor_ids: HashSet<String> = HashSet::new();
+    let mut deferred_anchor_ids: HashSet<String> = HashSet::new();
+
     // 1. App-anchored groups (MakeRoom and Observe).
     for (anchor_id, group_slots) in app_groups {
         if runtime.active_group_transactions.contains_key(&anchor_id) {
+            continue;
+        }
+        if runtime
+            .relative_bindings
+            .get(&anchor_id)
+            .is_some_and(|b| runtime.is_hwnd_restoring(b.hwnd))
+        {
+            deferred_anchor_ids.insert(anchor_id);
             continue;
         }
         let Some(anchor_cfg) = next_dock.app_anchors.iter().find(|a| a.id == anchor_id) else {
@@ -448,8 +467,22 @@ where
                 .unwrap_or_else(|| runtime.next_identity_epoch());
         }
 
+        let mut any_companion_restoring = false;
         let mut resolved_companions: Vec<(&DockSlotConfig, ResolvedRelativeWindow)> = Vec::new();
         for slot_cfg in group_slots {
+            let prev_restoring = runtime
+                .relative_bindings
+                .get(&slot_cfg.id)
+                .is_some_and(|b| runtime.is_hwnd_restoring(b.hwnd))
+                || runtime
+                    .slots
+                    .get(&slot_cfg.id)
+                    .and_then(|s| s.attached_hwnd())
+                    .is_some_and(|h| runtime.is_hwnd_restoring(h));
+            if prev_restoring {
+                any_companion_restoring = true;
+                continue;
+            }
             if let Some(mut win) = resolve_slot_window(slot_cfg) {
                 if win.identity_epoch == 0 {
                     win.identity_epoch = runtime
@@ -462,10 +495,13 @@ where
                 resolved_companions.push((slot_cfg, win));
             }
         }
+        if any_companion_restoring {
+            deferred_anchor_ids.insert(anchor_id);
+            continue;
+        }
         if resolved_companions.is_empty() {
             continue;
         }
-
         let group_member_ids: HashSet<&str> = std::iter::once(anchor_id.as_str())
             .chain(resolved_companions.iter().map(|(s, _)| s.id.as_str()))
             .collect();
@@ -521,6 +557,10 @@ where
                     },
                     &env,
                 ) else {
+                    failed_anchor_ids.insert(anchor_id.clone());
+                    if apply_epoch > 0 {
+                        runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);
+                    }
                     continue;
                 };
                 let target_on_primary = is_primary_mon(&sol.monitor_display_name);
@@ -660,7 +700,7 @@ where
             layout_generation: 0,
             apply_epoch,
         };
-        if let Ok((tx, moves)) = ActiveGroupTransaction::start_with_native_gate(
+        match ActiveGroupTransaction::start_with_native_gate(
             runtime,
             ownership,
             key,
@@ -674,15 +714,55 @@ where
             &mut try_claim_native,
             now,
         ) {
-            runtime.active_group_transactions.insert(anchor_id, tx);
-            dispatched_moves.extend(moves);
+            Ok((tx, moves)) => {
+                runtime.active_group_transactions.insert(anchor_id, tx);
+                dispatched_moves.extend(moves);
+            }
+            Err(_) => {
+                failed_anchor_ids.insert(anchor_id.clone());
+                if apply_epoch > 0 {
+                    runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);
+                }
+            }
         }
     }
 
+    // Settle any pending app anchors that have no active companions (e.g., anchor defined
+    // with zero enabled companions, anchor window not running, or no companion windows
+    // running) so they never remain permanently pending in `pending_apply_anchors`.
+    if apply_epoch > 0 {
+        for anchor_cfg in &next_dock.app_anchors {
+            if runtime
+                .active_group_transactions
+                .contains_key(&anchor_cfg.id)
+                || failed_anchor_ids.contains(&anchor_cfg.id)
+                || deferred_anchor_ids.contains(&anchor_cfg.id)
+                || runtime
+                    .relative_bindings
+                    .get(&anchor_cfg.id)
+                    .is_some_and(|b| runtime.is_hwnd_restoring(b.hwnd))
+            {
+                continue;
+            }
+            let _ = runtime.settle_pending_apply_anchor(&anchor_cfg.id, apply_epoch, 0);
+        }
+    }
     // 2. Monitor-anchored relative slots.
     for slot_cfg in monitor_slots {
         let group_id = format!("monitor_slot:{}", slot_cfg.id);
         if runtime.active_group_transactions.contains_key(&group_id) {
+            continue;
+        }
+        let prev_restoring = runtime
+            .relative_bindings
+            .get(&slot_cfg.id)
+            .is_some_and(|b| runtime.is_hwnd_restoring(b.hwnd))
+            || runtime
+                .slots
+                .get(&slot_cfg.id)
+                .and_then(|s| s.attached_hwnd())
+                .is_some_and(|h| runtime.is_hwnd_restoring(h));
+        if prev_restoring {
             continue;
         }
         let DockPlacement::Relative {

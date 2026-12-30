@@ -462,21 +462,69 @@ pub fn detach_slot(
 }
 
 /// Serialized DetachRestore for a committed Stage 2 relative binding (companion slot or
-/// `MakeRoomTarget` anchor): enqueues a verified restore move targeting the window's
-/// captured [`OriginalWindowState`] through [`PendingMoveQueue`] without releasing
-/// ownership or settling pending Apply removals until restoration verifies or the window
-/// is confirmed `ConfirmedGoneOrReplaced`.
-pub fn detach_relative_binding(
+/// `MakeRoomTarget` anchor): verifies full 5-field [`WindowIdentity`] BEFORE dispatching
+/// any restore move, then enqueues a verified restore move targeting the window's captured
+/// [`OriginalWindowState`] through [`PendingMoveQueue`] without releasing ownership or
+/// settling pending Apply removals until restoration verifies or the window is confirmed
+/// `ConfirmedGoneOrReplaced`.
+///
+/// - `Match`: enqueues `MoveKind::DetachRestore` and returns the active move (if promoted
+///   immediately) for Win32 dispatch.
+/// - `ConfirmedGoneOrReplaced`: never dispatches to a recycled HWND; cleans up the binding,
+///   releases ownership (unless held by a newer attachment), and settles any pending Apply
+///   removal cleanly.
+/// - `QueryFailure`: enqueues `MoveKind::DetachRestore` so `step_verifications` retries
+///   identity verification and reaches a valid terminal state, returning `None` so the caller
+///   never dispatches a blind Win32 write on an unverified HWND.
+pub fn detach_relative_binding<FId>(
     runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
     binding_id: &str,
     current_visible: Rect,
     apply_epoch: u64,
+    mut verify_identity: FId,
     now: Instant,
-) -> Option<PendingMove> {
+) -> Option<PendingMove>
+where
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
     let binding = runtime.relative_bindings.get(binding_id)?.clone();
     if runtime.is_hwnd_restoring(binding.hwnd) {
         return None;
     }
+
+    let id_check = verify_identity(&binding.identity);
+    if id_check == IdentityVerification::ConfirmedGoneOrReplaced {
+        runtime.relative_bindings.remove(binding_id);
+        runtime.relative_occupancy.remove(binding_id);
+        runtime.make_room_accepted_envelopes.remove(binding_id);
+        runtime.take_original_state(binding.hwnd, binding.identity_epoch);
+        let _ = runtime
+            .queue
+            .clear_suspended_if_gone(binding.hwnd, binding.identity_epoch);
+        let held_by_newer = runtime.slots.values().any(|s| {
+            s.attached_hwnd() == Some(binding.hwnd) && s.identity_epoch != binding.identity_epoch
+        }) || runtime
+            .relative_bindings
+            .values()
+            .any(|b| b.hwnd == binding.hwnd && b.identity_epoch != binding.identity_epoch);
+        if !held_by_newer {
+            ownership.release_owner(&binding.owner_key);
+        }
+        if apply_epoch > 0 {
+            match &binding.owner_key {
+                crate::core::dock::DockOwnerKey::Slot(sid) => {
+                    let _ = runtime.settle_pending_apply_removal(sid, apply_epoch, 0);
+                }
+                crate::core::dock::DockOwnerKey::AnchorGroup(aid) => {
+                    let _ = runtime.settle_pending_apply_anchor_removal(aid, apply_epoch, 0);
+                }
+            }
+        }
+        runtime.mark_native_sync_dirty();
+        return None;
+    }
+
     let orig = runtime
         .original_state(binding.hwnd, binding.identity_epoch)
         .copied();
@@ -523,6 +571,10 @@ pub fn detach_relative_binding(
         }
     }
     runtime.mark_native_sync_dirty();
+    if id_check == IdentityVerification::QueryFailure {
+        // Defer Win32 dispatch until `step_verifications` re-verifies 5-field identity.
+        return None;
+    }
     dispatched
 }
 

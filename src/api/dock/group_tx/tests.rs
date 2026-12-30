@@ -607,11 +607,39 @@ fn group_tx_aborts_cleanly_when_topology_or_apply_epoch_advances_mid_flight() {
         |_| Some(rect(400, 0, 300, 400)),
         now,
     );
-    assert!(matches!(
-        outcome,
-        GroupTxStepOutcome::AbortedStaleGeneration { .. }
-    ));
-    assert_eq!(tx.phase, GroupTxPhase::Failed);
+    // Because hwnd 820 was already moved in Wave 0, superseding MUST roll it back
+    // to its verified pre-tx rect before releasing ownership — never abandon moved windows.
+    let rb_moves = match outcome {
+        GroupTxStepOutcome::RollbackDispatched { moves, .. } => moves,
+        other => {
+            panic!("expected RollbackDispatched for already-moved superseded tx, got {other:?}")
+        }
+    };
+    assert_eq!(rb_moves.len(), 1);
+    assert_eq!(rb_moves[0].kind, MoveKind::GroupRollback);
+    assert_eq!(rb_moves[0].desired_visible, rect(0, 0, 300, 400));
+    assert!(own.is_dock_protected(820));
+
+    let _ = rt.queue.finish_active(
+        820,
+        rb_moves[0].tx_id,
+        MoveCompletion::Settled,
+        rect(0, 0, 300, 400),
+        now + Duration::from_millis(20),
+    );
+    let rb_done = tx.record_settled(
+        &mut rt,
+        &mut own,
+        820,
+        rb_moves[0].tx_id,
+        rect(0, 0, 300, 400),
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(rect(0, 0, 300, 400)),
+        now + Duration::from_millis(20),
+    );
+    assert!(matches!(rb_done, GroupTxStepOutcome::RolledBack { .. }));
+    assert_eq!(tx.phase, GroupTxPhase::RolledBack);
     assert!(!own.is_dock_protected(820));
     assert!(rt.relative_occupancy.is_empty());
 }
@@ -2373,13 +2401,39 @@ fn superseded_group_tx_drains_siblings_before_releasing_ownership() {
         |_| None,
         t0 + Duration::from_millis(40),
     );
+    // Because both siblings already moved, draining MUST dispatch GroupRollback before
+    // releasing ownership — never abandon already-moved windows on supersede!
+    let rb_moves = match out_b {
+        GroupTxStepOutcome::RollbackDispatched { moves, .. } => moves,
+        other => panic!("expected RollbackDispatched after final sibling drained, got {other:?}"),
+    };
+    assert_eq!(rb_moves.len(), 2);
     assert!(
-        matches!(out_b, GroupTxStepOutcome::AbortedStaleGeneration { .. }),
-        "expected AbortedStaleGeneration after final sibling drained, got {out_b:?}"
+        ownership.is_dock_protected(8401) && ownership.is_dock_protected(8402),
+        "ownership must remain protected while superseded rollback moves are in-flight"
     );
+    for (i, mv) in rb_moves.iter().enumerate() {
+        let _ = runtime
+            .queue
+            .clear_if_identity_gone_scoped(mv.hwnd, mv.tx_id, 1, false);
+        let res = tx.record_settled(
+            &mut runtime,
+            &mut ownership,
+            mv.hwnd,
+            mv.tx_id,
+            mv.desired_visible,
+            false,
+            |_| IdentityVerification::Match,
+            |_| None,
+            t0 + Duration::from_millis(60 + i as u64 * 10),
+        );
+        if i + 1 == rb_moves.len() {
+            assert!(matches!(res, GroupTxStepOutcome::RolledBack { .. }));
+        }
+    }
     assert!(
         !ownership.is_dock_protected(8401) && !ownership.is_dock_protected(8402),
-        "tentative ownership must be released once all siblings have drained"
+        "tentative ownership must be released only once superseded rollback completes"
     );
 }
 
@@ -2648,4 +2702,477 @@ fn rollback_preserves_complete_pre_tx_window_state_not_target_topmost() {
         Some(false),
         "rollback must restore pre-tx topmost state (false), NOT forward target's Some(true)"
     );
+}
+
+#[test]
+fn detach_relative_binding_verifies_identity_before_dispatch() {
+    use crate::api::dock::coordinator::detach_relative_binding;
+    use crate::api::dock::RelativeBinding;
+    use crate::core::config::{DockConfig, DockSlotConfig, DockTargetSpec};
+    use crate::core::dock::DockOwnerKey;
+    use crate::platform::win32::OriginalWindowState;
+
+    let mut inner = crate::api::state::Inner::new(crate::core::config::AppConfig::default());
+    let t0 = Instant::now();
+
+    // Case 1: ConfirmedGoneOrReplaced must NEVER dispatch a move to a recycled HWND;
+    // it cleans up the binding, releases ownership, and settles pending removal.
+    let dock_with = DockConfig {
+        enabled: true,
+        slots: vec![DockSlotConfig {
+            id: "rel_gone".into(),
+            enabled: true,
+            target: DockTargetSpec {
+                exe_path: "gone.exe".into(),
+                ..Default::default()
+            },
+            ..DockSlotConfig::default()
+        }],
+        ..DockConfig::default()
+    };
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert("rel_gone".into(), dock_with.slots[0].clone());
+    let gone_id = ident(8701);
+    let gone_epoch = inner.dock_runtime.next_identity_epoch();
+    inner.dock_runtime.capture_original_state_once(
+        8701,
+        gone_epoch,
+        OriginalWindowState::from_visible_rect(rect(10, 10, 400, 400), false, false, false),
+    );
+    inner
+        .dock_ownership
+        .claim_tentative_owner(8701, DockOwnerKey::Slot("rel_gone".into()))
+        .unwrap();
+    inner.dock_runtime.relative_bindings.insert(
+        "rel_gone".into(),
+        RelativeBinding {
+            owner_key: DockOwnerKey::Slot("rel_gone".into()),
+            hwnd: 8701,
+            identity_epoch: gone_epoch,
+            identity: gone_id,
+        },
+    );
+    let empty_dock = DockConfig {
+        enabled: true,
+        ..DockConfig::default()
+    };
+    let epoch = inner.begin_dock_apply_epoch(&empty_dock);
+    let dispatched_gone = detach_relative_binding(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        "rel_gone",
+        rect(600, 0, 300, 400),
+        epoch,
+        |_| IdentityVerification::ConfirmedGoneOrReplaced,
+        t0,
+    );
+    assert!(
+        dispatched_gone.is_none(),
+        "ConfirmedGoneOrReplaced must never dispatch a restore move"
+    );
+    assert!(inner.dock_runtime.queue.active(8701).is_none());
+    assert!(!inner
+        .dock_runtime
+        .relative_bindings
+        .contains_key("rel_gone"));
+    assert!(!inner.dock_ownership.is_dock_protected(8701));
+    assert!(!inner
+        .dock_runtime
+        .applied_dock_slots
+        .contains_key("rel_gone"));
+
+    // Case 2: QueryFailure must NOT dispatch a blind Win32 write immediately,
+    // while enqueuing DetachRestore so `step_verifications` owns retrying identity verification.
+    let qf_id = ident(8702);
+    let qf_epoch = inner.dock_runtime.next_identity_epoch();
+    inner.dock_runtime.capture_original_state_once(
+        8702,
+        qf_epoch,
+        OriginalWindowState::from_visible_rect(rect(20, 20, 400, 400), false, false, false),
+    );
+    inner
+        .dock_ownership
+        .claim_tentative_owner(8702, DockOwnerKey::Slot("rel_qf".into()))
+        .unwrap();
+    inner.dock_runtime.relative_bindings.insert(
+        "rel_qf".into(),
+        RelativeBinding {
+            owner_key: DockOwnerKey::Slot("rel_qf".into()),
+            hwnd: 8702,
+            identity_epoch: qf_epoch,
+            identity: qf_id,
+        },
+    );
+    let dispatched_qf = detach_relative_binding(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        "rel_qf",
+        rect(700, 0, 300, 400),
+        0,
+        |_| IdentityVerification::QueryFailure,
+        t0,
+    );
+    assert!(
+        dispatched_qf.is_none(),
+        "QueryFailure must defer Win32 dispatch until identity verifies"
+    );
+    assert!(
+        inner.dock_runtime.queue.active(8702).is_some(),
+        "QueryFailure must still enqueue DetachRestore for step_verifications retry"
+    );
+    assert!(inner.dock_ownership.is_dock_protected(8702));
+}
+
+#[test]
+fn relative_target_change_restores_previous_window_before_rebinding() {
+    use crate::api::dock::coordinator::{detach_relative_binding, step_verifications};
+    use crate::api::dock::RelativeBinding;
+    use crate::core::config::{
+        AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, AppConfig, DockAnchorRef,
+        DockAnchorTargetSpec, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        DockTargetSpec, EdgeAlignment, EdgeRelation, EdgeSpan, MakeRoomSplitPrecedence,
+        RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::{DockOwnerKey, MonitorInfo, ObservedWindowState};
+    use crate::platform::win32::OriginalWindowState;
+
+    let mut inner = crate::api::state::Inner::new(AppConfig::default());
+    let t0 = Instant::now();
+    let raw = rect(0, 0, 1920, 1040);
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: rect(0, 0, 1920, 1080),
+        work_area: raw,
+        is_primary: true,
+    }];
+
+    // Existing committed Relative binding for slot `comp_swap` -> old hwnd 8801.
+    let old_orig = rect(50, 50, 320, 420);
+    let old_epoch = inner.dock_runtime.next_identity_epoch();
+    inner.dock_runtime.capture_original_state_once(
+        8801,
+        old_epoch,
+        OriginalWindowState::from_visible_rect(old_orig, false, false, false),
+    );
+    inner
+        .dock_ownership
+        .claim_tentative_owner(8801, DockOwnerKey::Slot("comp_swap".into()))
+        .unwrap();
+    inner
+        .dock_ownership
+        .commit_owner(&DockOwnerKey::Slot("comp_swap".into()));
+    inner.dock_runtime.relative_bindings.insert(
+        "comp_swap".into(),
+        RelativeBinding {
+            owner_key: DockOwnerKey::Slot("comp_swap".into()),
+            hwnd: 8801,
+            identity_epoch: old_epoch,
+            identity: ident(8801),
+        },
+    );
+
+    // Step 1b detaches old window 8801 via verified DetachRestore before rebinding to new hwnd 8802.
+    let detach_mv = detach_relative_binding(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        "comp_swap",
+        rect(700, 0, 300, 800),
+        0,
+        |_| IdentityVerification::Match,
+        t0,
+    )
+    .expect("old window must enqueue DetachRestore");
+    assert_eq!(detach_mv.desired_visible, old_orig);
+
+    let dock_new = DockConfig {
+        enabled: true,
+        app_anchors: vec![AppAnchorConfig {
+            id: "anc_swap".into(),
+            name: "Browser".into(),
+            matcher: DockAnchorTargetSpec {
+                exe_path: "browser.exe".into(),
+                ..Default::default()
+            },
+            mode: AppAnchorMode::Observe,
+            split_precedence: MakeRoomSplitPrecedence::LeftRightFirst,
+            min_target_width_px: 400,
+            min_target_height_px: 300,
+        }],
+        slots: vec![DockSlotConfig {
+            id: "comp_swap".into(),
+            enabled: true,
+            target: DockTargetSpec {
+                exe_path: "new_app.exe".into(),
+                ..Default::default()
+            },
+            placement: DockPlacement::Relative {
+                anchor: DockAnchorRef::App {
+                    anchor_id: "anc_swap".into(),
+                },
+                geometry: RelativeGeometry::Edge {
+                    relation: EdgeRelation::Outside,
+                    side: DockSide::Right,
+                    thickness: DockLength::Px(300),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Start,
+                    along_offset: DockOffset::default(),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 200,
+                min_height_px: 200,
+                hide_with_target: false,
+                on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+            },
+            ..DockSlotConfig::default()
+        }],
+        ..DockConfig::default()
+    };
+    let epoch = inner.begin_dock_apply_epoch(&dock_new);
+
+    // While 8801 is restoring, reconcile MUST NOT bind new hwnd 8802 yet!
+    let blocked = reconcile_relative_groups_for_config_with_native_gate(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &dock_new,
+        epoch,
+        &monitors,
+        Some(raw),
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8800),
+                identity_epoch: 0,
+                current_rect: rect(0, 0, 700, 800),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8802),
+                identity_epoch: 0,
+                current_rect: rect(1200, 100, 300, 500),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: Some(OriginalWindowState::from_visible_rect(
+                    rect(1200, 100, 300, 500),
+                    false,
+                    false,
+                    false,
+                )),
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| IdentityVerification::Match,
+        |_| true,
+        t0,
+    );
+    assert!(
+        blocked.is_empty(),
+        "new target must NOT bind while previous window 8801 is still restoring"
+    );
+    assert!(inner.dock_runtime.active_group_transactions.is_empty());
+
+    // Settle 8801's DetachRestore via two stable reads -> 8801 released, now 8802 binds cleanly!
+    let t1 = t0 + Duration::from_millis(60);
+    let _ = step_verifications(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        raw,
+        t1,
+        |_| Some(ObservedWindowState::rect_only(old_orig)),
+        |_| IdentityVerification::Match,
+    );
+    let t1b = t1 + Duration::from_millis(30);
+    let _ = step_verifications(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        raw,
+        t1b,
+        |_| Some(ObservedWindowState::rect_only(old_orig)),
+        |_| IdentityVerification::Match,
+    );
+    assert!(!inner.dock_ownership.is_dock_protected(8801));
+    assert!(!inner
+        .dock_runtime
+        .relative_bindings
+        .contains_key("comp_swap"));
+
+    let bound = reconcile_relative_groups_for_config_with_native_gate(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &dock_new,
+        epoch,
+        &monitors,
+        Some(raw),
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8800),
+                identity_epoch: 0,
+                current_rect: rect(0, 0, 700, 800),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8802),
+                identity_epoch: 0,
+                current_rect: rect(1200, 100, 300, 500),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: Some(OriginalWindowState::from_visible_rect(
+                    rect(1200, 100, 300, 500),
+                    false,
+                    false,
+                    false,
+                )),
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| IdentityVerification::Match,
+        |_| true,
+        t1b + Duration::from_millis(10),
+    );
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound[0].hwnd, 8802);
+}
+
+#[test]
+fn anchors_without_active_companions_settle_pending_apply_anchor() {
+    use crate::core::config::{
+        AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, AppConfig, DockAnchorRef,
+        DockAnchorTargetSpec, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        DockTargetSpec, EdgeAlignment, EdgeRelation, EdgeSpan, MakeRoomSplitPrecedence,
+        RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::MonitorInfo;
+
+    let mut inner = crate::api::state::Inner::new(AppConfig::default());
+    let t0 = Instant::now();
+    let raw = rect(0, 0, 1920, 1040);
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: rect(0, 0, 1920, 1080),
+        work_area: raw,
+        is_primary: true,
+    }];
+
+    // Anchor 1 has zero companion slots; Anchor 2 has an enabled companion whose window is not running.
+    let dock = DockConfig {
+        enabled: true,
+        app_anchors: vec![
+            AppAnchorConfig {
+                id: "anc_lone".into(),
+                name: "Lone".into(),
+                matcher: DockAnchorTargetSpec {
+                    exe_path: "lone.exe".into(),
+                    ..Default::default()
+                },
+                mode: AppAnchorMode::Observe,
+                split_precedence: MakeRoomSplitPrecedence::LeftRightFirst,
+                min_target_width_px: 400,
+                min_target_height_px: 300,
+            },
+            AppAnchorConfig {
+                id: "anc_idle_comp".into(),
+                name: "IdleComp".into(),
+                matcher: DockAnchorTargetSpec {
+                    exe_path: "idle.exe".into(),
+                    ..Default::default()
+                },
+                mode: AppAnchorMode::MakeRoom,
+                split_precedence: MakeRoomSplitPrecedence::LeftRightFirst,
+                min_target_width_px: 400,
+                min_target_height_px: 300,
+            },
+        ],
+        slots: vec![DockSlotConfig {
+            id: "comp_not_running".into(),
+            enabled: true,
+            target: DockTargetSpec {
+                exe_path: "missing.exe".into(),
+                ..Default::default()
+            },
+            placement: DockPlacement::Relative {
+                anchor: DockAnchorRef::App {
+                    anchor_id: "anc_idle_comp".into(),
+                },
+                geometry: RelativeGeometry::Edge {
+                    relation: EdgeRelation::Inside,
+                    side: DockSide::Right,
+                    thickness: DockLength::Px(300),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Start,
+                    along_offset: DockOffset::default(),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 200,
+                min_height_px: 200,
+                hide_with_target: false,
+                on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+            },
+            ..DockSlotConfig::default()
+        }],
+        ..DockConfig::default()
+    };
+
+    let epoch = inner.begin_dock_apply_epoch(&dock);
+    assert!(inner
+        .dock_runtime
+        .pending_apply_anchors
+        .contains_key("anc_lone"));
+    assert!(inner
+        .dock_runtime
+        .pending_apply_anchors
+        .contains_key("anc_idle_comp"));
+
+    let moves = reconcile_relative_groups_for_config_with_native_gate(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &dock,
+        epoch,
+        &monitors,
+        Some(raw),
+        |a| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(if a.id == "anc_lone" { 8901 } else { 8902 }),
+                identity_epoch: 0,
+                current_rect: rect(0, 0, 1000, 800),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| None,
+        |_| IdentityVerification::Match,
+        |_| true,
+        t0,
+    );
+    assert!(moves.is_empty());
+    assert!(
+        !inner
+            .dock_runtime
+            .pending_apply_anchors
+            .contains_key("anc_lone"),
+        "anchor with zero companions must settle out of pending_apply_anchors"
+    );
+    assert!(
+        !inner
+            .dock_runtime
+            .pending_apply_anchors
+            .contains_key("anc_idle_comp"),
+        "anchor with no running companions must settle out of pending_apply_anchors"
+    );
+    assert!(inner
+        .dock_runtime
+        .applied_dock_anchors
+        .contains_key("anc_lone"));
+    assert!(inner
+        .dock_runtime
+        .applied_dock_anchors
+        .contains_key("anc_idle_comp"));
 }

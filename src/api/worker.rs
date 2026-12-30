@@ -638,7 +638,11 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
             now,
         );
         match resume_action {
-            super::dock::group_tx::SuspendedReconcileAction::PriorSettled { hwnd, tx_id } => {
+            super::dock::group_tx::SuspendedReconcileAction::PriorSettled {
+                hwnd,
+                tx_id,
+                promoted,
+            } => {
                 if let Some(obs) = observed {
                     let (group_matched, group_moves) = advance_active_group_tx_on_settled(
                         &mut inner.dock_runtime,
@@ -705,6 +709,18 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                             }
                         }
                     }
+                }
+                if let Some(next_mv) = promoted {
+                    let orig = if next_mv.kind.is_group_rollback() {
+                        None
+                    } else {
+                        inner
+                            .dock_runtime
+                            .original_state(next_mv.hwnd, next_mv.identity_epoch)
+                            .copied()
+                    };
+                    ops.dispatch_move(&next_mv, orig.as_ref());
+                    reservations_changed = true;
                 }
             }
             super::dock::group_tx::SuspendedReconcileAction::Quarantined { hwnd, tx_id } => {
@@ -7510,17 +7526,21 @@ mod tests {
         let t4 = t3 + Duration::from_millis(100);
         let detach_anchor = crate::api::dock::coordinator::detach_relative_binding(
             &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
             "anchor_life",
             expected_interior_v1,
             epoch3,
+            |_| IdentityVerification::Match,
             t4,
         )
         .expect("anchor removal must enqueue DetachRestore");
         let detach_comp = crate::api::dock::coordinator::detach_relative_binding(
             &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
             "comp_life",
             expected_comp_v1,
             epoch3,
+            |_| IdentityVerification::Match,
             t4,
         )
         .expect("companion removal must enqueue DetachRestore");

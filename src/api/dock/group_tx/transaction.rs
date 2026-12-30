@@ -821,6 +821,14 @@ impl ActiveGroupTransaction {
                             remaining_in_wave: self.pending_in_wave.len(),
                         };
                     }
+                    if !self.mutated_participants.is_empty() {
+                        for m in &self.mutated_participants {
+                            if let Some(r) = observe_rect(m.hwnd) {
+                                self.rollback_observed_rects.insert(m.hwnd, r);
+                            }
+                        }
+                        return self.begin_rollback_waves(runtime, ownership, verify_identity, now);
+                    }
                     self.abort_stale_generation(runtime, ownership);
                     return GroupTxStepOutcome::AbortedStaleGeneration {
                         key: self.key.clone(),
@@ -948,7 +956,7 @@ impl ActiveGroupTransaction {
                         remaining_in_wave: self.pending_in_wave.len(),
                     };
                 }
-                if self.stale_generation_aborted {
+                if self.stale_generation_aborted && self.mutated_participants.is_empty() {
                     self.abort_stale_generation(runtime, ownership);
                     return GroupTxStepOutcome::AbortedStaleGeneration {
                         key: self.key.clone(),
@@ -1093,7 +1101,7 @@ impl ActiveGroupTransaction {
                     };
                 }
 
-                if self.stale_generation_aborted {
+                if self.stale_generation_aborted && self.mutated_participants.is_empty() {
                     self.abort_stale_generation(runtime, ownership);
                     return GroupTxStepOutcome::AbortedStaleGeneration {
                         key: self.key.clone(),

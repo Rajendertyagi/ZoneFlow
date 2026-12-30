@@ -1697,8 +1697,22 @@ fn suspended_pending_verify_preserves_queue_serialization_until_verified() {
         ObservedWindowState::rect_only(r1),
         t_resume + Duration::from_secs(1),
     );
-    assert_eq!(settled, SuspendedResumeOutcome::AlreadySettled { tx_id: 1 });
+    match settled {
+        SuspendedResumeOutcome::AlreadySettled {
+            tx_id: 1,
+            promoted: Some(next_mv),
+        } => {
+            assert_eq!(
+                next_mv.tx_id, 3,
+                "queued follow-up move must be promoted, not stranded"
+            );
+            assert_eq!(next_mv.hwnd, 42);
+        }
+        other => panic!("expected AlreadySettled promoting queued tx 3, got {other:?}"),
+    }
     assert!(!q.is_suspended_pending_verify(42));
+    assert_eq!(q.active(42).map(|m| m.tx_id), Some(3));
+    assert!(q.queued(42).is_none());
 }
 
 #[test]

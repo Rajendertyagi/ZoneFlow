@@ -444,13 +444,16 @@ impl QuarantinedMove {
 }
 
 /// Outcome of resuming a `SuspendedPendingVerify` move after sleep/lock/topology recovery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SuspendedResumeOutcome {
     /// No suspended move existed for this HWND.
     NotSuspended,
     /// The prior in-flight async OS request had already settled cleanly; the
     /// queue slot is now clear (or promoted to any queued follow-up).
-    AlreadySettled { tx_id: u64 },
+    AlreadySettled {
+        tx_id: u64,
+        promoted: Option<PendingMove>,
+    },
     /// The prior async OS request has not settled yet; extended one bounded
     /// observation window without redispatching a duplicate move over it.
     ExtendedObservation { tx_id: u64 },
@@ -804,7 +807,10 @@ impl PendingMoveQueue {
                 rect_within_tolerance(observed.visible, pm.desired_visible, 1)
             };
         if state_ok {
-            return SuspendedResumeOutcome::AlreadySettled { tx_id };
+            let promoted = self
+                .promote_queued_if_idle(hwnd, observed.visible, now)
+                .cloned();
+            return SuspendedResumeOutcome::AlreadySettled { tx_id, promoted };
         }
         if !pm.post_resume_extended {
             pm.post_resume_extended = true;
