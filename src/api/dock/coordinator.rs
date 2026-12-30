@@ -805,11 +805,25 @@ where
         let slot_meta = find_slot_for_hwnd_epoch(runtime, hwnd, active_snapshot.identity_epoch);
         let slot_id = slot_meta.as_ref().map(|(id, _)| id.clone());
 
-        // Check identity first if a slot holds this HWND + epoch.
+        // Check identity first if a slot/transaction holds this HWND + epoch.
         if let Some((_, Some(identity))) = slot_meta.as_ref() {
             let id_res = verify_identity(identity);
             match id_res {
-                IdentityVerification::Match => {}
+                IdentityVerification::Match => {
+                    if active_snapshot.awaiting_dispatch {
+                        let origin = observe(hwnd)
+                            .map(|o| o.visible)
+                            .unwrap_or(active_snapshot.desired_visible);
+                        if let Some(m) = runtime.queue.active_mut(hwnd) {
+                            m.rebase_for_dispatch(origin, now);
+                            m.awaiting_dispatch = false;
+                            let mv = m.clone();
+                            out.actions.push(DockDispatchAction::DispatchMove(mv));
+                            out.state_changed = true;
+                        }
+                        continue;
+                    }
+                }
                 IdentityVerification::ConfirmedGoneOrReplaced => {
                     if handle_identity_verification(
                         runtime,
@@ -842,7 +856,7 @@ where
                     continue;
                 }
                 IdentityVerification::QueryFailure => {
-                    // Fail closed AND advance timer (or quarantine at deadline) so
+                    // Fail closed AND advance timer (or cancel/quarantine at deadline) so
                     // persistent QueryFailure never causes an infinite busy loop.
                     let _ = handle_identity_verification(
                         runtime,
@@ -853,22 +867,58 @@ where
                         id_res,
                     );
                     if now >= active_snapshot.deadline {
-                        let observed_rect = observe(hwnd).map(|o| o.visible);
-                        timeout_active_move(
-                            runtime,
-                            raw_work_area,
-                            &slot_meta,
-                            &active_snapshot,
-                            observed_rect,
-                            now,
-                            &mut out,
-                        );
+                        if active_snapshot.awaiting_dispatch {
+                            let _ = runtime.queue.clear_if_identity_gone_scoped(
+                                hwnd,
+                                active_snapshot.tx_id,
+                                active_snapshot.identity_epoch,
+                                false,
+                            );
+                            runtime.prune_superseded_in_flight();
+                            runtime.prune_stale_transaction_identities();
+                            out.actions.push(DockDispatchAction::MoveCancelled {
+                                slot_id,
+                                tx_id: active_snapshot.tx_id,
+                                hwnd,
+                                layout_generation: active_snapshot.layout_generation,
+                            });
+                            out.state_changed = true;
+                        } else {
+                            let observed_rect = observe(hwnd).map(|o| o.visible);
+                            timeout_active_move(
+                                runtime,
+                                raw_work_area,
+                                &slot_meta,
+                                &active_snapshot,
+                                observed_rect,
+                                now,
+                                &mut out,
+                            );
+                        }
                     } else if let Some(m) = runtime.queue.active_mut(hwnd) {
                         m.next_verify_at = (now + verify_interval).min(m.deadline);
                     }
                     continue;
                 }
             }
+        } else if active_snapshot.awaiting_dispatch {
+            // Never dispatch or evaluate an awaiting_dispatch move without a verifiable identity.
+            let _ = runtime.queue.clear_if_identity_gone_scoped(
+                hwnd,
+                active_snapshot.tx_id,
+                active_snapshot.identity_epoch,
+                false,
+            );
+            runtime.prune_superseded_in_flight();
+            runtime.prune_stale_transaction_identities();
+            out.actions.push(DockDispatchAction::MoveCancelled {
+                slot_id,
+                tx_id: active_snapshot.tx_id,
+                hwnd,
+                layout_generation: active_snapshot.layout_generation,
+            });
+            out.state_changed = true;
+            continue;
         }
 
         let Some(observed) = observe(hwnd) else {
@@ -1336,7 +1386,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn complete_restore_settlement(
+pub(crate) fn complete_restore_settlement(
     runtime: &mut DockRuntime,
     ownership: &mut DockOwnershipRegistry,
     raw_work_area: Rect,
@@ -1774,7 +1824,7 @@ fn reservation_strip_rect(raw: Rect, res: &SlotDockReservation) -> Rect {
     }
 }
 
-fn find_slot_for_hwnd_epoch(
+pub(crate) fn find_slot_for_hwnd_epoch(
     runtime: &DockRuntime,
     hwnd: isize,
     identity_epoch: u64,
@@ -1787,8 +1837,16 @@ fn find_slot_for_hwnd_epoch(
     {
         return Some(found);
     }
-    runtime
+    if let Some(found) = runtime
         .transaction_identities
         .get(&(hwnd, identity_epoch))
         .map(|(sid, id)| (sid.clone(), Some(id.clone())))
+    {
+        return Some(found);
+    }
+    runtime
+        .relative_bindings
+        .iter()
+        .find(|(_, b)| b.hwnd == hwnd && b.identity_epoch == identity_epoch)
+        .map(|(sid, b)| (sid.clone(), Some(b.identity.clone())))
 }

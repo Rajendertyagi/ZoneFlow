@@ -191,6 +191,11 @@ pub struct PendingMove {
     /// True once a `SuspendedPendingVerify` move has already been granted its
     /// single bounded post-resume observation window (prevents infinite re-extension).
     pub post_resume_extended: bool,
+    /// True when a move promoted out of `queued` on resume hit transient `QueryFailure`
+    /// during identity verification and has not yet been dispatched to Win32.
+    /// `step_verifications` retries identity verification on `next_verify_at` until `Match`
+    /// (rebases & dispatches), `ConfirmedGoneOrReplaced` (cleans up), or `deadline` (cancels).
+    pub awaiting_dispatch: bool,
     pub phase: MoveAttemptPhase,
 }
 
@@ -223,6 +228,7 @@ impl PendingMove {
             kind: MoveKind::AttachOrRelayout,
             cross_monitor: false,
             post_resume_extended: false,
+            awaiting_dispatch: false,
             phase: MoveAttemptPhase::PendingApply { origin_visible },
         }
     }

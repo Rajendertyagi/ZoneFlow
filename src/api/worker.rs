@@ -657,22 +657,24 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     let raw_area = inner.raw_work_area();
     let mut reservations_changed = false;
     let mut relative_reconcile_needed = false;
+    let mut resume_actions: Vec<DockDispatchAction> = Vec::new();
     let suspended_entries = inner.dock_runtime.queue.suspended_hwnd_epochs();
     for (hwnd, identity_epoch) in suspended_entries {
-        let id_check = inner
+        let suspended_snap = inner
             .dock_runtime
-            .transaction_identities
-            .get(&(hwnd, identity_epoch))
-            .map(|(_, id)| ops.verify_identity(id))
-            .or_else(|| {
-                inner
-                    .dock_runtime
-                    .slots
-                    .values()
-                    .find(|s| s.attached_hwnd() == Some(hwnd))
-                    .and_then(|s| s.attached_identity.as_ref())
-                    .map(|id| ops.verify_identity(id))
-            })
+            .queue
+            .suspended_pending_verify(hwnd)
+            .cloned();
+        let prior_slot_meta = super::dock::coordinator::find_slot_for_hwnd_epoch(
+            &inner.dock_runtime,
+            hwnd,
+            identity_epoch,
+        );
+        let prior_slot_id = prior_slot_meta.as_ref().map(|(sid, _)| sid.clone());
+        let id_check = prior_slot_meta
+            .as_ref()
+            .and_then(|(_, id)| id.as_ref())
+            .map(|id| ops.verify_identity(id))
             .map(|v| match v {
                 crate::platform::win32::IdentityVerification::Match => {
                     IdentityCheckOutcome::ConfirmedSame
@@ -702,116 +704,78 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 promoted,
             } => {
                 if let Some(obs) = observed {
-                    let (group_matched, group_moves) = advance_active_group_tx_on_settled(
-                        &mut inner.dock_runtime,
-                        &mut inner.dock_ownership,
-                        hwnd,
-                        tx_id,
-                        obs.visible,
-                        false,
-                        |id| ops.verify_identity(id),
-                        |h| ops.observe(h).map(|o| o.visible),
-                        now,
-                    );
-                    if group_matched {
-                        for mv in group_moves {
-                            let orig = if mv.kind.is_group_rollback() {
-                                None
-                            } else {
+                    let prior_kind = suspended_snap
+                        .as_ref()
+                        .map(|m| m.kind)
+                        .unwrap_or(crate::core::dock::MoveKind::AttachOrRelayout);
+                    let prior_apply_epoch =
+                        suspended_snap.as_ref().map(|m| m.apply_epoch).unwrap_or(0);
+                    let prior_layout_gen = suspended_snap
+                        .as_ref()
+                        .map(|m| m.layout_generation)
+                        .unwrap_or(0);
+                    if prior_kind.is_restore() {
+                        if let Some(ref next_mv) = promoted {
+                            // Rapid detach -> re-attach on resume: mirror complete_restore_settlement
+                            // without dispatching next_mv until its identity is verified below.
+                            if !next_mv.kind.is_restore() {
+                                if let Some(ref sid) = prior_slot_id {
+                                    inner.dock_runtime.occupied_exclusions.remove(sid);
+                                }
+                            }
+                            if next_mv.identity_epoch != identity_epoch {
+                                inner.dock_runtime.take_original_state(hwnd, identity_epoch);
                                 inner
                                     .dock_runtime
-                                    .original_state(mv.hwnd, mv.identity_epoch)
-                                    .copied()
-                            };
-                            ops.dispatch_move(&mv, orig.as_ref());
-                        }
-                        reservations_changed = true;
-                    }
-                    let vis_slot = inner
-                        .dock_runtime
-                        .visibility_tokens
-                        .iter()
-                        .find(|(_, tok)| {
-                            tok.hwnd == hwnd
-                                && (tok.follow_tx_id == tx_id
-                                    || matches!(
-                                        tok.state,
-                                        VisibilityFollowState::CancellingMinimize {
-                                            cancelled_tx_id
-                                        } if cancelled_tx_id == tx_id
-                                    ))
-                        })
-                        .map(|(sid, _)| sid.clone());
-                    if let Some(sid) = vis_slot {
-                        if let Some(tok) = inner.dock_runtime.visibility_tokens.get(&sid).cloned() {
-                            let desired_restore = inner
-                                .dock_runtime
-                                .relative_occupancy
-                                .get(&sid)
-                                .and_then(|e| e.committed_rect)
-                                .unwrap_or(obs.visible);
-                            if let VisibilityFollowAction::DispatchRestore(mv) =
-                                on_visibility_move_settled(
-                                    &mut inner.dock_runtime,
-                                    &sid,
-                                    hwnd,
-                                    tok.identity_epoch,
-                                    tx_id,
-                                    obs,
-                                    desired_restore,
-                                    None,
-                                    now,
-                                )
-                            {
-                                ops.dispatch_move(&mv, None);
+                                    .transaction_identities
+                                    .remove(&(hwnd, identity_epoch));
                             }
+                            inner.dock_runtime.prune_superseded_in_flight();
+                            inner.dock_runtime.prune_stale_transaction_identities();
+                            inner.dock_runtime.refresh_tiling_deferred(raw_area);
+                        } else {
+                            let mut restore_out =
+                                super::dock::coordinator::VerificationStepResult::default();
+                            super::dock::coordinator::complete_restore_settlement(
+                                &mut inner.dock_runtime,
+                                &mut inner.dock_ownership,
+                                raw_area,
+                                prior_slot_id,
+                                hwnd,
+                                identity_epoch,
+                                prior_apply_epoch,
+                                tx_id,
+                                prior_kind,
+                                false,
+                                obs.visible,
+                                None,
+                                &mut restore_out,
+                            );
+                            resume_actions.extend(restore_out.actions);
                         }
+                    } else {
+                        resume_actions.push(DockDispatchAction::MoveSettled {
+                            slot_id: prior_slot_id,
+                            tx_id,
+                            hwnd,
+                            layout_generation: prior_layout_gen,
+                            landed: obs.visible,
+                            clamped: false,
+                            stale_generation: false,
+                        });
                     }
                 }
                 if let Some(next_mv) = promoted {
-                    let promoted_slot_id = inner
-                        .dock_runtime
-                        .transaction_identities
-                        .get(&(next_mv.hwnd, next_mv.identity_epoch))
-                        .map(|(sid, _)| sid.clone());
-                    let next_identity = inner
-                        .dock_runtime
-                        .transaction_identities
-                        .get(&(next_mv.hwnd, next_mv.identity_epoch))
-                        .map(|(_, id)| id.clone())
-                        .or_else(|| {
-                            inner
-                                .dock_runtime
-                                .relative_bindings
-                                .values()
-                                .find(|b| {
-                                    b.hwnd == next_mv.hwnd
-                                        && b.identity_epoch == next_mv.identity_epoch
-                                })
-                                .map(|b| b.identity.clone())
-                        })
-                        .or_else(|| {
-                            inner
-                                .dock_runtime
-                                .slots
-                                .values()
-                                .find(|s| {
-                                    s.attached_hwnd() == Some(next_mv.hwnd)
-                                        && s.identity_epoch == next_mv.identity_epoch
-                                })
-                                .and_then(|s| s.attached_identity.clone())
-                        });
+                    let next_slot_meta = super::dock::coordinator::find_slot_for_hwnd_epoch(
+                        &inner.dock_runtime,
+                        next_mv.hwnd,
+                        next_mv.identity_epoch,
+                    );
+                    let promoted_slot_id = next_slot_meta.as_ref().map(|(sid, _)| sid.clone());
+                    let next_identity = next_slot_meta.and_then(|(_, id)| id);
                     match next_identity.as_ref().map(|id| ops.verify_identity(id)) {
                         Some(crate::platform::win32::IdentityVerification::Match) => {
-                            let orig = if next_mv.kind.is_group_rollback() {
-                                None
-                            } else {
-                                inner
-                                    .dock_runtime
-                                    .original_state(next_mv.hwnd, next_mv.identity_epoch)
-                                    .copied()
-                            };
-                            ops.dispatch_move(&next_mv, orig.as_ref());
+                            resume_actions.push(DockDispatchAction::DispatchMove(next_mv));
                             reservations_changed = true;
                         }
                         Some(
@@ -831,187 +795,78 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                                 next_mv.identity_epoch,
                                 false,
                             );
-                            let matching_vis_slots: Vec<String> = inner
-                                .dock_runtime
-                                .visibility_tokens
-                                .iter()
-                                .filter(|(_, tok)| tok.hwnd == next_mv.hwnd)
-                                .map(|(sid, _)| sid.clone())
-                                .collect();
-                            for sid in matching_vis_slots {
-                                let _ = on_visibility_identity_gone(
-                                    &mut inner.dock_runtime,
-                                    &sid,
-                                    next_mv.hwnd,
-                                );
-                            }
-                            let (gm, rbm) = handle_active_group_tx_on_identity_gone(
+                            resume_actions.push(DockDispatchAction::IdentityGone {
+                                slot_id: promoted_slot_id,
+                                hwnd: next_mv.hwnd,
+                                layout_generation: next_mv.layout_generation,
+                            });
+                        }
+                        Some(crate::platform::win32::IdentityVerification::QueryFailure) => {
+                            // Transient identity-query failure: retain the promoted move in
+                            // `queue.active` as `awaiting_dispatch` so bounded ticks retry
+                            // identity verification and dispatch once `Match` returns (or
+                            // cancel cleanly at `deadline` if QueryFailure persists).
+                            let _ = super::dock::coordinator::handle_identity_verification(
                                 &mut inner.dock_runtime,
                                 &mut inner.dock_ownership,
+                                raw_area,
                                 next_mv.hwnd,
-                                |id| ops.verify_identity(id),
-                                |h| ops.observe(h).map(|o| o.visible),
-                                now,
+                                next_mv.identity_epoch,
+                                crate::platform::win32::IdentityVerification::QueryFailure,
                             );
-                            if gm {
-                                for mv in rbm {
-                                    let orig = if mv.kind.is_group_rollback() {
-                                        None
-                                    } else {
-                                        inner
-                                            .dock_runtime
-                                            .original_state(mv.hwnd, mv.identity_epoch)
-                                            .copied()
-                                    };
-                                    ops.dispatch_move(&mv, orig.as_ref());
-                                }
+                            if let Some(m) = inner.dock_runtime.queue.active_mut(next_mv.hwnd) {
+                                m.awaiting_dispatch = true;
+                                m.next_verify_at = (now
+                                    + std::time::Duration::from_millis(
+                                        crate::core::dock::DEFAULT_VERIFY_INTERVAL_MS,
+                                    ))
+                                .min(m.deadline);
                             }
-                            let outcome = record_relayout_slot_failed(
-                                &mut inner.dock_runtime,
-                                raw_area,
-                                next_mv.layout_generation,
-                                next_mv.hwnd,
-                                promoted_slot_id.as_deref(),
-                            );
-                            handle_relayout_outcome(
-                                inner,
-                                shutdown,
-                                raw_area,
-                                outcome,
-                                now,
-                                ops,
-                                &mut reservations_changed,
-                            );
-                            inner.dock_runtime.prune_superseded_in_flight();
-                            inner.dock_runtime.prune_stale_transaction_identities();
                             reservations_changed = true;
-                            relative_reconcile_needed = true;
                         }
-                        Some(crate::platform::win32::IdentityVerification::QueryFailure) | None => {
-                            if next_identity.is_some() {
-                                let _ = super::dock::coordinator::handle_identity_verification(
-                                    &mut inner.dock_runtime,
-                                    &mut inner.dock_ownership,
-                                    raw_area,
-                                    next_mv.hwnd,
-                                    next_mv.identity_epoch,
-                                    crate::platform::win32::IdentityVerification::QueryFailure,
-                                );
-                            }
+                        None => {
                             let _ = inner.dock_runtime.queue.clear_if_identity_gone_scoped(
                                 next_mv.hwnd,
                                 next_mv.tx_id,
                                 next_mv.identity_epoch,
                                 false,
                             );
-                            let (gm, rbm) = advance_active_group_tx_on_failed(
-                                &mut inner.dock_runtime,
-                                &mut inner.dock_ownership,
-                                next_mv.hwnd,
-                                next_mv.tx_id,
-                                false,
-                                false,
-                                |id| ops.verify_identity(id),
-                                |h| ops.observe(h).map(|o| o.visible),
-                                now,
-                            );
-                            if gm {
-                                for mv in rbm {
-                                    let orig = if mv.kind.is_group_rollback() {
-                                        None
-                                    } else {
-                                        inner
-                                            .dock_runtime
-                                            .original_state(mv.hwnd, mv.identity_epoch)
-                                            .copied()
-                                    };
-                                    ops.dispatch_move(&mv, orig.as_ref());
-                                }
-                            }
-                            let outcome = record_relayout_slot_failed(
-                                &mut inner.dock_runtime,
-                                raw_area,
-                                next_mv.layout_generation,
-                                next_mv.hwnd,
-                                promoted_slot_id.as_deref(),
-                            );
-                            handle_relayout_outcome(
-                                inner,
-                                shutdown,
-                                raw_area,
-                                outcome,
-                                now,
-                                ops,
-                                &mut reservations_changed,
-                            );
                             inner.dock_runtime.prune_superseded_in_flight();
                             inner.dock_runtime.prune_stale_transaction_identities();
-                            reservations_changed = true;
+                            resume_actions.push(DockDispatchAction::MoveCancelled {
+                                slot_id: promoted_slot_id,
+                                tx_id: next_mv.tx_id,
+                                hwnd: next_mv.hwnd,
+                                layout_generation: next_mv.layout_generation,
+                            });
                         }
                     }
                 }
             }
             super::dock::group_tx::SuspendedReconcileAction::Quarantined { hwnd, tx_id } => {
-                let (group_matched, rb_moves) = advance_active_group_tx_on_failed(
-                    &mut inner.dock_runtime,
-                    &mut inner.dock_ownership,
-                    hwnd,
+                inner
+                    .dock_runtime
+                    .schedule_quarantine_check(now + super::dock::QUARANTINE_RECONCILE_INTERVAL);
+                resume_actions.push(DockDispatchAction::MoveQuarantined {
+                    slot_id: prior_slot_id,
                     tx_id,
-                    false,
-                    true,
-                    |id| ops.verify_identity(id),
-                    |h| ops.observe(h).map(|o| o.visible),
-                    now,
-                );
-                if group_matched {
-                    for mv in rb_moves {
-                        let orig = if mv.kind.is_group_rollback() {
-                            None
-                        } else {
-                            inner
-                                .dock_runtime
-                                .original_state(mv.hwnd, mv.identity_epoch)
-                                .copied()
-                        };
-                        ops.dispatch_move(&mv, orig.as_ref());
-                    }
-                    reservations_changed = true;
-                }
+                    hwnd,
+                    layout_generation: suspended_snap
+                        .as_ref()
+                        .map(|m| m.layout_generation)
+                        .unwrap_or(0),
+                    exclusion: None,
+                });
             }
             super::dock::group_tx::SuspendedReconcileAction::ReleasedGone { hwnd } => {
-                let matching_vis_slots: Vec<String> = inner
-                    .dock_runtime
-                    .visibility_tokens
-                    .iter()
-                    .filter(|(_, tok)| tok.hwnd == hwnd)
-                    .map(|(sid, _)| sid.clone())
-                    .collect();
-                for sid in matching_vis_slots {
-                    let _ = on_visibility_identity_gone(&mut inner.dock_runtime, &sid, hwnd);
-                }
-                let (group_matched, rb_moves) = handle_active_group_tx_on_identity_gone(
-                    &mut inner.dock_runtime,
-                    &mut inner.dock_ownership,
+                resume_actions.push(DockDispatchAction::IdentityGone {
+                    slot_id: prior_slot_id,
                     hwnd,
-                    |id| ops.verify_identity(id),
-                    |h| ops.observe(h).map(|o| o.visible),
-                    now,
-                );
-                if group_matched {
-                    for mv in rb_moves {
-                        let orig = if mv.kind.is_group_rollback() {
-                            None
-                        } else {
-                            inner
-                                .dock_runtime
-                                .original_state(mv.hwnd, mv.identity_epoch)
-                                .copied()
-                        };
-                        ops.dispatch_move(&mv, orig.as_ref());
-                    }
-                    reservations_changed = true;
-                }
-                relative_reconcile_needed = true;
+                    layout_generation: suspended_snap
+                        .as_ref()
+                        .map(|m| m.layout_generation)
+                        .unwrap_or(0),
+                });
             }
             super::dock::group_tx::SuspendedReconcileAction::ExtendedObservation { .. }
             | super::dock::group_tx::SuspendedReconcileAction::NoOp => {}
@@ -1030,7 +885,21 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
 
     state_changed |= step.state_changed;
 
-    for action in step.actions {
+    let active_group_tx_is_superseded =
+        |runtime: &super::dock::DockRuntime, hwnd: isize, tx_id: Option<u64>| -> bool {
+            runtime.active_group_transactions.values().any(|tx| {
+                let matches_tx = match tx_id {
+                    Some(tid) => tx.tracks_move(hwnd, tid),
+                    None => tx.active_tx_id_for_hwnd(hwnd).is_some(),
+                };
+                matches_tx
+                    && (tx.stale_generation_aborted
+                        || tx.key.topology_gen != runtime.topology_gen
+                        || (tx.key.apply_epoch != 0 && tx.key.apply_epoch != runtime.apply_epoch))
+            })
+        };
+
+    for action in resume_actions.into_iter().chain(step.actions) {
         if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
             inner.dock_runtime.begin_shutdown();
             break;
@@ -1075,36 +944,42 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 clamped,
                 stale_generation,
             } => {
-                // Route into any active Stage 2 group transaction tracking (hwnd, tx_id).
-                // Clamped or out-of-tolerance settlements NEVER advance the barrier and
-                // trigger compensating rollback instead.
-                if !stale_generation {
-                    let (group_matched, group_moves) = advance_active_group_tx_on_settled(
-                        &mut inner.dock_runtime,
-                        &mut inner.dock_ownership,
-                        hwnd,
-                        tx_id,
-                        landed,
-                        clamped,
-                        |id| ops.verify_identity(id),
-                        |h| ops.observe(h).map(|o| o.visible),
-                        now,
-                    );
-                    if group_matched {
-                        for mv in group_moves {
-                            let orig = if mv.kind.is_group_rollback() {
-                                None
-                            } else {
-                                inner
-                                    .dock_runtime
-                                    .original_state(mv.hwnd, mv.identity_epoch)
-                                    .copied()
-                            };
-                            ops.dispatch_move(&mv, orig.as_ref());
-                        }
-                        reservations_changed = true;
-                        state_changed = true;
+                // Route into any active Stage 2 group transaction tracking (hwnd, tx_id),
+                // including stale generations so superseded transactions drain/roll back and
+                // trigger automatic reconciliation of the newer Apply once rollback completes.
+                let active_groups_before = inner.dock_runtime.active_group_transactions.len();
+                let was_superseded =
+                    active_group_tx_is_superseded(&inner.dock_runtime, hwnd, Some(tx_id));
+                let (group_matched, group_moves) = advance_active_group_tx_on_settled(
+                    &mut inner.dock_runtime,
+                    &mut inner.dock_ownership,
+                    hwnd,
+                    tx_id,
+                    landed,
+                    clamped,
+                    |id| ops.verify_identity(id),
+                    |h| ops.observe(h).map(|o| o.visible),
+                    now,
+                );
+                if group_matched {
+                    for mv in group_moves {
+                        let orig = if mv.kind.is_group_rollback() {
+                            None
+                        } else {
+                            inner
+                                .dock_runtime
+                                .original_state(mv.hwnd, mv.identity_epoch)
+                                .copied()
+                        };
+                        ops.dispatch_move(&mv, orig.as_ref());
                     }
+                    if was_superseded
+                        && inner.dock_runtime.active_group_transactions.len() < active_groups_before
+                    {
+                        relative_reconcile_needed = true;
+                    }
+                    reservations_changed = true;
+                    state_changed = true;
                 }
 
                 // Route into any visibility-follow token tracking (hwnd, tx_id).
@@ -1185,6 +1060,9 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 layout_generation,
                 ..
             } => {
+                let active_groups_before = inner.dock_runtime.active_group_transactions.len();
+                let was_superseded =
+                    active_group_tx_is_superseded(&inner.dock_runtime, hwnd, Some(tx_id));
                 let (group_matched, rb_moves) = advance_active_group_tx_on_failed(
                     &mut inner.dock_runtime,
                     &mut inner.dock_ownership,
@@ -1207,6 +1085,11 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                                 .copied()
                         };
                         ops.dispatch_move(&mv, orig.as_ref());
+                    }
+                    if was_superseded
+                        && inner.dock_runtime.active_group_transactions.len() < active_groups_before
+                    {
+                        relative_reconcile_needed = true;
                     }
                     state_changed = true;
                 }
@@ -1241,6 +1124,9 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 hwnd,
                 layout_generation,
             } => {
+                let active_groups_before = inner.dock_runtime.active_group_transactions.len();
+                let was_superseded =
+                    active_group_tx_is_superseded(&inner.dock_runtime, hwnd, Some(tx_id));
                 let (group_matched, rb_moves) = advance_active_group_tx_on_failed(
                     &mut inner.dock_runtime,
                     &mut inner.dock_ownership,
@@ -1263,6 +1149,11 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                                 .copied()
                         };
                         ops.dispatch_move(&mv, orig.as_ref());
+                    }
+                    if was_superseded
+                        && inner.dock_runtime.active_group_transactions.len() < active_groups_before
+                    {
+                        relative_reconcile_needed = true;
                     }
                     state_changed = true;
                 }
@@ -8403,16 +8294,28 @@ mod tests {
         };
 
         // Case A (9201): promoted move identity is ConfirmedGoneOrReplaced -> must NOT dispatch, must release ownership.
-        // Case B (9202): promoted move identity is QueryFailure -> must NOT dispatch, must preserve ownership.
-        // Case C (9203): promoted move identity is Match -> MUST dispatch.
+        // Case B (9202): promoted move identity hits transient QueryFailure -> must NOT dispatch or discard;
+        //                retained as awaiting_dispatch and automatically dispatches once Match returns.
+        // Case C (9203): promoted move identity is Match -> MUST dispatch immediately.
+        // Case D (9204): promoted move identity hits persistent QueryFailure -> never dispatches,
+        //                cancels cleanly at deadline while preserving ownership.
         for &(hwnd, slot_id, promoted_verdict) in &[
             (
                 9201_isize,
                 "s_gone",
                 IdentityVerification::ConfirmedGoneOrReplaced,
             ),
-            (9202_isize, "s_qf", IdentityVerification::QueryFailure),
+            (
+                9202_isize,
+                "s_qf_recover",
+                IdentityVerification::QueryFailure,
+            ),
             (9203_isize, "s_ok", IdentityVerification::Match),
+            (
+                9204_isize,
+                "s_qf_expire",
+                IdentityVerification::QueryFailure,
+            ),
         ] {
             let ep1 = inner.dock_runtime.next_identity_epoch();
             let ep2 = inner.dock_runtime.next_identity_epoch();
@@ -8454,13 +8357,14 @@ mod tests {
             ops.id_results.insert((hwnd, id2.pid), promoted_verdict);
         }
 
+        let t1 = t0 + Duration::from_millis(50);
         run_dock_verification_tick_with(
             &mut inner,
             &notifier,
             &shutdown,
             &sse_tx,
             &mut last_zones,
-            t0 + Duration::from_millis(50),
+            t1,
             &mut ops,
         );
 
@@ -8472,19 +8376,813 @@ mod tests {
         assert!(inner.dock_runtime.queue.active(9201).is_none());
         assert!(!inner.dock_ownership.is_dock_protected(9201));
 
-        // Case B: QueryFailure -> NOT dispatched, queue cleared fail-closed, ownership preserved.
+        // Case B: transient QueryFailure -> NOT dispatched, RETAINED as awaiting_dispatch, ownership preserved.
         assert!(
             !ops.dispatched.iter().any(|(h, _)| *h == 9202),
-            "QueryFailure promoted move must NEVER dispatch"
+            "QueryFailure promoted move must NOT dispatch while identity query fails"
         );
-        assert!(inner.dock_runtime.queue.active(9202).is_none());
+        assert!(
+            inner
+                .dock_runtime
+                .queue
+                .active(9202)
+                .is_some_and(|m| m.awaiting_dispatch),
+            "transient QueryFailure must retain promoted move for bounded recovery"
+        );
         assert!(inner.dock_ownership.is_dock_protected(9202));
 
-        // Case C: Match -> dispatched and active in queue.
+        // Case C: Match -> dispatched immediately and active in queue.
         assert!(
             ops.dispatched.iter().any(|(h, _)| *h == 9203),
             "Match promoted move must dispatch"
         );
-        assert!(inner.dock_runtime.queue.active(9203).is_some());
+        assert!(inner
+            .dock_runtime
+            .queue
+            .active(9203)
+            .is_some_and(|m| !m.awaiting_dispatch));
+
+        // Case D: persistent QueryFailure -> retained as awaiting_dispatch before deadline.
+        assert!(!ops.dispatched.iter().any(|(h, _)| *h == 9204));
+        assert!(inner
+            .dock_runtime
+            .queue
+            .active(9204)
+            .is_some_and(|m| m.awaiting_dispatch));
+
+        // Now transient QueryFailure on 9202 clears -> Match on next bounded tick dispatches 9202!
+        ops.id_results
+            .insert((9202, (9202 * 10 + 2) as u32), IdentityVerification::Match);
+        let t2 = t1 + Duration::from_millis(40);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t2,
+            &mut ops,
+        );
+        assert!(
+            ops.dispatched.iter().any(|(h, _)| *h == 9202),
+            "recovered promoted move must automatically dispatch once Match returns"
+        );
+        assert!(inner
+            .dock_runtime
+            .queue
+            .active(9202)
+            .is_some_and(|m| !m.awaiting_dispatch));
+        // Case D still un-dispatched before deadline.
+        assert!(!ops.dispatched.iter().any(|(h, _)| *h == 9204));
+        assert!(inner.dock_runtime.queue.active(9204).is_some());
+
+        // Advance past bounded deadline -> Case D cancels cleanly without dispatching and preserves ownership.
+        let t3 = t1 + Duration::from_millis(700);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t3,
+            &mut ops,
+        );
+        assert!(
+            !ops.dispatched.iter().any(|(h, _)| *h == 9204),
+            "persistent QueryFailure promoted move must NEVER dispatch"
+        );
+        assert!(
+            inner.dock_runtime.queue.active(9204).is_none(),
+            "persistent QueryFailure awaiting_dispatch move must cancel cleanly at deadline"
+        );
+        assert!(inner.dock_ownership.is_dock_protected(9204));
+    }
+
+    #[test]
+    fn worker_resume_settled_detach_runs_full_cleanup_and_restarts_deferred_replacement() {
+        use crate::api::dock::coordinator::detach_relative_binding;
+        use crate::api::dock::group_tx::{
+            reconcile_relative_groups_for_config_with_native_gate, PreTxWindowState,
+            ResolvedRelativeWindow,
+        };
+        use crate::api::dock::RelativeBinding;
+        use crate::core::config::{
+            AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, AppConfig, DockAnchorRef,
+            DockAnchorTargetSpec, DockConfig, DockLength, DockOffset, DockPlacement,
+            DockSlotConfig, DockTargetSpec, EdgeAlignment, EdgeRelation, EdgeSpan,
+            MakeRoomSplitPrecedence, RelativeDestination, RelativeGeometry,
+        };
+        use crate::core::dock::{DockOwnerKey, DockSide, MonitorInfo, ObservedWindowState};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{IdentityVerification, OriginalWindowState, WindowIdentity};
+        use std::collections::HashMap;
+        use std::sync::OnceLock;
+        use std::time::Duration;
+
+        let raw = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let monitors = vec![MonitorInfo {
+            display_name: r"\\.\DISPLAY1".into(),
+            monitor_rect: raw,
+            work_area: raw,
+            is_primary: true,
+        }];
+        let ident = |hwnd: isize| WindowIdentity {
+            hwnd,
+            pid: hwnd as u32,
+            process_creation_time: 100,
+            exe_path_normalized: format!("app_{hwnd}.exe"),
+            class_name: "TestWindow".into(),
+        };
+
+        struct ResumeDetachOps {
+            rects: HashMap<isize, Rect>,
+            monitors: Vec<MonitorInfo>,
+            raw: Rect,
+            reconcile_calls: usize,
+            dispatched: Vec<(isize, u64)>,
+        }
+
+        impl DockWorkerOps for ResumeDetachOps {
+            fn observe(&self, hwnd: isize) -> Option<ObservedWindowState> {
+                self.rects
+                    .get(&hwnd)
+                    .copied()
+                    .map(ObservedWindowState::rect_only)
+            }
+            fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+                IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                mv: &crate::core::dock::PendingMove,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+                self.dispatched.push((mv.hwnd, mv.tx_id));
+                self.rects.insert(mv.hwnd, mv.desired_visible);
+            }
+            fn retry_move(
+                &mut self,
+                hwnd: isize,
+                next_outer: Rect,
+                _topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+                self.rects.insert(hwnd, next_outer);
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
+            fn reconcile_relative_groups(
+                &mut self,
+                inner: &mut Inner,
+                notifier: &NativeNotifier,
+                shutdown: &ShutdownHandle,
+                now: Instant,
+            ) {
+                if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+                    return;
+                }
+                self.reconcile_calls += 1;
+                let next_dock = inner.matching_dock_config();
+                let epoch = inner.dock_runtime.apply_epoch;
+                let raw = self.raw;
+                let moves = reconcile_relative_groups_for_config_with_native_gate(
+                    &mut inner.dock_runtime,
+                    &mut inner.dock_ownership,
+                    &next_dock,
+                    epoch,
+                    &self.monitors,
+                    Some(raw),
+                    |_| {
+                        Some(ResolvedRelativeWindow {
+                            identity: WindowIdentity {
+                                hwnd: 9300,
+                                pid: 9300,
+                                process_creation_time: 100,
+                                exe_path_normalized: "app_9300.exe".into(),
+                                class_name: "TestWindow".into(),
+                            },
+                            identity_epoch: 0,
+                            current_rect: Rect {
+                                x: 0,
+                                y: 0,
+                                w: 700,
+                                h: 800,
+                            },
+                            pre_tx_state: PreTxWindowState::default(),
+                            original_state: None,
+                            origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                        })
+                    },
+                    |_| {
+                        Some(ResolvedRelativeWindow {
+                            identity: WindowIdentity {
+                                hwnd: 9302,
+                                pid: 9302,
+                                process_creation_time: 100,
+                                exe_path_normalized: "app_9302.exe".into(),
+                                class_name: "TestWindow".into(),
+                            },
+                            identity_epoch: 0,
+                            current_rect: Rect {
+                                x: 1100,
+                                y: 100,
+                                w: 300,
+                                h: 500,
+                            },
+                            pre_tx_state: PreTxWindowState::default(),
+                            original_state: Some(OriginalWindowState::from_visible_rect(
+                                Rect {
+                                    x: 1100,
+                                    y: 100,
+                                    w: 300,
+                                    h: 500,
+                                },
+                                false,
+                                false,
+                                false,
+                            )),
+                            origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                        })
+                    },
+                    |id| self.verify_identity(id),
+                    |hw| {
+                        let _ = notifier;
+                        let _ = hw;
+                        true
+                    },
+                    now,
+                );
+                for mv in moves {
+                    let orig = if mv.kind.is_group_rollback() {
+                        None
+                    } else {
+                        inner
+                            .dock_runtime
+                            .original_state(mv.hwnd, mv.identity_epoch)
+                            .copied()
+                    };
+                    self.dispatch_move(&mv, orig.as_ref());
+                }
+            }
+        }
+
+        let mut inner = Inner::new(AppConfig::default());
+        let queue = Arc::new(NativeQueue::new());
+        let hwnd_lock = Arc::new(OnceLock::new());
+        let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            hwnd_lock,
+            tokio::sync::watch::Sender::new(false),
+        );
+        let (sse_tx, _sse_rx) = broadcast::channel::<String>(16);
+        let mut last_zones = Vec::new();
+        let t0 = Instant::now();
+
+        let old_orig = Rect {
+            x: 60,
+            y: 60,
+            w: 320,
+            h: 420,
+        };
+        let old_epoch = inner.dock_runtime.next_identity_epoch();
+        inner.dock_runtime.capture_original_state_once(
+            9301,
+            old_epoch,
+            OriginalWindowState::from_visible_rect(old_orig, false, false, false),
+        );
+        inner
+            .dock_ownership
+            .claim_tentative_owner(9301, DockOwnerKey::Slot("comp_res".into()))
+            .unwrap();
+        inner
+            .dock_ownership
+            .commit_owner(&DockOwnerKey::Slot("comp_res".into()));
+        inner.dock_runtime.relative_bindings.insert(
+            "comp_res".into(),
+            RelativeBinding {
+                owner_key: DockOwnerKey::Slot("comp_res".into()),
+                hwnd: 9301,
+                identity_epoch: old_epoch,
+                identity: ident(9301),
+            },
+        );
+
+        let dock_new = DockConfig {
+            enabled: true,
+            app_anchors: vec![AppAnchorConfig {
+                id: "anc_res".into(),
+                name: "Browser".into(),
+                matcher: DockAnchorTargetSpec {
+                    exe_path: "browser.exe".into(),
+                    ..Default::default()
+                },
+                mode: AppAnchorMode::Observe,
+                split_precedence: MakeRoomSplitPrecedence::LeftRightFirst,
+                min_target_width_px: 400,
+                min_target_height_px: 300,
+            }],
+            slots: vec![DockSlotConfig {
+                id: "comp_res".into(),
+                enabled: true,
+                target: DockTargetSpec {
+                    exe_path: "new_app.exe".into(),
+                    ..Default::default()
+                },
+                placement: DockPlacement::Relative {
+                    anchor: DockAnchorRef::App {
+                        anchor_id: "anc_res".into(),
+                    },
+                    geometry: RelativeGeometry::Edge {
+                        relation: EdgeRelation::Outside,
+                        side: DockSide::Right,
+                        thickness: DockLength::Px(300),
+                        span: EdgeSpan::Stretch,
+                        alignment: EdgeAlignment::Start,
+                        along_offset: DockOffset::default(),
+                        gap: DockLength::Px(0),
+                    },
+                    destination: RelativeDestination::AnchorMonitor,
+                    min_width_px: 200,
+                    min_height_px: 200,
+                    hide_with_target: false,
+                    on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+                },
+                ..DockSlotConfig::default()
+            }],
+            ..DockConfig::default()
+        };
+        let _epoch = inner.begin_dock_apply_epoch(&dock_new);
+
+        let detach_mv = detach_relative_binding(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            "comp_res",
+            Rect {
+                x: 700,
+                y: 0,
+                w: 300,
+                h: 800,
+            },
+            0,
+            |_| IdentityVerification::Match,
+            t0,
+        )
+        .expect("old window 9301 must enqueue DetachRestore");
+
+        // Suspend the in-flight DetachRestore while paused.
+        assert!(inner
+            .dock_runtime
+            .queue
+            .suspend_active_for_verify(9301, detach_mv.tx_id));
+
+        let mut ops = ResumeDetachOps {
+            rects: HashMap::from([(9301, detach_mv.desired_visible)]),
+            monitors,
+            raw,
+            reconcile_calls: 0,
+            dispatched: Vec::new(),
+        };
+
+        // Single resume tick: PriorSettled on suspended DetachRestore must run full detach
+        // cleanup (release 9301 ownership, clear old relative_binding) AND auto-restart 9302!
+        let t1 = t0 + Duration::from_millis(60);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t1,
+            &mut ops,
+        );
+
+        assert!(
+            !inner.dock_ownership.is_dock_protected(9301),
+            "completed suspended DetachRestore must release old ownership"
+        );
+        assert_eq!(
+            ops.reconcile_calls, 1,
+            "completed suspended DetachRestore must auto-trigger relative reconciliation"
+        );
+        assert!(ops.dispatched.iter().any(|(h, _)| *h == 9302));
+
+        // Two more ticks settle 9302 and commit the replacement automatically.
+        let t2 = t1 + Duration::from_millis(60);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t2,
+            &mut ops,
+        );
+        let t3 = t2 + Duration::from_millis(30);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t3,
+            &mut ops,
+        );
+
+        assert!(inner.dock_runtime.active_group_transactions.is_empty());
+        assert_eq!(
+            inner
+                .dock_runtime
+                .relative_bindings
+                .get("comp_res")
+                .map(|b| b.hwnd),
+            Some(9302)
+        );
+        assert!(inner.dock_runtime.pending_apply_slots.is_empty());
+        assert!(inner.dock_runtime.pending_apply_anchors.is_empty());
+    }
+
+    #[test]
+    fn worker_superseded_group_rollback_completion_auto_reconciles_newer_apply() {
+        use crate::api::dock::group_tx::{
+            reconcile_relative_groups_for_config_with_native_gate, PreTxWindowState,
+            ResolvedRelativeWindow,
+        };
+        use crate::core::config::{
+            AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, AppConfig, DockAnchorRef,
+            DockAnchorTargetSpec, DockConfig, DockLength, DockOffset, DockPlacement,
+            DockSlotConfig, DockTargetSpec, EdgeAlignment, EdgeRelation, EdgeSpan,
+            MakeRoomSplitPrecedence, RelativeDestination, RelativeGeometry,
+        };
+        use crate::core::dock::{DockSide, MonitorInfo, ObservedWindowState};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{IdentityVerification, OriginalWindowState, WindowIdentity};
+        use std::collections::HashMap;
+        use std::sync::OnceLock;
+        use std::time::Duration;
+
+        let raw = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let monitors = vec![MonitorInfo {
+            display_name: r"\\.\DISPLAY1".into(),
+            monitor_rect: raw,
+            work_area: raw,
+            is_primary: true,
+        }];
+
+        struct SupersedeOps {
+            rects: HashMap<isize, Rect>,
+            monitors: Vec<MonitorInfo>,
+            raw: Rect,
+            reconcile_calls: usize,
+            dispatched: Vec<(isize, u64)>,
+        }
+
+        impl DockWorkerOps for SupersedeOps {
+            fn observe(&self, hwnd: isize) -> Option<ObservedWindowState> {
+                self.rects
+                    .get(&hwnd)
+                    .copied()
+                    .map(ObservedWindowState::rect_only)
+            }
+            fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+                IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                mv: &crate::core::dock::PendingMove,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+                self.dispatched.push((mv.hwnd, mv.tx_id));
+                self.rects.insert(mv.hwnd, mv.desired_visible);
+            }
+            fn retry_move(
+                &mut self,
+                hwnd: isize,
+                next_outer: Rect,
+                _topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+                self.rects.insert(hwnd, next_outer);
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
+            fn reconcile_relative_groups(
+                &mut self,
+                inner: &mut Inner,
+                notifier: &NativeNotifier,
+                shutdown: &ShutdownHandle,
+                now: Instant,
+            ) {
+                if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+                    return;
+                }
+                self.reconcile_calls += 1;
+                let next_dock = inner.matching_dock_config();
+                let epoch = inner.dock_runtime.apply_epoch;
+                let raw = self.raw;
+                let moves = reconcile_relative_groups_for_config_with_native_gate(
+                    &mut inner.dock_runtime,
+                    &mut inner.dock_ownership,
+                    &next_dock,
+                    epoch,
+                    &self.monitors,
+                    Some(raw),
+                    |_| {
+                        Some(ResolvedRelativeWindow {
+                            identity: WindowIdentity {
+                                hwnd: 9400,
+                                pid: 9400,
+                                process_creation_time: 100,
+                                exe_path_normalized: "browser.exe".into(),
+                                class_name: "TestWindow".into(),
+                            },
+                            identity_epoch: 0,
+                            current_rect: Rect {
+                                x: 0,
+                                y: 0,
+                                w: 700,
+                                h: 800,
+                            },
+                            pre_tx_state: PreTxWindowState::default(),
+                            original_state: None,
+                            origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                        })
+                    },
+                    |slot| {
+                        let (hwnd, exe, rect) = if slot.target.exe_path == "app_v1.exe" {
+                            (
+                                9401_isize,
+                                "app_v1.exe",
+                                Rect {
+                                    x: 1000,
+                                    y: 50,
+                                    w: 300,
+                                    h: 500,
+                                },
+                            )
+                        } else {
+                            (
+                                9402_isize,
+                                "app_v2.exe",
+                                Rect {
+                                    x: 1200,
+                                    y: 80,
+                                    w: 320,
+                                    h: 520,
+                                },
+                            )
+                        };
+                        Some(ResolvedRelativeWindow {
+                            identity: WindowIdentity {
+                                hwnd,
+                                pid: hwnd as u32,
+                                process_creation_time: 100,
+                                exe_path_normalized: exe.into(),
+                                class_name: "TestWindow".into(),
+                            },
+                            identity_epoch: 0,
+                            current_rect: rect,
+                            pre_tx_state: PreTxWindowState::default(),
+                            original_state: Some(OriginalWindowState::from_visible_rect(
+                                rect, false, false, false,
+                            )),
+                            origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                        })
+                    },
+                    |id| self.verify_identity(id),
+                    |hw| {
+                        let _ = notifier;
+                        let _ = hw;
+                        true
+                    },
+                    now,
+                );
+                for mv in moves {
+                    let orig = if mv.kind.is_group_rollback() {
+                        None
+                    } else {
+                        inner
+                            .dock_runtime
+                            .original_state(mv.hwnd, mv.identity_epoch)
+                            .copied()
+                    };
+                    self.dispatch_move(&mv, orig.as_ref());
+                }
+            }
+        }
+
+        let make_dock = |exe: &str, thickness: i32| DockConfig {
+            enabled: true,
+            app_anchors: vec![AppAnchorConfig {
+                id: "anc_sup".into(),
+                name: "Browser".into(),
+                matcher: DockAnchorTargetSpec {
+                    exe_path: "browser.exe".into(),
+                    ..Default::default()
+                },
+                mode: AppAnchorMode::Observe,
+                split_precedence: MakeRoomSplitPrecedence::LeftRightFirst,
+                min_target_width_px: 400,
+                min_target_height_px: 300,
+            }],
+            slots: vec![DockSlotConfig {
+                id: "comp_sup".into(),
+                enabled: true,
+                target: DockTargetSpec {
+                    exe_path: exe.into(),
+                    ..Default::default()
+                },
+                placement: DockPlacement::Relative {
+                    anchor: DockAnchorRef::App {
+                        anchor_id: "anc_sup".into(),
+                    },
+                    geometry: RelativeGeometry::Edge {
+                        relation: EdgeRelation::Outside,
+                        side: DockSide::Right,
+                        thickness: DockLength::Px(thickness),
+                        span: EdgeSpan::Stretch,
+                        alignment: EdgeAlignment::Start,
+                        along_offset: DockOffset::default(),
+                        gap: DockLength::Px(0),
+                    },
+                    destination: RelativeDestination::AnchorMonitor,
+                    min_width_px: 200,
+                    min_height_px: 200,
+                    hide_with_target: false,
+                    on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+                },
+                ..DockSlotConfig::default()
+            }],
+            ..DockConfig::default()
+        };
+
+        let mut inner = Inner::new(AppConfig::default());
+        let queue = Arc::new(NativeQueue::new());
+        let hwnd_lock = Arc::new(OnceLock::new());
+        let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            hwnd_lock,
+            tokio::sync::watch::Sender::new(false),
+        );
+        let (sse_tx, _sse_rx) = broadcast::channel::<String>(16);
+        let mut last_zones = Vec::new();
+        let t0 = Instant::now();
+
+        let mut ops = SupersedeOps {
+            rects: HashMap::new(),
+            monitors,
+            raw,
+            reconcile_calls: 0,
+            dispatched: Vec::new(),
+        };
+
+        // Apply #1: starts group tx moving 9401 (in-flight).
+        let dock_v1 = make_dock("app_v1.exe", 300);
+        let _ep1 = inner.begin_dock_apply_epoch(&dock_v1);
+        ops.reconcile_relative_groups(&mut inner, &notifier, &shutdown, t0);
+        assert_eq!(ops.reconcile_calls, 1);
+        assert!(ops.dispatched.iter().any(|(h, _)| *h == 9401));
+        assert!(inner
+            .dock_runtime
+            .active_group_transactions
+            .contains_key("anc_sup"));
+
+        // Apply #2 supersedes Apply #1 while 9401 is still in-flight!
+        let dock_v2 = make_dock("app_v2.exe", 360);
+        let _ep2 = inner.begin_dock_apply_epoch(&dock_v2);
+
+        // Drive ONLY production worker ticks — NO manual reconcile_relative_groups call!
+        // Ticks 1-2: 9401's forward move settles -> detects stale apply_epoch -> dispatches GroupRollback.
+        let t1 = t0 + Duration::from_millis(60);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t1,
+            &mut ops,
+        );
+        let t2 = t1 + Duration::from_millis(30);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t2,
+            &mut ops,
+        );
+        assert!(
+            inner
+                .dock_runtime
+                .queue
+                .active(9401)
+                .is_some_and(|m| m.kind.is_group_rollback()),
+            "superseded Apply #1 must dispatch GroupRollback for 9401"
+        );
+        assert_eq!(
+            ops.reconcile_calls, 1,
+            "newer Apply #2 must not start before superseded rollback completes"
+        );
+
+        // Ticks 3-4: 9401's GroupRollback settles -> superseded group tx finishes ->
+        // worker MUST automatically reconcile Apply #2 and dispatch 9402!
+        let t3 = t2 + Duration::from_millis(60);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t3,
+            &mut ops,
+        );
+        let t4 = t3 + Duration::from_millis(30);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t4,
+            &mut ops,
+        );
+
+        assert_eq!(
+            ops.reconcile_calls, 2,
+            "superseded group rollback completion must automatically trigger reconciliation of Apply #2"
+        );
+        assert!(!inner.dock_ownership.is_dock_protected(9401));
+        assert!(ops.dispatched.iter().any(|(h, _)| *h == 9402));
+
+        // Ticks 5-6: 9402 settles and commits Apply #2 cleanly!
+        let t5 = t4 + Duration::from_millis(60);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t5,
+            &mut ops,
+        );
+        let t6 = t5 + Duration::from_millis(30);
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t6,
+            &mut ops,
+        );
+
+        assert!(inner.dock_runtime.active_group_transactions.is_empty());
+        assert_eq!(
+            inner
+                .dock_runtime
+                .relative_bindings
+                .get("comp_sup")
+                .map(|b| b.hwnd),
+            Some(9402)
+        );
+        assert!(inner.dock_runtime.pending_apply_slots.is_empty());
+        assert!(inner.dock_runtime.pending_apply_anchors.is_empty());
+        assert!(inner
+            .dock_runtime
+            .applied_dock_slots
+            .contains_key("comp_sup"));
+        assert!(inner
+            .dock_runtime
+            .applied_dock_anchors
+            .contains_key("anc_sup"));
     }
 }
