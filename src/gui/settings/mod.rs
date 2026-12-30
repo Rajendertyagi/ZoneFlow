@@ -28,7 +28,7 @@ mod hotkeys;
 mod pages;
 mod sync;
 
-use hotkeys::profile_error_key;
+use hotkeys::{dock_slot_error_key, profile_error_key};
 
 pub(crate) use crate::gui::widgets::section;
 
@@ -73,6 +73,9 @@ pub(crate) struct PendingCloseValues {
     /// Changed per-profile switch hotkeys (F5): (profile name, binding),
     /// empty binding = clear.
     pub profile_hotkeys: Vec<(String, String)>,
+    /// Changed per-dock-slot toggle hotkeys (WP-6): (slot_id, binding),
+    /// empty binding = clear.
+    pub dock_slot_hotkeys: Vec<(String, String)>,
 }
 
 /// Per-field validation errors from the last Apply attempt, keyed by
@@ -104,6 +107,8 @@ pub(crate) enum CaptureTarget {
     App(String),
     /// Per-profile switch hotkey row (F5), keyed by profile name.
     Profile(String),
+    /// Per-dock-slot toggle hotkey row (WP-6), keyed by immutable slot ID.
+    DockSlot(String),
 }
 
 pub struct SettingsForm {
@@ -120,6 +125,10 @@ pub struct SettingsForm {
     profile_hotkey_rows: Vec<(String, Entity<InputState>)>,
     /// Snapshot signature the profile rows were seeded from.
     signature_profile_hotkeys: String,
+    /// Per-dock-slot toggle hotkey rows (WP-6): (slot_id, display_name, is_saved_or_applied, input).
+    dock_hotkey_rows: Vec<(String, String, bool, Entity<InputState>)>,
+    /// Snapshot signature the dock slot hotkey rows were seeded from.
+    signature_dock_hotkeys: String,
     /// Row currently capturing a key combo (Task 5.6/5.10), if any.
     capturing: Option<CaptureTarget>,
     /// Input text before capture started, restored on Esc/cancel.
@@ -217,6 +226,8 @@ impl SettingsForm {
             hotkey_rows: Vec::new(),
             profile_hotkey_rows: Vec::new(),
             signature_profile_hotkeys: String::new(),
+            dock_hotkey_rows: Vec::new(),
+            signature_dock_hotkeys: String::new(),
             capturing: None,
             capture_prev: None,
             capture_focus: cx.focus_handle(),
@@ -487,6 +498,106 @@ impl SettingsForm {
                 }
                 profile_rows_el.push(div().h_4().into_any_element());
                 children.push(section("Profile hotkeys", profile_rows_el));
+
+                // Per-dock-slot toggle hotkeys (WP-6): anchored to Saved/Applied
+                // slot IDs; unsaved Draft-only slots show a disabled hint until saved.
+                let mut dock_rows_el: Vec<AnyElement> = Vec::new();
+                if self.synced && self.dock_hotkey_rows.is_empty() {
+                    dock_rows_el.push(Label::new("No dock slots configured.").into_any_element());
+                }
+                for (slot_id, display_name, is_saved, input) in &self.dock_hotkey_rows {
+                    let capturing_this =
+                        self.capturing == Some(CaptureTarget::DockSlot(slot_id.clone()));
+                    let error = self
+                        .hotkey_errors
+                        .get(&dock_slot_error_key(slot_id))
+                        .cloned()
+                        .or_else(|| {
+                            failures
+                                .get(&format!("dock_toggle:{slot_id}"))
+                                .map(|_| "Failed to register".to_string())
+                        });
+                    let mut name_label = Label::new(display_name.clone()).truncate();
+                    if error.is_some() {
+                        name_label = name_label.text_color(cx.theme().danger);
+                    }
+                    let this_capture = this.clone();
+                    let capture_id = slot_id.clone();
+                    let this_clear = this.clone();
+                    let clear_id = slot_id.clone();
+                    let enabled = self.synced && *is_saved;
+                    let mut col: Vec<AnyElement> = vec![div()
+                        .id(ElementId::Name(format!("dock-hk-row-{slot_id}").into()))
+                        .track_focus(&self.capture_focus)
+                        .h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(crate::gui::metrics::HOTKEY_NAME_W))
+                                .child(name_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(input).disabled(!enabled || capturing_this)),
+                        )
+                        .child(
+                            Button::new(format!("dock-hk-capture-{slot_id}"))
+                                .label(if capturing_this { "Cancel" } else { "Capture" })
+                                .disabled(!enabled)
+                                .on_click(move |_, window, cx| {
+                                    this_capture.update(cx, |f, cx| {
+                                        f.start_capture(
+                                            CaptureTarget::DockSlot(capture_id.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(format!("dock-hk-clear-{slot_id}"))
+                                .label("Clear")
+                                .disabled(!enabled)
+                                .on_click(move |_, window, cx| {
+                                    this_clear.update(cx, |f, cx| {
+                                        if f.capturing
+                                            == Some(CaptureTarget::DockSlot(clear_id.clone()))
+                                        {
+                                            f.cancel_capture(window, cx);
+                                        }
+                                        f.hotkey_errors.remove(&dock_slot_error_key(&clear_id));
+                                        if let Some(input) = f.dock_hotkey_input(&clear_id).cloned()
+                                        {
+                                            input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .into_any_element()];
+                    if !*is_saved {
+                        col.push(
+                            Label::new("Save slot first to bind a live hotkey")
+                                .text_color(cx.theme().muted_foreground)
+                                .into_any_element(),
+                        );
+                    } else if let Some(message) = error {
+                        let err_id = slot_id.clone();
+                        col.push(
+                            div()
+                                .debug_selector(move || format!("dock-hk-error-{err_id}"))
+                                .child(Label::new(message).text_color(cx.theme().danger))
+                                .into_any_element(),
+                        );
+                    }
+                    dock_rows_el.push(div().v_flex().gap_1().children(col).into_any_element());
+                }
+                dock_rows_el.push(div().h_4().into_any_element());
+                children.push(section("Dock hotkeys", dock_rows_el));
 
                 // In-app shortcuts (Task 5.10): same row shape, GPUI
                 // keystroke grammar, comma-separated list per action.

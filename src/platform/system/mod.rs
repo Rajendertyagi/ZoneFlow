@@ -1,13 +1,13 @@
 use crate::core::config::AppConfig;
+use crate::core::contracts::commands::TrayMenuState;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tray_icon::menu::{
     CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-
 /// Shared slot mirroring [`System::failures`] for the API state snapshot.
 ///
 /// Created by `main`, written on the native thread by [`System::register_bindings`]
@@ -36,6 +36,10 @@ pub struct System {
     /// Dynamic profile submenu and its check items (rebuilt on NativeUpdate).
     profiles_submenu: Option<Submenu>,
     profile_items: Vec<CheckMenuItem>,
+    /// Dynamic Docks submenu (`dock_toggle_all` + per-slot `dock:<id>` check items).
+    docks_submenu: Option<Submenu>,
+    dock_toggle_all_item: Option<CheckMenuItem>,
+    dock_slot_items: Vec<CheckMenuItem>,
     /// Disabled header line showing the applied profile only (§4). Selected
     /// state is conveyed by the `•` marker inside the Profiles submenu.
     header_item: Option<MenuItem>,
@@ -84,6 +88,32 @@ impl System {
         menu.append(&profiles_submenu)?;
         menu.append(&PredefinedMenuItem::separator())?;
 
+        // Dynamic Docks submenu. Stable IDs (`dock_toggle_all` and `dock:<slot_id>`)
+        // are matched by exact ID / prefix in `poll()` — never by display label.
+        let docks_submenu = Submenu::new("Docks", true);
+        let dock_toggle_all_item = CheckMenuItem::with_id(
+            MenuId::new("dock_toggle_all"),
+            "Enable Docking",
+            true,
+            cfg.dock.enabled,
+            None,
+        );
+        docks_submenu.append(&dock_toggle_all_item)?;
+        docks_submenu.append(&PredefinedMenuItem::separator())?;
+        let mut dock_slot_items = Vec::new();
+        for slot in &cfg.dock.slots {
+            let item = CheckMenuItem::with_id(
+                MenuId::new(format!("dock:{}", slot.id)),
+                dock_slot_tray_label(&slot.name, &slot.id, None),
+                true,
+                slot.enabled,
+                None,
+            );
+            docks_submenu.append(&item)?;
+            dock_slot_items.push(item);
+        }
+        menu.append(&docks_submenu)?;
+        menu.append(&PredefinedMenuItem::separator())?;
         let i_open = MenuItem::with_id(MenuId::new("open_editor"), "Open editor…", true, None);
         menu.append(&i_open)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -132,6 +162,9 @@ impl System {
             hotkey_failures,
             profiles_submenu: Some(profiles_submenu),
             profile_items,
+            docks_submenu: Some(docks_submenu),
+            dock_toggle_all_item: Some(dock_toggle_all_item),
+            dock_slot_items,
             header_item: Some(header),
             toggle_item: Some(i_toggle),
         };
@@ -229,8 +262,15 @@ impl System {
                 actions.push(Action::ProfileApply(name.to_string()));
                 continue;
             }
+            if let Some(slot_id) = id.strip_prefix("dock:") {
+                if !slot_id.is_empty() {
+                    actions.push(Action::DockToggleSlot(slot_id.to_string()));
+                }
+                continue;
+            }
             match id {
                 "toggle_enabled" => actions.push(Action::ToggleEnabled),
+                "dock_toggle_all" => actions.push(Action::DockToggleAll),
                 "open_editor" => actions.push(Action::OpenEditor),
                 "settings" => actions.push(Action::ShowSettings),
                 "retile" => actions.push(Action::Retile),
@@ -249,15 +289,9 @@ impl System {
     /// the two dimensions stay independently visible (architecture §4). Also
     /// refreshes the header and the Disable/Enable label from the same payload
     /// so a single `RebuildMenu` is a complete, idempotent menu refresh.
-    pub fn rebuild_profiles(
-        &mut self,
-        applied: &str,
-        selected: &str,
-        profiles: &[String],
-        enabled: bool,
-    ) {
+    pub fn rebuild_profiles(&mut self, state: &TrayMenuState) {
         if let Some(header) = self.header_item.as_ref() {
-            header.set_text(header_text(applied));
+            header.set_text(header_text(&state.applied));
         }
         if let Some(submenu) = self.profiles_submenu.as_ref() {
             for item in self.profile_items.drain(..) {
@@ -265,9 +299,9 @@ impl System {
                     tracing::debug!(error = %e, "failed to remove old profile menu item");
                 }
             }
-            for name in profiles {
-                let is_applied = name == applied;
-                let label = profile_label(name, applied, selected);
+            for name in &state.profiles {
+                let is_applied = name == &state.applied;
+                let label = profile_label(name, &state.applied, &state.selected);
                 let item = CheckMenuItem::with_id(
                     MenuId::new(format!("profile:{name}")),
                     label,
@@ -282,9 +316,34 @@ impl System {
                 self.profile_items.push(item);
             }
         }
+        if let Some(toggle_all) = self.dock_toggle_all_item.as_ref() {
+            toggle_all.set_checked(state.dock_enabled);
+        }
+        if let Some(docks_submenu) = self.docks_submenu.as_ref() {
+            for item in self.dock_slot_items.drain(..) {
+                if let Err(e) = docks_submenu.remove(&item) {
+                    tracing::debug!(error = %e, "failed to remove old dock menu item");
+                }
+            }
+            for slot in &state.dock_slots {
+                let label = dock_slot_tray_label(&slot.name, &slot.id, Some(&slot.status_label));
+                let item = CheckMenuItem::with_id(
+                    MenuId::new(format!("dock:{}", slot.id)),
+                    label,
+                    true,
+                    slot.enabled,
+                    None,
+                );
+                if let Err(e) = docks_submenu.append(&item) {
+                    tracing::warn!(error = %e, "failed to append dock menu item");
+                    continue;
+                }
+                self.dock_slot_items.push(item);
+            }
+        }
         // Full-state refresh: keep the D4 toggle label in sync even when a
         // producer sends only RebuildMenu (no separate SetToggleLabel).
-        self.set_toggle_label(enabled);
+        self.set_toggle_label(state.enabled);
     }
 
     /// Flip the Disable/Enable tray label (D4 runtime-only state).
@@ -379,14 +438,53 @@ pub(crate) fn classify_binding(name: &str, binding: &str) -> BindingClass {
 /// `HotkeysSet`, `HotkeysResume`, `SetProfileHotkey`, profile
 /// rename/delete, reload) so profile hotkeys can never be dropped by a
 /// global-only re-registration. Pure so the merge is unit-testable.
-pub fn combined_bindings(cfg: &AppConfig) -> BTreeMap<String, String> {
-    let mut map = cfg.hotkeys.clone();
+/// Display label for a Docks submenu item. Falls back to `slot_id` when the
+/// user-facing name is empty, and appends a compact status tag when provided.
+pub(crate) fn dock_slot_tray_label(name: &str, slot_id: &str, status: Option<&str>) -> String {
+    let base = if name.trim().is_empty() {
+        slot_id
+    } else {
+        name.trim()
+    };
+    match status {
+        Some(s) if !s.is_empty() => format!("{base} ({s})"),
+        _ => base.to_string(),
+    }
+}
+
+/// The full live binding map (F5 + Dock): the global `cfg.hotkeys` (filtering
+/// `dock_toggle:<slot_id>` entries strictly to `allowed_dock_slot_ids`) plus
+/// one `profile_switch:{name}` entry per profile with a non-empty hotkey.
+///
+/// Anchoring `dock_toggle:<slot_id>` to Saved/Applied slot IDs ensures unsaved
+/// Draft slot additions/deletions never alter live OS hotkey registrations or
+/// leave orphaned bindings registered.
+pub fn combined_bindings_with_allowed_dock_slots(
+    cfg: &AppConfig,
+    allowed_dock_slot_ids: &HashSet<String>,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (name, binding) in &cfg.hotkeys {
+        if let Some(slot_id) = name.strip_prefix("dock_toggle:") {
+            if !allowed_dock_slot_ids.contains(slot_id) {
+                continue;
+            }
+        }
+        map.insert(name.clone(), binding.clone());
+    }
     for (name, profile) in &cfg.profiles {
         if !profile.hotkey.trim().is_empty() {
             map.insert(format!("profile_switch:{name}"), profile.hotkey.clone());
         }
     }
     map
+}
+
+/// Convenience builder for startup / tests where `cfg.dock.slots` is already
+/// the authoritative Saved/Applied slot list.
+pub fn combined_bindings(cfg: &AppConfig) -> BTreeMap<String, String> {
+    let allowed: HashSet<String> = cfg.dock.slots.iter().map(|s| s.id.clone()).collect();
+    combined_bindings_with_allowed_dock_slots(cfg, &allowed)
 }
 
 /// Tray icon brand colours. These are the fixed app-icon identity (a raster

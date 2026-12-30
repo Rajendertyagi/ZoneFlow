@@ -5909,9 +5909,8 @@ fn self_audit_p1_reconcile_live_docks_handles_target_change_busy_claim_and_minim
         slots: vec![s1_new.clone(), s2_cfg.clone(), s3_new.clone()],
         ..DockConfig::default()
     };
-    let _epoch = inner.begin_dock_apply_epoch(&next_dock);
     reconcile_live_docks_for_config(
-        &mut inner, &notifier, &shutdown, &next_dock, false, t0, false,
+        &mut inner, &notifier, &shutdown, &next_dock, false, t0, true,
     );
 
     // 1. Target change on s1 must enqueue DetachRestore and NOT promote calc.exe yet.
@@ -7626,4 +7625,324 @@ fn reaudit2d_p1_overflow_recovery_uses_authoritative_matching_config_and_rejects
         inner.matching_dock_config().slots.is_empty(),
         "pending_apply_removals must be excluded from matching_dock_config"
     );
+}
+
+fn wp6_test_notifier_and_shutdown() -> (
+    std::sync::Arc<crate::platform::native::NativeNotifier>,
+    crate::platform::native::ShutdownHandle,
+) {
+    use crate::platform::native::{
+        HwndSend, NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle,
+    };
+    use std::sync::{Arc, OnceLock};
+
+    let queue = Arc::new(NativeQueue::new());
+    let notifier = Arc::new(NativeNotifier::new(
+        queue.clone(),
+        Arc::new(OnceLock::new()),
+    ));
+    let (sse_stop_tx, _sse_stop_rx) = tokio::sync::watch::channel(false);
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        Arc::new(OnceLock::<HwndSend>::new()),
+        sse_stop_tx,
+    );
+    (notifier, shutdown)
+}
+
+#[test]
+fn wp6_draft_saved_applied_isolation_and_stale_rev_guard() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::state::Inner;
+    use crate::core::config::{AppConfig, DockSizeUnit, DockSlotConfig, DockTargetSpec};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::core::contracts::dto::{DockSlotPatchDto, DockTargetPatchDto};
+    use crate::core::dock::DockSide;
+    use crate::platform::system::HotkeyFailures;
+
+    let tmp = std::env::temp_dir().join(format!("zoneflow_wp6_draft_iso_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg_path = tmp.join("config.json");
+    let _ = std::fs::remove_file(&cfg_path);
+
+    let mut inner = Inner::new(AppConfig::default());
+    inner.save_path = Some(cfg_path.clone());
+    let (notifier, shutdown) = wp6_test_notifier_and_shutdown();
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    let rev0 = inner.draft_rev();
+    assert!(!inner.dock_runtime.applied_dock_global.enabled);
+    assert!(inner.dock_runtime.applied_dock_slots.is_empty());
+
+    // 1. Add a slot in Draft -> bumps draft_rev, does NOT touch Applied or Saved.
+    let new_slot = DockSlotConfig {
+        id: "slot-a".into(),
+        name: "Notes".into(),
+        side: DockSide::Left,
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: "notepad.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let add_res = handle(
+        CommandPayload::DockSlotCreate {
+            slot: Box::new(new_slot.clone()),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(add_res.is_ok(), "DockSlotCreate failed: {add_res:?}");
+    let rev1 = inner.draft_rev();
+    assert!(rev1 > rev0);
+    assert!(inner.is_dirty());
+    assert!(inner.dock_runtime.applied_dock_slots.is_empty());
+    assert!(inner.saved_or_applied_dock_slot_ids().is_empty());
+
+    // 2. Stale expected_draft_rev on a geometry-sensitive field must be rejected without mutating Draft.
+    let stale_res = handle(
+        CommandPayload::DockSlotPatch {
+            id: "slot-a".into(),
+            expected_draft_rev: Some(rev0),
+            patch: Box::new(DockSlotPatchDto {
+                size_value: Some(500.0),
+                ..DockSlotPatchDto::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(
+        stale_res.is_err(),
+        "stale expected_draft_rev must fail on geometry patch"
+    );
+    assert_eq!(inner.draft.dock.slots[0].size_value, new_slot.size_value);
+
+    // 3. Field-specific patch with current draft_rev updates only patched fields
+    //    and preserves untouched fields (like exe_path and size_value).
+    let patch_res = handle(
+        CommandPayload::DockSlotPatch {
+            id: "slot-a".into(),
+            expected_draft_rev: Some(rev1),
+            patch: Box::new(DockSlotPatchDto {
+                name: Some("Scratchpad".into()),
+                size_unit: Some(DockSizeUnit::Percent),
+                target: Some(DockTargetPatchDto {
+                    title_contains: Some(Some("Untitled".into())),
+                    ..DockTargetPatchDto::default()
+                }),
+                ..DockSlotPatchDto::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(patch_res.is_ok(), "DockSlotPatch failed: {patch_res:?}");
+    assert_eq!(inner.draft.dock.slots[0].name, "Scratchpad");
+    assert_eq!(inner.draft.dock.slots[0].size_unit, DockSizeUnit::Percent);
+    assert_eq!(inner.draft.dock.slots[0].target.exe_path, "notepad.exe");
+    assert_eq!(
+        inner.draft.dock.slots[0].target.title_contains.as_deref(),
+        Some("Untitled")
+    );
+    assert!(inner.dock_runtime.applied_dock_slots.is_empty());
+
+    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn wp6_runtime_toggles_preserve_applied_config_and_isolate_matching_and_tray() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::state::Inner;
+    use crate::core::config::{AppConfig, DockConfig, DockSlotConfig, DockTargetSpec};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::core::dock::DockSide;
+    use crate::platform::system::HotkeyFailures;
+
+    let tmp = std::env::temp_dir().join(format!("zoneflow_wp6_rt_toggle_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg_path = tmp.join("config.json");
+    let _ = std::fs::remove_file(&cfg_path);
+
+    let s1 = DockSlotConfig {
+        id: "s1".into(),
+        name: "Left Dock".into(),
+        side: DockSide::Left,
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: "notepad.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let applied_cfg = DockConfig {
+        enabled: true,
+        slots: vec![s1.clone()],
+        ..DockConfig::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.dock = applied_cfg.clone();
+
+    let mut inner = Inner::new(cfg);
+    inner.save_path = Some(cfg_path.clone());
+    let (notifier, shutdown) = wp6_test_notifier_and_shutdown();
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    let epoch_before = inner.dock_runtime.apply_epoch;
+
+    // 1. Toggle slot s1 off at runtime -> Applied config and apply_epoch unchanged,
+    //    effective_runtime_dock_config & matching_dock_config reflect disabled s1.
+    let res = handle(
+        CommandPayload::DockToggleSlot {
+            slot_id: "s1".into(),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(res.is_ok(), "DockToggleSlot failed: {res:?}");
+    assert_eq!(inner.dock_runtime.apply_epoch, epoch_before);
+    assert!(inner.dock_runtime.applied_dock_slots["s1"].enabled);
+    assert!(inner.draft.dock.slots[0].enabled);
+    assert!(
+        !inner.effective_runtime_dock_config().slots[0].enabled,
+        "effective runtime config must reflect slot runtime override"
+    );
+    assert!(
+        inner
+            .matching_dock_config()
+            .slots
+            .iter()
+            .all(|s| !s.enabled),
+        "matching_dock_config must mark runtime-disabled slot disabled"
+    );
+    let tray = inner.tray_menu_state();
+    assert!(tray.dock_enabled);
+    assert_eq!(tray.dock_slots.len(), 1);
+    assert!(!tray.dock_slots[0].enabled);
+
+    // 2. Toggle all docks off at runtime -> Applied global still enabled, epoch unchanged,
+    //    effective_runtime_dock_config.enabled == false and matching_dock_config.enabled == false.
+    let res_all = handle(CommandPayload::DockToggleAll, &mut inner, &mut ctx);
+    assert!(res_all.is_ok(), "DockToggleAll failed: {res_all:?}");
+    assert_eq!(inner.dock_runtime.apply_epoch, epoch_before);
+    assert!(inner.dock_runtime.applied_dock_global.enabled);
+    assert!(!inner.effective_runtime_dock_config().enabled);
+    assert!(!inner.matching_dock_config().enabled);
+    assert!(!inner.tray_menu_state().dock_enabled);
+
+    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn wp6_hotkeys_anchor_to_saved_or_applied_slots_not_unsaved_draft() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::state::Inner;
+    use crate::core::config::{AppConfig, DockSlotConfig};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::core::dock::DockSide;
+    use crate::platform::system::HotkeyFailures;
+
+    let tmp = std::env::temp_dir().join(format!("zoneflow_wp6_hotkeys_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg_path = tmp.join("config.json");
+    let _ = std::fs::remove_file(&cfg_path);
+
+    let mut inner = Inner::new(AppConfig::default());
+    inner.save_path = Some(cfg_path.clone());
+    let (notifier, shutdown) = wp6_test_notifier_and_shutdown();
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    // Add an unsaved Draft slot.
+    let draft_slot = DockSlotConfig {
+        id: "draft-only".into(),
+        name: "Unsaved".into(),
+        side: DockSide::Right,
+        enabled: true,
+        ..DockSlotConfig::default()
+    };
+    handle(
+        CommandPayload::DockSlotCreate {
+            slot: Box::new(draft_slot.clone()),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .unwrap();
+
+    // Binding a hotkey to an unsaved Draft-only slot must fail.
+    let res = handle(
+        CommandPayload::SetDockSlotHotkey {
+            slot_id: "draft-only".into(),
+            binding: "Ctrl+Alt+D".into(),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(
+        res.is_err(),
+        "SetDockSlotHotkey must reject unsaved Draft-only slot IDs"
+    );
+    assert!(
+        !inner
+            .live_hotkey_bindings()
+            .contains_key("dock_toggle:draft-only"),
+        "live_hotkey_bindings must not include unsaved Draft-only slots"
+    );
+
+    // Once saved, binding a hotkey succeeds and persists without clobbering subsequent Draft edits.
+    inner.save().unwrap();
+    // Make an unrelated Draft edit AFTER saving.
+    inner.draft.dock.enabled = true;
+
+    let res_ok = handle(
+        CommandPayload::SetDockSlotHotkey {
+            slot_id: "draft-only".into(),
+            binding: "Ctrl+Alt+D".into(),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(
+        res_ok.is_ok(),
+        "SetDockSlotHotkey on saved slot failed: {res_ok:?}"
+    );
+    assert_eq!(
+        inner
+            .live_hotkey_bindings()
+            .get("dock_toggle:draft-only")
+            .map(String::as_str),
+        Some("Ctrl+Alt+D")
+    );
+    // Unrelated Draft edit (dock.enabled = true) must NOT have been flushed to disk.
+    let on_disk: AppConfig =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(
+        !on_disk.dock.enabled,
+        "SetDockSlotHotkey must not persist unrelated unsaved Draft dock changes"
+    );
+
+    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_dir_all(&tmp);
 }

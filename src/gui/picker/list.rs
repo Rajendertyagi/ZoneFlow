@@ -70,6 +70,78 @@ impl PickerState {
             .into_any_element()
     }
 
+    fn window_row(
+        &self,
+        win: &DockWindowCandidateDto,
+        this: &Entity<PickerState>,
+        cx: &App,
+    ) -> AnyElement {
+        let this = this.clone();
+        let is_selected = self
+            .selected_window
+            .as_ref()
+            .is_some_and(|w| w.identity == win.identity);
+        let hwnd = win.identity.hwnd;
+        let entry = win.clone();
+        let exe_base = win
+            .exe_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&win.exe_path);
+        let mut meta_parts = vec![format!("{exe_base} (PID {})", win.identity.pid)];
+        if !win.identity.class_name.is_empty() {
+            meta_parts.push(win.identity.class_name.clone());
+        }
+        if win.is_elevated {
+            meta_parts.push("Elevated".to_string());
+        }
+        if win.is_minimized {
+            meta_parts.push("Minimized".to_string());
+        }
+        if let Some(slot_id) = &win.already_docked_slot_id {
+            meta_parts.push(format!("Docked: {slot_id}"));
+        } else if win.matches_slot_target {
+            meta_parts.push("Matches target".to_string());
+        }
+        let title = if win.title.trim().is_empty() {
+            format!("(Untitled · {exe_base})")
+        } else {
+            win.title.clone()
+        };
+        let mut row = div()
+            .h(px(PICKER_ROW_H))
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_1().min_w_0().child(Label::new(title).truncate()))
+            .child(
+                div()
+                    .min_w_0()
+                    .child(Label::new(meta_parts.join(" · ")).truncate()),
+            );
+        if is_selected {
+            row = row.border_2().border_color(cx.theme().primary);
+        }
+        row.id(ElementId::Name(format!("picker-win-{hwnd}").into()))
+            .on_click(move |_, _, cx| {
+                this.update(cx, |p, cx| {
+                    p.selected_window = Some(entry.clone());
+                    let base = entry
+                        .exe_path
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    p.pending_override = Some((base, entry.exe_path.clone()));
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn render_list_rows(&self, this: Entity<PickerState>, cx: &App) -> Vec<AnyElement> {
         let mut rows: Vec<AnyElement> = Vec::new();
         if self.source == PickerSource::Browse {
@@ -84,6 +156,76 @@ impl PickerState {
             );
         } else if self.loading {
             rows.push(Label::new("Loading…").into_any_element());
+        } else if self.source == PickerSource::Windows {
+            if let Some(error) = &self.load_error {
+                let this_retry = this.clone();
+                rows.push(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Label::new(format!("Couldn't load windows: {error}")))
+                        .child(Button::new("picker-retry").label("Retry").on_click(
+                            move |_, _, cx| {
+                                this_retry.update(cx, |p, cx| p.load(cx));
+                            },
+                        ))
+                        .into_any_element(),
+                );
+            }
+            let q = self.query.read(cx).value().trim().to_lowercase();
+            let filtered: Vec<DockWindowCandidateDto> = self
+                .windows
+                .iter()
+                .filter(|w| {
+                    q.is_empty()
+                        || w.title.to_lowercase().contains(&q)
+                        || w.exe_path.to_lowercase().contains(&q)
+                        || w.identity.class_name.to_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                if self.load_error.is_none() {
+                    rows.push(Label::new("No matching windows found.").into_any_element());
+                }
+            } else {
+                let list_this = this.clone();
+                let scroll_handle = self.scroll_handle.clone();
+                let filtered = std::sync::Arc::new(filtered);
+                rows.push(
+                    div()
+                        .debug_selector(|| "picker-list".to_string())
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .max_h(px(PICKER_LIST_MAX_H))
+                        .overflow_y_hidden()
+                        .pr_4()
+                        .child(
+                            uniform_list(
+                                "picker-windows",
+                                filtered.len(),
+                                move |range, _window, cx| {
+                                    let state = list_this.read(cx);
+                                    filtered
+                                        .get(range)
+                                        .unwrap_or(&[])
+                                        .iter()
+                                        .map(|w| state.window_row(w, &list_this, cx))
+                                        .collect()
+                                },
+                            )
+                            .track_scroll(&scroll_handle)
+                            .h_full(),
+                        )
+                        .child(
+                            gpui_kit::component::scroll::Scrollbar::vertical(&scroll_handle)
+                                .mode(gpui_kit::component::scroll::ScrollbarMode::Scrolling),
+                        )
+                        .into_any_element(),
+                );
+            }
         } else {
             if let Some(error) = &self.load_error {
                 let this_retry = this.clone();

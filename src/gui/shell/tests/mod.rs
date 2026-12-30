@@ -35,6 +35,7 @@ fn pending_values() -> PendingCloseValues {
             "Ctrl+Alt+F9".to_string(),
         )])),
         profile_hotkeys: Vec::new(),
+        dock_slot_hotkeys: Vec::new(),
     }
 }
 

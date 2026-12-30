@@ -245,7 +245,7 @@ pub(super) fn profile_rename(
     // F5: the profile_switch key embeds the profile name, so a
     // rename must re-register the combined map.
     ctx.notifier
-        .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
+        .reregister_hotkeys(&inner.live_hotkey_bindings());
     inner.log("info", format!("Renamed profile {name} to {new_name}"));
     ok()
 }
@@ -287,7 +287,7 @@ pub(super) fn profile_delete(
     // F5: the deleted profile's switch binding must leave the
     // combined map.
     ctx.notifier
-        .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
+        .reregister_hotkeys(&inner.live_hotkey_bindings());
     inner.log("info", format!("Deleted profile {name}"));
     ok()
 }
@@ -320,7 +320,7 @@ pub(super) fn profile_duplicate(
     inner.push_history();
     ctx.notifier.rebuild_menu(inner.tray_menu_state());
     ctx.notifier
-        .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
+        .reregister_hotkeys(&inner.live_hotkey_bindings());
     inner.log("info", format!("Duplicated profile {name} as {new_name}"));
     ok()
 }
@@ -408,8 +408,11 @@ pub(super) fn profile_apply(
     serde_json::to_value(result).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-pub(super) fn save(inner: &mut Inner) -> Result<Value, ApiError> {
+pub(super) fn save(inner: &mut Inner, ctx: &mut CommandContext<'_>) -> Result<Value, ApiError> {
     inner.save().map_err(ApiError::Internal)?;
+    ctx.notifier
+        .reregister_hotkeys(&inner.live_hotkey_bindings());
+    ctx.notifier.rebuild_menu(inner.tray_menu_state());
     inner.log("info", "Saved configuration");
     ok()
 }

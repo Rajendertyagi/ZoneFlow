@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /* ------------------------------- geometry -------------------------------- */
 
 /// Wire form of `engine_core::Rect` (screen pixels).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RectDto {
     pub x: i32,
     pub y: i32,
@@ -318,4 +318,183 @@ pub struct AssignDto {
     /// Whether the script's console is visible (default true).
     #[serde(default = "crate::core::config::default_launcher_show_console")]
     pub launcher_show_console: bool,
+}
+
+/* ---------------------------------- dock --------------------------------- */
+
+/// Complete 5-field window identity DTO (1:1 mirror of `platform::win32::WindowIdentity`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowIdentityDto {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub process_creation_time: u64,
+    pub exe_path_normalized: String,
+    pub class_name: String,
+}
+
+/// One live top-level desktop window candidate returned by `DockListWindows`
+/// or surfaced in `DockSlotRuntimeDto.ambiguous_candidates`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockWindowCandidateDto {
+    pub identity: WindowIdentityDto,
+    pub exe_path: String,
+    pub title: String,
+    pub is_elevated: bool,
+    pub is_minimized: bool,
+    #[serde(default)]
+    pub already_docked_slot_id: Option<String>,
+    #[serde(default)]
+    pub matches_slot_target: bool,
+}
+
+/// Wire mirror of `DockSlotStatus` (Layer 1 contract).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DockSlotStatusDto {
+    #[default]
+    Disabled,
+    Watching,
+    Attached,
+    RelayoutInFlight,
+    Degraded,
+    Quarantined,
+    Minimized,
+    Ambiguous,
+    CompetingSlots,
+    LaunchTimedOut,
+}
+
+impl DockSlotStatusDto {
+    /// Human-readable status badge shared by GUI and tray.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::Watching => "Watching",
+            Self::Attached => "Docked",
+            Self::RelayoutInFlight => "Docking…",
+            Self::Degraded => "Degraded",
+            Self::Quarantined => "Quarantined",
+            Self::Minimized => "Minimized",
+            Self::Ambiguous => "Multiple matches",
+            Self::CompetingSlots => "Competing slots",
+            Self::LaunchTimedOut => "Launch timed out",
+        }
+    }
+}
+
+/// Global applied dock settings (settled via Apply/startup, never mutated by runtime toggles).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockAppliedGlobalDto {
+    pub enabled: bool,
+    pub auto_retile_on_dock_change: bool,
+    pub restore_on_exit: bool,
+    pub drag_undock_threshold_px: i32,
+}
+
+impl Default for DockAppliedGlobalDto {
+    fn default() -> Self {
+        let d = crate::core::config::DockConfig::default();
+        Self {
+            enabled: d.enabled,
+            auto_retile_on_dock_change: d.auto_retile_on_dock_change,
+            restore_on_exit: d.restore_on_exit,
+            drag_undock_threshold_px: d.drag_undock_threshold_px,
+        }
+    }
+}
+
+/// Authoritative per-slot runtime view inside `DockStateDto`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockSlotRuntimeDto {
+    pub slot_id: String,
+    pub status: DockSlotStatusDto,
+    pub status_label: String,
+    pub effective_enabled: bool,
+    pub attached_hwnd: Option<isize>,
+    pub attached_title: Option<String>,
+    pub attached_exe: Option<String>,
+    pub last_landed_rect: Option<RectDto>,
+    pub last_error: Option<String>,
+    pub has_pending_apply: bool,
+    pub has_unsaved_changes: bool,
+    pub has_unapplied_changes: bool,
+    pub is_manually_detached: bool,
+    pub is_saved_slot: bool,
+    pub ambiguous_candidates: Vec<DockWindowCandidateDto>,
+}
+
+/// Lean runtime dock snapshot embedded in `StateSnapshot.dock` (zero duplicate
+/// `draft`/`saved_dock` blobs — `StateSnapshot.draft.dock` is the sole Draft source).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockStateDto {
+    pub applied_global: DockAppliedGlobalDto,
+    pub applied_slots: std::collections::BTreeMap<String, crate::core::config::DockSlotConfig>,
+    pub runtime_enabled_override: Option<bool>,
+    pub runtime_slot_enabled_overrides: std::collections::BTreeMap<String, bool>,
+    pub effective_runtime_enabled: bool,
+    pub raw_work_area: RectDto,
+    pub effective_work_area: RectDto,
+    pub tiling_deferred_for_relayout: bool,
+    pub work_area_constrained_by_quarantine: bool,
+    pub pending_apply_epoch: Option<u64>,
+    pub slots: Vec<DockSlotRuntimeDto>,
+}
+
+/// Field-specific partial patch for `DockTargetSpec`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockTargetPatchDto {
+    pub exe_path: Option<String>,
+    pub launch_args: Option<Vec<String>>,
+    /// `Some(Some(dir))` sets working_dir, `Some(None)` clears it, `None` leaves untouched.
+    pub working_dir: Option<Option<String>>,
+    /// `Some(Some(title))` sets title_contains, `Some(None)` clears it, `None` leaves untouched.
+    pub title_contains: Option<Option<String>>,
+    /// `Some(Some(cls))` sets class_name, `Some(None)` clears it, `None` leaves untouched.
+    pub class_name: Option<Option<String>>,
+    pub launch_mode: Option<crate::core::config::LaunchMode>,
+}
+
+/// Field-specific partial patch for `DockSlotConfig` (WP-6 stale-edit-safe update).
+/// Only `Some(...)` fields are mutated; untouched fields — especially asynchronously
+/// learned `size_value` / `size_unit` / `saved_floating_rect` — are never clobbered.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockSlotPatchDto {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub side: Option<crate::core::dock::DockSide>,
+    pub size_value: Option<f32>,
+    pub size_unit: Option<crate::core::config::DockSizeUnit>,
+    pub min_size_px: Option<i32>,
+    pub max_size_px: Option<i32>,
+    pub gap_px: Option<i32>,
+    pub reserve_space: Option<bool>,
+    pub always_on_top: Option<bool>,
+    pub allow_min_size_expand: Option<bool>,
+    pub drag_to_undock: Option<bool>,
+    pub learn_size_on_drag: Option<bool>,
+    pub remember_floating_rect: Option<bool>,
+    pub clear_saved_floating_rect: bool,
+    pub saved_floating_rect: Option<RectDto>,
+    pub auto_reattach: Option<bool>,
+    pub auto_attach_on_startup: Option<bool>,
+    pub auto_launch_on_startup: Option<bool>,
+    pub target: Option<DockTargetPatchDto>,
+}
+
+impl DockSlotPatchDto {
+    /// True when this patch mutates geometry-sensitive fields that could race
+    /// with asynchronous `save_dock_geometry_only` / `save_dock_floating_rect_only`.
+    pub fn touches_geometry(&self) -> bool {
+        self.side.is_some()
+            || self.size_value.is_some()
+            || self.size_unit.is_some()
+            || self.min_size_px.is_some()
+            || self.max_size_px.is_some()
+            || self.clear_saved_floating_rect
+            || self.saved_floating_rect.is_some()
+    }
 }

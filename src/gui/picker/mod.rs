@@ -17,11 +17,12 @@ use gpui_kit::*;
 use tokio::sync::oneshot;
 
 use crate::api::commands::CommandPayload;
-use crate::api::dto::{AppEntryDto, AssignDto};
+use crate::api::dto::{
+    AppEntryDto, AssignDto, DockSlotPatchDto, DockTargetPatchDto, DockWindowCandidateDto,
+};
 use crate::gui::bridge::CommandRequest;
 use crate::gui::services::AppServices;
-use crate::gui::state::{AppStore, EditorStore};
-
+use crate::gui::state::{AppStore, EditorStore, PickerTarget};
 mod form;
 mod list;
 
@@ -40,6 +41,7 @@ const PICKER_LIST_MAX_H: f32 = 320.0;
 pub enum PickerSource {
     Installed,
     Running,
+    Windows,
     Browse,
 }
 
@@ -48,11 +50,11 @@ impl PickerSource {
         match self {
             Self::Installed => "installed",
             Self::Running => "running",
+            Self::Windows => "windows",
             Self::Browse => "browse",
         }
     }
 }
-
 /// `(query, apps_rev, filtered)` cache cell (interior mutability because
 /// `render` takes `&self`).
 type FilterCache = std::cell::RefCell<Option<(String, u64, std::sync::Arc<Vec<AppEntryDto>>)>>;
@@ -73,9 +75,13 @@ pub struct PickerState {
     scroll_handle: UniformListScrollHandle,
     pub loading: bool,
     pub selected: Option<AppEntryDto>,
+    pub windows: Vec<DockWindowCandidateDto>,
+    pub selected_window: Option<DockWindowCandidateDto>,
     pub show_console: bool,
     /// Zone the picker is open for (synced from `EditorStore.picker_zone`).
     pub zone_id: Option<i32>,
+    /// Generalized picker target (synced from `EditorStore.effective_picker_target()`).
+    pub target: Option<PickerTarget>,
     pub query: Entity<InputState>,
     pub launcher: Entity<InputState>,
     pub label: Entity<InputState>,
@@ -144,8 +150,11 @@ impl PickerState {
             scroll_handle: UniformListScrollHandle::new(),
             loading: false,
             selected: None,
+            windows: Vec::new(),
+            selected_window: None,
             show_console: true,
             zone_id: None,
+            target: None,
             query,
             launcher,
             label,
@@ -160,49 +169,94 @@ impl PickerState {
         }
     }
 
-    /// Detect the picker opening (picker_zone None → Some) and reseed.
+    pub fn is_open(&self) -> bool {
+        self.target.is_some() || self.zone_id.is_some()
+    }
+
+    /// Detect the picker opening (`None → Some`) and reseed.
     pub fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let requested = self.editor_store.read(cx).picker_zone;
-        if requested == self.zone_id {
+        let requested = self.editor_store.read(cx).effective_picker_target();
+        if requested == self.target {
             return;
         }
-        self.zone_id = requested;
-        if requested.is_none() {
+        self.target = requested.clone();
+        self.zone_id = match &requested {
+            Some(PickerTarget::Zone(z)) => Some(*z),
+            _ => None,
+        };
+        let Some(target) = requested else {
             return;
-        }
+        };
         let snapshot = self.app_store.read(cx).snapshot.clone();
         if snapshot.is_none() {
-            // Opening before the first snapshot lands: say so once (this
-            // runs only on the closed→open transition) instead of
-            // silently reseeding blank fields.
             crate::gui::commands::push_error(cx, "Still loading — not connected yet.");
         }
-        let zone = snapshot
-            .as_ref()
-            .and_then(|s| s.zones.iter().find(|z| Some(z.id) == requested))
-            .cloned();
-        let (launcher, label, exe, path, console) = zone
-            .map(|z| {
-                (
-                    z.launcher_path,
-                    z.label,
-                    z.exe,
-                    z.path,
-                    z.launcher_show_console,
-                )
-            })
-            .unwrap_or_default();
-        self.show_console = console;
         self.selected = None;
-        for (input, value) in [
-            (&self.launcher, launcher),
-            (&self.label, label),
-            (&self.override_exe, exe),
-            (&self.override_path, path),
-            (&self.query, String::new()),
-        ] {
-            let input = input.clone();
-            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        self.selected_window = None;
+        self.windows.clear();
+        self.browse_error = None;
+        match &target {
+            PickerTarget::Zone(zone_id) => {
+                if self.source == PickerSource::Windows {
+                    self.source = PickerSource::Installed;
+                }
+                let zone = snapshot
+                    .as_ref()
+                    .and_then(|s| s.zones.iter().find(|z| z.id == *zone_id))
+                    .cloned();
+                let (launcher, label, exe, path, console) = zone
+                    .map(|z| {
+                        (
+                            z.launcher_path,
+                            z.label,
+                            z.exe,
+                            z.path,
+                            z.launcher_show_console,
+                        )
+                    })
+                    .unwrap_or_default();
+                self.show_console = console;
+                for (input, value) in [
+                    (&self.launcher, launcher),
+                    (&self.label, label),
+                    (&self.override_exe, exe),
+                    (&self.override_path, path),
+                    (&self.query, String::new()),
+                ] {
+                    let input = input.clone();
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                }
+            }
+            PickerTarget::DockTarget(slot_id) => {
+                let slot = snapshot
+                    .as_ref()
+                    .and_then(|s| s.draft.dock.slots.iter().find(|sl| sl.id == *slot_id))
+                    .cloned();
+                let (label, exe_path) = slot
+                    .map(|sl| (sl.name, sl.target.exe_path))
+                    .unwrap_or_default();
+                let exe_base = exe_path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                self.show_console = false;
+                for (input, value) in [
+                    (&self.launcher, String::new()),
+                    (&self.label, label),
+                    (&self.override_exe, exe_base),
+                    (&self.override_path, exe_path),
+                    (&self.query, String::new()),
+                ] {
+                    let input = input.clone();
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                }
+            }
+            PickerTarget::DockLiveWindow(_) => {
+                self.source = PickerSource::Windows;
+                self.query
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+            }
         }
         self.pending_launcher = None;
         self.pending_override = None;
@@ -231,9 +285,12 @@ impl PickerState {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.editor_store.update(cx, |e, cx| {
             e.picker_zone = None;
+            e.picker_target = None;
             cx.notify();
         });
         self.zone_id = None;
+        self.target = None;
+        self.selected_window = None;
         cx.notify();
     }
 
@@ -251,6 +308,60 @@ impl PickerState {
             self.apps.clear();
             self.apps_rev += 1;
             self.load_error = None;
+            return;
+        }
+        if self.source == PickerSource::Windows {
+            let slot_id = match &self.target {
+                Some(PickerTarget::DockTarget(id)) | Some(PickerTarget::DockLiveWindow(id)) => {
+                    Some(id.clone())
+                }
+                _ => None,
+            };
+            self.loading = true;
+            self.load_error = None;
+            cx.spawn(async move |this, cx| {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if tx
+                    .send(CommandRequest {
+                        payload: CommandPayload::DockListWindows { slot_id },
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        this.loading = false;
+                        this.load_error = Some("window list service unavailable".to_string());
+                        cx.notify();
+                    });
+                    return;
+                }
+                let result = reply_rx.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.loading = false;
+                    match result {
+                        Ok(Ok(value)) => {
+                            match serde_json::from_value::<Vec<DockWindowCandidateDto>>(value) {
+                                Ok(windows) => {
+                                    this.windows = windows;
+                                    this.load_error = None;
+                                }
+                                Err(e) => {
+                                    this.load_error =
+                                        Some(format!("could not read the window list ({e})"));
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            this.load_error = Some(format!("could not load windows ({e})"));
+                        }
+                        Err(_) => {
+                            this.load_error = Some("window list service unavailable".to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
             return;
         }
         self.loading = true;
@@ -308,30 +419,72 @@ impl PickerState {
         self.apps.clear();
         self.apps_rev += 1;
         self.selected = None;
+        self.selected_window = None;
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         self.load(cx);
         cx.notify();
     }
 
     pub fn render(&self, this: Entity<PickerState>, window: &Window, cx: &App) -> AnyElement {
-        let Some(zone_id) = self.zone_id else {
+        let Some(target) = self.target.clone() else {
             return div().into_any_element();
         };
-        let zone_label = self
-            .app_store
-            .read(cx)
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.zones.iter().find(|z| z.id == zone_id))
-            .map(|z| z.label.clone())
-            .unwrap_or_default();
+        let is_zone = matches!(target, PickerTarget::Zone(_));
+        let is_live_window = matches!(target, PickerTarget::DockLiveWindow(_));
+        let header_title = match &target {
+            PickerTarget::Zone(zone_id) => {
+                let zone_label = self
+                    .app_store
+                    .read(cx)
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.zones.iter().find(|z| z.id == *zone_id))
+                    .map(|z| z.label.clone())
+                    .unwrap_or_default();
+                format!("Assign an application · zone {zone_id} {zone_label}")
+            }
+            PickerTarget::DockTarget(slot_id) => {
+                let slot_name = self
+                    .app_store
+                    .read(cx)
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.draft.dock.slots.iter().find(|sl| sl.id == *slot_id))
+                    .map(|sl| sl.name.clone())
+                    .unwrap_or_else(|| slot_id.clone());
+                format!("Choose dock target · {slot_name}")
+            }
+            PickerTarget::DockLiveWindow(slot_id) => {
+                let slot_name = self
+                    .app_store
+                    .read(cx)
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.draft.dock.slots.iter().find(|sl| sl.id == *slot_id))
+                    .map(|sl| sl.name.clone())
+                    .unwrap_or_else(|| slot_id.clone());
+                format!("Attach running window · {slot_name}")
+            }
+        };
 
         let mut tabs: Vec<AnyElement> = Vec::new();
-        for (label, source) in [
-            ("Installed", PickerSource::Installed),
-            ("Running", PickerSource::Running),
-            ("Browse…", PickerSource::Browse),
-        ] {
+        let tab_specs: &[(&str, PickerSource)] = if is_live_window {
+            &[("Windows", PickerSource::Windows)]
+        } else if is_zone {
+            &[
+                ("Installed", PickerSource::Installed),
+                ("Running", PickerSource::Running),
+                ("Browse…", PickerSource::Browse),
+            ]
+        } else {
+            &[
+                ("Installed", PickerSource::Installed),
+                ("Running", PickerSource::Running),
+                ("Windows", PickerSource::Windows),
+                ("Browse…", PickerSource::Browse),
+            ]
+        };
+        for &(label, source) in tab_specs {
             let button = Button::new(format!("picker-src-{label}"))
                 .label(label)
                 .selected(self.source == source)
@@ -349,76 +502,97 @@ impl PickerState {
         let rows = self.render_list_rows(this.clone(), cx);
 
         let launcher_value = self.launcher.read(cx).value().to_string();
-        let launcher_error = !launcher_value.trim().is_empty()
+        let launcher_error = is_zone
+            && !launcher_value.trim().is_empty()
             && crate::core::engine_core::validate_script_path(&launcher_value).is_err();
-        let can_assign = !self.loading
-            && !launcher_error
-            && (!launcher_value.trim().is_empty() || self.selected.is_some());
+        let can_assign = match &target {
+            PickerTarget::Zone(_) => {
+                !self.loading
+                    && !launcher_error
+                    && (!launcher_value.trim().is_empty() || self.selected.is_some())
+            }
+            PickerTarget::DockTarget(_) => {
+                !self.loading
+                    && (self.selected.is_some()
+                        || self.selected_window.is_some()
+                        || !self.override_path.read(cx).value().trim().is_empty()
+                        || !self.override_exe.read(cx).value().trim().is_empty())
+            }
+            PickerTarget::DockLiveWindow(_) => !self.loading && self.selected_window.is_some(),
+        };
         let show_console = self.show_console;
         let this_assign = this.clone();
         let this_close = this.clone();
         let this_switch = this.clone();
 
-        let mut panel: Vec<AnyElement> = vec![
-            Label::new(format!(
-                "Assign an application · zone {zone_id} {zone_label}"
-            ))
-            .into_any_element(),
-            Label::new("Launcher script (runs instead of the app)").into_any_element(),
-            div()
-                .h_flex()
-                .gap_1()
-                .child(div().flex_1().child(Input::new(&self.launcher)))
-                .child(
-                    Button::new("picker-pick-launcher")
-                        .label("Select .bat/.cmd…")
-                        .on_click({
-                            let this = this.clone();
-                            move |_, _, cx| {
-                                Self::browse(cx, BrowseTarget::Launcher, this.clone());
-                            }
-                        })
-                        .into_any_element(),
-                )
-                .into_any_element(),
-        ];
-        if launcher_error {
-            panel.push(Label::new("Invalid launcher: must be .bat/.cmd").into_any_element());
+        let mut panel: Vec<AnyElement> = vec![Label::new(header_title).into_any_element()];
+        if is_zone {
+            panel.push(Label::new("Launcher script (runs instead of the app)").into_any_element());
+            panel.push(
+                div()
+                    .h_flex()
+                    .gap_1()
+                    .child(div().flex_1().child(Input::new(&self.launcher)))
+                    .child(
+                        Button::new("picker-pick-launcher")
+                            .label("Select .bat/.cmd…")
+                            .on_click({
+                                let this = this.clone();
+                                move |_, _, cx| {
+                                    Self::browse(cx, BrowseTarget::Launcher, this.clone());
+                                }
+                            })
+                            .into_any_element(),
+                    )
+                    .into_any_element(),
+            );
+            if launcher_error {
+                panel.push(Label::new("Invalid launcher: must be .bat/.cmd").into_any_element());
+            }
+            panel.push(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(Label::new("Show console when running script"))
+                    .child(
+                        Switch::new("picker-console")
+                            .with_size(UiSize::XSmall)
+                            .accessibility_label("Show console when running script")
+                            .checked(show_console)
+                            .on_click(move |requested, _, cx| {
+                                let requested = *requested;
+                                this_switch.update(cx, |p, cx| {
+                                    p.show_console = requested;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .into_any_element(),
+            );
+            panel.push(
+                Label::new("Optional EXE override (identify the window only)").into_any_element(),
+            );
+            panel.push(Input::new(&self.override_path).into_any_element());
+            panel.push(Input::new(&self.override_exe).into_any_element());
+            panel.push(Label::new("Label").into_any_element());
+            panel.push(Input::new(&self.label).into_any_element());
+        } else if !is_live_window {
+            panel.push(Label::new("Executable path").into_any_element());
+            panel.push(Input::new(&self.override_path).into_any_element());
         }
-        panel.push(
-            div()
-                .h_flex()
-                .gap_2()
-                .items_center()
-                .child(Label::new("Show console when running script"))
-                .child(
-                    Switch::new("picker-console")
-                        .with_size(UiSize::XSmall)
-                        .accessibility_label("Show console when running script")
-                        .checked(show_console)
-                        .on_click(move |requested, _, cx| {
-                            let requested = *requested;
-                            this_switch.update(cx, |p, cx| {
-                                p.show_console = requested;
-                                cx.notify();
-                            });
-                        }),
-                )
-                .into_any_element(),
-        );
-        panel.push(
-            Label::new("Optional EXE override (identify the window only)").into_any_element(),
-        );
-        panel.push(Input::new(&self.override_path).into_any_element());
-        panel.push(Input::new(&self.override_exe).into_any_element());
-        panel.push(Label::new("Label").into_any_element());
-        panel.push(Input::new(&self.label).into_any_element());
         panel.push(div().h_flex().gap_1().children(tabs).into_any_element());
         panel.push(Input::new(&self.query).into_any_element());
         if let Some(err) = &self.browse_error {
             panel.push(Label::new(err.clone()).into_any_element());
         }
         panel.extend(rows);
+        let confirm_label = match &target {
+            PickerTarget::Zone(_) => "Assign to zone",
+            PickerTarget::DockTarget(_) => "Set dock target",
+            PickerTarget::DockLiveWindow(_) => "Attach window",
+        };
+        let target_confirm = target.clone();
         panel.push(
             div()
                 .h_flex()
@@ -435,41 +609,113 @@ impl PickerState {
                 .child(
                     Button::new("picker-assign")
                         .primary()
-                        .label("Assign to zone")
+                        .label(confirm_label)
                         .disabled(!can_assign)
-                        .on_click(move |_, _, cx| {
-                            // Read the live values: the button closure may be
-                            // one frame behind the inputs.
-                            let (launcher, label, exe, path, console) = {
-                                let p = this_assign.read(cx);
-                                (
-                                    p.launcher.read(cx).value().to_string(),
-                                    p.label.read(cx).value().to_string(),
-                                    p.override_exe.read(cx).value().to_string(),
-                                    p.override_path.read(cx).value().to_string(),
-                                    p.show_console,
-                                )
-                            };
-                            let spec = AssignDto {
-                                label: if label.trim().is_empty() {
-                                    exe.clone()
+                        .on_click(move |_, _, cx| match &target_confirm {
+                            PickerTarget::Zone(zone_id) => {
+                                let (launcher, label, exe, path, console) = {
+                                    let p = this_assign.read(cx);
+                                    (
+                                        p.launcher.read(cx).value().to_string(),
+                                        p.label.read(cx).value().to_string(),
+                                        p.override_exe.read(cx).value().to_string(),
+                                        p.override_path.read(cx).value().to_string(),
+                                        p.show_console,
+                                    )
+                                };
+                                let spec = AssignDto {
+                                    label: if label.trim().is_empty() {
+                                        exe.clone()
+                                    } else {
+                                        label
+                                    },
+                                    exe,
+                                    path,
+                                    launcher_path: launcher.trim().to_string(),
+                                    launcher_show_console: console,
+                                };
+                                let close_target = this_assign.clone();
+                                crate::gui::assign::assign_app_guarded_with(
+                                    cx,
+                                    *zone_id,
+                                    spec,
+                                    move |app| {
+                                        close_target.update(app, |p, cx| p.close(cx));
+                                    },
+                                );
+                            }
+                            PickerTarget::DockTarget(slot_id) => {
+                                let (selected_win, path, exe) = {
+                                    let p = this_assign.read(cx);
+                                    (
+                                        p.selected_window.clone(),
+                                        p.override_path.read(cx).value().trim().to_string(),
+                                        p.override_exe.read(cx).value().trim().to_string(),
+                                    )
+                                };
+                                let target_patch = if let Some(w) = selected_win {
+                                    DockTargetPatchDto {
+                                        exe_path: Some(w.exe_path),
+                                        class_name: if w.identity.class_name.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(Some(w.identity.class_name))
+                                        },
+                                        ..Default::default()
+                                    }
                                 } else {
-                                    label
-                                },
-                                exe,
-                                path,
-                                launcher_path: launcher.trim().to_string(),
-                                launcher_show_console: console,
-                            };
-                            let close_target = this_assign.clone();
-                            crate::gui::assign::assign_app_guarded_with(
-                                cx,
-                                zone_id,
-                                spec,
-                                move |app| {
-                                    close_target.update(app, |p, cx| p.close(cx));
-                                },
-                            );
+                                    let resolved = if !path.is_empty() { path } else { exe };
+                                    DockTargetPatchDto {
+                                        exe_path: Some(resolved),
+                                        ..Default::default()
+                                    }
+                                };
+                                let close_target = this_assign.clone();
+                                crate::gui::commands::run_command_capture(
+                                    cx,
+                                    CommandPayload::DockSlotPatch {
+                                        id: slot_id.clone(),
+                                        expected_draft_rev: None,
+                                        patch: Box::new(DockSlotPatchDto {
+                                            target: Some(target_patch),
+                                            ..Default::default()
+                                        }),
+                                    },
+                                    move |app, res| {
+                                        if let Err(e) = res {
+                                            crate::gui::commands::push_error(
+                                                app,
+                                                &format!("dock target update failed: {e}"),
+                                            );
+                                        } else {
+                                            close_target.update(app, |p, cx| p.close(cx));
+                                        }
+                                    },
+                                );
+                            }
+                            PickerTarget::DockLiveWindow(slot_id) => {
+                                let Some(win) = this_assign.read(cx).selected_window.clone() else {
+                                    return;
+                                };
+                                let close_target = this_assign.clone();
+                                crate::gui::commands::run_command_capture(
+                                    cx,
+                                    CommandPayload::DockAttachWindow {
+                                        slot_id: slot_id.clone(),
+                                        identity: win.identity,
+                                    },
+                                    move |app, res| {
+                                        if let Err(e) = res {
+                                            crate::gui::commands::push_error(
+                                                app,
+                                                &format!("attach window failed: {e}"),
+                                            );
+                                        } else {
+                                            close_target.update(app, |p, cx| p.close(cx));
+                                        }
+                                    },
+                                );
+                            }
                         })
                         .into_any_element(),
                 )

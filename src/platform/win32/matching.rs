@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
 };
 
 /// Normalize a Windows path for case-insensitive comparison: trim surrounding
@@ -637,4 +637,79 @@ pub fn verify_window_identity_detailed(id: &WindowIdentity) -> IdentityVerificat
 /// Verify that `id.hwnd` is still alive and matches all 5 captured identity fields.
 pub fn verify_window_identity(id: &WindowIdentity) -> bool {
     verify_window_identity_detailed(id) == IdentityVerification::Match
+}
+
+/// Snapshot of one live top-level window returned by [`enumerate_live_dock_candidates`]
+/// for the Dock window picker (on-demand only; never called per render).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveDockCandidate {
+    pub identity: WindowIdentity,
+    pub exe_path: String,
+    pub title: String,
+    pub is_elevated: bool,
+    pub is_minimized: bool,
+}
+
+struct DockCandidateCtx {
+    min_px: i32,
+    own_pid: u32,
+    out: Vec<LiveDockCandidate>,
+}
+
+// SAFETY: only invoked by `enumerate_live_dock_candidates` via `EnumWindows`
+// with `lparam` pointing to a live stack-allocated `DockCandidateCtx`.
+unsafe extern "system" fn enum_dock_candidates_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut DockCandidateCtx);
+    if !is_real_window_min_inner(hwnd, ctx.min_px, true) {
+        return BOOL(1);
+    }
+    if super::window::is_cloaked(hwnd) {
+        return BOOL(1);
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 || pid == ctx.own_pid {
+        return BOOL(1);
+    }
+    let Some(identity) = capture_window_identity(hwnd) else {
+        return BOOL(1);
+    };
+    let exe_path = process_path(pid).unwrap_or_else(|| identity.exe_path_normalized.clone());
+    let title = window_title(hwnd);
+    let is_elevated = super::window::elevation_blocks(hwnd);
+    let is_minimized = IsIconic(hwnd).as_bool();
+    ctx.out.push(LiveDockCandidate {
+        identity,
+        exe_path,
+        title,
+        is_elevated,
+        is_minimized,
+    });
+    BOOL(1)
+}
+
+/// Enumerate live top-level windows eligible for manual Dock slot attachment.
+/// Captures the full 5-field [`WindowIdentity`] for each candidate so manual
+/// attachment can revalidate identity and target agreement before claiming.
+pub fn enumerate_live_dock_candidates(min_px: i32) -> Vec<LiveDockCandidate> {
+    let mut ctx = DockCandidateCtx {
+        min_px,
+        own_pid: std::process::id(),
+        out: Vec::new(),
+    };
+    // SAFETY: `enum_dock_candidates_proc` only borrows `ctx` during `EnumWindows`.
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_dock_candidates_proc),
+            LPARAM(&mut ctx as *mut DockCandidateCtx as isize),
+        )
+    };
+    ctx.out.sort_by(|a, b| {
+        a.identity
+            .exe_path_normalized
+            .cmp(&b.identity.exe_path_normalized)
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            .then_with(|| a.identity.hwnd.cmp(&b.identity.hwnd))
+    });
+    ctx.out
 }

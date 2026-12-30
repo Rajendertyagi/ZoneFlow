@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 pub enum View {
     Home,
     Editor,
+    Dock,
     Hotkeys,
     Settings,
 }

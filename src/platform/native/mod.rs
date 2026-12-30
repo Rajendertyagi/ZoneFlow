@@ -31,26 +31,31 @@ mod snap_assist;
 #[cfg(test)]
 mod tests;
 
-pub use gesture::{DragSnapOptions, GestureInputs};
-pub use overlay::OverlayZone;
-pub use queue::{
-    DockNativeSyncSnapshot, DockProducerAcks, HwndSend, NativeMessage, NativeNotifier, NativeQueue,
-    SharedEvent, ShutdownHandle,
-};
-pub use snap_assist::AssistCandidate;
-
 use gesture::{
     cursor_pos, drag_threshold, escape_down, gesture_inputs, gesture_step, is_resize_cursor,
     next_span_anchor, span_union_for, DragTransparency, GestureState, GestureStep, VK_LBUTTON,
 };
+pub use gesture::{DragSnapOptions, GestureInputs};
 use hooks::{apply_auto_snap_result, DockEventProducer, ShowDebounce};
+#[cfg(feature = "bench-counters")]
+pub use hooks::{
+    bench_clear_pending_geometry, bench_drain_location_burst,
+    bench_invoke_win_event_locationchange, bench_location_events_received,
+    bench_reset_hook_counters, bench_set_tracked_hwnds, bench_worker_commands_dispatched,
+};
 use hud::{hud_wndproc, HUD_CLASS};
+pub use overlay::OverlayZone;
 use overlay::{
     blit_rect, loop_timeout_ms, overlay_wndproc, overlay_zone_at, parse_tint, truncate_label,
     OVERLAY_CLASS,
 };
+pub use queue::{
+    DockNativeSyncSnapshot, DockProducerAcks, HwndSend, NativeMessage, NativeNotifier, NativeQueue,
+    SharedEvent, ShutdownHandle,
+};
 use queue::{NativeMutationGuard, WND_QUEUE};
 use snap_assist::assist_hide;
+pub use snap_assist::AssistCandidate;
 
 use crate::core::config::AppConfig;
 use crate::core::contracts::commands::{ApiError, Command, CommandPayload, TrayMenuState};
@@ -686,6 +691,24 @@ impl NativeLoop {
             selected: cfg.active_profile.clone(),
             profiles: cfg.profiles.keys().cloned().collect(),
             enabled: true,
+            dock_enabled: cfg.dock.enabled,
+            dock_slots: cfg
+                .dock
+                .slots
+                .iter()
+                .map(|s| crate::core::contracts::commands::TrayDockSlotState {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    side: format!("{:?}", s.side),
+                    enabled: s.enabled,
+                    status_label: if cfg.dock.enabled && s.enabled {
+                        "Watching".into()
+                    } else {
+                        "Disabled".into()
+                    },
+                    active: false,
+                })
+                .collect(),
         });
         notifier.set_toggle_label(true);
         // Startup overlay zones include labels from the selected profile so the
@@ -1085,12 +1108,20 @@ impl NativeLoop {
                     selected,
                     profiles,
                     enabled,
+                    dock_enabled,
+                    dock_slots,
                 } => {
                     // Mirror the authoritative enabled flag so gesture
                     // detection can suppress the overlay while disabled (D4).
                     self.enabled = enabled;
-                    self.system
-                        .rebuild_profiles(&applied, &selected, &profiles, enabled);
+                    self.system.rebuild_profiles(&TrayMenuState {
+                        applied,
+                        selected,
+                        profiles,
+                        enabled,
+                        dock_enabled,
+                        dock_slots,
+                    });
                 }
                 NativeMessage::SetToggleLabel { enabled } => self.system.set_toggle_label(enabled),
                 NativeMessage::ReregisterHotkeys { hotkeys } => {
@@ -1166,12 +1197,20 @@ impl NativeLoop {
                     selected,
                     profiles,
                     enabled,
+                    dock_enabled,
+                    dock_slots,
                 } => {
                     // Mirror the authoritative enabled flag so gesture
                     // detection can suppress the overlay while disabled (D4).
                     self.enabled = enabled;
-                    self.system
-                        .rebuild_profiles(&applied, &selected, &profiles, enabled);
+                    self.system.rebuild_profiles(&TrayMenuState {
+                        applied,
+                        selected,
+                        profiles,
+                        enabled,
+                        dock_enabled,
+                        dock_slots,
+                    });
                 }
                 NativeMessage::SetToggleLabel { enabled } => self.system.set_toggle_label(enabled),
                 NativeMessage::ReregisterHotkeys { hotkeys } => {

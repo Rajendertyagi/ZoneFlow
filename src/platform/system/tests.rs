@@ -311,3 +311,53 @@ fn tools_submenu_preserves_all_action_ids_and_labels() {
         );
     }
 }
+
+#[test]
+fn dock_hotkey_actions_classify_and_filter_to_allowed_slot_ids() {
+    assert!(matches!(
+        classify_binding("dock_toggle_all", "Ctrl+Alt+D"),
+        BindingClass::Register(Action::DockToggleAll, _)
+    ));
+    assert!(matches!(
+        classify_binding("dock_toggle:slot-1", "Ctrl+Alt+1"),
+        BindingClass::Register(Action::DockToggleSlot(ref id), _) if id == "slot-1"
+    ));
+    assert!(action_for_name("dock_toggle:").is_none());
+
+    let mut cfg = crate::core::config::default_config();
+    cfg.hotkeys
+        .insert("dock_toggle_all".into(), "Ctrl+Alt+D".into());
+    cfg.hotkeys
+        .insert("dock_toggle:saved-slot".into(), "Ctrl+Alt+1".into());
+    cfg.hotkeys
+        .insert("dock_toggle:unsaved-draft-slot".into(), "Ctrl+Alt+2".into());
+
+    let mut allowed = HashSet::new();
+    allowed.insert("saved-slot".to_string());
+    let bindings = combined_bindings_with_allowed_dock_slots(&cfg, &allowed);
+    assert_eq!(
+        bindings.get("dock_toggle_all").map(String::as_str),
+        Some("Ctrl+Alt+D")
+    );
+    assert_eq!(
+        bindings.get("dock_toggle:saved-slot").map(String::as_str),
+        Some("Ctrl+Alt+1")
+    );
+    assert!(
+        !bindings.contains_key("dock_toggle:unsaved-draft-slot"),
+        "unsaved draft dock slot binding must not be registered"
+    );
+}
+
+#[test]
+fn dock_slot_tray_label_formats_name_fallback_and_status() {
+    assert_eq!(
+        dock_slot_tray_label("Chat", "slot-1", Some("Docked")),
+        "Chat (Docked)"
+    );
+    assert_eq!(
+        dock_slot_tray_label("  ", "slot-1", Some("Waiting")),
+        "slot-1 (Waiting)"
+    );
+    assert_eq!(dock_slot_tray_label("Notes", "slot-2", None), "Notes");
+}

@@ -6,13 +6,13 @@
 
 mod actions;
 mod auto_snap;
+mod dock;
 mod profiles;
 pub(crate) use profiles::execute_deferred_profile_apply;
 mod settings;
-mod zones;
-
 #[cfg(test)]
 mod tests;
+mod zones;
 
 use super::dto::RectDto;
 use super::state::Inner;
@@ -80,7 +80,7 @@ pub(super) fn inactive_result(inner: &Inner) -> Value {
 pub(super) fn sync_native_after_draft_restore(inner: &Inner, notifier: &NativeNotifier) {
     notifier.rebuild_menu(inner.tray_menu_state());
     notifier.set_toggle_label(inner.layout_enabled);
-    notifier.reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
+    notifier.reregister_hotkeys(&inner.live_hotkey_bindings());
     notifier.sync_overlay_style(&inner.draft.settings);
     notifier.sync_drag_snap_options(&inner.draft.settings);
     notifier.sync_auto_snap(&inner.draft.settings);
@@ -228,7 +228,7 @@ pub fn handle(
         CommandPayload::AppsList { source } => settings::apps_list(source, inner, ctx),
         CommandPayload::CustomAppAdd { name, path } => settings::custom_app_add(name, path, inner),
         CommandPayload::CustomAppRemove { path } => settings::custom_app_remove(path, inner),
-        CommandPayload::Save => profiles::save(inner),
+        CommandPayload::Save => profiles::save(inner, ctx),
         CommandPayload::Apply { discard_dirty } => profiles::apply(discard_dirty, inner, ctx),
         CommandPayload::LaunchArrange { discard_dirty } => {
             profiles::launch_arrange(discard_dirty, inner, ctx)
@@ -283,6 +283,44 @@ pub fn handle(
         CommandPayload::DockReconcile { reasons, .. } => {
             handle_dock_reconcile_cmd(reasons, inner, ctx)
         }
+
+        // --------------------------- dock config / runtime -----------------
+        CommandPayload::DockSettingsSet {
+            enabled,
+            auto_retile_on_dock_change,
+            restore_on_exit,
+            drag_undock_threshold_px,
+        } => dock::dock_settings_set(
+            enabled,
+            auto_retile_on_dock_change,
+            restore_on_exit,
+            drag_undock_threshold_px,
+            inner,
+        ),
+        CommandPayload::DockSlotCreate { slot } => dock::dock_slot_create(*slot, inner),
+        CommandPayload::DockSlotPatch {
+            id,
+            expected_draft_rev,
+            patch,
+        } => dock::dock_slot_patch(id, expected_draft_rev, *patch, inner),
+        CommandPayload::DockSlotDelete { id } => dock::dock_slot_delete(id, inner),
+        CommandPayload::DockSlotReorder { ordered_ids } => {
+            dock::dock_slot_reorder(ordered_ids, inner)
+        }
+        CommandPayload::SetDockSlotHotkey { slot_id, binding } => {
+            dock::set_dock_slot_hotkey(slot_id, binding, inner, ctx)
+        }
+        CommandPayload::DockApply => dock::dock_apply(inner, ctx),
+        CommandPayload::DockToggleAll => dock::toggle_all_docks(None, inner, ctx),
+        CommandPayload::DockToggleSlot { slot_id } => {
+            dock::toggle_dock_slot(slot_id, None, inner, ctx)
+        }
+        CommandPayload::DockRetrySlot { slot_id } => dock::dock_retry_slot(slot_id, inner, ctx),
+        CommandPayload::DockReleaseSlot { slot_id } => dock::dock_release_slot(slot_id, inner, ctx),
+        CommandPayload::DockAttachWindow { slot_id, identity } => {
+            dock::dock_attach_window(slot_id, identity, inner, ctx)
+        }
+        CommandPayload::DockListWindows { slot_id } => dock::dock_list_windows(slot_id, inner),
     }
 }
 
@@ -499,6 +537,18 @@ fn select_dock_matches_with_status(
                 if let Some(slot) = runtime.slots.get_mut(sid) {
                     slot.status = crate::api::dock::DockSlotStatus::CompetingSlots;
                     slot.last_error = Some("competing_dock_slots".into());
+                    slot.ambiguous_candidates = slot_to_windows
+                        .get(sid)
+                        .map(|hs| {
+                            hs.iter()
+                                .filter_map(|&h| {
+                                    crate::platform::win32::capture_window_identity(
+                                        windows::Win32::Foundation::HWND(h as *mut _),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     dirty = true;
                 }
             }
@@ -514,6 +564,14 @@ fn select_dock_matches_with_status(
             if let Some(slot) = runtime.slots.get_mut(sid) {
                 slot.status = crate::api::dock::DockSlotStatus::Ambiguous;
                 slot.last_error = Some("ambiguous_window".into());
+                slot.ambiguous_candidates = hwnds
+                    .iter()
+                    .filter_map(|&h| {
+                        crate::platform::win32::capture_window_identity(
+                            windows::Win32::Foundation::HWND(h as *mut _),
+                        )
+                    })
+                    .collect();
                 dirty = true;
             }
             continue;
@@ -596,6 +654,22 @@ fn claim_and_attach_dock_window(
     let Some(identity) = crate::platform::win32::capture_window_identity(h) else {
         return DockScanSlotOutcome::ExistingBlocked;
     };
+    claim_and_attach_dock_identity(
+        inner, notifier, shutdown, dock_cfg, slot_id, identity, raw, now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn claim_and_attach_dock_identity(
+    inner: &mut Inner,
+    notifier: &crate::platform::native::NativeNotifier,
+    shutdown: &ShutdownHandle,
+    dock_cfg: &crate::core::config::DockConfig,
+    slot_id: &str,
+    identity: crate::platform::win32::WindowIdentity,
+    raw: crate::core::engine_core::Rect,
+    now: Instant,
+) -> DockScanSlotOutcome {
     let cur_epoch = inner.dock_runtime.apply_epoch();
     let active_target = inner
         .dock_runtime
@@ -843,19 +917,47 @@ pub(crate) fn reconcile_live_docks_for_config(
     }
 
     let epoch = if stage_epoch {
+        inner.dock_runtime.clear_runtime_overrides();
         inner.begin_dock_apply_epoch(next_dock)
     } else {
-        inner.dock_runtime.apply_epoch()
+        0
     };
     let raw = inner.raw_work_area();
 
     // 1. Reconcile removals (disabled/deleted slots, or all slots when dock is disabled).
-    let removal_ids: Vec<String> = inner
-        .dock_runtime
-        .pending_apply_removals
-        .keys()
-        .cloned()
-        .collect();
+    let removal_ids: Vec<String> = if stage_epoch {
+        inner
+            .dock_runtime
+            .pending_apply_removals
+            .keys()
+            .cloned()
+            .collect()
+    } else {
+        let enabled_ids: std::collections::HashSet<&str> = if next_dock.enabled {
+            next_dock
+                .slots
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| s.id.as_str())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let mut live_ids: std::collections::BTreeSet<String> =
+            inner.dock_runtime.slots.keys().cloned().collect();
+        live_ids.extend(
+            inner
+                .dock_runtime
+                .committed_reservations
+                .iter()
+                .map(|r| r.slot_id.clone()),
+        );
+        live_ids.extend(inner.dock_runtime.occupied_exclusions.keys().cloned());
+        live_ids
+            .into_iter()
+            .filter(|id| !enabled_ids.contains(id.as_str()))
+            .collect()
+    };
     for sid in removal_ids {
         inner
             .dock_runtime
@@ -898,10 +1000,14 @@ pub(crate) fn reconcile_live_docks_for_config(
                     .values()
                     .any(|(tx_sid, _)| tx_sid == &sid);
             if !has_active_or_quarantined {
-                let _ = inner
-                    .dock_runtime
-                    .settle_pending_apply_removal(&sid, epoch, 0);
-                inner.dock_runtime.slots.remove(&sid);
+                if stage_epoch {
+                    let _ = inner
+                        .dock_runtime
+                        .settle_pending_apply_removal(&sid, epoch, 0);
+                    inner.dock_runtime.slots.remove(&sid);
+                } else if let Some(rt) = inner.dock_runtime.slots.get_mut(&sid) {
+                    rt.status = crate::api::dock::DockSlotStatus::Disabled;
+                }
                 inner
                     .dock_runtime
                     .committed_reservations
@@ -910,7 +1016,6 @@ pub(crate) fn reconcile_live_docks_for_config(
             }
         }
     }
-
     // 1b. Detach any already-attached enabled slot whose target identity changed
     //     in this Apply epoch BEFORE seeding/scanning, so the old window restores
     //     cleanly via PendingMoveQueue instead of remaining docked under the new target.
@@ -1015,13 +1120,15 @@ pub(crate) fn reconcile_live_docks_for_config(
                 .unwrap_or(DockScanSlotOutcome::NoMatch);
             if !is_attached && !has_pending_busy {
                 if scan_outcome == DockScanSlotOutcome::ExistingBlocked {
-                    finalize_unattached_apply_slot_outcome(
-                        &mut inner.dock_runtime,
-                        &slot_cfg.id,
-                        raw,
-                        epoch,
-                        true,
-                    );
+                    if stage_epoch {
+                        finalize_unattached_apply_slot_outcome(
+                            &mut inner.dock_runtime,
+                            &slot_cfg.id,
+                            raw,
+                            epoch,
+                            true,
+                        );
+                    }
                     continue;
                 }
                 let mut launch_failed = false;
@@ -1075,7 +1182,8 @@ pub(crate) fn reconcile_live_docks_for_config(
                     .is_some_and(|s| s.startup_match_deadline.is_some());
                 let failed_or_blocked =
                     launch_failed || post_launch_outcome == DockScanSlotOutcome::ExistingBlocked;
-                if !now_attached
+                if stage_epoch
+                    && !now_attached
                     && !now_pending_busy
                     && (!awaiting_launched_window || failed_or_blocked)
                 {
@@ -1091,7 +1199,7 @@ pub(crate) fn reconcile_live_docks_for_config(
         }
 
         // 5. Trigger coordinated relayout for any attached slots whose config or sibling
-        //    reservations changed in this Apply epoch.
+        //    reservations changed in this Apply epoch or runtime toggle.
         let has_attached = inner
             .dock_runtime
             .slots
@@ -1104,19 +1212,22 @@ pub(crate) fn reconcile_live_docks_for_config(
         // 6. Settle modified Minimized attached slots that were intentionally skipped
         //    by relayout (`!is_relayout_eligible()`): their updated DockLayoutRequest
         //    is already stored in `last_requests` and will apply on restore.
-        for slot_cfg in &next_dock.slots {
-            if !slot_cfg.enabled {
-                continue;
-            }
-            let is_minimized_attached =
-                inner.dock_runtime.slots.get(&slot_cfg.id).is_some_and(|s| {
-                    s.attached_hwnd().is_some()
-                        && s.status == crate::api::dock::DockSlotStatus::Minimized
-                });
-            if is_minimized_attached {
-                let _ = inner
-                    .dock_runtime
-                    .settle_pending_apply_slot(&slot_cfg.id, epoch, 0);
+        //    Only runs on explicit Apply epochs (`stage_epoch == true`).
+        if stage_epoch {
+            for slot_cfg in &next_dock.slots {
+                if !slot_cfg.enabled {
+                    continue;
+                }
+                let is_minimized_attached =
+                    inner.dock_runtime.slots.get(&slot_cfg.id).is_some_and(|s| {
+                        s.attached_hwnd().is_some()
+                            && s.status == crate::api::dock::DockSlotStatus::Minimized
+                    });
+                if is_minimized_attached {
+                    let _ = inner
+                        .dock_runtime
+                        .settle_pending_apply_slot(&slot_cfg.id, epoch, 0);
+                }
             }
         }
     } else {
@@ -1135,8 +1246,8 @@ fn handle_dock_lifecycle_cmd(
 ) -> Result<Value, ApiError> {
     let raw = inner.raw_work_area();
     let now = Instant::now();
-    // Always evaluate runtime events against Applied config (isolated from unsaved Draft, §7.2).
-    let dock_cfg = inner.applied_dock_config();
+    // Always evaluate runtime events against effective runtime config (Applied + runtime overrides, isolated from unsaved Draft).
+    let dock_cfg = inner.effective_runtime_dock_config();
     let (movesize_outcomes, shown_candidates, mut relayout_needed, changed) =
         crate::api::dock::events::handle_dock_lifecycle_batch(
             &mut inner.dock_runtime,
@@ -1298,7 +1409,10 @@ pub(crate) fn reconcile_auto_retile_if_settled(
     if current_effective == last_effective {
         return false;
     }
-    if !inner.applied_dock_config().auto_retile_on_dock_change {
+    if !inner
+        .effective_runtime_dock_config()
+        .auto_retile_on_dock_change
+    {
         inner.dock_runtime.last_retiled_effective_area = Some(current_effective);
         return false;
     }
@@ -1315,10 +1429,10 @@ pub(crate) fn reconcile_auto_retile_if_settled(
 /// refreshes deferred tiling safety, and reconciles auto-retile if settled.
 pub(crate) fn reconcile_work_area_change(inner: &mut Inner, shutdown: &ShutdownHandle) {
     let raw = inner.raw_work_area();
-    let applied_cfg = inner.applied_dock_config();
+    let eff_cfg = inner.effective_runtime_dock_config();
     inner
         .dock_runtime
-        .refresh_slot_requests_for_work_area(&applied_cfg, raw);
+        .refresh_slot_requests_for_work_area(&eff_cfg, raw);
     trigger_dock_relayout_prod(inner, shutdown);
     inner.dock_runtime.refresh_tiling_deferred(raw);
     let _ = reconcile_auto_retile_if_settled(inner, raw);
@@ -1340,7 +1454,7 @@ fn handle_dock_reconcile_cmd(
 ) -> Result<Value, ApiError> {
     let raw = inner.raw_work_area();
     let now = Instant::now();
-    let dock_cfg = inner.applied_dock_config();
+    let dock_cfg = inner.effective_runtime_dock_config();
     let (drifted, needs_startup_scan, relayout_needed, changed) =
         crate::api::dock::events::handle_dock_reconcile(
             &mut inner.dock_runtime,

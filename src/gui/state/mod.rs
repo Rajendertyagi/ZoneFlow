@@ -25,4 +25,4 @@ pub use canvas_store::{
     ApplyDtoOrInactive, ApplyResultsStore, CanvasMode, CanvasStore, ContextMenuState, Interaction,
 };
 pub use dialog::{DialogService, DialogState};
-pub use editor_store::EditorStore;
+pub use editor_store::{EditorStore, PickerTarget};

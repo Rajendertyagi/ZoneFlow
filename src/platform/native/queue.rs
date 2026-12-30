@@ -40,6 +40,8 @@ pub enum NativeMessage {
         selected: String,
         profiles: Vec<String>,
         enabled: bool,
+        dock_enabled: bool,
+        dock_slots: Vec<crate::core::contracts::commands::TrayDockSlotState>,
     },
     SetToggleLabel {
         enabled: bool,
@@ -490,7 +492,6 @@ impl SharedEvent {
 
     /// Test-only handle. Tests never call SetEvent on it; `trigger()` skips a
     /// null/invalid handle so no Win32 call is made with it.
-    #[cfg(test)]
     pub fn new_test() -> Self {
         Self(HANDLE::default())
     }
@@ -537,6 +538,8 @@ impl NativeNotifier {
             selected: state.selected,
             profiles: state.profiles,
             enabled: state.enabled,
+            dock_enabled: state.dock_enabled,
+            dock_slots: state.dock_slots,
         });
     }
 

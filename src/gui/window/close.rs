@@ -404,6 +404,10 @@ fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAct
         .as_ref()
         .map(|p| p.profile_hotkeys.clone())
         .unwrap_or_default();
+    let pending_dock_slot_hotkeys: Vec<(String, String)> = pending
+        .as_ref()
+        .map(|p| p.dock_slot_hotkeys.clone())
+        .unwrap_or_default();
     let pending_hotkeys = pending.and_then(|p| p.hotkeys);
     // The persist step below writes auto_start from the snapshot; when
     // the form's pending values are being applied first, persist must carry
@@ -437,6 +441,18 @@ fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAct
                     aborted = close_step(
                         &cmd_requests_tx,
                         CommandPayload::SetProfileHotkey { name, binding },
+                    )
+                    .await;
+                    if aborted {
+                        break;
+                    }
+                }
+            }
+            if !aborted {
+                for (slot_id, binding) in pending_dock_slot_hotkeys {
+                    aborted = close_step(
+                        &cmd_requests_tx,
+                        CommandPayload::SetDockSlotHotkey { slot_id, binding },
                     )
                     .await;
                     if aborted {

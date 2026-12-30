@@ -202,6 +202,15 @@ impl Inner {
         }
     }
 
+    /// Initialize with an explicit config file path (used by E2E and benchmark
+    /// harnesses to isolate persistence inside a temporary directory without
+    /// ever touching `%APPDATA%`).
+    pub fn with_config_path(cfg: AppConfig, path: PathBuf) -> Self {
+        let mut inner = Self::new(cfg);
+        inner.save_path = Some(path);
+        inner
+    }
+
     /// Raw primary-monitor OS work area (`SPI_GETWORKAREA`), without dock
     /// reservations subtracted.
     pub fn raw_work_area(&self) -> crate::core::engine_core::Rect {
@@ -817,11 +826,92 @@ impl Inner {
 
     /// Snapshot of the fields needed to rebuild the native tray menu.
     pub fn tray_menu_state(&self) -> crate::core::contracts::commands::TrayMenuState {
+        let eff = self.effective_runtime_dock_config();
+        let dock_slots = eff
+            .slots
+            .iter()
+            .map(|slot| {
+                let status_label = if !eff.enabled || !slot.enabled {
+                    "Disabled".to_string()
+                } else {
+                    self.dock_runtime
+                        .slots
+                        .get(&slot.id)
+                        .map(|rt| rt.status.to_dto().label().to_string())
+                        .unwrap_or_else(|| "Waiting".to_string())
+                };
+                let rt_opt = self.dock_runtime.slots.get(&slot.id);
+                let active = eff.enabled
+                    && slot.enabled
+                    && rt_opt.is_some_and(|rt| rt.attached_hwnd().is_some());
+                crate::core::contracts::commands::TrayDockSlotState {
+                    id: slot.id.clone(),
+                    name: slot.name.clone(),
+                    side: format!("{:?}", slot.side),
+                    enabled: eff.enabled && slot.enabled,
+                    status_label,
+                    active,
+                }
+            })
+            .collect();
         crate::core::contracts::commands::TrayMenuState {
             applied: self.applied_profile.clone(),
             selected: self.selected_profile.clone(),
             profiles: self.draft.profiles.keys().cloned().collect(),
             enabled: self.layout_enabled,
+            dock_enabled: eff.enabled,
+            dock_slots,
+        }
+    }
+
+    /// Monotonic draft revision counter (used for `DockSlotPatch` stale-edit checks).
+    pub fn draft_rev(&self) -> u64 {
+        self.draft_rev
+    }
+
+    /// Union of Saved (`saved_baseline_config`) and Applied (`applied_dock_slots`)
+    /// dock slot IDs. Live hotkey registration and `SetDockSlotHotkey` persistence
+    /// anchor to this set so unsaved Draft slot changes never alter live OS
+    /// registrations or persist orphaned bindings.
+    pub fn saved_or_applied_dock_slot_ids(&self) -> std::collections::HashSet<String> {
+        let mut ids: std::collections::HashSet<String> = self
+            .dock_runtime
+            .applied_dock_slots
+            .keys()
+            .cloned()
+            .collect();
+        if let Ok(saved) = self.saved_baseline_config() {
+            for slot in saved.dock.slots {
+                ids.insert(slot.id);
+            }
+        }
+        ids
+    }
+
+    /// Authoritative live OS hotkey binding map anchored to Saved/Applied dock
+    /// slot IDs (never unsaved Draft dock slots).
+    pub fn live_hotkey_bindings(&self) -> std::collections::BTreeMap<String, String> {
+        let allowed = self.saved_or_applied_dock_slot_ids();
+        crate::platform::system::combined_bindings_with_allowed_dock_slots(&self.draft, &allowed)
+    }
+
+    /// Remove orphaned `dock_toggle:<id>` keys from `self.draft.hotkeys` whose
+    /// slot ID no longer exists in `self.draft.dock.slots`.
+    fn prune_orphaned_dock_hotkeys(&mut self) {
+        let draft_ids: std::collections::HashSet<&str> = self
+            .draft
+            .dock
+            .slots
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        let before = self.draft.hotkeys.len();
+        self.draft.hotkeys.retain(|k, _| {
+            k.strip_prefix("dock_toggle:")
+                .is_none_or(|sid| draft_ids.contains(sid))
+        });
+        if self.draft.hotkeys.len() != before {
+            self.bump_draft_rev();
         }
     }
 
@@ -865,6 +955,7 @@ impl Inner {
     /// production config path. A failed write leaves the baseline untouched,
     /// so the draft stays dirty and the caller can surface the error.
     pub fn save(&mut self) -> Result<(), String> {
+        self.prune_orphaned_dock_hotkeys();
         match self.save_path.clone() {
             Some(path) => self.save_to(&path),
             None => {
@@ -888,6 +979,7 @@ impl Inner {
     /// loaded-settings refresh — via the single `save_config_to`
     /// implementation; on success the path becomes the dirty baseline.
     pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
+        self.prune_orphaned_dock_hotkeys();
         crate::core::config::save_config_to(path, &self.draft).map_err(|e| e.to_string())?;
         crate::core::config::refresh_loaded_settings(&self.draft.settings);
         self.last_saved_json = serde_json::to_string(&self.draft).unwrap_or_default();
@@ -979,7 +1071,18 @@ impl Inner {
     /// dirty) until a full save.
     pub fn save_hotkey_bindings_only(&mut self) -> Result<(), String> {
         let mut saved = self.saved_baseline_config()?;
-        saved.hotkeys = self.draft.hotkeys.clone();
+        let saved_slot_ids: std::collections::HashSet<&str> =
+            saved.dock.slots.iter().map(|s| s.id.as_str()).collect();
+        let mut next_hotkeys = std::collections::BTreeMap::new();
+        for (name, binding) in &self.draft.hotkeys {
+            if let Some(slot_id) = name.strip_prefix("dock_toggle:") {
+                if !saved_slot_ids.contains(slot_id) {
+                    continue;
+                }
+            }
+            next_hotkeys.insert(name.clone(), binding.clone());
+        }
+        saved.hotkeys = next_hotkeys;
         for (name, profile) in &self.draft.profiles {
             if let Some(saved_profile) = saved.profiles.get_mut(name) {
                 saved_profile.hotkey = profile.hotkey.clone();
@@ -1099,38 +1202,256 @@ impl Inner {
         cfg
     }
 
-    /// Reconstruct the single authoritative [`DockConfig`] used for live window matching
-    /// and attachment across `WindowShown`, overflow recovery (`DockReconcile`),
-    /// pre-timeout startup scans, `step_busy_claims`, and native `watching_show` sync:
-    /// overlays current-epoch `pending_apply_slots` (and excludes `pending_apply_removals`
-    /// or pending-disabled slots) onto [`Self::applied_dock_config`] without promoting
-    /// them into `applied_dock_slots`.
-    pub fn matching_dock_config(&self) -> crate::core::config::DockConfig {
+    /// Reconstruct the effective runtime [`DockConfig`]: starts from the
+    /// authoritative [`Self::applied_dock_config`] and overlays runtime-only
+    /// global/per-slot toggle overrides (`DockToggleAll` / `DockToggleSlot`)
+    /// without mutating Draft, Saved, or Applied.
+    pub fn effective_runtime_dock_config(&self) -> crate::core::config::DockConfig {
         let mut cfg = self.applied_dock_config();
-        let cur_epoch = self.dock_runtime.apply_epoch();
-        if cur_epoch == 0 {
-            return cfg;
+        if let Some(ov) = self.dock_runtime.runtime_enabled_override {
+            cfg.enabled = ov;
         }
-        if !self.dock_runtime.pending_apply_removals.is_empty() {
-            cfg.slots
-                .retain(|s| !self.dock_runtime.pending_apply_removals.contains_key(&s.id));
-        }
-        for (sid, entry) in &self.dock_runtime.pending_apply_slots {
-            if entry.apply_epoch != cur_epoch {
-                continue;
-            }
-            if !entry.config.enabled {
-                cfg.slots.retain(|s| s.id != *sid);
-                continue;
-            }
-            cfg.enabled = true;
-            if let Some(existing) = cfg.slots.iter_mut().find(|s| s.id == *sid) {
-                *existing = entry.config.clone();
-            } else {
-                cfg.slots.push(entry.config.clone());
+        for slot in &mut cfg.slots {
+            if let Some(&ov) = self
+                .dock_runtime
+                .runtime_slot_enabled_overrides
+                .get(&slot.id)
+            {
+                slot.enabled = ov;
             }
         }
         cfg
+    }
+
+    /// Reconstruct the single authoritative [`DockConfig`] used for live window matching
+    /// and attachment across `WindowShown`, overflow recovery (`DockReconcile`),
+    /// pre-timeout startup scans, `step_busy_claims`, `DockAttachWindow`, `DockRetrySlot`,
+    /// and native `watching_show` sync: overlays current-epoch `pending_apply_slots`
+    /// (and excludes `pending_apply_removals` or pending-disabled slots) onto
+    /// [`Self::applied_dock_config`] without promoting them into `applied_dock_slots`,
+    /// and then applies any active runtime-only toggle overrides on top.
+    pub fn matching_dock_config(&self) -> crate::core::config::DockConfig {
+        let mut cfg = self.applied_dock_config();
+        let cur_epoch = self.dock_runtime.apply_epoch();
+        if cur_epoch > 0 {
+            if !self.dock_runtime.pending_apply_removals.is_empty() {
+                cfg.slots
+                    .retain(|s| !self.dock_runtime.pending_apply_removals.contains_key(&s.id));
+            }
+            for (sid, entry) in &self.dock_runtime.pending_apply_slots {
+                if entry.apply_epoch != cur_epoch {
+                    continue;
+                }
+                if !entry.config.enabled {
+                    cfg.slots.retain(|s| s.id != *sid);
+                    continue;
+                }
+                cfg.enabled = true;
+                if let Some(existing) = cfg.slots.iter_mut().find(|s| s.id == *sid) {
+                    *existing = entry.config.clone();
+                } else {
+                    cfg.slots.push(entry.config.clone());
+                }
+            }
+        }
+        if let Some(ov) = self.dock_runtime.runtime_enabled_override {
+            cfg.enabled = ov;
+        }
+        for slot in &mut cfg.slots {
+            if let Some(&ov) = self
+                .dock_runtime
+                .runtime_slot_enabled_overrides
+                .get(&slot.id)
+            {
+                slot.enabled = ov;
+            }
+        }
+        cfg
+    }
+
+    /// Build the authoritative [`crate::core::contracts::dto::DockStateDto`]
+    /// projecting Applied, Saved, Draft, and live runtime override/status state.
+    pub fn dock_state_dto(&self) -> crate::core::contracts::dto::DockStateDto {
+        use crate::core::contracts::dto::{
+            DockAppliedGlobalDto, DockSlotRuntimeDto, DockSlotStatusDto, DockStateDto,
+            WindowIdentityDto,
+        };
+        let raw = self.raw_work_area();
+        let eff_area = self.effective_work_area();
+        let applied_global = &self.dock_runtime.applied_dock_global;
+        let eff_cfg = self.effective_runtime_dock_config();
+        let saved_slots: std::collections::HashMap<String, crate::core::config::DockSlotConfig> =
+            self.saved_baseline_config()
+                .map(|c| {
+                    c.dock
+                        .slots
+                        .into_iter()
+                        .map(|s| (s.id.clone(), s))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+        // Collect all slot IDs in deterministic display order: Draft order first,
+        // then any Applied/runtime-only slots not present in Draft (e.g. unsaved deletes).
+        let mut ordered_ids: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for s in &self.draft.dock.slots {
+            if seen.insert(s.id.clone()) {
+                ordered_ids.push(s.id.clone());
+            }
+        }
+        for id in self.dock_runtime.applied_dock_slots.keys() {
+            if seen.insert(id.clone()) {
+                ordered_ids.push(id.clone());
+            }
+        }
+        for id in self.dock_runtime.slots.keys() {
+            if seen.insert(id.clone()) {
+                ordered_ids.push(id.clone());
+            }
+        }
+
+        let slots = ordered_ids
+            .into_iter()
+            .map(|id| {
+                let draft_slot = self.draft.dock.slots.iter().find(|s| s.id == id);
+                let saved_slot = saved_slots.get(&id);
+                let applied_slot = self.dock_runtime.applied_dock_slots.get(&id);
+                let rt = self.dock_runtime.slots.get(&id);
+                let runtime_ov = self
+                    .dock_runtime
+                    .runtime_slot_enabled_overrides
+                    .get(&id)
+                    .copied();
+                let applied_enabled = applied_slot.is_some_and(|s| s.enabled);
+                let effective_enabled = eff_cfg.enabled && runtime_ov.unwrap_or(applied_enabled);
+                let status = if !effective_enabled && rt.is_none_or(|r| r.attached_hwnd().is_none())
+                {
+                    DockSlotStatusDto::Disabled
+                } else {
+                    rt.map(|r| r.status.to_dto()).unwrap_or_else(|| {
+                        if effective_enabled {
+                            DockSlotStatusDto::Watching
+                        } else {
+                            DockSlotStatusDto::Disabled
+                        }
+                    })
+                };
+                let attached_identity = rt.and_then(|r| r.attached_identity.as_ref());
+                let attached_hwnd = attached_identity.map(|i| i.hwnd);
+                let attached_exe = attached_identity.map(|i| i.exe_path_normalized.clone());
+                let attached_title = attached_hwnd.and_then(|h| {
+                    let t = crate::platform::win32::window_title(windows::Win32::Foundation::HWND(
+                        h as *mut _,
+                    ));
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t)
+                    }
+                });
+                let ambiguous_candidates = rt
+                    .map(|r| {
+                        r.ambiguous_candidates
+                            .iter()
+                            .map(|id| {
+                                let title = crate::platform::win32::window_title(
+                                    windows::Win32::Foundation::HWND(id.hwnd as *mut _),
+                                );
+                                let already_docked_slot_id = self
+                                    .dock_ownership
+                                    .owner(id.hwnd)
+                                    .slot_id()
+                                    .map(str::to_string);
+                                crate::core::contracts::dto::DockWindowCandidateDto {
+                                    identity: WindowIdentityDto {
+                                        hwnd: id.hwnd,
+                                        pid: id.pid,
+                                        process_creation_time: id.process_creation_time,
+                                        exe_path_normalized: id.exe_path_normalized.clone(),
+                                        class_name: id.class_name.clone(),
+                                    },
+                                    exe_path: id.exe_path_normalized.clone(),
+                                    title,
+                                    is_elevated: false,
+                                    is_minimized: false,
+                                    already_docked_slot_id,
+                                    matches_slot_target: true,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let is_saved_slot = self
+                    .saved_baseline_config()
+                    .ok()
+                    .is_some_and(|cfg| cfg.dock.slots.iter().any(|s| s.id == id));
+                let cur_epoch = self.dock_runtime.apply_epoch();
+                let has_pending_apply = self
+                    .dock_runtime
+                    .pending_apply_slots
+                    .get(&id)
+                    .is_some_and(|e| e.apply_epoch > 0 && e.apply_epoch == cur_epoch);
+                let _ = runtime_ov;
+
+                DockSlotRuntimeDto {
+                    slot_id: id,
+                    status,
+                    status_label: status.label().to_string(),
+                    effective_enabled,
+                    attached_hwnd,
+                    attached_title,
+                    attached_exe,
+                    last_landed_rect: rt
+                        .and_then(|r| r.last_landed_rect.as_ref())
+                        .map(RectDto::from),
+                    last_error: rt.and_then(|r| r.last_error.clone()),
+                    has_pending_apply,
+                    has_unsaved_changes: draft_slot != saved_slot,
+                    has_unapplied_changes: draft_slot != applied_slot,
+                    is_manually_detached: rt.is_some_and(|r| r.auto_reattach_suppressed),
+                    is_saved_slot,
+                    ambiguous_candidates,
+                }
+            })
+            .collect();
+
+        let pending_apply_epoch = {
+            let ep = self.dock_runtime.apply_epoch();
+            if ep > 0
+                && (!self.dock_runtime.pending_apply_slots.is_empty()
+                    || !self.dock_runtime.pending_apply_removals.is_empty())
+            {
+                Some(ep)
+            } else {
+                None
+            }
+        };
+
+        DockStateDto {
+            applied_global: DockAppliedGlobalDto {
+                enabled: applied_global.enabled,
+                auto_retile_on_dock_change: applied_global.auto_retile_on_dock_change,
+                restore_on_exit: applied_global.restore_on_exit,
+                drag_undock_threshold_px: applied_global.drag_undock_threshold_px,
+            },
+            applied_slots: self.dock_runtime.applied_dock_slots.clone(),
+            runtime_enabled_override: self.dock_runtime.runtime_enabled_override,
+            runtime_slot_enabled_overrides: self
+                .dock_runtime
+                .runtime_slot_enabled_overrides
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            effective_runtime_enabled: eff_cfg.enabled,
+            raw_work_area: RectDto::from(&raw),
+            effective_work_area: RectDto::from(&eff_area),
+            tiling_deferred_for_relayout: self.dock_runtime.is_tiling_deferred(raw),
+            work_area_constrained_by_quarantine: !self.dock_runtime.occupied_exclusions.is_empty(),
+            pending_apply_epoch,
+            slots,
+        }
     }
 
     /// Persist ONLY the learned drag geometry for `slot_id`, preserving each
@@ -1300,6 +1621,8 @@ impl Inner {
             auto_start_registered,
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
+            draft_rev: self.draft_rev,
+            dock: self.dock_state_dto(),
         }
     }
 

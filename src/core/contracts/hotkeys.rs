@@ -36,6 +36,10 @@ pub enum Action {
     /// Cycle focus to the next/previous window stacked in the foreground
     /// window's zone (F3): `+1` next, `-1` previous (wraps).
     CycleWindowInZone(i32),
+    /// Runtime-only toggle of all docks on/off (WP-6 shared hotkey/tray/GUI op).
+    DockToggleAll,
+    /// Runtime-only toggle of one dock slot by immutable `DockSlotConfig.id`.
+    DockToggleSlot(String),
 }
 
 /// One bindable hotkey action (Task 5.9): the single registry the
@@ -114,6 +118,12 @@ const FIXED_HOTKEY_ACTIONS: &[(&str, &str, Option<&str>, Action)] = &[
         None,
         Action::ToggleEnabled,
     ),
+    (
+        "dock_toggle_all",
+        "Toggle all docks on/off",
+        None,
+        Action::DockToggleAll,
+    ),
     // F3: cycle windows stacked in one zone (Ctrl+Alt+PgUp/PgDn, matching
     // the existing Ctrl+Alt+arrow family).
     (
@@ -167,6 +177,12 @@ pub(crate) fn action_for_name(name: &str) -> Option<Action> {
     if let Some(profile_name) = name.strip_prefix("profile_switch:") {
         if !profile_name.is_empty() {
             return Some(Action::ProfileApply(profile_name.to_string()));
+        }
+        return None;
+    }
+    if let Some(slot_id) = name.strip_prefix("dock_toggle:") {
+        if !slot_id.is_empty() {
+            return Some(Action::DockToggleSlot(slot_id.to_string()));
         }
         return None;
     }

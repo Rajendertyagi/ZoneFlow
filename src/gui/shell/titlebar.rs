@@ -44,7 +44,13 @@ fn caption_button(
 }
 
 /// Nav tab order in the caption bar (Task 7.5 #55).
-const NAV_VIEWS: [View; 4] = [View::Home, View::Editor, View::Hotkeys, View::Settings];
+const NAV_VIEWS: [View; 5] = [
+    View::Home,
+    View::Editor,
+    View::Dock,
+    View::Hotkeys,
+    View::Settings,
+];
 
 fn view_index(view: View) -> usize {
     NAV_VIEWS.iter().position(|v| *v == view).unwrap_or(0)
@@ -90,6 +96,9 @@ impl RootView {
                 gpui_kit::component::tab::Tab::new()
                     .label("Editor")
                     .debug_selector(|| "nav-tab-editor".to_string()),
+                gpui_kit::component::tab::Tab::new()
+                    .label("Docks")
+                    .debug_selector(|| "nav-tab-dock".to_string()),
                 gpui_kit::component::tab::Tab::new()
                     .label("Hotkeys")
                     .debug_selector(|| "nav-tab-hotkeys".to_string()),

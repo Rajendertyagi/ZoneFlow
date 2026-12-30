@@ -45,6 +45,30 @@ pub const BUSY_CLAIM_MAX_ATTEMPTS: u8 = 3;
 /// Default startup auto-launch/match deadline before declaring `LaunchTimedOut`.
 pub const STARTUP_MATCH_DEADLINE: Duration = Duration::from_secs(10);
 
+#[cfg(feature = "bench-counters")]
+mod bench_counters {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static VERIFY_WAKEUPS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn inc_verify_wakeups() {
+        VERIFY_WAKEUPS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn verify_wakeups() -> u64 {
+        VERIFY_WAKEUPS.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_verify_wakeups() {
+        VERIFY_WAKEUPS.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "bench-counters")]
+pub use bench_counters::{
+    inc_verify_wakeups as bench_inc_verify_wakeups,
+    reset_verify_wakeups as bench_reset_verify_wakeups, verify_wakeups as bench_verify_wakeups,
+};
 /// Lifecycle status for one configured dock slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DockSlotStatus {
@@ -61,6 +85,23 @@ pub enum DockSlotStatus {
     LaunchTimedOut,
 }
 
+impl DockSlotStatus {
+    pub fn to_dto(self) -> crate::core::contracts::dto::DockSlotStatusDto {
+        use crate::core::contracts::dto::DockSlotStatusDto as D;
+        match self {
+            Self::Disabled => D::Disabled,
+            Self::Watching => D::Watching,
+            Self::Attached => D::Attached,
+            Self::RelayoutInFlight => D::RelayoutInFlight,
+            Self::Degraded => D::Degraded,
+            Self::Quarantined => D::Quarantined,
+            Self::Minimized => D::Minimized,
+            Self::Ambiguous => D::Ambiguous,
+            Self::CompetingSlots => D::CompetingSlots,
+            Self::LaunchTimedOut => D::LaunchTimedOut,
+        }
+    }
+}
 /// Bounded delayed minimize/restore verification tracker for a docked slot (§5.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingVisibilityTransition {
@@ -145,8 +186,10 @@ pub struct ManagedSlotRuntime {
     pub auto_reattach_suppressed: bool,
     /// Last floating rect captured on drag-to-undock when `remember_floating_rect` is enabled.
     pub saved_floating_rect: Option<Rect>,
+    /// Candidate window identities captured when status is `Ambiguous` or `CompetingSlots`
+    /// so the UI can offer inline one-click manual attachment via `DockAttachWindow`.
+    pub ambiguous_candidates: Vec<WindowIdentity>,
 }
-
 impl ManagedSlotRuntime {
     pub fn new(slot_id: impl Into<String>, side: DockSide, reserve_space: bool) -> Self {
         Self {
@@ -170,6 +213,7 @@ impl ManagedSlotRuntime {
             startup_match_deadline: None,
             auto_reattach_suppressed: false,
             saved_floating_rect: None,
+            ambiguous_candidates: Vec::new(),
         }
     }
 
@@ -309,6 +353,12 @@ pub struct DockRuntime {
     /// keeping `EVENT_OBJECT_SHOW` armed before startup launches without leaving
     /// startup-only slots permanently watching after startup completes.
     startup_scan_active: bool,
+    /// Runtime-only global dock enable override set by `DockToggleAll` (tray/hotkey/GUI).
+    /// Isolated from Draft, Saved, and Applied; cleared on explicit Apply or Reload.
+    pub runtime_enabled_override: Option<bool>,
+    /// Runtime-only per-slot enable overrides set by `DockToggleSlot` (tray/hotkey/GUI).
+    /// Isolated from Draft, Saved, and Applied; cleared on explicit Apply or Reload.
+    pub runtime_slot_enabled_overrides: HashMap<String, bool>,
 }
 
 impl DockRuntime {
@@ -346,6 +396,16 @@ impl DockRuntime {
         }
     }
 
+    /// Clear all runtime-only toggle overrides (called on explicit Apply or Reload).
+    pub fn clear_runtime_overrides(&mut self) {
+        if self.runtime_enabled_override.is_some()
+            || !self.runtime_slot_enabled_overrides.is_empty()
+        {
+            self.runtime_enabled_override = None;
+            self.runtime_slot_enabled_overrides.clear();
+            self.native_state_dirty = true;
+        }
+    }
     pub fn mark_sse_state_dirty(&mut self) {
         self.sse_state_dirty = true;
     }

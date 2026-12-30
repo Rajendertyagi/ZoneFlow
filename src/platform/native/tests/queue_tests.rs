@@ -14,6 +14,8 @@ fn queue_coalesces_same_kind_keeping_newest() {
         selected: "A".into(),
         profiles: vec!["A".into()],
         enabled: true,
+        dock_enabled: false,
+        dock_slots: Vec::new(),
     });
     q.push(NativeMessage::SetToggleLabel { enabled: false });
     q.push(NativeMessage::RebuildMenu {
@@ -21,6 +23,8 @@ fn queue_coalesces_same_kind_keeping_newest() {
         selected: "B".into(),
         profiles: vec!["B".into(), "C".into()],
         enabled: false,
+        dock_enabled: true,
+        dock_slots: Vec::new(),
     });
     let drained = q.drain();
     assert_eq!(drained.len(), 2);
@@ -48,6 +52,8 @@ fn queue_never_drops_must_not_drop_on_overflow() {
             selected: String::new(),
             profiles: Vec::new(),
             enabled: true,
+            dock_enabled: false,
+            dock_slots: Vec::new(),
         });
     }
     q.push(NativeMessage::Shutdown);
@@ -160,6 +166,8 @@ fn message_kinds_are_distinct() {
             selected: String::new(),
             profiles: Vec::new(),
             enabled: true,
+            dock_enabled: false,
+            dock_slots: Vec::new(),
         }
         .kind(),
         NativeMessage::SetToggleLabel { enabled: true }.kind(),
@@ -328,6 +336,8 @@ fn notifier_rebuild_menu_pushes_full_state() {
         selected: "Trading".into(),
         profiles: cfg.profiles.keys().cloned().collect(),
         enabled: false,
+        dock_enabled: true,
+        dock_slots: Vec::new(),
     });
     let drained = queue.drain();
     assert_eq!(drained.len(), 1);
@@ -337,11 +347,14 @@ fn notifier_rebuild_menu_pushes_full_state() {
             selected,
             profiles,
             enabled,
+            dock_enabled,
+            ..
         } => {
             assert_eq!(applied, "Coding");
             assert_eq!(selected, "Trading");
             assert_eq!(profiles.len(), 3);
             assert!(!enabled);
+            assert!(*dock_enabled);
         }
         other => panic!("unexpected message: {other:?}"),
     }

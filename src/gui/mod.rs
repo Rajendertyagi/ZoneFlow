@@ -8,6 +8,7 @@ pub mod assign;
 pub mod bridge;
 pub mod canvas;
 pub mod commands;
+pub mod dock;
 pub mod inspector;
 pub mod library;
 pub mod metrics;
@@ -469,7 +470,7 @@ mod gui_tests {
     fn nav_controls_are_accessible(cx: &mut gpui_kit::TestAppContext) {
         let (_root, window) = cx.add_window_view(build_root);
         window.update(|window, cx| window.render_frame(cx));
-        for label in ["Home", "Editor", "Hotkeys", "Settings"] {
+        for label in ["Home", "Editor", "Docks", "Hotkeys", "Settings"] {
             let found = window.update(|window, _cx| window.try_find_by_label(label).is_some());
             assert!(found, "missing a11y label: {label}");
         }

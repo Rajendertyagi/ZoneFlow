@@ -24,6 +24,7 @@ use crate::core::ui_core::geometry::{
 };
 use crate::core::ui_core::templates::{template_rects, TemplateId};
 use crate::core::ui_core::workflow::{duplicate_assignments, merged_inspector_patch};
+use crate::gui::dock::DockViewState;
 use crate::gui::inspector::InspectorState;
 use crate::gui::library::LibraryState;
 use crate::gui::picker::{PickerState, PickerStores};
@@ -68,6 +69,7 @@ pub struct RootView {
     inspector: Entity<InspectorState>,
     picker: Entity<PickerState>,
     settings_form: Entity<SettingsForm>,
+    dock_view: Entity<DockViewState>,
     ratio_input: Entity<InputState>,
     /// Set when a ratio commit is rejected (Task 4.8): the next render
     /// restores the last-good ratio text (set_value needs a window,
@@ -230,6 +232,8 @@ impl RootView {
         })
         .detach();
 
+        let dock_view = cx.new(|_| DockViewState::new());
+
         Self {
             focus_handle,
             app_store,
@@ -246,6 +250,7 @@ impl RootView {
             inspector,
             picker,
             settings_form,
+            dock_view,
             ratio_input,
             custom_path_input,
             custom_name_input,
@@ -843,7 +848,7 @@ impl Render for RootView {
                 });
                 return;
             }
-            if menu_picker_esc.read(cx).zone_id.is_some() {
+            if menu_picker_esc.read(cx).is_open() {
                 menu_picker_esc.update(cx, |p, cx| p.close(cx));
                 return;
             }
@@ -859,7 +864,7 @@ impl Render for RootView {
         // picker footer stays on-card at minimum window heights.
         let modal_cap_h = f32::from(window.viewport_size().height) * 0.9;
         let wizard_open = self.editor_store.read(cx).wizard_open;
-        let picker_open = self.picker.read(cx).zone_id.is_some();
+        let picker_open = self.picker.read(cx).is_open();
         let modal: Option<(AnyElement, &'static str)> = if let Some(view) = dialog_view {
             Some((self.dialog_card(view, close_remember, cx), "dialog-modal"))
         } else if picker_open {
@@ -967,6 +972,17 @@ impl RootView {
         match view {
             View::Home => self.home_view(snapshot, f32::from(window.viewport_size().width), cx),
             View::Editor => self.editor_view(snapshot, window, cx),
+            View::Dock => {
+                self.dock_view
+                    .update(cx, |d, cx| d.sync(snapshot, window, cx));
+                self.dock_view.read(cx).render_view(
+                    self.dock_view.clone(),
+                    snapshot,
+                    self.picker.clone(),
+                    self.editor_store.clone(),
+                    cx,
+                )
+            }
             View::Hotkeys => self.hotkeys_view(snapshot, cx),
             View::Settings => self.settings_view(snapshot, appearance, cx),
         }

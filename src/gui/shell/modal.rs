@@ -736,6 +736,9 @@ pub(crate) fn exit_save_steps(
         for (name, binding) in pending.profile_hotkeys {
             steps.push_back(CommandPayload::SetProfileHotkey { name, binding });
         }
+        for (slot_id, binding) in pending.dock_slot_hotkeys {
+            steps.push_back(CommandPayload::SetDockSlotHotkey { slot_id, binding });
+        }
     }
     steps.push_back(CommandPayload::Save);
     steps

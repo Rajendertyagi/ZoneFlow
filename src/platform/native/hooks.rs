@@ -49,6 +49,92 @@ pub(crate) const DOCK_LIFECYCLE_LOCAL_CAP: usize = 512;
 /// Max lifecycle events sent in a single `DockLifecycleBatch` command.
 pub(crate) const DOCK_LIFECYCLE_BATCH_LIMIT: usize = 64;
 
+#[cfg(feature = "bench-counters")]
+mod bench_counters {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) static LOCATION_EVENTS_RECEIVED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WORKER_COMMANDS_DISPATCHED: AtomicU64 = AtomicU64::new(0);
+
+    pub fn location_events_received() -> u64 {
+        LOCATION_EVENTS_RECEIVED.load(Ordering::Relaxed)
+    }
+
+    pub fn worker_commands_dispatched() -> u64 {
+        WORKER_COMMANDS_DISPATCHED.load(Ordering::Relaxed)
+    }
+
+    pub fn reset() {
+        LOCATION_EVENTS_RECEIVED.store(0, Ordering::Relaxed);
+        WORKER_COMMANDS_DISPATCHED.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "bench-counters")]
+pub use bench_counters::{
+    location_events_received as bench_location_events_received, reset as bench_reset_hook_counters,
+    worker_commands_dispatched as bench_worker_commands_dispatched,
+};
+
+#[cfg(feature = "bench-counters")]
+pub fn bench_set_tracked_hwnds(tracked: &HashMap<isize, u64>) {
+    sync_thread_local_tracked_hwnds(tracked);
+}
+
+#[cfg(feature = "bench-counters")]
+pub fn bench_clear_pending_geometry() {
+    WIN_EVENT_GEOMETRY_PENDING.with(|p| p.borrow_mut().clear());
+    WIN_EVENT_GEOMETRY_OVERFLOW.with(|ov| ov.set(false));
+}
+
+#[cfg(feature = "bench-counters")]
+pub fn bench_invoke_win_event_locationchange(hwnd: isize) {
+    unsafe {
+        win_event_proc(
+            HWINEVENTHOOK::default(),
+            EVENT_OBJECT_LOCATIONCHANGE,
+            HWND(hwnd as *mut std::ffi::c_void),
+            OBJID_WINDOW.0,
+            0,
+            0,
+            0,
+        );
+    }
+}
+
+#[cfg(feature = "bench-counters")]
+pub fn bench_drain_location_burst(
+    tracked: &HashMap<isize, u64>,
+    hwnd: isize,
+    count: usize,
+) -> usize {
+    sync_thread_local_tracked_hwnds(tracked);
+    bench_clear_pending_geometry();
+    let mut producer = DockEventProducer::default();
+    producer.apply_sync(&DockNativeSyncSnapshot {
+        state_gen: 1,
+        hooks_needed: !tracked.is_empty(),
+        watching_show: false,
+        tracked_hwnds: tracked.clone(),
+        ..DockNativeSyncSnapshot::default()
+    });
+    for _ in 0..count {
+        bench_invoke_win_event_locationchange(hwnd);
+    }
+    if WIN_EVENT_GEOMETRY_OVERFLOW.with(|ov| ov.replace(false)) {
+        producer.record_geometry_overflow();
+    }
+    let geo_events = WIN_EVENT_GEOMETRY_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for (h, ep) in geo_events {
+        producer.record_geometry_with_epoch(h, ep);
+    }
+    let mut dispatched = 0usize;
+    producer.flush(|_payload| {
+        dispatched += 1;
+        true
+    });
+    dispatched
+}
 thread_local! {
     /// Tracked dock HWNDs mirrored on `zoneflow-native` so `win_event_proc`
     /// pre-filters `EVENT_OBJECT_LOCATIONCHANGE` with zero locks and zero Win32 calls.
@@ -120,6 +206,9 @@ unsafe extern "system" fn win_event_proc(
         });
         if event == EVENT_OBJECT_LOCATIONCHANGE {
             if captured_epoch > 0 {
+                #[cfg(feature = "bench-counters")]
+                bench_counters::LOCATION_EVENTS_RECEIVED
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 WIN_EVENT_GEOMETRY_PENDING.with(|pending| {
                     if let Ok(mut v) = pending.try_borrow_mut() {
                         if v.len() >= WIN_EVENT_GEOMETRY_PENDING_CAP {
@@ -1009,7 +1098,12 @@ impl NativeLoop {
         self.dock_producer.flush(|payload| {
             let (reply, _) = oneshot::channel();
             match cmd_tx.send(Command { payload, reply }) {
-                Ok(()) => true,
+                Ok(()) => {
+                    #[cfg(feature = "bench-counters")]
+                    bench_counters::WORKER_COMMANDS_DISPATCHED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    true
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to forward dock batch to worker");
                     false

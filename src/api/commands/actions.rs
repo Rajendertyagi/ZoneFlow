@@ -40,6 +40,8 @@ pub(super) fn handle_action(
             }
             ok()
         }
+        Action::DockToggleAll => super::dock::toggle_all_docks(None, inner, ctx),
+        Action::DockToggleSlot(slot_id) => super::dock::toggle_dock_slot(slot_id, None, inner, ctx),
         Action::ProfileApply(name) => {
             // Defense in depth: the native loop now sends the guarded
             // `ProfileApply` command, but any other caller of this legacy
@@ -105,6 +107,7 @@ pub(super) fn handle_action(
         }
         Action::Reload => {
             inner.reload_from_disk();
+            inner.dock_runtime.clear_runtime_overrides();
             let reloaded_dock = inner.draft.dock.clone();
             reconcile_live_docks_for_config(
                 inner,
@@ -113,9 +116,8 @@ pub(super) fn handle_action(
                 &reloaded_dock,
                 true,
                 std::time::Instant::now(),
-                false,
+                true,
             );
-            // A disk reload can change profiles, hotkeys and settings, so push
             // every full-state refresh the native side caches (§3.3 step 4).
             sync_native_after_draft_restore(inner, &ctx.notifier);
             inner.log("info", "Reloaded config from disk");

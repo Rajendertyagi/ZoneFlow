@@ -353,7 +353,7 @@ pub(super) fn settings_apply(
     // until a caller can change them here).
     if inner.draft.hotkeys != hotkeys_before {
         ctx.notifier
-            .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
+            .reregister_hotkeys(&inner.live_hotkey_bindings());
     }
     inner.log("info", "Settings and application options updated");
     ok()
@@ -405,7 +405,7 @@ pub(super) fn hotkeys_set(
             .map_err(ApiError::Internal)?;
         // F5: register the combined global + profile-switch map.
         ctx.notifier
-            .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
+            .reregister_hotkeys(&inner.live_hotkey_bindings());
         inner.log("info", "Hotkeys updated");
         ok()
     }
@@ -429,7 +429,7 @@ pub(super) fn hotkeys_resume(
     // profile-switch map, never the global map alone — a capture
     // suspend must not silently drop profile hotkeys.
     ctx.notifier
-        .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
+        .reregister_hotkeys(&inner.live_hotkey_bindings());
     ok()
 }
 
@@ -467,7 +467,7 @@ pub(super) fn set_profile_hotkey(
         .save_hotkey_bindings_only()
         .map_err(ApiError::Internal)?;
     ctx.notifier
-        .reregister_hotkeys(&crate::platform::system::combined_bindings(&inner.draft));
+        .reregister_hotkeys(&inner.live_hotkey_bindings());
     if binding.is_empty() {
         inner.log("info", format!("Cleared hotkey for profile {name}"));
     } else {

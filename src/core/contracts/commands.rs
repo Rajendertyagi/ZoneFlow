@@ -3,9 +3,10 @@
 //! Shared across `native_loop`, `api`, and `gui` so lower layers never import
 //! upward into `api/`.
 
+use crate::core::config::DockSlotConfig;
 use crate::core::contracts::dto::{
-    AppOptionsDto, AssignDto, MergeDto, RectDto, SettingsDto, SplitDto, ZoneDto,
-    ZoneGeometryUpdateDto,
+    AppOptionsDto, AssignDto, DockSlotPatchDto, MergeDto, RectDto, SettingsDto, SplitDto,
+    WindowIdentityDto, ZoneDto, ZoneGeometryUpdateDto,
 };
 use crate::core::contracts::hotkeys::Action;
 use serde_json::Value;
@@ -37,6 +38,17 @@ impl std::fmt::Display for ApiError {
     }
 }
 
+/// One dock slot row mirrored in the native tray menu (`Docks` submenu).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayDockSlotState {
+    pub id: String,
+    pub name: String,
+    pub side: String,
+    pub enabled: bool,
+    pub status_label: String,
+    pub active: bool,
+}
+
 /// Full-state snapshot pushed to the native tray menu on refresh.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayMenuState {
@@ -44,6 +56,8 @@ pub struct TrayMenuState {
     pub selected: String,
     pub profiles: Vec<String>,
     pub enabled: bool,
+    pub dock_enabled: bool,
+    pub dock_slots: Vec<TrayDockSlotState>,
 }
 
 /// Tracked-window and startup lifecycle events delivered in exact FIFO WinEvent
@@ -336,6 +350,63 @@ pub enum CommandPayload {
         gen: u64,
         reasons: DockReconcileReasons,
     },
+    // --- dock GUI / runtime / picker commands (WP-6) ---
+    /// Draft-only update of all 4 top-level `DockConfig` fields.
+    DockSettingsSet {
+        enabled: bool,
+        auto_retile_on_dock_change: bool,
+        restore_on_exit: bool,
+        drag_undock_threshold_px: i32,
+    },
+    /// Draft-only append of a new dock slot (`MAX_DOCK_SLOTS = 8`).
+    DockSlotCreate {
+        slot: Box<DockSlotConfig>,
+    },
+    /// Draft-only field-specific partial update with optional `expected_draft_rev`
+    /// stale-edit guard for geometry-sensitive fields.
+    DockSlotPatch {
+        id: String,
+        expected_draft_rev: Option<u64>,
+        patch: Box<DockSlotPatchDto>,
+    },
+    /// Draft-only removal of a dock slot by immutable ID.
+    DockSlotDelete {
+        id: String,
+    },
+    /// Draft-only reorder of dock slots by immutable IDs.
+    DockSlotReorder {
+        ordered_ids: Vec<String>,
+    },
+    /// Immediate-persist hotkey binding for a saved/applied dock slot (`dock_toggle:<slot_id>`).
+    SetDockSlotHotkey {
+        slot_id: String,
+        binding: String,
+    },
+    /// Apply current `draft.dock` under a new `apply_epoch` (0 disk writes).
+    DockApply,
+    /// Shared runtime-only toggle of all docks (GUI / hotkey / tray).
+    DockToggleAll,
+    /// Shared runtime-only toggle of one dock slot by immutable ID (GUI / hotkey / tray).
+    DockToggleSlot {
+        slot_id: String,
+    },
+    /// Safe serialized retry/re-attach for one slot through `PendingMoveQueue`.
+    DockRetrySlot {
+        slot_id: String,
+    },
+    /// Safe serialized detach/restore for one slot through `PendingMoveQueue`.
+    DockReleaseSlot {
+        slot_id: String,
+    },
+    /// Manual or ambiguity-resolution attachment with full 5-field `WindowIdentity`.
+    DockAttachWindow {
+        slot_id: String,
+        identity: WindowIdentityDto,
+    },
+    /// On-demand read-only enumeration of live desktop windows (never emitted during render).
+    DockListWindows {
+        slot_id: Option<String>,
+    },
 }
 
 impl CommandPayload {
@@ -375,6 +446,7 @@ impl CommandPayload {
             | CommandPayload::DockLifecycleBatch { .. }
             | CommandPayload::DockWorkAreaChanged { .. }
             | CommandPayload::DockReconcile { .. }
+            | CommandPayload::DockListWindows { .. }
             | CommandPayload::LogsGet { .. } => false,
 
             // --- mutations / actions ---
@@ -415,7 +487,19 @@ impl CommandPayload {
             | CommandPayload::MoveWindow { .. }
             | CommandPayload::MoveWindowUnion { .. }
             | CommandPayload::SetProfileHotkey { .. }
-            | CommandPayload::HotkeyRegistrationFinished => true,
+            | CommandPayload::HotkeyRegistrationFinished
+            | CommandPayload::DockSettingsSet { .. }
+            | CommandPayload::DockSlotCreate { .. }
+            | CommandPayload::DockSlotPatch { .. }
+            | CommandPayload::DockSlotDelete { .. }
+            | CommandPayload::DockSlotReorder { .. }
+            | CommandPayload::SetDockSlotHotkey { .. }
+            | CommandPayload::DockApply
+            | CommandPayload::DockToggleAll
+            | CommandPayload::DockToggleSlot { .. }
+            | CommandPayload::DockRetrySlot { .. }
+            | CommandPayload::DockReleaseSlot { .. }
+            | CommandPayload::DockAttachWindow { .. } => true,
         }
     }
 }

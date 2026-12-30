@@ -16,6 +16,8 @@ default = ["gui"]
 gui = ["dep:gpui-kit", "dep:tracing-log", "dep:tracing-subscriber"]
 # GPUI view tests (headless interaction tests via TestAppContext).
 gui-test = ["gui", "gpui-kit/test-support"]
+# Opt-in AtomicU64 benchmark instrumentation counters (zero overhead in default builds).
+bench-counters = []
 
 [lib]
 doctest = false
@@ -69,6 +71,8 @@ windows = { version = "0.62", features = [
     # .lnk target resolution in apps.rs. No new dependency — features only.
     "Win32_System_Com",
     "Win32_Storage_FileSystem",
+    # Required by GetProcessMemoryInfo in WP-7 RSS benchmarks. Feature flag only — zero new crates.
+    "Win32_System_ProcessStatus",
 ] }
 
 [profile.dev]

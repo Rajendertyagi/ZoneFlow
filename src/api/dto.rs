@@ -12,8 +12,9 @@ use crate::core::config::{LaunchMode, Settings, TabBehavior, Zone};
 use serde::{Deserialize, Serialize};
 
 pub use crate::core::contracts::dto::{
-    AppOptionsDto, AssignDto, MergeDto, RectDto, SettingsDto, SplitDto, ZoneDto,
-    ZoneGeometryUpdateDto,
+    AppOptionsDto, AssignDto, DockAppliedGlobalDto, DockSlotPatchDto, DockSlotRuntimeDto,
+    DockSlotStatusDto, DockStateDto, DockTargetPatchDto, DockWindowCandidateDto, MergeDto, RectDto,
+    SettingsDto, SplitDto, WindowIdentityDto, ZoneDto, ZoneGeometryUpdateDto,
 };
 
 /* -------------------------------- profile -------------------------------- */
@@ -121,6 +122,13 @@ pub struct StateSnapshot {
     pub auto_start_registered: bool,
     pub can_undo: bool,
     pub can_redo: bool,
+    /// Monotonic draft revision counter used by field-specific `DockSlotPatch`
+    /// stale-edit protection (`expected_draft_rev`).
+    #[serde(default)]
+    pub draft_rev: u64,
+    /// Live dock runtime & Applied/Saved/Draft status snapshot.
+    #[serde(default)]
+    pub dock: DockStateDto,
 }
 
 /* ------------------------------ command I/O ------------------------------ */

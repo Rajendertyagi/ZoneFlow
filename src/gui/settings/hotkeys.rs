@@ -26,6 +26,13 @@ impl SettingsForm {
             .map(|(_, input)| input)
     }
 
+    pub(crate) fn dock_hotkey_input(&self, slot_id: &str) -> Option<&Entity<InputState>> {
+        self.dock_hotkey_rows
+            .iter()
+            .find(|(id, _, _, _)| id == slot_id)
+            .map(|(_, _, _, input)| input)
+    }
+
     /// Current per-profile hotkey texts (F5): profile name -> binding,
     /// empty rows excluded (empty = unbound/clear).
     #[allow(dead_code)] // exercised by tests; changed-row detection iterates rows directly
@@ -115,6 +122,24 @@ impl SettingsForm {
                 &mut seen,
             );
         }
+        // WP-6: saved/applied dock slot rows share the duplicate space with global + profile rows.
+        for (slot_id, display_name, is_saved, input) in &self.dock_hotkey_rows {
+            if !*is_saved {
+                continue;
+            }
+            let text = input.read(cx).value().trim().to_string();
+            let known =
+                crate::core::contracts::hotkeys::action_for_name(&format!("dock_toggle:{slot_id}"))
+                    .is_some();
+            check(
+                &dock_slot_error_key(slot_id),
+                display_name,
+                &text,
+                known,
+                &mut errors,
+                &mut seen,
+            );
+        }
         errors
     }
 
@@ -123,6 +148,7 @@ impl SettingsForm {
             CaptureTarget::Global(name) => self.hotkey_input(name),
             CaptureTarget::App(name) => self.app_input(name),
             CaptureTarget::Profile(name) => self.profile_hotkey_input(name),
+            CaptureTarget::DockSlot(slot_id) => self.dock_hotkey_input(slot_id),
         }
     }
 
@@ -251,7 +277,9 @@ impl SettingsForm {
         {
             if let Some(input) = self.capture_input(&target).cloned() {
                 let text = match &target {
-                    CaptureTarget::Global(_) | CaptureTarget::Profile(_) => combo,
+                    CaptureTarget::Global(_)
+                    | CaptureTarget::Profile(_)
+                    | CaptureTarget::DockSlot(_) => combo,
                     CaptureTarget::App(_) => {
                         let gpui_combo = to_gpui_keystroke(&combo);
                         let current = self.capture_prev.clone().unwrap_or_default();
@@ -314,6 +342,14 @@ impl SettingsForm {
             let input = input.clone();
             input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
         }
+        for (slot_id, _, is_saved, input) in &self.dock_hotkey_rows {
+            if !*is_saved {
+                continue;
+            }
+            self.hotkey_errors.remove(&dock_slot_error_key(slot_id));
+            let input = input.clone();
+            input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        }
         // In-app rows reset to config defaults too (Task 5.10).
         let app_defaults = crate::core::config::default_app_shortcuts();
         for def in crate::gui::APP_SHORTCUT_DEFS {
@@ -359,6 +395,12 @@ impl SettingsForm {
                         .iter()
                         .find(|(name, _)| errors.contains_key(&profile_error_key(name)))
                         .map(|(_, input)| input.clone())
+                })
+                .or_else(|| {
+                    self.dock_hotkey_rows
+                        .iter()
+                        .find(|(id, _, _, _)| errors.contains_key(&dock_slot_error_key(id)))
+                        .map(|(_, _, _, input)| input.clone())
                 });
             self.hotkey_errors = errors;
             push_error(cx, &format!("{count} hotkey row(s) need attention"));
@@ -382,6 +424,17 @@ impl SettingsForm {
                     move |app, result| {
                         if let Err(e) = result {
                             push_error(app, &format!("save profile hotkey failed: {e}"));
+                        }
+                    },
+                );
+            }
+            for (slot_id, binding) in self.changed_dock_hotkeys(cx, &snapshot) {
+                crate::gui::commands::run_command_capture(
+                    cx,
+                    CommandPayload::SetDockSlotHotkey { slot_id, binding },
+                    move |app, result| {
+                        if let Err(e) = result {
+                            push_error(app, &format!("save dock hotkey failed: {e}"));
                         }
                     },
                 );
@@ -465,6 +518,10 @@ impl SettingsForm {
 /// `hotkey_errors` map.
 pub(crate) fn profile_error_key(name: &str) -> String {
     format!("profile:{name}")
+}
+
+pub(crate) fn dock_slot_error_key(slot_id: &str) -> String {
+    format!("dock_slot:{slot_id}")
 }
 
 /// Format a captured keystroke as a binding string in the stored

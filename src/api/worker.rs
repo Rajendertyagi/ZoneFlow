@@ -438,6 +438,8 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
         publish_dock_native_sync_if_needed(inner, notifier);
         return;
     }
+    #[cfg(feature = "bench-counters")]
+    super::dock::bench_inc_verify_wakeups();
 
     use super::dock::coordinator::DockDispatchAction;
     use super::dock::events::UserMoveSizeOutcome;
@@ -623,7 +625,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     // Step bounded drag-end recovery probes, delayed visibility transitions,
     // busy-claim retries, and startup deadlines — all gated on live shutdown (§5.3, §6.2, §7.2).
     if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
-        let applied_cfg = inner.applied_dock_config();
+        let applied_cfg = inner.effective_runtime_dock_config();
         let (drag_outcomes, drag_changed) = super::dock::events::step_drag_recovery_probes(
             &mut inner.dock_runtime,
             &mut inner.dock_ownership,
@@ -950,7 +952,10 @@ fn run_worker_loop_with<O: DockWorkerOps>(
     inner.dock_ownership.mark_synced();
     inner.dock_runtime.mark_native_sync_dirty();
     publish_dock_native_sync_if_needed(&mut inner, &notifier);
-
+    let mut last_synced_tray_menu = inner.tray_menu_state();
+    if !last_synced_tray_menu.dock_slots.is_empty() {
+        notifier.rebuild_menu(last_synced_tray_menu.clone());
+    }
     loop {
         if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
             inner.dock_runtime.begin_shutdown();
@@ -977,6 +982,11 @@ fn run_worker_loop_with<O: DockWorkerOps>(
                         now,
                         ops,
                     );
+                    let next_menu = inner.tray_menu_state();
+                    if next_menu != last_synced_tray_menu {
+                        notifier.rebuild_menu(next_menu.clone());
+                        last_synced_tray_menu = next_menu;
+                    }
                     continue;
                 }
                 match rx.recv_timeout(deadline.saturating_duration_since(now)) {
@@ -991,6 +1001,11 @@ fn run_worker_loop_with<O: DockWorkerOps>(
                             Instant::now(),
                             ops,
                         );
+                        let next_menu = inner.tray_menu_state();
+                        if next_menu != last_synced_tray_menu {
+                            notifier.rebuild_menu(next_menu.clone());
+                            last_synced_tray_menu = next_menu;
+                        }
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1035,6 +1050,11 @@ fn run_worker_loop_with<O: DockWorkerOps>(
                 &mut last_synced_applied_zones,
                 sse_emit,
             );
+            let next_menu = inner.tray_menu_state();
+            if next_menu != last_synced_tray_menu {
+                notifier.rebuild_menu(next_menu.clone());
+                last_synced_tray_menu = next_menu;
+            }
         } else {
             if inner.dock_ownership.is_dirty() {
                 // Backstop: even if a command failed after mutating dock_ownership,
@@ -1104,6 +1124,35 @@ pub fn spawn_worker(
                 hotkey_failures,
                 &mut ops,
             );
+        })
+}
+
+/// Spawn the worker with an explicit config file path (isolated from `%APPDATA%`)
+/// and return the final [`Inner`] state on thread exit for E2E post-shutdown assertions.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_worker_with_config_path(
+    rx: mpsc::Receiver<Command>,
+    cfg: AppConfig,
+    config_path: std::path::PathBuf,
+    sse_tx: broadcast::Sender<String>,
+    notifier: NativeNotifier,
+    shutdown: ShutdownHandle,
+    hotkey_failures: HotkeyFailures,
+) -> std::io::Result<std::thread::JoinHandle<Inner>> {
+    std::thread::Builder::new()
+        .name("zoneflow-worker".into())
+        .spawn(move || {
+            let inner = Inner::with_config_path(cfg, config_path);
+            let mut ops = ProdDockWorkerOps;
+            run_worker_loop_with(
+                rx,
+                inner,
+                sse_tx,
+                notifier,
+                shutdown,
+                hotkey_failures,
+                &mut ops,
+            )
         })
 }
 

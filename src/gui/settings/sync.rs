@@ -1,6 +1,6 @@
 //! Snapshot sync, reload, validation, apply, and dirty-checking for `SettingsForm`.
 
-use super::hotkeys::profile_error_key;
+use super::hotkeys::{dock_slot_error_key, profile_error_key};
 use super::{
     make_input, CaptureTarget, FieldErrors, PendingCloseValues, SettingsForm, FIELD_ORDER,
 };
@@ -90,11 +90,40 @@ impl SettingsForm {
             .map(|(name, p)| format!("{name}={}", p.hotkey))
             .collect::<Vec<_>>()
             .join("|");
+        let dock_hotkeys_signature = snap
+            .draft
+            .dock
+            .slots
+            .iter()
+            .map(|s| {
+                let is_saved = snap
+                    .dock
+                    .slots
+                    .iter()
+                    .find(|r| r.slot_id == s.id)
+                    .map(|r| r.is_saved_slot)
+                    .unwrap_or(false)
+                    || snap.dock.applied_slots.contains_key(&s.id);
+                let hk = snap
+                    .draft
+                    .hotkeys
+                    .get(&format!("dock_toggle:{}", s.id))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                format!("{}={}={}={}", s.id, s.name, hk, is_saved)
+            })
+            .collect::<Vec<_>>()
+            .join("|");
 
         let settings_changed = settings_signature != self.signature_settings;
         let hotkeys_changed = hotkeys_signature != self.signature_hotkeys;
         let profile_hotkeys_changed = profile_hotkeys_signature != self.signature_profile_hotkeys;
-        if !settings_changed && !hotkeys_changed && !profile_hotkeys_changed {
+        let dock_hotkeys_changed = dock_hotkeys_signature != self.signature_dock_hotkeys;
+        if !settings_changed
+            && !hotkeys_changed
+            && !profile_hotkeys_changed
+            && !dock_hotkeys_changed
+        {
             return;
         }
 
@@ -211,6 +240,9 @@ impl SettingsForm {
                                 .any(|d| d.name == name.as_str())
                                 || snap.draft.app_shortcuts.contains_key(name)
                         }
+                        CaptureTarget::DockSlot(slot_id) => {
+                            snap.draft.dock.slots.iter().any(|s| s.id == *slot_id)
+                        }
                     };
                     if survives {
                         if let (Some(prev), Some(input)) = (
@@ -305,6 +337,72 @@ impl SettingsForm {
             self.profile_hotkey_rows = new_rows;
         }
 
+        if dock_hotkeys_changed {
+            self.signature_dock_hotkeys = dock_hotkeys_signature;
+            let desired: Vec<String> = snap.draft.dock.slots.iter().map(|s| s.id.clone()).collect();
+            let current: Vec<String> = self
+                .dock_hotkey_rows
+                .iter()
+                .map(|(id, _, _, _)| id.clone())
+                .collect();
+            if current != desired {
+                if let Some(CaptureTarget::DockSlot(id)) = self.capturing.clone() {
+                    if desired.contains(&id) {
+                        if let (Some(prev), Some(input)) = (
+                            self.capture_prev.clone(),
+                            self.capture_input(&CaptureTarget::DockSlot(id)).cloned(),
+                        ) {
+                            input.update(cx, |i, cx| i.set_value(prev, window, cx));
+                        }
+                    }
+                    self.capturing = None;
+                    self.capture_prev = None;
+                    self.set_hotkeys_suspended(cx, false);
+                }
+                for id in &current {
+                    if !desired.contains(id) {
+                        self.hotkey_errors.remove(&dock_slot_error_key(id));
+                    }
+                }
+            }
+            let mut new_rows: Vec<(String, String, bool, Entity<InputState>)> = Vec::new();
+            for slot in &snap.draft.dock.slots {
+                let is_saved = snap
+                    .dock
+                    .slots
+                    .iter()
+                    .find(|r| r.slot_id == slot.id)
+                    .map(|r| r.is_saved_slot)
+                    .unwrap_or(false)
+                    || snap.dock.applied_slots.contains_key(&slot.id);
+                let display = if slot.name.trim().is_empty() {
+                    slot.id.clone()
+                } else {
+                    slot.name.clone()
+                };
+                let binding = snap
+                    .draft
+                    .hotkeys
+                    .get(&format!("dock_toggle:{}", slot.id))
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some((_, _, _, input)) = self
+                    .dock_hotkey_rows
+                    .iter()
+                    .find(|(id, _, _, _)| id == &slot.id)
+                {
+                    let input = input.clone();
+                    input.update(cx, |i, cx| i.set_value(binding, window, cx));
+                    new_rows.push((slot.id.clone(), display, is_saved, input));
+                } else {
+                    let input = make_input(window, cx, "Not bound");
+                    input.update(cx, |i, cx| i.set_value(binding, window, cx));
+                    new_rows.push((slot.id.clone(), display, is_saved, input));
+                }
+            }
+            self.dock_hotkey_rows = new_rows;
+        }
+
         // In-app shortcut rows (Task 5.10): reseed when the snapshot
         // map changes; rebuild the row set when names differ (registry
         // defs + unknown snapshot keys), preserving surviving texts.
@@ -396,6 +494,7 @@ impl SettingsForm {
         self.signature_hotkeys.clear();
         self.signature_hotkey_bindings.clear();
         self.signature_profile_hotkeys.clear();
+        self.signature_dock_hotkeys.clear();
         self.field_errors.clear();
         crate::gui::commands::refresh_state(cx);
     }
@@ -658,7 +757,9 @@ impl SettingsForm {
             .iter()
             .map(|h| (h.name.clone(), h.binding.clone()))
             .collect();
-        self.hotkey_map(cx) != baseline || !self.changed_profile_hotkeys(cx, snapshot).is_empty()
+        self.hotkey_map(cx) != baseline
+            || !self.changed_profile_hotkeys(cx, snapshot).is_empty()
+            || !self.changed_dock_hotkeys(cx, snapshot).is_empty()
     }
 
     /// Per-profile hotkey rows whose text differs from the snapshot draft
@@ -679,6 +780,29 @@ impl SettingsForm {
                     .map(|p| p.hotkey.trim().to_string())
                     .unwrap_or_default();
                 (text != baseline).then(|| (name.clone(), text))
+            })
+            .collect()
+    }
+
+    pub(crate) fn changed_dock_hotkeys(
+        &self,
+        cx: &App,
+        snapshot: &StateSnapshot,
+    ) -> Vec<(String, String)> {
+        self.dock_hotkey_rows
+            .iter()
+            .filter_map(|(slot_id, _, is_saved, input)| {
+                if !*is_saved {
+                    return None;
+                }
+                let text = input.read(cx).value().trim().to_string();
+                let baseline = snapshot
+                    .draft
+                    .hotkeys
+                    .get(&format!("dock_toggle:{slot_id}"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                (text != baseline).then(|| (slot_id.clone(), text))
             })
             .collect()
     }
@@ -722,13 +846,19 @@ impl SettingsForm {
             None
         };
         let profile_hotkeys = self.changed_profile_hotkeys(cx, &snapshot);
-        if settings.is_none() && hotkeys.is_none() && profile_hotkeys.is_empty() {
+        let dock_slot_hotkeys = self.changed_dock_hotkeys(cx, &snapshot);
+        if settings.is_none()
+            && hotkeys.is_none()
+            && profile_hotkeys.is_empty()
+            && dock_slot_hotkeys.is_empty()
+        {
             Ok(None)
         } else {
             Ok(Some(PendingCloseValues {
                 settings,
                 hotkeys,
                 profile_hotkeys,
+                dock_slot_hotkeys,
             }))
         }
     }
