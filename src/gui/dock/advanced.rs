@@ -192,7 +192,7 @@ pub(super) fn render_advanced_panel(
                             id_max_i.clone(),
                             Some(draft_rev),
                             DockSlotPatchDto {
-                                max_size_px: Some((max_px + 40).min(2400)),
+                                max_size_px: Some((max_px + 40).min(1600)),
                                 ..DockSlotPatchDto::default()
                             },
                             cx,

@@ -704,12 +704,12 @@ pub fn enumerate_live_dock_candidates(min_px: i32) -> Vec<LiveDockCandidate> {
             LPARAM(&mut ctx as *mut DockCandidateCtx as isize),
         )
     };
-    ctx.out.sort_by(|a, b| {
-        a.identity
-            .exe_path_normalized
-            .cmp(&b.identity.exe_path_normalized)
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-            .then_with(|| a.identity.hwnd.cmp(&b.identity.hwnd))
+    ctx.out.sort_by_cached_key(|c| {
+        (
+            c.identity.exe_path_normalized.clone(),
+            c.title.to_lowercase(),
+            c.identity.hwnd,
+        )
     });
     ctx.out
 }

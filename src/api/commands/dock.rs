@@ -20,7 +20,6 @@ use crate::api::state::Inner;
 use crate::api::ApiError;
 use crate::core::config::{DockSizeUnit, DockSlotConfig, DockTargetSpec};
 use crate::core::contracts::dto::{DockSlotPatchDto, DockWindowCandidateDto, WindowIdentityDto};
-use crate::core::dock::DockSide;
 use crate::platform::win32::{
     enumerate_live_dock_candidates, verify_window_identity_detailed, IdentityVerification,
     WindowIdentity,
@@ -98,6 +97,12 @@ pub(super) fn dock_slot_create(
     mut slot: DockSlotConfig,
     inner: &mut Inner,
 ) -> Result<Value, ApiError> {
+    if inner.draft.dock.slots.len() >= crate::core::config::MAX_DOCK_SLOTS {
+        return Err(bad_request(format!(
+            "maximum of {} dock slots reached",
+            crate::core::config::MAX_DOCK_SLOTS
+        )));
+    }
     let trimmed = slot.id.trim().to_string();
     if trimmed.is_empty() {
         slot.id = generate_unique_slot_id(inner);
@@ -304,6 +309,16 @@ pub(super) fn set_dock_slot_hotkey(
                 )));
             }
         }
+        for (other_name, other_bind) in inner.live_hotkey_bindings() {
+            if other_name != key
+                && !other_bind.trim().is_empty()
+                && crate::core::contracts::hotkeys::canonical_binding_key(&other_bind) == canon
+            {
+                return Err(bad_request(format!(
+                    "hotkey '{binding}' is already assigned to '{other_name}'"
+                )));
+            }
+        }
     }
 
     let prev = inner.draft.hotkeys.clone();
@@ -346,6 +361,8 @@ pub(super) fn dock_apply(
         Instant::now(),
         true,
     );
+    ctx.notifier
+        .reregister_hotkeys(&inner.live_hotkey_bindings());
     ctx.notifier.rebuild_menu(inner.tray_menu_state());
     inner.log("info", "Applied dock configuration");
     ok()
@@ -440,7 +457,11 @@ pub(super) fn toggle_dock_slot(
             if next { "enabled" } else { "disabled" }
         ),
     );
-    Ok(json!({ "ok": true, "slot_id": slot_id, "effective_enabled": next }))
+    Ok(json!({
+        "ok": true,
+        "slot_id": slot_id,
+        "effective_enabled": eff.enabled && next
+    }))
 }
 
 pub(super) fn dock_retry_slot(
@@ -460,18 +481,23 @@ pub(super) fn dock_retry_slot(
     else {
         return Err(not_found("enabled_dock_slot"));
     };
-    let raw = inner.raw_work_area();
-    let _ = inner.dock_runtime.ensure_slot_and_request(&slot_cfg, raw);
-    if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
+    if let Some(rt) = inner.dock_runtime.slots.get(&slot_id) {
         if rt.attached_hwnd().is_some() {
             return ok();
         }
+        if rt.status == crate::api::dock::DockSlotStatus::Quarantined {
+            return Err(bad_request(
+                "Dock slot is quarantined while awaiting unresponsive window settlement",
+            ));
+        }
+    }
+    let raw = inner.raw_work_area();
+    let _ = inner.dock_runtime.ensure_slot_and_request(&slot_cfg, raw);
+    if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
         rt.auto_reattach_suppressed = false;
         rt.last_error = None;
         rt.ambiguous_candidates.clear();
-        if !matches!(rt.status, crate::api::dock::DockSlotStatus::Quarantined) {
-            rt.status = crate::api::dock::DockSlotStatus::Watching;
-        }
+        rt.status = crate::api::dock::DockSlotStatus::Watching;
     }
     inner.dock_runtime.mark_native_sync_dirty();
     inner.dock_runtime.mark_sse_state_dirty();
@@ -634,16 +660,22 @@ pub(super) fn dock_attach_window(
         }
     }
 
-    let raw = inner.raw_work_area();
-    let now = Instant::now();
-    let _ = inner.dock_runtime.ensure_slot_and_request(&slot_cfg, raw);
-    if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
-        rt.auto_reattach_suppressed = false;
-        rt.ambiguous_candidates.clear();
-        rt.last_error = None;
+    if let Some(rt) = inner.dock_runtime.slots.get(&slot_id) {
+        if rt.attached_hwnd().is_some() {
+            return Err(bad_request("Dock slot already has an attached window"));
+        }
+        if rt.status == crate::api::dock::DockSlotStatus::Quarantined {
+            return Err(bad_request(
+                "Dock slot is quarantined while awaiting unresponsive window settlement",
+            ));
+        }
     }
 
-    // Delegate single ownership claim + capture + relayout to the authoritative path.
+    let raw = inner.raw_work_area();
+    let now = Instant::now();
+
+    // Delegate single ownership claim + capture + request seeding + relayout to the
+    // authoritative path so failed claims never leave mutated requests or wipe ambiguity state.
     let outcome = claim_and_attach_dock_identity(
         inner,
         &ctx.notifier,
@@ -654,6 +686,16 @@ pub(super) fn dock_attach_window(
         raw,
         now,
     );
+    if matches!(
+        outcome,
+        DockScanSlotOutcome::Claimed | DockScanSlotOutcome::BusyRetry
+    ) {
+        if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
+            rt.auto_reattach_suppressed = false;
+            rt.ambiguous_candidates.clear();
+            rt.last_error = None;
+        }
+    }
     ctx.notifier.rebuild_menu(inner.tray_menu_state());
     match outcome {
         DockScanSlotOutcome::Claimed => ok(),
@@ -726,6 +768,3 @@ pub(super) fn dock_list_windows(slot_id: Option<String>, inner: &Inner) -> Resul
         .collect();
     serde_json::to_value(candidates).map_err(|e| ApiError::Internal(e.to_string()))
 }
-
-#[allow(dead_code)]
-fn _assert_dock_side_import(_: DockSide) {}

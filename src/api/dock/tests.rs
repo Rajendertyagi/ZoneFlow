@@ -7946,3 +7946,122 @@ fn wp6_hotkeys_anchor_to_saved_or_applied_slots_not_unsaved_draft() {
     let _ = std::fs::remove_file(&cfg_path);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn wp6_self_audit_max_slots_quarantine_retry_and_toggle_effective_enabled() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, DockSlotConfig, MAX_DOCK_SLOTS};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let mut cfg = default_config();
+    cfg.dock.enabled = true;
+    let mut inner = Inner::new(cfg);
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    // 1. MAX_DOCK_SLOTS cap enforced cleanly on DockSlotCreate.
+    for i in 0..MAX_DOCK_SLOTS {
+        let s = DockSlotConfig {
+            id: format!("s{i}"),
+            enabled: true,
+            ..DockSlotConfig::default()
+        };
+        handle(
+            CommandPayload::DockSlotCreate { slot: Box::new(s) },
+            &mut inner,
+            &mut ctx,
+        )
+        .expect("slot within cap");
+    }
+    let overflow = handle(
+        CommandPayload::DockSlotCreate {
+            slot: Box::new(DockSlotConfig::default()),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(
+        overflow.is_err(),
+        "DockSlotCreate beyond MAX_DOCK_SLOTS must be rejected"
+    );
+
+    // 2. Quarantined slot rejects DockRetrySlot without launching or mutating status.
+    let mut s0 = inner.draft.dock.slots[0].clone();
+    s0.auto_launch_on_startup = true;
+    inner.dock_runtime.applied_dock_global.enabled = true;
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert(s0.id.clone(), s0.clone());
+    let rt0 = inner
+        .dock_runtime
+        .slots
+        .entry(s0.id.clone())
+        .or_insert_with(|| ManagedSlotRuntime::new(s0.id.clone(), s0.side, s0.reserve_space));
+    rt0.status = DockSlotStatus::Quarantined;
+    rt0.last_error = Some("hung_window".into());
+
+    let retry_q = handle(
+        CommandPayload::DockRetrySlot {
+            slot_id: s0.id.clone(),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(
+        retry_q.is_err(),
+        "DockRetrySlot must reject a Quarantined slot"
+    );
+    assert_eq!(
+        inner.dock_runtime.slots[&s0.id].status,
+        DockSlotStatus::Quarantined
+    );
+    assert_eq!(
+        inner.dock_runtime.slots[&s0.id].last_error.as_deref(),
+        Some("hung_window")
+    );
+
+    // 3. DockToggleSlot reports effective_enabled=false when global docking is toggled off.
+    handle(CommandPayload::DockToggleAll, &mut inner, &mut ctx).unwrap();
+    assert_eq!(inner.dock_runtime.runtime_enabled_override, Some(false));
+    let toggle_res = handle(
+        CommandPayload::DockToggleSlot {
+            slot_id: s0.id.clone(),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(toggle_res["effective_enabled"], serde_json::json!(false));
+    let toggle_back = handle(
+        CommandPayload::DockToggleSlot {
+            slot_id: s0.id.clone(),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        toggle_back["effective_enabled"],
+        serde_json::json!(false),
+        "Slot toggle while global docking is off must report effective_enabled=false"
+    );
+}

@@ -1383,17 +1383,13 @@ impl Inner {
                     })
                     .unwrap_or_default();
 
-                let is_saved_slot = self
-                    .saved_baseline_config()
-                    .ok()
-                    .is_some_and(|cfg| cfg.dock.slots.iter().any(|s| s.id == id));
+                let is_saved_slot = saved_slots.contains_key(&id);
                 let cur_epoch = self.dock_runtime.apply_epoch();
                 let has_pending_apply = self
                     .dock_runtime
                     .pending_apply_slots
                     .get(&id)
                     .is_some_and(|e| e.apply_epoch > 0 && e.apply_epoch == cur_epoch);
-                let _ = runtime_ov;
 
                 DockSlotRuntimeDto {
                     slot_id: id,

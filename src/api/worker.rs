@@ -1050,10 +1050,12 @@ fn run_worker_loop_with<O: DockWorkerOps>(
                 &mut last_synced_applied_zones,
                 sse_emit,
             );
-            let next_menu = inner.tray_menu_state();
-            if next_menu != last_synced_tray_menu {
-                notifier.rebuild_menu(next_menu.clone());
-                last_synced_tray_menu = next_menu;
+            if sse_emit {
+                let next_menu = inner.tray_menu_state();
+                if next_menu != last_synced_tray_menu {
+                    notifier.rebuild_menu(next_menu.clone());
+                    last_synced_tray_menu = next_menu;
+                }
             }
         } else {
             if inner.dock_ownership.is_dirty() {
