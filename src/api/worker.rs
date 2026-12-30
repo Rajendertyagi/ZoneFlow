@@ -73,8 +73,8 @@ pub(crate) fn flush_worker_side_effects(
 /// stall permanently (§5.3, §7.2).
 pub(crate) fn publish_dock_native_sync_if_needed(inner: &mut Inner, notifier: &NativeNotifier) {
     if inner.dock_runtime.needs_native_publish() {
-        let applied_cfg = inner.applied_dock_config();
-        let (snap, acks) = inner.dock_runtime.build_native_sync_snapshot(&applied_cfg);
+        let match_cfg = inner.matching_dock_config();
+        let (snap, acks) = inner.dock_runtime.build_native_sync_snapshot(&match_cfg);
         notifier.publish_dock_sync_and_wake(snap, acks);
     }
 }
@@ -691,11 +691,11 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     }
 
     if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
-        let applied_cfg = inner.applied_dock_config();
+        let match_cfg = inner.matching_dock_config();
         let busy_moves = super::dock::events::step_busy_claims(
             &mut inner.dock_runtime,
             &mut inner.dock_ownership,
-            &applied_cfg,
+            &match_cfg,
             raw_area,
             now,
             |id| ops.verify_identity(id),
@@ -760,6 +760,15 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 inner.dock_runtime.begin_shutdown();
                 break;
             }
+            if inner
+                .dock_runtime
+                .busy_claims
+                .iter()
+                .any(|b| b.slot_id == *sid)
+            {
+                pre_claimed.insert(sid.clone());
+                continue;
+            }
             if matches!(
                 ops.scan_startup_slot(inner, notifier, shutdown, sid, now),
                 super::commands::DockScanSlotOutcome::Claimed
@@ -777,6 +786,26 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 |_, sid| pre_claimed.contains(sid),
             )
         {
+            for sid in &expired_sids {
+                let timed_out = inner
+                    .dock_runtime
+                    .slots
+                    .get(sid)
+                    .is_some_and(|s| s.status == super::dock::DockSlotStatus::LaunchTimedOut);
+                if timed_out {
+                    if let Some(prev_cfg) = inner.dock_runtime.applied_dock_slots.get(sid).cloned()
+                    {
+                        let _ = inner
+                            .dock_runtime
+                            .ensure_slot_and_request(&prev_cfg, raw_area);
+                    } else {
+                        inner
+                            .dock_runtime
+                            .last_requests
+                            .retain(|r| r.slot_id != *sid);
+                    }
+                }
+            }
             state_changed = true;
         }
     }
@@ -4430,6 +4459,256 @@ mod tests {
         assert!(
             !sync.expect("native sync snapshot").2,
             "watching_show must clear once startup scan finishes and no deadline/auto_reattach remains"
+        );
+    }
+
+    #[test]
+    fn reaudit41c_p1_startup_timeout_with_busy_window_clears_deadline_and_preserves_retry_budget() {
+        use crate::api::commands::DockScanSlotOutcome;
+        use crate::api::dock::events::queue_busy_claim_retry;
+        use crate::core::config::{DockConfig, DockSlotConfig, DockTargetSpec};
+        use crate::core::dock::DockSide;
+        use crate::core::engine_core::Rect;
+        use crate::platform::native::{HwndSend, NativeNotifier, NativeQueue, SharedEvent};
+        use crate::platform::win32::{OriginalWindowState, WindowIdentity};
+        use std::time::Duration;
+
+        let old_slot = DockSlotConfig {
+            id: "s_busy".into(),
+            side: DockSide::Left,
+            enabled: true,
+            auto_attach_on_startup: true,
+            auto_launch_on_startup: true,
+            target: DockTargetSpec {
+                exe_path: "old_app.exe".into(),
+                ..DockTargetSpec::default()
+            },
+            ..DockSlotConfig::default()
+        };
+        let mut cfg = default_config();
+        cfg.dock = DockConfig {
+            enabled: true,
+            slots: vec![old_slot],
+            ..DockConfig::default()
+        };
+
+        let mut inner = Inner::new(cfg);
+        let raw = inner.raw_work_area();
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let (sse_stop_tx, _sse_stop_rx) = tokio::sync::watch::channel(false);
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            sse_stop_tx,
+        );
+        let (sse_tx, _sse_rx) = tokio::sync::broadcast::channel::<String>(16);
+        let mut last_synced = Vec::new();
+
+        // Stage a new Apply epoch updating s_busy from old_app.exe -> new_app.exe with an
+        // expired startup_match_deadline (t0).
+        let new_target = DockTargetSpec {
+            exe_path: "new_app.exe".into(),
+            ..DockTargetSpec::default()
+        };
+        let new_slot = DockSlotConfig {
+            id: "s_busy".into(),
+            side: DockSide::Left,
+            enabled: true,
+            auto_attach_on_startup: true,
+            auto_launch_on_startup: true,
+            target: new_target.clone(),
+            ..DockSlotConfig::default()
+        };
+        let next_dock = DockConfig {
+            enabled: true,
+            slots: vec![new_slot.clone()],
+            ..DockConfig::default()
+        };
+        let _epoch = inner.begin_dock_apply_epoch(&next_dock);
+        let _ = inner.dock_runtime.ensure_slot_and_request(&new_slot, raw);
+        let t0 = Instant::now();
+        inner
+            .dock_runtime
+            .slots
+            .get_mut("s_busy")
+            .unwrap()
+            .startup_match_deadline = Some(t0);
+
+        // Hold native dock protection on hwnd 9801 so step_busy_claims always hits busy retry.
+        assert!(notifier.try_claim_dock_protected(9801));
+
+        struct BusyTimeoutOps {
+            scan_calls: usize,
+            target: DockTargetSpec,
+        }
+        impl DockWorkerOps for BusyTimeoutOps {
+            fn observe(&self, _: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+            fn verify_identity(
+                &self,
+                _: &WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn capture_original(&self, _: isize) -> Option<OriginalWindowState> {
+                None
+            }
+            fn dispatch_move(
+                &mut self,
+                _: &crate::core::dock::PendingMove,
+                _: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _: isize,
+                _: Rect,
+                _: Option<bool>,
+                _: crate::core::dock::MoveKind,
+                _: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _: &mut Inner,
+                _: &NativeNotifier,
+                _: crate::api::dock::DeferredTilingOp,
+                _: Rect,
+            ) {
+            }
+            fn scan_startup_slot(
+                &mut self,
+                inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                slot_id: &str,
+                now: Instant,
+            ) -> DockScanSlotOutcome {
+                self.scan_calls += 1;
+                let id = WindowIdentity {
+                    hwnd: 9801,
+                    pid: 7701,
+                    process_creation_time: 12345,
+                    class_name: "BusyClass".into(),
+                    exe_path_normalized: "c:\\apps\\new_app.exe".into(),
+                };
+                queue_busy_claim_retry(
+                    &mut inner.dock_runtime,
+                    slot_id.to_string(),
+                    self.target.clone(),
+                    id,
+                    now,
+                );
+                DockScanSlotOutcome::BusyRetry
+            }
+            fn launch_dock_slot(&mut self, _: &DockSlotConfig) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let mut ops = BusyTimeoutOps {
+            scan_calls: 0,
+            target: new_target.clone(),
+        };
+
+        // Tick 1 at t0: expired startup deadline triggers pre-timeout scan -> BusyRetry.
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_synced,
+            t0,
+            &mut ops,
+        );
+        assert_eq!(ops.scan_calls, 1);
+        assert!(
+            inner.dock_runtime.slots["s_busy"]
+                .startup_match_deadline
+                .is_none(),
+            "startup_match_deadline MUST be cleared after transferring to PendingBusyClaim so worker cannot hot-spin"
+        );
+        assert_eq!(inner.dock_runtime.busy_claims.len(), 1);
+        let initial_deadline = inner.dock_runtime.busy_claims[0].deadline;
+        let next_wake = inner
+            .dock_runtime
+            .next_verify_at()
+            .expect("busy claim wakeup deadline must be scheduled");
+        assert!(
+            next_wake > t0,
+            "next_verify_at must advance past now (no 0ms spin)"
+        );
+
+        // Duplicate queue_busy_claim_retry for the same (slot_id, hwnd, target) must NOT reset budget.
+        let dup_id = WindowIdentity {
+            hwnd: 9801,
+            pid: 7701,
+            process_creation_time: 12345,
+            class_name: "BusyClass".into(),
+            exe_path_normalized: "c:\\apps\\new_app.exe".into(),
+        };
+        queue_busy_claim_retry(
+            &mut inner.dock_runtime,
+            "s_busy".to_string(),
+            new_target,
+            dup_id,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(
+            inner.dock_runtime.busy_claims[0].deadline, initial_deadline,
+            "re-queuing an identical busy claim must preserve its original retry deadline"
+        );
+
+        // Advance time through the finite busy-claim budget; scan_startup_slot must never re-run,
+        // and exhaustion must fail the pending Apply entry while preserving old_app.exe.
+        let mut now = next_wake;
+        for _ in 0..10 {
+            run_dock_verification_tick_with(
+                &mut inner,
+                &notifier,
+                &shutdown,
+                &sse_tx,
+                &mut last_synced,
+                now,
+                &mut ops,
+            );
+            if inner.dock_runtime.busy_claims.is_empty() {
+                break;
+            }
+            now = inner
+                .dock_runtime
+                .next_verify_at()
+                .unwrap_or(now + Duration::from_secs(1));
+        }
+
+        assert_eq!(
+            ops.scan_calls, 1,
+            "expired startup scan must not re-fire while busy claim is retrying"
+        );
+        assert!(
+            inner.dock_runtime.busy_claims.is_empty(),
+            "busy claim must exhaust its finite retry budget"
+        );
+        assert!(
+            inner.dock_runtime.slots["s_busy"].attached_hwnd().is_none(),
+            "exhausted busy claim must leave slot unattached"
+        );
+        assert!(
+            inner.dock_runtime.pending_apply_slots.is_empty(),
+            "exhausted busy claim must fail its pending Apply entry"
+        );
+        assert_eq!(
+            inner.applied_dock_config().slots[0].target.exe_path,
+            "old_app.exe",
+            "prior applied config must be preserved when busy claim exhausts"
+        );
+        assert_eq!(
+            inner.matching_dock_config().slots[0].target.exe_path,
+            "old_app.exe",
+            "matching_dock_config must revert to prior applied config after busy claim exhausts"
         );
     }
 }

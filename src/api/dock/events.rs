@@ -1249,7 +1249,16 @@ pub fn queue_busy_claim_retry(
     identity: WindowIdentity,
     now: Instant,
 ) {
-    // Replace any existing busy retry for the same slot or HWND.
+    // Preserve an existing retry budget for the exact same `(slot_id, hwnd, target)`
+    // so repeated scans or events can never reset `attempts` or `deadline`.
+    if runtime
+        .busy_claims
+        .iter()
+        .any(|b| b.slot_id == slot_id && b.identity.hwnd == identity.hwnd && b.target == target)
+    {
+        return;
+    }
+    // Replace any stale busy retry for a different window or target on the same slot/HWND.
     runtime
         .busy_claims
         .retain(|b| b.slot_id != slot_id && b.identity.hwnd != identity.hwnd);
@@ -1339,6 +1348,11 @@ where
                 } else {
                     let cur_epoch = runtime.apply_epoch();
                     runtime.fail_pending_apply_slot(&item.slot_id, cur_epoch, 0);
+                    if let Some(prev_cfg) = runtime.applied_dock_slots.get(&item.slot_id).cloned() {
+                        let _ = runtime.ensure_slot_and_request(&prev_cfg, raw_work_area);
+                    } else {
+                        runtime.last_requests.retain(|r| r.slot_id != item.slot_id);
+                    }
                     tracing::warn!(
                         slot_id = %item.slot_id,
                         hwnd = item.identity.hwnd,
@@ -1350,6 +1364,11 @@ where
             AttachAttemptOutcome::Rejected => {
                 let cur_epoch = runtime.apply_epoch();
                 runtime.fail_pending_apply_slot(&item.slot_id, cur_epoch, 0);
+                if let Some(prev_cfg) = runtime.applied_dock_slots.get(&item.slot_id).cloned() {
+                    let _ = runtime.ensure_slot_and_request(&prev_cfg, raw_work_area);
+                } else {
+                    runtime.last_requests.retain(|r| r.slot_id != item.slot_id);
+                }
             }
         }
     }
@@ -1386,6 +1405,14 @@ where
     let mut changed = false;
     for sid in expired {
         if pre_timeout_scan(runtime, &sid) {
+            // Clear the expired startup deadline even when `pre_timeout_scan`
+            // queued a bounded `PendingBusyClaim` (`BusyRetry`) instead of an
+            // immediate bind, so the expired deadline never causes a 0 ms hot
+            // spin or repeated retry-budget resets on subsequent worker ticks.
+            if let Some(slot) = runtime.slots.get_mut(&sid) {
+                slot.startup_match_deadline = None;
+            }
+            runtime.mark_native_sync_dirty();
             changed = true;
             continue;
         }
@@ -1395,6 +1422,8 @@ where
             slot.last_error = Some("launch_timed_out".into());
             changed = true;
         }
+        let cur_epoch = runtime.apply_epoch();
+        runtime.fail_pending_apply_slot(&sid, cur_epoch, 0);
         runtime.mark_native_sync_dirty();
     }
     changed

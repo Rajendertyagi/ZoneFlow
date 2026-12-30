@@ -7304,3 +7304,145 @@ fn reaudit0e_p2_startup_only_slot_ineligible_after_startup_and_watching_show_cle
         "watching_show must remain true while startup_match_deadline is armed"
     );
 }
+
+#[test]
+fn reaudit41c_p1_apply_launched_slot_does_not_promote_before_attach_and_timeout_preserves_prior_applied(
+) {
+    use super::events::{queue_busy_claim_retry, step_startup_deadlines};
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, DockConfig, DockSlotConfig, DockTargetSpec};
+    use crate::platform::win32::WindowIdentity;
+
+    let old_slot = DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Left,
+        enabled: true,
+        auto_attach_on_startup: true,
+        auto_launch_on_startup: true,
+        target: DockTargetSpec {
+            exe_path: "old_app.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let mut cfg = default_config();
+    cfg.dock = DockConfig {
+        enabled: true,
+        slots: vec![old_slot],
+        ..DockConfig::default()
+    };
+    let mut inner = Inner::new(cfg);
+    let raw = inner.raw_work_area();
+
+    // Begin a new Apply epoch switching s1 from old_app.exe -> new_app.exe and arm
+    // startup_match_deadline (matching reconcile_live_docks_for_config after launch returns Ok
+    // and immediate post-launch scan returns NoMatch).
+    let new_slot = DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Left,
+        enabled: true,
+        auto_attach_on_startup: true,
+        auto_launch_on_startup: true,
+        target: DockTargetSpec {
+            exe_path: "new_app.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let next_dock = DockConfig {
+        enabled: true,
+        slots: vec![new_slot.clone()],
+        ..DockConfig::default()
+    };
+    let _epoch = inner.begin_dock_apply_epoch(&next_dock);
+    let _ = inner.dock_runtime.ensure_slot_and_request(&new_slot, raw);
+    let t0 = Instant::now();
+    inner
+        .dock_runtime
+        .slots
+        .get_mut("s1")
+        .unwrap()
+        .startup_match_deadline = Some(t0 + Duration::from_secs(10));
+
+    // Before the launched window attaches, applied_dock_config() MUST still report old_app.exe
+    // while matching_dock_config() exposes new_app.exe so WindowShown / pre-timeout scans can match it.
+    assert_eq!(
+        inner.applied_dock_config().slots[0].target.exe_path,
+        "old_app.exe",
+        "launched Apply slot must NOT promote into applied_dock_slots before window attaches"
+    );
+    assert_eq!(
+        inner.matching_dock_config().slots[0].target.exe_path,
+        "new_app.exe",
+        "matching_dock_config must overlay pending launched slot while startup_match_deadline is armed"
+    );
+    inner.dock_runtime.mark_native_sync_dirty();
+    let match_cfg = inner.matching_dock_config();
+    let (sync_waiting, _) = inner.dock_runtime.build_native_sync_snapshot(&match_cfg);
+    assert!(
+        sync_waiting.expect("sync snapshot").2,
+        "watching_show must be true while awaiting a launched Apply slot"
+    );
+
+    // When the launch times out with no matching window, step_startup_deadlines must fail
+    // the pending Apply entry and preserve the prior applied config (old_app.exe).
+    assert!(step_startup_deadlines(
+        &mut inner.dock_runtime,
+        t0 + Duration::from_secs(10),
+        |_, _| false,
+    ));
+    assert_eq!(
+        inner.dock_runtime.slots["s1"].status,
+        DockSlotStatus::LaunchTimedOut
+    );
+    assert!(inner.dock_runtime.slots["s1"]
+        .startup_match_deadline
+        .is_none());
+    assert!(
+        inner.dock_runtime.pending_apply_slots.is_empty(),
+        "LaunchTimedOut must fail the pending Apply entry"
+    );
+    assert_eq!(
+        inner.applied_dock_config().slots[0].target.exe_path,
+        "old_app.exe",
+        "LaunchTimedOut must preserve prior applied_dock_slots"
+    );
+    assert_eq!(
+        inner.matching_dock_config().slots[0].target.exe_path,
+        "old_app.exe",
+        "matching_dock_config must revert to prior applied config after LaunchTimedOut"
+    );
+
+    // Also verify queue_busy_claim_retry preserves attempts and deadline for an identical pending claim.
+    let id = WindowIdentity {
+        hwnd: 9901,
+        pid: 8801,
+        process_creation_time: 54321,
+        class_name: "TestClass".into(),
+        exe_path_normalized: "c:\\apps\\new_app.exe".into(),
+    };
+    queue_busy_claim_retry(
+        &mut inner.dock_runtime,
+        "s1".to_string(),
+        new_slot.target.clone(),
+        id.clone(),
+        t0,
+    );
+    inner.dock_runtime.busy_claims[0].attempts = 2;
+    let saved_deadline = inner.dock_runtime.busy_claims[0].deadline;
+    let saved_next_retry = inner.dock_runtime.busy_claims[0].next_retry_at;
+    queue_busy_claim_retry(
+        &mut inner.dock_runtime,
+        "s1".to_string(),
+        new_slot.target,
+        id,
+        t0 + Duration::from_secs(2),
+    );
+    assert_eq!(inner.dock_runtime.busy_claims.len(), 1);
+    assert_eq!(inner.dock_runtime.busy_claims[0].attempts, 2);
+    assert_eq!(inner.dock_runtime.busy_claims[0].deadline, saved_deadline);
+    assert_eq!(
+        inner.dock_runtime.busy_claims[0].next_retry_at,
+        saved_next_retry
+    );
+}

@@ -1099,6 +1099,44 @@ impl Inner {
         cfg
     }
 
+    /// Reconstruct the [`DockConfig`] used for live window matching (`WindowShown`,
+    /// pre-timeout startup scans, and `step_busy_claims`): overlays current-epoch
+    /// `pending_apply_slots` that are actively awaiting a launched window
+    /// (`startup_match_deadline.is_some()`) or a `PendingBusyClaim` retry onto
+    /// [`Self::applied_dock_config`] without promoting them into `applied_dock_slots`.
+    pub fn matching_dock_config(&self) -> crate::core::config::DockConfig {
+        let mut cfg = self.applied_dock_config();
+        let cur_epoch = self.dock_runtime.apply_epoch();
+        if cur_epoch == 0 || self.dock_runtime.pending_apply_slots.is_empty() {
+            return cfg;
+        }
+        for (sid, entry) in &self.dock_runtime.pending_apply_slots {
+            if entry.apply_epoch != cur_epoch || !entry.config.enabled {
+                continue;
+            }
+            let awaiting_launch = self
+                .dock_runtime
+                .slots
+                .get(sid)
+                .is_some_and(|s| s.startup_match_deadline.is_some());
+            let awaiting_busy = self
+                .dock_runtime
+                .busy_claims
+                .iter()
+                .any(|b| b.slot_id == *sid);
+            if !awaiting_launch && !awaiting_busy {
+                continue;
+            }
+            cfg.enabled = true;
+            if let Some(existing) = cfg.slots.iter_mut().find(|s| s.id == *sid) {
+                *existing = entry.config.clone();
+            } else {
+                cfg.slots.push(entry.config.clone());
+            }
+        }
+        cfg
+    }
+
     /// Persist ONLY the learned drag geometry for `slot_id`, preserving each
     /// config's (`Saved`, `Applied`, `Draft`) own `size_unit` (`Px` vs `Percent`)
     /// independently and never clobbering newer unsaved `Draft` edits (§7.2).
