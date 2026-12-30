@@ -143,6 +143,19 @@ trait DockWorkerOps {
         None
     }
     fn clear_window_topmost(&mut self, _hwnd: isize) {}
+    #[allow(clippy::too_many_arguments)]
+    fn attach_pending_manual_window(
+        &mut self,
+        _inner: &mut Inner,
+        _notifier: &NativeNotifier,
+        _shutdown: &ShutdownHandle,
+        _slot_id: &str,
+        _expected_target: &crate::core::config::DockTargetSpec,
+        _identity: crate::platform::win32::WindowIdentity,
+        _now: Instant,
+    ) -> bool {
+        false
+    }
 }
 
 struct ProdDockWorkerOps;
@@ -283,6 +296,27 @@ impl DockWorkerOps for ProdDockWorkerOps {
         slot: &crate::core::config::DockSlotConfig,
     ) -> Result<(), String> {
         crate::platform::win32::launch_dock_target(&slot.target)
+    }
+
+    fn attach_pending_manual_window(
+        &mut self,
+        inner: &mut Inner,
+        notifier: &NativeNotifier,
+        shutdown: &ShutdownHandle,
+        slot_id: &str,
+        expected_target: &crate::core::config::DockTargetSpec,
+        identity: crate::platform::win32::WindowIdentity,
+        now: Instant,
+    ) -> bool {
+        super::commands::complete_pending_manual_dock_attach(
+            inner,
+            notifier,
+            shutdown,
+            slot_id,
+            expected_target,
+            identity,
+            now,
+        )
     }
 }
 
@@ -529,6 +563,13 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 layout_generation,
                 ..
             } => {
+                if let Some(sid) = slot_id.as_deref() {
+                    if let Some(rt) = inner.dock_runtime.slots.get_mut(sid) {
+                        if rt.status == crate::api::dock::DockSlotStatus::Quarantined {
+                            rt.pending_manual_attach = None;
+                        }
+                    }
+                }
                 let outcome = record_relayout_slot_failed(
                     &mut inner.dock_runtime,
                     raw_area,
@@ -547,8 +588,34 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 );
                 reservations_changed = true;
             }
-            DockDispatchAction::DetachCompleted { .. } => {
+            DockDispatchAction::DetachCompleted { slot_id, .. } => {
                 replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
+                if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+                    if let Some(sid) = slot_id.as_deref() {
+                        let pending = inner.dock_runtime.slots.get_mut(sid).and_then(|rt| {
+                            if rt.attached_hwnd().is_none()
+                                && rt.status != crate::api::dock::DockSlotStatus::Quarantined
+                            {
+                                rt.pending_manual_attach.take()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((expected_target, identity)) = pending {
+                            if ops.attach_pending_manual_window(
+                                inner,
+                                notifier,
+                                shutdown,
+                                sid,
+                                &expected_target,
+                                identity,
+                                now,
+                            ) {
+                                state_changed = true;
+                            }
+                        }
+                    }
+                }
                 reservations_changed = true;
             }
             DockDispatchAction::QuarantineReconciled { .. } => {
@@ -599,7 +666,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                     }
                     if let Some(sid) = slot_id.as_deref() {
                         let current = ops.observe(hwnd).map(|o| o.visible).unwrap_or(raw_area);
-                        if let Ok(Some(mv)) = super::dock::coordinator::detach_slot_with_kind(
+                        if let Ok(Some(mv)) = crate::api::dock::coordinator::detach_slot_with_kind(
                             &mut inner.dock_runtime,
                             sid,
                             raw_area,
@@ -4761,5 +4828,352 @@ mod tests {
             "old_app.exe",
             "matching_dock_config must revert to prior applied config after busy claim exhausts"
         );
+    }
+
+    /// Re-audit P1 #3 regression:
+    /// 1. `DockAttachWindow` is idempotent when the selected window is already attached.
+    /// 2. `DockAttachWindow` queues `pending_manual_attach` when a previous window has an
+    ///    in-flight `DetachRestore`, and `run_dock_verification_tick_with` invokes
+    ///    `attach_pending_manual_window` ONLY after `DetachCompleted` clears the old attachment.
+    /// 3. Toggling the slot off before `DetachCompleted` clears `pending_manual_attach` so
+    ///    no stale attach fires after detach settles.
+    #[test]
+    fn reaudit_m3_picker_attach_idempotent_and_queues_after_active_detach() {
+        use crate::api::commands::{handle, CommandContext};
+        use crate::api::dock::{DockSlotStatus, ManagedSlotRuntime};
+        use crate::core::config::{default_config, DockSlotConfig, DockTargetSpec};
+        use crate::core::contracts::commands::CommandPayload;
+        use crate::core::contracts::dto::WindowIdentityDto;
+        use crate::core::dock::{DockSide, MoveKind, ObservedWindowState, PendingMove};
+        use crate::core::engine_core::Rect;
+        use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+        use crate::platform::system::HotkeyFailures;
+        use crate::platform::win32::{IdentityVerification, OriginalWindowState, WindowIdentity};
+        use std::sync::{Arc, OnceLock};
+        use std::time::Duration;
+
+        struct DetachAttachOps {
+            old_hwnd: isize,
+            old_orig_rect: Rect,
+            attached_calls: Vec<(String, DockTargetSpec, WindowIdentity)>,
+        }
+        impl DockWorkerOps for DetachAttachOps {
+            fn observe(&self, hwnd: isize) -> Option<ObservedWindowState> {
+                if hwnd == self.old_hwnd {
+                    Some(ObservedWindowState {
+                        visible: self.old_orig_rect,
+                        is_visible: true,
+                        is_iconic: false,
+                        is_zoomed: false,
+                        is_topmost: false,
+                    })
+                } else {
+                    None
+                }
+            }
+            fn verify_identity(&self, id: &WindowIdentity) -> IdentityVerification {
+                if id.hwnd == self.old_hwnd {
+                    IdentityVerification::Match
+                } else {
+                    IdentityVerification::ConfirmedGoneOrReplaced
+                }
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &PendingMove,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: Rect,
+                _topmost: Option<bool>,
+                _kind: MoveKind,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
+            fn attach_pending_manual_window(
+                &mut self,
+                inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                slot_id: &str,
+                expected_target: &DockTargetSpec,
+                identity: WindowIdentity,
+                _now: Instant,
+            ) -> bool {
+                // Must only be called AFTER the previous window finished detaching.
+                assert!(
+                    inner.dock_runtime.slots[slot_id].attached_hwnd().is_none(),
+                    "attach_pending_manual_window must run only after old window detached"
+                );
+                self.attached_calls
+                    .push((slot_id.to_string(), expected_target.clone(), identity));
+                true
+            }
+        }
+
+        let mut cfg = default_config();
+        cfg.dock.enabled = true;
+        let mut inner = Inner::new(cfg);
+        inner.dock_runtime.applied_dock_global.enabled = true;
+
+        let new_target = DockTargetSpec {
+            exe_path: r"C:\Apps\NewTarget.exe".into(),
+            ..Default::default()
+        };
+        let slot_cfg = DockSlotConfig {
+            id: "s-swap".into(),
+            name: "Swap".into(),
+            side: DockSide::Right,
+            enabled: true,
+            target: new_target.clone(),
+            ..DockSlotConfig::default()
+        };
+        inner
+            .dock_runtime
+            .applied_dock_slots
+            .insert(slot_cfg.id.clone(), slot_cfg.clone());
+
+        let old_hwnd: isize = 0x7101;
+        let old_id = WindowIdentity {
+            hwnd: old_hwnd,
+            pid: 701,
+            process_creation_time: 100,
+            exe_path_normalized: r"c:\apps\old.exe".into(),
+            class_name: "OldClass".into(),
+        };
+        let new_id = WindowIdentity {
+            hwnd: 0x7202,
+            pid: 702,
+            process_creation_time: 200,
+            exe_path_normalized: r"c:\apps\newtarget.exe".into(),
+            class_name: "NewClass".into(),
+        };
+        let old_orig_rect = Rect {
+            x: 100,
+            y: 100,
+            w: 600,
+            h: 400,
+        };
+        let now = Instant::now();
+
+        let mut rt = ManagedSlotRuntime::new(slot_cfg.id.clone(), DockSide::Right, true);
+        rt.status = DockSlotStatus::Attached;
+        rt.attached_identity = Some(old_id.clone());
+        rt.identity_epoch = 1;
+        rt.pending_manual_attach = Some((new_target.clone(), new_id.clone()));
+        inner.dock_runtime.slots.insert(slot_cfg.id.clone(), rt);
+        inner.dock_runtime.capture_original_state_once(
+            old_hwnd,
+            1,
+            OriginalWindowState {
+                placement: Default::default(),
+                visible_rect: old_orig_rect,
+                was_topmost: false,
+                was_zoomed: false,
+                was_iconic: false,
+            },
+        );
+        let _ = inner
+            .dock_ownership
+            .claim_tentative(old_hwnd, &slot_cfg.id, false);
+
+        let raw_area = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let mv = crate::api::dock::coordinator::detach_slot_with_kind(
+            &mut inner.dock_runtime,
+            &slot_cfg.id,
+            raw_area,
+            old_orig_rect,
+            MoveKind::DetachRestore,
+            now,
+        )
+        .expect("detach_slot_with_kind")
+        .expect("detach move");
+        assert_eq!(mv.hwnd, old_hwnd);
+        let verify_now = now + Duration::from_millis(50);
+
+        let queue = Arc::new(NativeQueue::new());
+        let hwnd_lock = Arc::new(OnceLock::new());
+        let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            hwnd_lock,
+            tokio::sync::watch::Sender::new(false),
+        );
+        let (sse_tx, _) = tokio::sync::broadcast::channel(8);
+        let mut last_synced = Vec::new();
+        let mut ops = DetachAttachOps {
+            old_hwnd,
+            old_orig_rect,
+            attached_calls: Vec::new(),
+        };
+
+        // Stepping verification settles DetachRestore -> DetachCompleted -> triggers deferred manual attach.
+        for step in 0..4 {
+            run_dock_verification_tick_with(
+                &mut inner,
+                &notifier,
+                &shutdown,
+                &sse_tx,
+                &mut last_synced,
+                verify_now + Duration::from_millis(step * 50),
+                &mut ops,
+            );
+            if !ops.attached_calls.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(ops.attached_calls.len(), 1);
+        assert_eq!(ops.attached_calls[0].0, slot_cfg.id);
+        assert_eq!(ops.attached_calls[0].1, new_target);
+        assert_eq!(ops.attached_calls[0].2, new_id);
+        assert!(inner.dock_runtime.slots[&slot_cfg.id]
+            .pending_manual_attach
+            .is_none());
+
+        // Live-desktop check: if a live window is available, verify DockAttachWindow command
+        // handles (a) already-attached idempotently, (b) queued_after_detach when detaching,
+        // and (c) error when another window is attached and NOT detaching.
+        if let Some(lw) = crate::platform::win32::enumerate_live_dock_candidates(1)
+            .into_iter()
+            .next()
+        {
+            let mut live_slot = slot_cfg.clone();
+            live_slot.target = DockTargetSpec {
+                exe_path: lw.identity.exe_path_normalized.clone(),
+                ..Default::default()
+            };
+            inner
+                .dock_runtime
+                .applied_dock_slots
+                .insert(live_slot.id.clone(), live_slot.clone());
+
+            let mut running_cache = None;
+            let mut ctx = CommandContext {
+                notifier: notifier.clone(),
+                shutdown: shutdown.clone(),
+                running_cache: &mut running_cache,
+                hotkey_failures: HotkeyFailures::default(),
+            };
+            let lw_dto = WindowIdentityDto {
+                hwnd: lw.identity.hwnd,
+                pid: lw.identity.pid,
+                process_creation_time: lw.identity.process_creation_time,
+                exe_path_normalized: lw.identity.exe_path_normalized.clone(),
+                class_name: lw.identity.class_name.clone(),
+            };
+
+            // (a) Already attached to the exact selected window -> idempotent Ok.
+            {
+                let slot_rt = inner.dock_runtime.slots.get_mut(&live_slot.id).unwrap();
+                slot_rt.attached_identity = Some(lw.identity.clone());
+                slot_rt.status = DockSlotStatus::Attached;
+            }
+            let res_same = handle(
+                CommandPayload::DockAttachWindow {
+                    slot_id: live_slot.id.clone(),
+                    identity: lw_dto.clone(),
+                },
+                &mut inner,
+                &mut ctx,
+            );
+            assert!(
+                res_same.is_ok(),
+                "DockAttachWindow must succeed idempotently when selected window is already attached: {res_same:?}"
+            );
+
+            // (b) Another window is attached and NOT detaching -> Err.
+            let other_hwnd = lw.identity.hwnd.wrapping_add(0x1000);
+            {
+                let slot_rt = inner.dock_runtime.slots.get_mut(&live_slot.id).unwrap();
+                slot_rt.attached_identity = Some(WindowIdentity {
+                    hwnd: other_hwnd,
+                    pid: 888,
+                    process_creation_time: 1,
+                    exe_path_normalized: r"c:\apps\other.exe".into(),
+                    class_name: "Other".into(),
+                });
+            }
+            let res_busy = handle(
+                CommandPayload::DockAttachWindow {
+                    slot_id: live_slot.id.clone(),
+                    identity: lw_dto.clone(),
+                },
+                &mut inner,
+                &mut ctx,
+            );
+            assert!(
+                res_busy.is_err(),
+                "DockAttachWindow must reject when a non-detaching window is attached"
+            );
+
+            // (c) Other window has an active DetachRestore -> Ok(queued_after_detach: true) + pending_manual_attach set.
+            inner.dock_runtime.capture_original_state_once(
+                other_hwnd,
+                1,
+                OriginalWindowState {
+                    placement: Default::default(),
+                    visible_rect: old_orig_rect,
+                    was_topmost: false,
+                    was_zoomed: false,
+                    was_iconic: false,
+                },
+            );
+            let _ = crate::api::dock::coordinator::detach_slot_with_kind(
+                &mut inner.dock_runtime,
+                &live_slot.id,
+                raw_area,
+                old_orig_rect,
+                MoveKind::DetachRestore,
+                now,
+            )
+            .expect("detach other window");
+            let res_queued = handle(
+                CommandPayload::DockAttachWindow {
+                    slot_id: live_slot.id.clone(),
+                    identity: lw_dto,
+                },
+                &mut inner,
+                &mut ctx,
+            )
+            .expect("DockAttachWindow must queue behind active DetachRestore");
+            assert_eq!(res_queued["queued_after_detach"], serde_json::json!(true));
+            assert_eq!(
+                inner.dock_runtime.slots[&live_slot.id]
+                    .pending_manual_attach
+                    .as_ref()
+                    .map(|(_, id)| id.hwnd),
+                Some(lw.identity.hwnd)
+            );
+
+            // Toggling slot off cancels pending_manual_attach immediately.
+            handle(
+                CommandPayload::DockToggleSlot {
+                    slot_id: live_slot.id.clone(),
+                },
+                &mut inner,
+                &mut ctx,
+            )
+            .expect("toggle off");
+            assert!(inner.dock_runtime.slots[&live_slot.id]
+                .pending_manual_attach
+                .is_none());
+        }
     }
 }

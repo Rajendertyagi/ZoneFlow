@@ -7,6 +7,7 @@
 mod actions;
 mod auto_snap;
 mod dock;
+pub(crate) use dock::complete_pending_manual_dock_attach;
 mod profiles;
 pub(crate) use profiles::execute_deferred_profile_apply;
 mod settings;
@@ -977,6 +978,7 @@ pub(crate) fn reconcile_live_docks_for_config(
                 rt.startup_match_deadline = None;
                 rt.ambiguous_candidates.clear();
                 rt.ambiguous_slot_config = None;
+                rt.pending_manual_attach = None;
             }
         }
         let attached_hwnd = inner
@@ -1054,6 +1056,15 @@ pub(crate) fn reconcile_live_docks_for_config(
             if !target_changed {
                 continue;
             }
+            if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_cfg.id) {
+                if rt
+                    .pending_manual_attach
+                    .as_ref()
+                    .is_some_and(|(t, _)| *t != slot_cfg.target)
+                {
+                    rt.pending_manual_attach = None;
+                }
+            }
             if let Some(hwnd) = inner
                 .dock_runtime
                 .slots
@@ -1092,12 +1103,6 @@ pub(crate) fn reconcile_live_docks_for_config(
         for slot_cfg in &next_dock.slots {
             if !slot_cfg.enabled {
                 continue;
-            }
-            if !stage_epoch {
-                inner
-                    .dock_runtime
-                    .pending_apply_removals
-                    .remove(&slot_cfg.id);
             }
             let _ = inner.dock_runtime.ensure_slot_and_request(slot_cfg, raw);
         }

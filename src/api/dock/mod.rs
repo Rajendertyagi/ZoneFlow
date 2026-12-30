@@ -193,6 +193,11 @@ pub struct ManagedSlotRuntime {
     /// so manual `DockAttachWindow` can resolve ambiguity even for newly created or
     /// modified-target slots without promoting prematurely into `applied_dock_slots`.
     pub ambiguous_slot_config: Option<DockSlotConfig>,
+    /// Deferred manual window attachment queued when `DockAttachWindow` is called
+    /// while a previous window in this slot has an in-flight `DetachRestore`
+    /// (for example during the Window Picker's "Update Target & Apply" workflow).
+    /// Consumed once `DetachCompleted` settles, revalidating target, identity, and ownership.
+    pub pending_manual_attach: Option<(DockTargetSpec, WindowIdentity)>,
 }
 impl ManagedSlotRuntime {
     pub fn new(slot_id: impl Into<String>, side: DockSide, reserve_space: bool) -> Self {
@@ -219,6 +224,7 @@ impl ManagedSlotRuntime {
             saved_floating_rect: None,
             ambiguous_candidates: Vec::new(),
             ambiguous_slot_config: None,
+            pending_manual_attach: None,
         }
     }
 

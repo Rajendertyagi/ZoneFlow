@@ -20,6 +20,7 @@ use crate::api::state::Inner;
 use crate::api::ApiError;
 use crate::core::config::{DockSizeUnit, DockSlotConfig, DockTargetSpec};
 use crate::core::contracts::dto::{DockSlotPatchDto, DockWindowCandidateDto, WindowIdentityDto};
+use crate::platform::native::{NativeNotifier, ShutdownHandle};
 use crate::platform::win32::{
     enumerate_live_dock_candidates, verify_window_identity_detailed, IdentityVerification,
     WindowIdentity,
@@ -382,8 +383,11 @@ pub(super) fn toggle_all_docks(
     if !next {
         // Drop queued busy-claim retries immediately when docking is toggled off.
         inner.dock_runtime.busy_claims.clear();
+    } else {
+        // Global toggle-on cancels conflicting pending removals for all docks.
+        inner.dock_runtime.pending_apply_removals.clear();
     }
-    let eff = inner.effective_runtime_dock_config();
+    let eff = inner.matching_dock_config();
     reconcile_live_docks_for_config(
         inner,
         &ctx.notifier,
@@ -457,11 +461,12 @@ pub(super) fn toggle_dock_slot(
             rt.startup_match_deadline = None;
             rt.ambiguous_candidates.clear();
             rt.ambiguous_slot_config = None;
+            rt.pending_manual_attach = None;
         }
     } else {
         inner.dock_runtime.pending_apply_removals.remove(&slot_id);
     }
-    let eff = inner.effective_runtime_dock_config();
+    let eff = inner.matching_dock_config();
     reconcile_live_docks_for_config(
         inner,
         &ctx.notifier,
@@ -520,6 +525,7 @@ pub(super) fn dock_retry_slot(
         rt.last_error = None;
         rt.ambiguous_candidates.clear();
         rt.ambiguous_slot_config = None;
+        rt.pending_manual_attach = None;
         rt.status = crate::api::dock::DockSlotStatus::Watching;
     }
     inner.dock_runtime.mark_native_sync_dirty();
@@ -584,6 +590,7 @@ pub(super) fn dock_release_slot(
         rt.startup_match_deadline = None;
         rt.ambiguous_candidates.clear();
         rt.ambiguous_slot_config = None;
+        rt.pending_manual_attach = None;
         rt.attached_hwnd()
     } else {
         return Err(not_found("dock_slot"));
@@ -629,38 +636,38 @@ pub(super) fn dock_attach_window(
     if !match_cfg.enabled {
         return Err(bad_request("Docking is currently disabled"));
     }
+    if inner
+        .dock_runtime
+        .runtime_slot_enabled_overrides
+        .get(&slot_id)
+        == Some(&false)
+    {
+        return Err(not_found("enabled_dock_slot"));
+    }
+    // Prioritize an active ambiguous candidate config over a stale previously-applied
+    // config so resolving ambiguity on a retargeted slot validates against the new target.
+    let ambiguous_cfg = inner.dock_runtime.slots.get(&slot_id).and_then(|rt| {
+        if matches!(
+            rt.status,
+            crate::api::dock::DockSlotStatus::Ambiguous
+                | crate::api::dock::DockSlotStatus::CompetingSlots
+        ) {
+            rt.ambiguous_slot_config.clone().filter(|c| c.enabled)
+        } else {
+            None
+        }
+    });
     let mut staged_from_ambiguity = false;
-    let slot_cfg = if let Some(cfg) = match_cfg
+    let slot_cfg = if let Some(cand_cfg) = ambiguous_cfg {
+        staged_from_ambiguity = true;
+        cand_cfg
+    } else if let Some(cfg) = match_cfg
         .slots
         .iter()
         .find(|s| s.id == slot_id && s.enabled)
         .cloned()
     {
         cfg
-    } else if inner
-        .dock_runtime
-        .runtime_slot_enabled_overrides
-        .get(&slot_id)
-        != Some(&false)
-    {
-        let Some(cand_cfg) = inner.dock_runtime.slots.get(&slot_id).and_then(|rt| {
-            if matches!(
-                rt.status,
-                crate::api::dock::DockSlotStatus::Ambiguous
-                    | crate::api::dock::DockSlotStatus::CompetingSlots
-            ) {
-                rt.ambiguous_slot_config.clone()
-            } else {
-                None
-            }
-        }) else {
-            return Err(not_found("enabled_dock_slot"));
-        };
-        if !cand_cfg.enabled {
-            return Err(not_found("enabled_dock_slot"));
-        }
-        staged_from_ambiguity = true;
-        cand_cfg
     } else {
         return Err(not_found("enabled_dock_slot"));
     };
@@ -712,20 +719,46 @@ pub(super) fn dock_attach_window(
     }
 
     if let Some(rt) = inner.dock_runtime.slots.get(&slot_id) {
-        if rt.attached_hwnd().is_some() {
-            return Err(bad_request("Dock slot already has an attached window"));
-        }
         if rt.status == crate::api::dock::DockSlotStatus::Quarantined {
             return Err(bad_request(
                 "Dock slot is quarantined while awaiting unresponsive window settlement",
             ));
+        }
+        if let Some(attached_hwnd) = rt.attached_hwnd() {
+            if attached_hwnd == identity.hwnd {
+                // Idempotent success when `DockApply` already auto-attached the selected window.
+                if let Some(rt_mut) = inner.dock_runtime.slots.get_mut(&slot_id) {
+                    rt_mut.pending_manual_attach = None;
+                    rt_mut.ambiguous_candidates.clear();
+                    rt_mut.ambiguous_slot_config = None;
+                    rt_mut.last_error = None;
+                }
+                return ok();
+            }
+            let is_detaching = inner
+                .dock_runtime
+                .queue
+                .active(attached_hwnd)
+                .is_some_and(|m| m.kind.is_restore())
+                || inner
+                    .dock_runtime
+                    .queue
+                    .queued(attached_hwnd)
+                    .is_some_and(|m| m.kind.is_restore());
+            if is_detaching {
+                if let Some(rt_mut) = inner.dock_runtime.slots.get_mut(&slot_id) {
+                    rt_mut.pending_manual_attach = Some((slot_cfg.target.clone(), identity));
+                }
+                return Ok(json!({ "ok": true, "queued_after_detach": true }));
+            }
+            return Err(bad_request("Dock slot already has an attached window"));
         }
     }
 
     let raw = inner.raw_work_area();
     let now = Instant::now();
 
-    if staged_from_ambiguity {
+    let prev_pending_apply = if staged_from_ambiguity {
         if inner.dock_runtime.apply_epoch == 0 {
             inner.dock_runtime.apply_epoch = 1;
         }
@@ -737,8 +770,10 @@ pub(super) fn dock_attach_window(
                 originating_tx_id: 0,
                 config: slot_cfg.clone(),
             },
-        );
-    }
+        )
+    } else {
+        None
+    };
     let effective_match_cfg = if staged_from_ambiguity {
         inner.matching_dock_config()
     } else {
@@ -765,10 +800,18 @@ pub(super) fn dock_attach_window(
             rt.auto_reattach_suppressed = false;
             rt.ambiguous_candidates.clear();
             rt.ambiguous_slot_config = None;
+            rt.pending_manual_attach = None;
             rt.last_error = None;
         }
     } else if staged_from_ambiguity {
-        inner.dock_runtime.pending_apply_slots.remove(&slot_id);
+        if let Some(prev) = prev_pending_apply {
+            inner
+                .dock_runtime
+                .pending_apply_slots
+                .insert(slot_id.clone(), prev);
+        } else {
+            inner.dock_runtime.pending_apply_slots.remove(&slot_id);
+        }
     }
     ctx.notifier.rebuild_menu(inner.tray_menu_state());
     match outcome {
@@ -778,6 +821,84 @@ pub(super) fn dock_attach_window(
             Err(bad_request("Window could not be attached to dock slot"))
         }
     }
+}
+
+/// Complete a deferred manual window attachment after the slot's previous window
+/// finishes `DetachRestore` (`DockDispatchAction::DetachCompleted`).
+/// Revalidates live slot config, 5-field `WindowIdentity`, target agreement, and
+/// delegates single-claim attachment through `claim_and_attach_dock_identity`.
+pub(crate) fn complete_pending_manual_dock_attach(
+    inner: &mut Inner,
+    notifier: &NativeNotifier,
+    shutdown: &ShutdownHandle,
+    slot_id: &str,
+    expected_target: &DockTargetSpec,
+    identity: WindowIdentity,
+    now: Instant,
+) -> bool {
+    if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+        return false;
+    }
+    let match_cfg = inner.matching_dock_config();
+    if !match_cfg.enabled {
+        return false;
+    }
+    let Some(slot_cfg) = match_cfg
+        .slots
+        .iter()
+        .find(|s| s.id == slot_id && s.enabled && s.target == *expected_target)
+        .cloned()
+    else {
+        return false;
+    };
+    if let Some(rt) = inner.dock_runtime.slots.get(slot_id) {
+        if rt.attached_hwnd().is_some()
+            || rt.status == crate::api::dock::DockSlotStatus::Quarantined
+        {
+            return false;
+        }
+    }
+    if verify_window_identity_detailed(&identity) != IdentityVerification::Match {
+        return false;
+    }
+    if !dock_target_is_empty(&slot_cfg.target) {
+        let h = windows::Win32::Foundation::HWND(identity.hwnd as *mut _);
+        let exe_norm = settings::normalize_path_key(&identity.exe_path_normalized);
+        let exe_base = exe_norm
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let title = crate::platform::win32::window_title(h);
+        if !dock_slot_matches_window(
+            &slot_cfg,
+            &exe_norm,
+            &exe_base,
+            &title,
+            &identity.class_name,
+        ) {
+            return false;
+        }
+    }
+    let raw = inner.raw_work_area();
+    let outcome = claim_and_attach_dock_identity(
+        inner, notifier, shutdown, &match_cfg, slot_id, identity, raw, now,
+    );
+    if matches!(
+        outcome,
+        DockScanSlotOutcome::Claimed | DockScanSlotOutcome::BusyRetry
+    ) {
+        if let Some(rt) = inner.dock_runtime.slots.get_mut(slot_id) {
+            rt.auto_reattach_suppressed = false;
+            rt.ambiguous_candidates.clear();
+            rt.ambiguous_slot_config = None;
+            rt.pending_manual_attach = None;
+            rt.last_error = None;
+        }
+        notifier.rebuild_menu(inner.tray_menu_state());
+        return true;
+    }
+    false
 }
 
 /// On-demand live window enumeration for the Dock window picker (never called per render).
@@ -791,6 +912,19 @@ pub(super) fn dock_list_windows(slot_id: Option<String>, inner: &Inner) -> Resul
             .iter()
             .find(|s| s.id == sid)
             .cloned()
+            .or_else(|| {
+                inner.dock_runtime.slots.get(sid).and_then(|rt| {
+                    if matches!(
+                        rt.status,
+                        crate::api::dock::DockSlotStatus::Ambiguous
+                            | crate::api::dock::DockSlotStatus::CompetingSlots
+                    ) {
+                        rt.ambiguous_slot_config.clone()
+                    } else {
+                        None
+                    }
+                })
+            })
             .or_else(|| {
                 inner
                     .matching_dock_config()
