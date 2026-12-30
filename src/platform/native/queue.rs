@@ -10,12 +10,13 @@
 //!   once on `zoneflow-native` via `NativeLoop::publish_hwnd()` before producers post.
 
 use super::{parse_tint, AssistCandidate, DragSnapOptions, OverlayZone, WM_STOP, WM_WAKE};
-use crate::core::contracts::commands::TrayMenuState;
+use crate::core::contracts::commands::{TrackedRole, TrayMenuState};
 use crate::core::contracts::dto::RectDto;
 use crate::core::engine_core::Rect;
+use crate::platform::win32::DpiAwarenessStatus;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::watch;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
@@ -209,7 +210,7 @@ impl DockProducerAcks {
 /// `zoneflow-native` (and `show_hook_installed_gen` published back).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DockNativeSyncSnapshot {
-    pub tracked_hwnds: HashMap<isize, u64>,
+    pub tracked_hwnds: HashMap<isize, (u64, TrackedRole)>,
     pub watching_show: bool,
     pub hooks_needed: bool,
     pub state_gen: u64,
@@ -256,6 +257,9 @@ pub struct NativeQueue {
     inner: Mutex<QueueInner>,
     dock_protection: Mutex<DockProtectionState>,
     dock_sync: Mutex<DockNativeSyncSnapshot>,
+    /// Effective DPI awareness verified on `zoneflow-native` (`0` = unknown,
+    /// `1` = `PerMonitorV2`, `2` = `Unverified`).
+    native_dpi_status: AtomicU8,
 }
 
 impl NativeQueue {
@@ -267,14 +271,34 @@ impl NativeQueue {
             }),
             dock_protection: Mutex::new(DockProtectionState::default()),
             dock_sync: Mutex::new(DockNativeSyncSnapshot::default()),
+            native_dpi_status: AtomicU8::new(0),
+        }
+    }
+
+    /// Record the effective DPI awareness status verified on `zoneflow-native`.
+    pub fn record_native_dpi_status(&self, status: DpiAwarenessStatus) {
+        let code = match status {
+            DpiAwarenessStatus::PerMonitorV2 => 1,
+            DpiAwarenessStatus::Unverified => 2,
+        };
+        self.native_dpi_status.store(code, Ordering::Release);
+    }
+
+    /// Read the effective DPI awareness status verified on `zoneflow-native`, if reported.
+    pub fn native_dpi_status(&self) -> Option<DpiAwarenessStatus> {
+        match self.native_dpi_status.load(Ordering::Acquire) {
+            1 => Some(DpiAwarenessStatus::PerMonitorV2),
+            2 => Some(DpiAwarenessStatus::Unverified),
+            _ => None,
         }
     }
 
     /// Publish out-of-band dock native sync state and/or advance scalar
     /// producer ack generations. Completely immune to FIFO `QUEUE_CAP` eviction.
+    #[allow(clippy::type_complexity)]
     pub fn publish_dock_sync_and_acks(
         &self,
-        sync_state: Option<(HashMap<isize, u64>, bool, bool, u64)>,
+        sync_state: Option<(HashMap<isize, (u64, TrackedRole)>, bool, bool, u64)>,
         acks: DockProducerAcks,
     ) {
         let mut g = self.dock_sync.lock().unwrap_or_else(|e| e.into_inner());
@@ -652,13 +676,19 @@ impl NativeNotifier {
 
     /// Publish out-of-band dock sync state and/or advance scalar producer acks
     /// into [`NativeQueue`] and wake `zoneflow-native` via `WM_WAKE`.
+    #[allow(clippy::type_complexity)]
     pub fn publish_dock_sync_and_wake(
         &self,
-        sync_state: Option<(HashMap<isize, u64>, bool, bool, u64)>,
+        sync_state: Option<(HashMap<isize, (u64, TrackedRole)>, bool, bool, u64)>,
         acks: DockProducerAcks,
     ) {
         self.queue.publish_dock_sync_and_acks(sync_state, acks);
         self.post_wake();
+    }
+
+    /// Read the effective DPI awareness status verified on `zoneflow-native`, if reported.
+    pub fn native_dpi_status(&self) -> Option<DpiAwarenessStatus> {
+        self.queue.native_dpi_status()
     }
 
     /// Access the underlying [`NativeQueue`] (used by tests and diagnostics).

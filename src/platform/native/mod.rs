@@ -76,6 +76,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{HBITMAP, HDC, HGDIOBJ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, KillTimer,
@@ -470,8 +473,13 @@ pub struct NativeLoop {
     dock_minimize_hook: HWINEVENTHOOK,
     /// Dock-gated `EVENT_OBJECT_DESTROY` hook; null when `hooks_needed == false`.
     dock_destroy_hook: HWINEVENTHOOK,
+    /// Dock-gated `EVENT_OBJECT_HIDE` hook (pre-filtered to tracked HWNDs); null when `hooks_needed == false`.
+    dock_hide_hook: HWINEVENTHOOK,
     /// Dock-gated `EVENT_OBJECT_LOCATIONCHANGE` hook; null when `hooks_needed == false`.
     dock_location_hook: HWINEVENTHOOK,
+    /// True while `self.overlay` is registered with `WTSRegisterSessionNotification`
+    /// so `WTSUnRegisterSessionNotification` executes strictly once before destroy.
+    wts_registered: bool,
     /// Fixed-credit (hard `<= 4` commands in `cmd_tx`) dock event producer.
     dock_producer: DockEventProducer,
     /// F7 SHOW settle-debounce (first-seen per hwnd).
@@ -541,6 +549,16 @@ impl NativeLoop {
         show_event: HANDLE,
         hotkey_failures: HotkeyFailures,
     ) -> Result<Self, String> {
+        // Verify effective Per-Monitor V2 DPI awareness on the native thread and
+        // publish it into `NativeQueue` so worker-side mixed-DPI gating sees it.
+        let native_dpi = crate::platform::win32::verify_thread_per_monitor_v2_awareness();
+        queue.record_native_dpi_status(native_dpi);
+        if !native_dpi.is_verified() {
+            tracing::warn!(
+                "zoneflow-native thread Per-Monitor V2 DPI awareness could not be verified"
+            );
+        }
+
         // SAFETY: GetModuleHandleW(None) returns the current module's HINSTANCE
         // or an error; no caller pointers are involved.
         let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
@@ -660,6 +678,21 @@ impl NativeLoop {
             }
         };
 
+        // Register WTS session lock/unlock notifications on the top-level overlay
+        // window (HWND_MESSAGE windows do not receive WM_WTSSESSION_CHANGE).
+        // SAFETY: `overlay` is a valid top-level window created above on this thread.
+        let wts_registered =
+            match unsafe { WTSRegisterSessionNotification(overlay, NOTIFY_FOR_THIS_SESSION) } {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "WTSRegisterSessionNotification failed; session lock notifications degraded"
+                    );
+                    false
+                }
+            };
+
         // Always-on 100 ms safety drain (§3.4). WM_TIMER is low-priority and
         // survives modal loops, so no payload can be stranded.
         // SAFETY: `hidden` is a valid window created above; no callback pointer
@@ -672,13 +705,15 @@ impl NativeLoop {
         let system = match System::with_config(cfg, hotkey_failures) {
             Ok(s) => s,
             Err(e) => {
-                // Partial init: destroy the windows already created so a failed
-                // startup never leaks a hidden window or overlay (the headless
-                // path must not rely on process exit for cleanup).
+                // Partial init: unregister WTS once and destroy the windows already
+                // created so a failed startup never leaks handles.
                 // SAFETY: both handles are valid windows created above on this
-                // thread; kill the safety timer first.
+                // thread; kill the safety timer and unregister WTS before destroy.
                 unsafe {
                     let _ = KillTimer(Some(hidden), TIMER_SAFETY_DRAIN);
+                    if wts_registered {
+                        let _ = WTSUnRegisterSessionNotification(overlay);
+                    }
                     let _ = DestroyWindow(overlay);
                     let _ = DestroyWindow(hidden);
                 }
@@ -771,7 +806,9 @@ impl NativeLoop {
             dock_movesize_end_hook: HWINEVENTHOOK(std::ptr::null_mut()),
             dock_minimize_hook: HWINEVENTHOOK(std::ptr::null_mut()),
             dock_destroy_hook: HWINEVENTHOOK(std::ptr::null_mut()),
+            dock_hide_hook: HWINEVENTHOOK(std::ptr::null_mut()),
             dock_location_hook: HWINEVENTHOOK(std::ptr::null_mut()),
+            wts_registered,
             dock_producer: DockEventProducer::default(),
             show_debounce: ShowDebounce::default(),
             attempted: HashMap::new(),
@@ -794,6 +831,11 @@ impl NativeLoop {
         // F7: install the WinEvent hooks now when the setting is on (the
         // queued SetAutoSnap message re-asserts the same state idempotently).
         this.set_auto_snap(cfg.settings.auto_snap_new_windows);
+        if !this.wts_registered {
+            this.dock_producer.record_lifecycle(
+                crate::core::contracts::commands::DockLifecycleEvent::WtsRegistrationDegraded,
+            );
+        }
         Ok(this)
     }
 
@@ -1280,6 +1322,10 @@ impl NativeLoop {
         // destroyed (idempotent — the Drop backstop becomes a no-op).
         self.release_overlay_dib();
 
+        // Unregister WTS session notifications strictly once BEFORE destroying
+        // `self.overlay` (idempotent — the Drop backstop becomes a no-op).
+        self.unregister_wts_once();
+
         // 10) Destroy overlay then hidden window. All producers are joined.
         // SAFETY: both handles are valid windows created on this thread and no
         // producer can post to them any more.
@@ -1330,6 +1376,21 @@ impl NativeLoop {
         // Unregistering classes at process exit is optional; skip it to avoid
         // racing any other in-process instance.
     }
+
+    /// Unregister `WTSRegisterSessionNotification` strictly once before `self.overlay`
+    /// is destroyed (shared by `finish()` and the `Drop` backstop).
+    fn unregister_wts_once(&mut self) {
+        if self.wts_registered {
+            self.wts_registered = false;
+            if !self.overlay.is_invalid() {
+                // SAFETY: `self.overlay` was registered on this thread and has not
+                // been destroyed yet.
+                if let Err(e) = unsafe { WTSUnRegisterSessionNotification(self.overlay) } {
+                    tracing::debug!(error = %e, "WTSUnRegisterSessionNotification failed");
+                }
+            }
+        }
+    }
 }
 
 impl Drop for NativeLoop {
@@ -1340,6 +1401,8 @@ impl Drop for NativeLoop {
         // Backstop for the finish() unhook: handles are nulled after the
         // first unhook, so this runs exactly once in effect.
         self.unhook_win_events();
+        // Backstop for finish(): unregister WTS strictly once before any window drop.
+        self.unregister_wts_once();
         // Backstop for finish(): restore is a no-op once taken.
         self.restore_drag_transparency();
         // Backstop for finish(): release is a no-op once handles are invalid.

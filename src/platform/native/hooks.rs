@@ -10,7 +10,7 @@
 use super::queue::DockNativeSyncSnapshot;
 use super::{is_resize_cursor, NativeLoop};
 use crate::core::contracts::commands::{
-    Command, CommandPayload, DockLifecycleEvent, DockReconcileReasons,
+    Command, CommandPayload, DockLifecycleEvent, DockReconcileReasons, TrackedRole,
 };
 use crate::core::contracts::dto::RectDto;
 use crate::core::engine_core::Rect;
@@ -23,10 +23,11 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-    OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_TOOLWINDOW,
+    IsWindow, IsWindowVisible, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD,
+    WS_EX_TOOLWINDOW,
 };
 
 /* ===================== WinEvent hooks (F7/F4, Pass 3) ==================== */
@@ -78,7 +79,11 @@ pub use bench_counters::{
 
 #[cfg(feature = "bench-counters")]
 pub fn bench_set_tracked_hwnds(tracked: &HashMap<isize, u64>) {
-    sync_thread_local_tracked_hwnds(tracked);
+    let with_roles: HashMap<isize, (u64, TrackedRole)> = tracked
+        .iter()
+        .map(|(&h, &ep)| (h, (ep, TrackedRole::Companion)))
+        .collect();
+    sync_thread_local_tracked_hwnds(&with_roles);
 }
 
 #[cfg(feature = "bench-counters")]
@@ -108,14 +113,18 @@ pub fn bench_drain_location_burst(
     hwnd: isize,
     count: usize,
 ) -> usize {
-    sync_thread_local_tracked_hwnds(tracked);
+    let with_roles: HashMap<isize, (u64, TrackedRole)> = tracked
+        .iter()
+        .map(|(&h, &ep)| (h, (ep, TrackedRole::Companion)))
+        .collect();
+    sync_thread_local_tracked_hwnds(&with_roles);
     bench_clear_pending_geometry();
     let mut producer = DockEventProducer::default();
     producer.apply_sync(&DockNativeSyncSnapshot {
         state_gen: 1,
-        hooks_needed: !tracked.is_empty(),
+        hooks_needed: !with_roles.is_empty(),
         watching_show: false,
-        tracked_hwnds: tracked.clone(),
+        tracked_hwnds: with_roles,
         ..DockNativeSyncSnapshot::default()
     });
     for _ in 0..count {
@@ -136,9 +145,10 @@ pub fn bench_drain_location_burst(
     dispatched
 }
 thread_local! {
-    /// Tracked dock HWNDs mirrored on `zoneflow-native` so `win_event_proc`
-    /// pre-filters `EVENT_OBJECT_LOCATIONCHANGE` with zero locks and zero Win32 calls.
-    static DOCK_TRACKED_HWNDS: RefCell<HashMap<isize, u64>> =
+    /// Tracked dock HWNDs `(binding_epoch, TrackedRole)` mirrored on `zoneflow-native`
+    /// so `win_event_proc` pre-filters `EVENT_OBJECT_LOCATIONCHANGE` and
+    /// `EVENT_OBJECT_HIDE` with zero locks and zero Win32 calls.
+    static DOCK_TRACKED_HWNDS: RefCell<HashMap<isize, (u64, TrackedRole)>> =
         RefCell::new(HashMap::new());
     /// Store-only bounded geometry buffer (`EVENT_OBJECT_LOCATIONCHANGE` only):
     /// stores `(hwnd, captured_binding_epoch)` at WinEvent capture time so a later
@@ -147,11 +157,16 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     /// Store-only latch set when `WIN_EVENT_GEOMETRY_PENDING` overflows.
     static WIN_EVENT_GEOMETRY_OVERFLOW: Cell<bool> = const { Cell::new(false) };
-    /// Store-only bounded lifecycle buffer (`SHOW`, `DESTROY`, `MOVESIZE*`, `MINIMIZE*`):
+    /// Store-only bounded lifecycle buffer (`SHOW`, `HIDE`, `DESTROY`, `MOVESIZE*`, `MINIMIZE*`):
     /// stores `(hwnd, event, at, captured_binding_epoch)` at capture time.
     static WIN_EVENT_LIFECYCLE_PENDING: RefCell<VecDeque<(isize, u32, Instant, u64)>> =
         const { RefCell::new(VecDeque::new()) };
     static WIN_EVENT_LIFECYCLE_OVERFLOW: Cell<bool> = const { Cell::new(false) };
+    /// Store-only power/session transition queue populated by `overlay_wndproc`,
+    /// isolated from `WIN_EVENT_LIFECYCLE_PENDING` so WinEvent bursts can never
+    /// evict `WM_POWERBROADCAST` or `WM_WTSSESSION_CHANGE` notifications.
+    static POWER_SESSION_PENDING: RefCell<VecDeque<DockLifecycleEvent>> =
+        const { RefCell::new(VecDeque::new()) };
     /// Store-only latch set by `overlay_wndproc` on display/work-area/DPI changes.
     static WORK_AREA_CHANGED_PENDING: Cell<bool> = const { Cell::new(false) };
     /// Reentrancy guard: a nested callback invocation returns immediately.
@@ -167,19 +182,40 @@ fn take_work_area_changed() -> bool {
     WORK_AREA_CHANGED_PENDING.with(|c| c.replace(false))
 }
 
-pub(super) fn sync_thread_local_tracked_hwnds(tracked: &HashMap<isize, u64>) {
+/// Record a `WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE` transition from
+/// `overlay_wndproc` (store-only, zero locks, isolated from WinEvent overflow).
+pub(super) fn record_power_or_session_event(ev: DockLifecycleEvent) {
+    POWER_SESSION_PENDING.with(|pending| {
+        if let Ok(mut q) = pending.try_borrow_mut() {
+            if q.back() == Some(&ev) {
+                return;
+            }
+            if q.len() >= 64 {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+    });
+}
+
+fn take_power_or_session_events() -> VecDeque<DockLifecycleEvent> {
+    POWER_SESSION_PENDING.with(|pending| std::mem::take(&mut *pending.borrow_mut()))
+}
+
+pub(super) fn sync_thread_local_tracked_hwnds(tracked: &HashMap<isize, (u64, TrackedRole)>) {
     DOCK_TRACKED_HWNDS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
             map.clear();
-            map.extend(tracked.iter().map(|(&h, &ep)| (h, ep)));
+            map.extend(tracked.iter().map(|(&h, &meta)| (h, meta)));
         }
     });
 }
 
 /// WinEvent callback (F7/F4/Dock): store-only by construction — no Win32 calls,
-/// no locks, no message pumping. Geometry (`LOCATIONCHANGE`) is pre-filtered
-/// against thread-local `DOCK_TRACKED_HWNDS` and isolated from lifecycle events
-/// so geometry storms can never evict `DESTROY`/`SHOW`/`MOVESIZE*`/`MINIMIZE*`.
+/// no locks, no message pumping. Both `LOCATIONCHANGE` and `HIDE` are pre-filtered
+/// against thread-local `DOCK_TRACKED_HWNDS` so untracked system tooltips/popups
+/// never enter `WIN_EVENT_LIFECYCLE_PENDING`, and geometry storms can never evict
+/// `DESTROY`/`SHOW`/`HIDE`/`MOVESIZE*`/`MINIMIZE*`.
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -201,7 +237,7 @@ unsafe extern "system" fn win_event_proc(
         let captured_epoch = DOCK_TRACKED_HWNDS.with(|t| {
             t.try_borrow()
                 .ok()
-                .and_then(|m| m.get(&raw_hwnd).copied())
+                .and_then(|m| m.get(&raw_hwnd).map(|&(ep, _)| ep))
                 .unwrap_or(0)
         });
         if event == EVENT_OBJECT_LOCATIONCHANGE {
@@ -220,6 +256,9 @@ unsafe extern "system" fn win_event_proc(
                     }
                 });
             }
+        } else if event == EVENT_OBJECT_HIDE && captured_epoch == 0 {
+            // Pre-filter untracked HIDE events (system tooltips, menus, popups)
+            // in the zero-lock fast path before touching WIN_EVENT_LIFECYCLE_PENDING.
         } else {
             WIN_EVENT_LIFECYCLE_PENDING.with(|pending| {
                 if let Ok(mut q) = pending.try_borrow_mut() {
@@ -329,10 +368,12 @@ pub(crate) fn dock_show_candidate_eligible(f: &AutoSnapFacts) -> bool {
 /// and churn invariant is unit-testable headlessly.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DockEventProducer {
-    pub tracked_hwnds: HashMap<isize, u64>,
+    pub tracked_hwnds: HashMap<isize, (u64, TrackedRole)>,
     pub watching_show: bool,
     pub hooks_needed: bool,
     pub state_gen: u64,
+    power_suspended: bool,
+    session_locked: bool,
     pending_geometry: HashMap<isize, u64>,
     pending_lifecycle: VecDeque<DockLifecycleEvent>,
     pending_work_area: bool,
@@ -376,22 +417,30 @@ impl DockEventProducer {
         (state_changed, watching_show_newly_enabled)
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.power_suspended || self.session_locked
+    }
+
     pub fn tracked_binding_epoch(&self, hwnd: isize) -> Option<u64> {
-        self.tracked_hwnds.get(&hwnd).copied()
+        self.tracked_hwnds.get(&hwnd).map(|&(ep, _)| ep)
     }
 
     #[cfg(test)]
     pub fn record_geometry(&mut self, hwnd: isize) {
-        if let Some(&binding_epoch) = self.tracked_hwnds.get(&hwnd) {
+        if let Some(&(binding_epoch, _)) = self.tracked_hwnds.get(&hwnd) {
             self.record_geometry_with_epoch(hwnd, binding_epoch);
         }
     }
 
     /// Record a geometry update stamped with its capture-time `captured_epoch`.
     /// Drops stale events whose capture-time epoch no longer matches the current
-    /// tracked binding epoch for `hwnd`.
+    /// tracked binding epoch for `hwnd`, and suppresses geometry capture while
+    /// paused (`power_suspended || session_locked`).
     pub fn record_geometry_with_epoch(&mut self, hwnd: isize, captured_epoch: u64) {
-        if captured_epoch == 0 || self.tracked_hwnds.get(&hwnd).copied() != Some(captured_epoch) {
+        if self.is_paused()
+            || captured_epoch == 0
+            || self.tracked_binding_epoch(hwnd) != Some(captured_epoch)
+        {
             return;
         }
         if let std::collections::hash_map::Entry::Occupied(mut e) =
@@ -424,9 +473,28 @@ impl DockEventProducer {
 
     /// Push one lifecycle event into the strictly bounded FIFO ring (cap 512).
     /// Collapses only *consecutive* identical events (never reorders distinct
-    /// events); on overflow, evicts oldest non-`Destroyed` if present else
-    /// oldest `Destroyed` and latches `lifecycle_overflow`.
+    /// events); on overflow, evicts oldest non-critical event first, then oldest
+    /// non-power/session event (`Destroyed`) so power/session transitions survive
+    /// overflow, and latches `lifecycle_overflow`.
     pub fn record_lifecycle(&mut self, event: DockLifecycleEvent) -> Option<DockLifecycleEvent> {
+        match event {
+            DockLifecycleEvent::PowerSuspend => {
+                self.power_suspended = true;
+                self.pending_geometry.clear();
+            }
+            DockLifecycleEvent::PowerResumeAutomatic | DockLifecycleEvent::PowerResumeSuspend => {
+                // Automatic wake clears `power_suspended` only — NEVER `session_locked`.
+                self.power_suspended = false;
+            }
+            DockLifecycleEvent::SessionLock => {
+                self.session_locked = true;
+                self.pending_geometry.clear();
+            }
+            DockLifecycleEvent::SessionUnlock | DockLifecycleEvent::WtsRegistrationDegraded => {
+                self.session_locked = false;
+            }
+            _ => {}
+        }
         if self.pending_lifecycle.back() == Some(&event) {
             return None;
         }
@@ -434,7 +502,13 @@ impl DockEventProducer {
             let ev = if let Some(pos) = self
                 .pending_lifecycle
                 .iter()
-                .position(|e| !matches!(e, DockLifecycleEvent::Destroyed { .. }))
+                .position(|e| !e.is_must_not_evict())
+            {
+                self.pending_lifecycle.remove(pos)
+            } else if let Some(pos) = self
+                .pending_lifecycle
+                .iter()
+                .position(|e| !e.is_power_or_session())
             {
                 self.pending_lifecycle.remove(pos)
             } else {
@@ -450,10 +524,30 @@ impl DockEventProducer {
     }
 
     /// Emit at most 1 in-flight batch per channel (hard constant `<= 4`
-    /// commands total across all dock producers).
+    /// commands total across all dock producers). Flushes `DockLifecycleBatch`
+    /// before `DockGeometryBatch` and suppresses `DockGeometryBatch` dispatch
+    /// while paused (`power_suspended || session_locked`).
     pub fn flush(&mut self, mut emit: impl FnMut(CommandPayload) -> bool) {
-        // 1. DockGeometryBatch (1 global credit)
-        if self.geometry_sent_gen == self.geometry_ack_gen && !self.pending_geometry.is_empty() {
+        // 1. DockLifecycleBatch FIRST (1 global credit, up to 64 FIFO events/batch)
+        if self.lifecycle_sent_gen == self.lifecycle_ack_gen && !self.pending_lifecycle.is_empty() {
+            let next_gen = self.lifecycle_sent_gen.saturating_add(1);
+            let count = self.pending_lifecycle.len().min(DOCK_LIFECYCLE_BATCH_LIMIT);
+            let events: Vec<DockLifecycleEvent> =
+                self.pending_lifecycle.iter().take(count).copied().collect();
+            if emit(CommandPayload::DockLifecycleBatch {
+                gen: next_gen,
+                events,
+            }) {
+                self.lifecycle_sent_gen = next_gen;
+                self.pending_lifecycle.drain(..count);
+            }
+        }
+
+        // 2. DockGeometryBatch (1 global credit; suppressed while paused)
+        if !self.is_paused()
+            && self.geometry_sent_gen == self.geometry_ack_gen
+            && !self.pending_geometry.is_empty()
+        {
             let next_gen = self.geometry_sent_gen.saturating_add(1);
             let updates: Vec<(isize, u64)> = self
                 .pending_geometry
@@ -466,21 +560,6 @@ impl DockEventProducer {
             }) {
                 self.geometry_sent_gen = next_gen;
                 self.pending_geometry.clear();
-            }
-        }
-
-        // 2. DockLifecycleBatch (1 global credit, up to 64 FIFO events/batch)
-        if self.lifecycle_sent_gen == self.lifecycle_ack_gen && !self.pending_lifecycle.is_empty() {
-            let next_gen = self.lifecycle_sent_gen.saturating_add(1);
-            let count = self.pending_lifecycle.len().min(DOCK_LIFECYCLE_BATCH_LIMIT);
-            let events: Vec<DockLifecycleEvent> =
-                self.pending_lifecycle.iter().take(count).copied().collect();
-            if emit(CommandPayload::DockLifecycleBatch {
-                gen: next_gen,
-                events,
-            }) {
-                self.lifecycle_sent_gen = next_gen;
-                self.pending_lifecycle.drain(..count);
             }
         }
 
@@ -795,7 +874,7 @@ impl NativeLoop {
     }
 
     /// Install/unhook dock-only WinEvent hooks (`MOVESIZEEND`, `MINIMIZE*`,
-    /// `DESTROY`, `LOCATIONCHANGE`) strictly gated by `dock_producer.hooks_needed`.
+    /// `DESTROY`, `HIDE`, `LOCATIONCHANGE`) strictly gated by `dock_producer.hooks_needed`.
     pub(super) fn reconcile_dock_hooks(&mut self) {
         let want = self.dock_producer.hooks_needed;
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -817,6 +896,12 @@ impl NativeLoop {
                 EVENT_OBJECT_DESTROY,
                 &mut self.dock_destroy_hook,
                 "dock DESTROY",
+            ),
+            (
+                EVENT_OBJECT_HIDE,
+                EVENT_OBJECT_HIDE,
+                &mut self.dock_hide_hook,
+                "dock HIDE",
             ),
             (
                 EVENT_OBJECT_LOCATIONCHANGE,
@@ -887,6 +972,7 @@ impl NativeLoop {
             &mut self.dock_movesize_end_hook,
             &mut self.dock_minimize_hook,
             &mut self.dock_destroy_hook,
+            &mut self.dock_hide_hook,
             &mut self.dock_location_hook,
         ] {
             if !hook.0.is_null() {
@@ -933,6 +1019,12 @@ impl NativeLoop {
     pub(super) fn process_win_events(&mut self, cmd_tx: &mpsc::Sender<Command>) {
         // 1. Always sync out-of-band dock state + 4 scalar acks first (immune to FIFO overflow).
         self.sync_dock_native_state();
+
+        // 1b. Drain power/session transitions BEFORE geometry/lifecycle so pause
+        //     state takes effect immediately and suppresses geometry dispatch.
+        for ev in take_power_or_session_events() {
+            self.dock_producer.record_lifecycle(ev);
+        }
 
         // 2. Work-area / DPI change latched by overlay_wndproc.
         if take_work_area_changed() {
@@ -1000,6 +1092,13 @@ impl NativeLoop {
                                 binding_epoch: captured_epoch,
                             });
                     }
+                }
+                EVENT_OBJECT_HIDE if epoch_matches => {
+                    self.dock_producer
+                        .record_lifecycle(DockLifecycleEvent::Hidden {
+                            hwnd,
+                            binding_epoch: captured_epoch,
+                        });
                 }
                 EVENT_OBJECT_DESTROY if epoch_matches => {
                     self.dock_producer
@@ -1254,7 +1353,10 @@ mod lifecycle_eviction_tests {
             state_gen: 1,
             ..Default::default()
         };
-        snap1.tracked_hwnds.insert(555, 1);
+        snap1.tracked_hwnds.insert(
+            555,
+            (1, crate::core::contracts::commands::TrackedRole::Companion),
+        );
         prod.apply_sync(&snap1);
         assert_eq!(prod.tracked_binding_epoch(555), Some(1));
 
@@ -1263,7 +1365,10 @@ mod lifecycle_eviction_tests {
             state_gen: 2,
             ..Default::default()
         };
-        snap2.tracked_hwnds.insert(555, 2);
+        snap2.tracked_hwnds.insert(
+            555,
+            (2, crate::core::contracts::commands::TrackedRole::Companion),
+        );
         prod.apply_sync(&snap2);
         assert_eq!(prod.tracked_binding_epoch(555), Some(2));
 

@@ -471,6 +471,51 @@ where
             } => {
                 shown_candidates.push((hwnd, auto_snap_eligible));
             }
+            DockLifecycleEvent::Hidden {
+                hwnd,
+                binding_epoch,
+            } => {
+                if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
+                    let identity = runtime
+                        .slots
+                        .get(&slot_id)
+                        .and_then(|s| s.attached_identity.clone());
+                    if let Some(id) = identity.as_ref() {
+                        let res = verify_identity(id);
+                        if matches!(res, IdentityVerification::ConfirmedGoneOrReplaced)
+                            && handle_identity_verification(
+                                runtime,
+                                ownership,
+                                raw_work_area,
+                                hwnd,
+                                binding_epoch,
+                                res,
+                            )
+                        {
+                            relayout_needed = true;
+                            state_changed = true;
+                        }
+                    }
+                }
+            }
+            DockLifecycleEvent::PowerSuspend => {
+                runtime.on_power_suspend();
+            }
+            DockLifecycleEvent::PowerResumeAutomatic => {
+                runtime.on_power_resume_automatic(now);
+            }
+            DockLifecycleEvent::PowerResumeSuspend => {
+                runtime.on_power_resume_suspend(now);
+            }
+            DockLifecycleEvent::SessionLock => {
+                runtime.on_session_lock();
+            }
+            DockLifecycleEvent::SessionUnlock => {
+                runtime.on_session_unlock(now);
+            }
+            DockLifecycleEvent::WtsRegistrationDegraded => {
+                runtime.on_wts_registration_failed();
+            }
         }
     }
 

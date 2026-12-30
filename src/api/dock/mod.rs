@@ -1076,7 +1076,12 @@ impl DockRuntime {
         &mut self,
         dock_cfg: &DockConfig,
     ) -> (
-        Option<(HashMap<isize, u64>, bool, bool, u64)>,
+        Option<(
+            HashMap<isize, (u64, crate::core::contracts::commands::TrackedRole)>,
+            bool,
+            bool,
+            u64,
+        )>,
         DockProducerAcks,
     ) {
         let sync_state = if self.native_state_dirty {
@@ -1092,12 +1097,38 @@ impl DockRuntime {
                             | DockSlotStatus::Quarantined
                             | DockSlotStatus::Minimized
                     ) {
-                        tracked_hwnds.insert(hwnd, slot.identity_epoch);
+                        tracked_hwnds.insert(
+                            hwnd,
+                            (
+                                slot.identity_epoch,
+                                crate::core::contracts::commands::TrackedRole::Companion,
+                            ),
+                        );
                     }
                 }
             }
             for binding in self.relative_bindings.values() {
-                tracked_hwnds.insert(binding.hwnd, binding.identity_epoch);
+                let role = match &binding.owner_key {
+                    crate::core::dock::DockOwnerKey::Slot(_) => {
+                        crate::core::contracts::commands::TrackedRole::Companion
+                    }
+                    crate::core::dock::DockOwnerKey::AnchorGroup(anchor_id) => {
+                        let is_make_room = dock_cfg
+                            .app_anchors
+                            .iter()
+                            .find(|a| a.id == *anchor_id)
+                            .or_else(|| self.applied_dock_anchors.get(anchor_id))
+                            .is_some_and(|a| {
+                                a.mode == crate::core::config::AppAnchorMode::MakeRoom
+                            });
+                        if is_make_room {
+                            crate::core::contracts::commands::TrackedRole::AnchorMakeRoom
+                        } else {
+                            crate::core::contracts::commands::TrackedRole::AnchorObserve
+                        }
+                    }
+                };
+                tracked_hwnds.insert(binding.hwnd, (binding.identity_epoch, role));
             }
             let hooks_needed = !self.shutting_down
                 && (!tracked_hwnds.is_empty()

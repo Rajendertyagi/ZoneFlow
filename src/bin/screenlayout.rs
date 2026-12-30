@@ -88,6 +88,15 @@ fn main() {
     host::install_panic_hook();
     init_logging();
 
+    // Ensure Per-Monitor V2 DPI awareness before creating any windows or
+    // spawning worker/native/GPUI threads (prefers the embedded manifest,
+    // falls back once to SetProcessDpiAwarenessContext if unmanifested).
+    let startup_dpi = screenlayout::platform::win32::ensure_per_monitor_v2_awareness();
+    if !startup_dpi.is_verified() {
+        tracing::warn!(
+            "startup process DPI awareness is not Per-Monitor V2; mixed-DPI relative operations will fail safely"
+        );
+    }
     // Second-instance show signal (Task 4.4): created before any thread
     // spawn so a racing second launch finds a listener as early as
     // possible. Ownership transfers to the native loop, whose `finish`

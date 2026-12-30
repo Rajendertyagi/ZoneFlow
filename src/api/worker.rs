@@ -1867,7 +1867,14 @@ pub fn spawn_worker(
     std::thread::Builder::new()
         .name("zoneflow-worker".into())
         .spawn(move || {
-            let inner = Inner::new(cfg);
+            let mut inner = Inner::new(cfg);
+            let worker_dpi = crate::platform::win32::verify_thread_per_monitor_v2_awareness();
+            inner.dpi_awareness = worker_dpi;
+            if !worker_dpi.is_verified() {
+                tracing::warn!(
+                    "zoneflow-worker thread is not running under Per-Monitor V2 DPI awareness"
+                );
+            }
             let mut ops = ProdDockWorkerOps;
             let _ = run_worker_loop_with(
                 rx,
@@ -1896,7 +1903,14 @@ pub fn spawn_worker_with_config_path(
     std::thread::Builder::new()
         .name("zoneflow-worker".into())
         .spawn(move || {
-            let inner = Inner::with_config_path(cfg, config_path);
+            let mut inner = Inner::with_config_path(cfg, config_path);
+            let worker_dpi = crate::platform::win32::verify_thread_per_monitor_v2_awareness();
+            inner.dpi_awareness = worker_dpi;
+            if !worker_dpi.is_verified() {
+                tracing::warn!(
+                    "zoneflow-worker thread is not running under Per-Monitor V2 DPI awareness"
+                );
+            }
             let mut ops = ProdDockWorkerOps;
             run_worker_loop_with(
                 rx,

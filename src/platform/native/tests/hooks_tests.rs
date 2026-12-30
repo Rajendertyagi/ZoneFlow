@@ -347,7 +347,16 @@ fn dock_producer_enforces_4_fixed_global_credits_and_never_releases_on_state_gen
 
     let mut producer = DockEventProducer::default();
     let mut snap = DockNativeSyncSnapshot {
-        tracked_hwnds: HashMap::from([(101, 1), (102, 2)]),
+        tracked_hwnds: HashMap::from([
+            (
+                101,
+                (1, crate::core::contracts::commands::TrackedRole::Companion),
+            ),
+            (
+                102,
+                (2, crate::core::contracts::commands::TrackedRole::Companion),
+            ),
+        ]),
         hooks_needed: true,
         watching_show: false,
         state_gen: 1,
@@ -379,7 +388,13 @@ fn dock_producer_enforces_4_fixed_global_credits_and_never_releases_on_state_gen
     // fixed global credits MUST stay at 4 and emit ZERO additional batches.
     for gen in 2..=10 {
         snap.state_gen = gen;
-        snap.tracked_hwnds = HashMap::from([(200 + gen as isize, gen)]);
+        snap.tracked_hwnds = HashMap::from([(
+            200 + gen as isize,
+            (
+                gen,
+                crate::core::contracts::commands::TrackedRole::Companion,
+            ),
+        )]);
         producer.apply_sync(&snap);
         producer.record_geometry(200 + gen as isize);
         producer.record_lifecycle(DockLifecycleEvent::Destroyed {
@@ -453,7 +468,14 @@ fn dock_producer_caps_overflow_and_latches_dock_reconcile() {
     use std::collections::HashMap;
 
     let mut producer = DockEventProducer::default();
-    let tracked: HashMap<isize, u64> = (1..=80).map(|h| (h as isize, 1)).collect();
+    let tracked: HashMap<isize, (u64, crate::core::contracts::commands::TrackedRole)> = (1..=80)
+        .map(|h| {
+            (
+                h as isize,
+                (1, crate::core::contracts::commands::TrackedRole::Companion),
+            )
+        })
+        .collect();
     producer.apply_sync(&DockNativeSyncSnapshot {
         tracked_hwnds: tracked,
         hooks_needed: true,
@@ -593,4 +615,207 @@ fn dock_show_candidate_eligibility_preserves_auto_snap_parity() {
     let mut tooltip = base;
     tooltip.class = "tooltips_class32".into();
     assert!(!dock_show_candidate_eligible(&tooltip));
+}
+
+#[test]
+fn m2a_power_session_events_survive_overflow_and_pause_geometry_within_4_credits() {
+    use crate::core::contracts::commands::{CommandPayload, DockLifecycleEvent, TrackedRole};
+    use crate::platform::native::hooks::DockEventProducer;
+    use crate::platform::native::queue::{DockNativeSyncSnapshot, DockProducerAcks};
+    use std::collections::HashMap;
+
+    let mut producer = DockEventProducer::default();
+    let tracked: HashMap<isize, (u64, TrackedRole)> = (1..=10)
+        .map(|h| (h as isize, (1, TrackedRole::Companion)))
+        .collect();
+    producer.apply_sync(&DockNativeSyncSnapshot {
+        tracked_hwnds: tracked,
+        hooks_needed: true,
+        watching_show: false,
+        state_gen: 1,
+        acks: DockProducerAcks::default(),
+        show_hook_installed_gen: 0,
+    });
+
+    // Flood 600 non-critical lifecycle events, then inject PowerSuspend + SessionLock,
+    // then flood another 200 non-critical events AND record geometry updates.
+    for i in 0..600 {
+        producer.record_lifecycle(DockLifecycleEvent::MinimizeStart {
+            hwnd: (i % 10 + 1) as isize,
+            binding_epoch: 1,
+        });
+    }
+    producer.record_lifecycle(DockLifecycleEvent::PowerSuspend);
+    producer.record_lifecycle(DockLifecycleEvent::SessionLock);
+    for i in 0..200 {
+        producer.record_lifecycle(DockLifecycleEvent::MinimizeEnd {
+            hwnd: (i % 10 + 1) as isize,
+            binding_epoch: 1,
+        });
+    }
+    producer.record_geometry(1);
+    producer.record_geometry(2);
+
+    assert!(
+        producer.is_paused(),
+        "producer must be paused after PowerSuspend + SessionLock"
+    );
+
+    let mut emitted = Vec::new();
+    producer.flush(|p| {
+        emitted.push(p);
+        true
+    });
+
+    // Strictly within 4-credit budget, and ZERO DockGeometryBatch emitted while paused.
+    assert!(producer.in_flight_credits() <= 4);
+    assert!(
+        !emitted
+            .iter()
+            .any(|p| matches!(p, CommandPayload::DockGeometryBatch { .. })),
+        "DockGeometryBatch must be suppressed while paused by PowerSuspend/SessionLock"
+    );
+    // Lifecycle batch MUST be emitted first and MUST preserve PowerSuspend & SessionLock.
+    assert!(
+        matches!(
+            emitted.first(),
+            Some(CommandPayload::DockLifecycleBatch { .. })
+        ),
+        "lifecycle batch must flush before work-area/reconcile/geometry"
+    );
+    let mut all_lifecycle = Vec::new();
+    let mut acks = DockProducerAcks::default();
+    for p in &emitted {
+        if let CommandPayload::DockLifecycleBatch { gen, events } = p {
+            all_lifecycle.extend(events.iter().copied());
+            acks.lifecycle_ack_gen = *gen;
+        }
+        if let CommandPayload::DockReconcile { gen, .. } = p {
+            acks.reconcile_ack_gen = *gen;
+        }
+    }
+    // Drain remaining lifecycle batches until empty to verify PowerSuspend & SessionLock survived.
+    for _ in 0..16 {
+        producer.apply_sync(&DockNativeSyncSnapshot {
+            tracked_hwnds: HashMap::from([(1, (1, TrackedRole::Companion))]),
+            hooks_needed: true,
+            watching_show: false,
+            state_gen: 1,
+            acks,
+            show_hook_installed_gen: 0,
+        });
+        let mut next = Vec::new();
+        producer.flush(|p| {
+            next.push(p);
+            true
+        });
+        assert!(
+            !next
+                .iter()
+                .any(|p| matches!(p, CommandPayload::DockGeometryBatch { .. })),
+            "geometry must stay suppressed while still paused"
+        );
+        if next.is_empty() {
+            break;
+        }
+        for p in &next {
+            if let CommandPayload::DockLifecycleBatch { gen, events } = p {
+                all_lifecycle.extend(events.iter().copied());
+                acks.lifecycle_ack_gen = *gen;
+            }
+            if let CommandPayload::DockReconcile { gen, .. } = p {
+                acks.reconcile_ack_gen = *gen;
+            }
+        }
+    }
+    assert!(
+        all_lifecycle.contains(&DockLifecycleEvent::PowerSuspend),
+        "PowerSuspend must survive 512+ lifecycle overflow"
+    );
+    assert!(
+        all_lifecycle.contains(&DockLifecycleEvent::SessionLock),
+        "SessionLock must survive 512+ lifecycle overflow"
+    );
+
+    // PowerResumeAutomatic must clear power_suspended ONLY — session_locked remains true,
+    // so geometry MUST remain paused until SessionUnlock.
+    producer.record_lifecycle(DockLifecycleEvent::PowerResumeAutomatic);
+    assert!(
+        producer.is_paused(),
+        "PowerResumeAutomatic must NEVER clear session_locked"
+    );
+    producer.record_geometry(1);
+    let mut after_auto = Vec::new();
+    producer.flush(|p| {
+        after_auto.push(p);
+        true
+    });
+    assert!(
+        !after_auto
+            .iter()
+            .any(|p| matches!(p, CommandPayload::DockGeometryBatch { .. })),
+        "geometry must stay suppressed after PowerResumeAutomatic while session is still locked"
+    );
+
+    // Acknowledge lifecycle and send SessionUnlock -> now geometry unpauses and dispatches.
+    for p in &after_auto {
+        if let CommandPayload::DockLifecycleBatch { gen, .. } = p {
+            acks.lifecycle_ack_gen = *gen;
+        }
+    }
+    producer.apply_sync(&DockNativeSyncSnapshot {
+        tracked_hwnds: HashMap::from([(1, (1, TrackedRole::Companion))]),
+        hooks_needed: true,
+        watching_show: false,
+        state_gen: 1,
+        acks,
+        show_hook_installed_gen: 0,
+    });
+    producer.record_lifecycle(DockLifecycleEvent::SessionUnlock);
+    assert!(!producer.is_paused());
+    // Stale geometry recorded while paused was discarded; fresh post-unlock geometry dispatches.
+    producer.record_geometry(1);
+    let mut after_unlock = Vec::new();
+    producer.flush(|p| {
+        after_unlock.push(p);
+        true
+    });
+    assert!(
+        after_unlock
+            .iter()
+            .any(|p| matches!(p, CommandPayload::DockGeometryBatch { .. })),
+        "fresh geometry must resume once both suspend and session lock are cleared"
+    );
+}
+
+#[test]
+fn m2a_classify_power_and_session_messages_covers_all_required_codes() {
+    use crate::core::contracts::commands::DockLifecycleEvent;
+    use crate::platform::native::overlay::classify_power_or_session_message;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WM_POWERBROADCAST,
+        WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    };
+
+    assert_eq!(
+        classify_power_or_session_message(WM_POWERBROADCAST, PBT_APMSUSPEND as usize),
+        Some(DockLifecycleEvent::PowerSuspend)
+    );
+    assert_eq!(
+        classify_power_or_session_message(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize),
+        Some(DockLifecycleEvent::PowerResumeAutomatic)
+    );
+    assert_eq!(
+        classify_power_or_session_message(WM_POWERBROADCAST, PBT_APMRESUMESUSPEND as usize),
+        Some(DockLifecycleEvent::PowerResumeSuspend)
+    );
+    assert_eq!(
+        classify_power_or_session_message(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize),
+        Some(DockLifecycleEvent::SessionLock)
+    );
+    assert_eq!(
+        classify_power_or_session_message(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK as usize),
+        Some(DockLifecycleEvent::SessionUnlock)
+    );
+    assert_eq!(classify_power_or_session_message(0, 0), None);
 }

@@ -60,6 +60,16 @@ pub struct TrayMenuState {
     pub dock_slots: Vec<TrayDockSlotState>,
 }
 
+/// Lightweight role metadata for a dock-tracked HWND mirrored on `zoneflow-native`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TrackedRole {
+    #[default]
+    Companion = 0,
+    AnchorObserve = 1,
+    AnchorMakeRoom = 2,
+}
+
 /// Tracked-window and startup lifecycle events delivered in exact FIFO WinEvent
 /// causal order via [`CommandPayload::DockLifecycleBatch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +77,10 @@ pub enum DockLifecycleEvent {
     WindowShown {
         hwnd: isize,
         auto_snap_eligible: bool,
+    },
+    Hidden {
+        hwnd: isize,
+        binding_epoch: u64,
     },
     Destroyed {
         hwnd: isize,
@@ -88,6 +102,36 @@ pub enum DockLifecycleEvent {
         hwnd: isize,
         binding_epoch: u64,
     },
+    PowerSuspend,
+    PowerResumeAutomatic,
+    PowerResumeSuspend,
+    SessionLock,
+    SessionUnlock,
+    WtsRegistrationDegraded,
+}
+
+impl DockLifecycleEvent {
+    /// True for power/session/WTS lifecycle transitions that must survive queue
+    /// overflow and preserve exact causal ordering within the 4-credit budget.
+    #[inline]
+    pub const fn is_power_or_session(&self) -> bool {
+        matches!(
+            self,
+            Self::PowerSuspend
+                | Self::PowerResumeAutomatic
+                | Self::PowerResumeSuspend
+                | Self::SessionLock
+                | Self::SessionUnlock
+                | Self::WtsRegistrationDegraded
+        )
+    }
+
+    /// True for critical lifecycle events (`Destroyed` and power/session transitions)
+    /// that must not be evicted by non-critical event bursts during queue overflow.
+    #[inline]
+    pub const fn is_must_not_evict(&self) -> bool {
+        matches!(self, Self::Destroyed { .. }) || self.is_power_or_session()
+    }
 }
 
 /// Coalesced bitwise-OR reasons for [`CommandPayload::DockReconcile`].

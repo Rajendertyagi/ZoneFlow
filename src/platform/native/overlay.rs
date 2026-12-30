@@ -6,6 +6,7 @@
 //!   released in `NativeLoop::finish()` (with a `Drop` backstop).
 
 use super::{cursor_pos, next_span_anchor, span_union_for, NativeLoop, ACTIVE_MS, IDLE_MS};
+use crate::core::contracts::commands::DockLifecycleEvent;
 use crate::core::engine_core::Rect;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -17,8 +18,10 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BLENDFUNCTION, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, ShowWindow, UpdateLayeredWindow, SPI_SETWORKAREA, SW_HIDE, SW_SHOW, ULW_ALPHA,
-    UPDATE_LAYERED_WINDOW_FLAGS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+    DefWindowProcW, ShowWindow, UpdateLayeredWindow, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PBT_APMSUSPEND, SPI_SETWORKAREA, SW_HIDE, SW_SHOW, ULW_ALPHA, UPDATE_LAYERED_WINDOW_FLAGS,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 pub(super) const OVERLAY_CLASS: PCWSTR = w!("ZoneFlow.Overlay.7f3a9b7c");
@@ -102,9 +105,29 @@ pub(super) fn is_work_area_setting_change(wp: usize, lp: isize) -> bool {
     }
 }
 
+/// Pure classifier mapping `WM_POWERBROADCAST` and `WM_WTSSESSION_CHANGE`
+/// window messages into [`DockLifecycleEvent`] transitions.
+pub(super) fn classify_power_or_session_message(msg: u32, wp: usize) -> Option<DockLifecycleEvent> {
+    match msg {
+        WM_POWERBROADCAST => match wp as u32 {
+            PBT_APMSUSPEND => Some(DockLifecycleEvent::PowerSuspend),
+            PBT_APMRESUMEAUTOMATIC => Some(DockLifecycleEvent::PowerResumeAutomatic),
+            PBT_APMRESUMESUSPEND => Some(DockLifecycleEvent::PowerResumeSuspend),
+            _ => None,
+        },
+        WM_WTSSESSION_CHANGE => match wp as u32 {
+            WTS_SESSION_LOCK => Some(DockLifecycleEvent::SessionLock),
+            WTS_SESSION_UNLOCK => Some(DockLifecycleEvent::SessionUnlock),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Overlay window callback: click-through (WS_EX_TRANSPARENT) top-level popup
-/// that also receives broadcast display/work-area/DPI changes (unlike
-/// `HWND_MESSAGE` windows) and latches a store-only flag for the native tick.
+/// that also receives broadcast display/work-area/DPI, power, and WTS session
+/// changes (unlike `HWND_MESSAGE` windows) and latches store-only flags for the
+/// native tick (zero locks, zero Win32 calls inside the callback).
 pub(super) unsafe extern "system" fn overlay_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -117,6 +140,11 @@ pub(super) unsafe extern "system" fn overlay_wndproc(
         }
         WM_SETTINGCHANGE if is_work_area_setting_change(wp.0, lp.0) => {
             super::hooks::mark_work_area_changed();
+        }
+        WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
+            if let Some(ev) = classify_power_or_session_message(msg, wp.0) {
+                super::hooks::record_power_or_session_event(ev);
+            }
         }
         _ => {}
     }

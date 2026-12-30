@@ -146,6 +146,9 @@ pub struct Inner {
     /// original window states, committed/in-flight/quarantined reservations,
     /// and tiling deferral state). Single source of truth for dock state.
     pub dock_runtime: super::dock::DockRuntime,
+    /// Effective DPI awareness verified on the `zoneflow-worker` thread at spawn.
+    /// Combined with `NativeNotifier::native_dpi_status()` via [`Inner::effective_dpi_status`].
+    pub dpi_awareness: crate::platform::win32::DpiAwarenessStatus,
     /// Deterministic display work-area override for unit tests (compiled out in production).
     #[cfg(test)]
     pub(crate) raw_work_area_override: Option<crate::core::engine_core::Rect>,
@@ -202,8 +205,22 @@ impl Inner {
             last_zones_persist_pending: false,
             dock_ownership: crate::core::dock::DockOwnershipRegistry::default(),
             dock_runtime,
+            dpi_awareness: crate::platform::win32::DpiAwarenessStatus::PerMonitorV2,
             #[cfg(test)]
             raw_work_area_override: None,
+        }
+    }
+
+    /// Effective Per-Monitor V2 DPI awareness across both `zoneflow-worker` and
+    /// `zoneflow-native` threads. Returns `PerMonitorV2` only when both threads
+    /// independently verified Per-Monitor V2 awareness.
+    pub fn effective_dpi_status(
+        &self,
+        notifier: &crate::platform::native::NativeNotifier,
+    ) -> crate::platform::win32::DpiAwarenessStatus {
+        match notifier.native_dpi_status() {
+            Some(native) => self.dpi_awareness.combine(native),
+            None => self.dpi_awareness,
         }
     }
 

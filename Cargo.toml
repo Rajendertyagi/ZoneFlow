@@ -73,6 +73,10 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     # Required by GetProcessMemoryInfo in WP-7 RSS benchmarks. Feature flag only — zero new crates.
     "Win32_System_ProcessStatus",
+    # Required by Per-Monitor V2 DPI context verification (src/platform/win32/dpi.rs). Feature flag only.
+    "Win32_UI_HiDpi",
+    # Required by WTSRegisterSessionNotification / WTSUnRegisterSessionNotification (overlay.rs). Feature flag only.
+    "Win32_System_RemoteDesktop",
 ] }
 
 [profile.dev]
