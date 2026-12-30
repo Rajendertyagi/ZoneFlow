@@ -339,6 +339,35 @@ pub fn finalize_user_movesize(
     })
 }
 
+/// Unified tracked-target lookup across ScreenEdge slots and Stage 2 relative bindings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackedTargetRef {
+    ScreenEdge(String),
+    RelativeBinding {
+        key: String,
+        owner_key: crate::core::dock::DockOwnerKey,
+    },
+}
+
+/// Resolve `(hwnd, binding_epoch)` against both `runtime.slots` and `runtime.relative_bindings`.
+pub fn resolve_tracked_target_ref(
+    runtime: &DockRuntime,
+    hwnd: isize,
+    binding_epoch: u64,
+) -> Option<TrackedTargetRef> {
+    if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
+        return Some(TrackedTargetRef::ScreenEdge(slot_id));
+    }
+    runtime
+        .relative_bindings
+        .iter()
+        .find(|(_, b)| b.hwnd == hwnd && b.identity_epoch == binding_epoch)
+        .map(|(k, b)| TrackedTargetRef::RelativeBinding {
+            key: k.clone(),
+            owner_key: b.owner_key.clone(),
+        })
+}
+
 /// Process a `DockLifecycleBatch` (in-order lifecycle events from `DockEventProducer`).
 ///
 /// Returns `(movesize_outcomes, shown_candidates, relayout_needed, state_changed)`.
@@ -475,11 +504,17 @@ where
                 hwnd,
                 binding_epoch,
             } => {
-                if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
-                    let identity = runtime
-                        .slots
-                        .get(&slot_id)
-                        .and_then(|s| s.attached_identity.clone());
+                if let Some(target_ref) = resolve_tracked_target_ref(runtime, hwnd, binding_epoch) {
+                    let identity = match &target_ref {
+                        TrackedTargetRef::ScreenEdge(slot_id) => runtime
+                            .slots
+                            .get(slot_id)
+                            .and_then(|s| s.attached_identity.clone()),
+                        TrackedTargetRef::RelativeBinding { key, .. } => runtime
+                            .relative_bindings
+                            .get(key)
+                            .map(|b| b.identity.clone()),
+                    };
                     if let Some(id) = identity.as_ref() {
                         let res = verify_identity(id);
                         if matches!(res, IdentityVerification::ConfirmedGoneOrReplaced)

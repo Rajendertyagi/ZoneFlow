@@ -3,7 +3,7 @@
 //! Shared across `native_loop`, `api`, and `gui` so lower layers never import
 //! upward into `api/`.
 
-use crate::core::config::DockSlotConfig;
+use crate::core::config::{AppAnchorConfig, DockSlotConfig};
 use crate::core::contracts::dto::{
     AppOptionsDto, AssignDto, DockSlotPatchDto, MergeDto, RectDto, SettingsDto, SplitDto,
     WindowIdentityDto, ZoneDto, ZoneGeometryUpdateDto,
@@ -451,6 +451,31 @@ pub enum CommandPayload {
     DockListWindows {
         slot_id: Option<String>,
     },
+    /// On-demand read-only enumeration of connected monitors (Stage 2 M2-C).
+    MonitorsList,
+    /// Draft-only creation of a shared `AppAnchorConfig` (Stage 2 M2-C).
+    DockAnchorCreate {
+        anchor: Box<AppAnchorConfig>,
+    },
+    /// Draft-only update of an existing `AppAnchorConfig` by immutable ID (Stage 2 M2-C).
+    DockAnchorUpdate {
+        anchor: Box<AppAnchorConfig>,
+    },
+    /// Draft-only deletion of an `AppAnchorConfig` by immutable ID.
+    /// Rejects deletion while referenced by slots unless `reassign_to_anchor_id`
+    /// atomically reassigns them to another existing anchor (Stage 2 M2-C).
+    DockAnchorDelete {
+        anchor_id: String,
+        reassign_to_anchor_id: Option<String>,
+    },
+    /// Draft-only inverse capture of a verified window's current desktop position
+    /// into a `Relative` slot's `RelativeGeometry`, preserving mode/side/relation/units
+    /// and rejecting non-representable positions without mutating Draft (Stage 2 M2-C).
+    DockCaptureCurrentPosition {
+        slot_id: String,
+        expected_draft_rev: Option<u64>,
+        identity: WindowIdentityDto,
+    },
 }
 
 impl CommandPayload {
@@ -491,6 +516,7 @@ impl CommandPayload {
             | CommandPayload::DockWorkAreaChanged { .. }
             | CommandPayload::DockReconcile { .. }
             | CommandPayload::DockListWindows { .. }
+            | CommandPayload::MonitorsList
             | CommandPayload::LogsGet { .. } => false,
 
             // --- mutations / actions ---
@@ -543,7 +569,11 @@ impl CommandPayload {
             | CommandPayload::DockToggleSlot { .. }
             | CommandPayload::DockRetrySlot { .. }
             | CommandPayload::DockReleaseSlot { .. }
-            | CommandPayload::DockAttachWindow { .. } => true,
+            | CommandPayload::DockAttachWindow { .. }
+            | CommandPayload::DockAnchorCreate { .. }
+            | CommandPayload::DockAnchorUpdate { .. }
+            | CommandPayload::DockAnchorDelete { .. }
+            | CommandPayload::DockCaptureCurrentPosition { .. } => true,
         }
     }
 }

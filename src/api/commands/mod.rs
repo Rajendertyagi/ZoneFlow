@@ -322,6 +322,18 @@ pub fn handle(
             dock::dock_attach_window(slot_id, identity, inner, ctx)
         }
         CommandPayload::DockListWindows { slot_id } => dock::dock_list_windows(slot_id, inner),
+        CommandPayload::MonitorsList => dock::monitors_list(),
+        CommandPayload::DockAnchorCreate { anchor } => dock::dock_anchor_create(*anchor, inner),
+        CommandPayload::DockAnchorUpdate { anchor } => dock::dock_anchor_update(*anchor, inner),
+        CommandPayload::DockAnchorDelete {
+            anchor_id,
+            reassign_to_anchor_id,
+        } => dock::dock_anchor_delete(anchor_id, reassign_to_anchor_id, inner),
+        CommandPayload::DockCaptureCurrentPosition {
+            slot_id,
+            expected_draft_rev,
+            identity,
+        } => dock::dock_capture_current_position(slot_id, expected_draft_rev, identity, inner),
     }
 }
 
@@ -419,7 +431,7 @@ fn match_window_target(
     true
 }
 
-fn resolve_unambiguous_relative_window(
+pub(super) fn resolve_unambiguous_relative_window(
     windows: &[crate::core::engine_core::CandidateWindow],
     exe_path: &str,
     title_contains: Option<&str>,
@@ -482,7 +494,50 @@ pub(crate) fn reconcile_relative_groups_prod(
         return;
     }
     let monitors = crate::platform::win32::monitors::enumerate_monitors();
-    if monitors.is_empty() {
+    reconcile_relative_groups_prod_with_monitors(
+        inner,
+        notifier,
+        shutdown,
+        next_dock,
+        apply_epoch,
+        &monitors,
+        now,
+    );
+}
+
+/// Reconcile relative/anchor groups using a caller-supplied monitor snapshot so
+/// debounced topology settle passes reuse a single `EnumDisplayMonitors` call.
+pub(crate) fn reconcile_relative_groups_prod_with_monitors(
+    inner: &mut Inner,
+    notifier: &crate::platform::native::NativeNotifier,
+    shutdown: &ShutdownHandle,
+    next_dock: &crate::core::config::DockConfig,
+    apply_epoch: u64,
+    monitors: &[crate::core::dock::MonitorInfo],
+    now: Instant,
+) {
+    if shutdown.is_shutting_down()
+        || inner.dock_runtime.is_shutting_down()
+        || inner.dock_runtime.is_dispatch_paused()
+        || !next_dock.enabled
+    {
+        return;
+    }
+    let has_relative_or_anchors = !next_dock.app_anchors.is_empty()
+        || next_dock
+            .slots
+            .iter()
+            .any(|s| s.enabled && !s.is_screen_edge());
+    if !has_relative_or_anchors || monitors.is_empty() {
+        return;
+    }
+    // Safe-failure gate: refuse multi-monitor relative writes if either
+    // `zoneflow-worker` or `zoneflow-native` failed Per-Monitor V2 verification.
+    if monitors.len() > 1 && !inner.effective_dpi_status(notifier).is_verified() {
+        tracing::warn!(
+            monitor_count = monitors.len(),
+            "skipping multi-monitor relative dock reconciliation: Per-Monitor V2 DPI awareness is unverified"
+        );
         return;
     }
     let min_px = inner.draft.settings.min_window_px.max(1);
@@ -493,7 +548,7 @@ pub(crate) fn reconcile_relative_groups_prod(
         &mut inner.dock_ownership,
         next_dock,
         apply_epoch,
-        &monitors,
+        monitors,
         primary_effective,
         |anchor_cfg| {
             resolve_unambiguous_relative_window(

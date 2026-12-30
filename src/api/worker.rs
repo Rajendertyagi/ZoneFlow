@@ -164,6 +164,19 @@ trait DockWorkerOps {
         _now: Instant,
     ) {
     }
+    fn refresh_monitors(&mut self) -> Vec<crate::core::dock::MonitorInfo> {
+        Vec::new()
+    }
+    fn reconcile_relative_groups_with_monitors(
+        &mut self,
+        inner: &mut Inner,
+        notifier: &NativeNotifier,
+        shutdown: &ShutdownHandle,
+        _monitors: &[crate::core::dock::MonitorInfo],
+        now: Instant,
+    ) {
+        self.reconcile_relative_groups(inner, notifier, shutdown, now);
+    }
 }
 
 struct ProdDockWorkerOps;
@@ -391,6 +404,25 @@ impl DockWorkerOps for ProdDockWorkerOps {
         let epoch = inner.dock_runtime.apply_epoch;
         super::commands::reconcile_relative_groups_prod(
             inner, notifier, shutdown, &next_dock, epoch, now,
+        );
+    }
+
+    fn refresh_monitors(&mut self) -> Vec<crate::core::dock::MonitorInfo> {
+        crate::platform::win32::monitors::enumerate_monitors()
+    }
+
+    fn reconcile_relative_groups_with_monitors(
+        &mut self,
+        inner: &mut Inner,
+        notifier: &NativeNotifier,
+        shutdown: &ShutdownHandle,
+        monitors: &[crate::core::dock::MonitorInfo],
+        now: Instant,
+    ) {
+        let next_dock = inner.matching_dock_config();
+        let epoch = inner.dock_runtime.apply_epoch;
+        super::commands::reconcile_relative_groups_prod_with_monitors(
+            inner, notifier, shutdown, &next_dock, epoch, monitors, now,
         );
     }
 }
@@ -642,9 +674,17 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     }
 
     // One-shot topology settle debounce: fires once after !system_suspended && !session_locked.
+    // Captures a single refreshed monitor snapshot reused across ScreenEdge + Relative reconciliation.
     let mut state_changed = false;
+    let mut topology_monitors: Option<Vec<crate::core::dock::MonitorInfo>> = None;
+    let mut relative_reconcile_needed = false;
     if inner.dock_runtime.poll_topology_settle(now).is_some() {
+        let monitors = ops.refresh_monitors();
+        if !monitors.is_empty() {
+            topology_monitors = Some(monitors);
+        }
         state_changed = true;
+        relative_reconcile_needed = true;
     }
     if inner.dock_runtime.is_dispatch_paused() {
         return;
@@ -654,9 +694,12 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     // verifies identity and extends observation without redispatching over unresolved async moves,
     // and routes PriorSettled / Quarantined / ReleasedGone into active group transactions and
     // visibility tokens so resumed group transactions never stall.
-    let raw_area = inner.raw_work_area();
+    let raw_area = topology_monitors
+        .as_deref()
+        .and_then(|ms| ms.iter().find(|m| m.is_primary).or_else(|| ms.first()))
+        .map(|m| m.work_area)
+        .unwrap_or_else(|| inner.raw_work_area());
     let mut reservations_changed = false;
-    let mut relative_reconcile_needed = false;
     let mut resume_actions: Vec<DockDispatchAction> = Vec::new();
     let suspended_entries = inner.dock_runtime.queue.suspended_hwnd_epochs();
     for (hwnd, identity_epoch) in suspended_entries {
@@ -1370,7 +1413,13 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                     .iter()
                     .any(|s| s.enabled && !s.is_screen_edge()))
         {
-            ops.reconcile_relative_groups(inner, notifier, shutdown, now);
+            if let Some(ref monitors) = topology_monitors {
+                ops.reconcile_relative_groups_with_monitors(
+                    inner, notifier, shutdown, monitors, now,
+                );
+            } else {
+                ops.reconcile_relative_groups(inner, notifier, shutdown, now);
+            }
             reservations_changed = true;
         }
     }

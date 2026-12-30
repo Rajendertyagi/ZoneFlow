@@ -1065,7 +1065,7 @@ impl Inner {
     /// empty/unparsable, from the config file instead. If neither yields a
     /// config, returns an error and changes nothing — callers must never
     /// fall back to saving the full draft.
-    fn saved_baseline_config(&self) -> Result<AppConfig, String> {
+    pub(crate) fn saved_baseline_config(&self) -> Result<AppConfig, String> {
         match serde_json::from_str::<AppConfig>(&self.last_saved_json) {
             Ok(cfg) => Ok(cfg),
             Err(baseline_err) => {
@@ -1716,6 +1716,97 @@ impl Inner {
         self.persist_patched_saved(&saved)?;
         Ok(DockGeometrySaveOutcome::Saved)
     }
+
+    /// Persist ONLY the learned `RelativeGeometry` for a Stage 2 `Relative` slot,
+    /// preserving unrelated dirty `Draft` edits and rolling back `Applied`/`Draft`
+    /// if the disk save fails (Stage 2 M2-C).
+    pub fn save_relative_geometry_only(
+        &mut self,
+        slot_id: &str,
+        learned: crate::core::config::RelativeGeometry,
+    ) -> Result<DockGeometrySaveOutcome, String> {
+        let pre_applied_placement = self
+            .dock_runtime
+            .applied_dock_slots
+            .get(slot_id)
+            .map(|s| s.placement.clone());
+        let pre_draft_placement = self
+            .draft
+            .dock
+            .slots
+            .iter()
+            .find(|s| s.id == slot_id)
+            .map(|s| s.placement.clone());
+        let pre_draft_rev = self.draft_rev();
+
+        // 1. Reconstruct Saved baseline first so we never mutate Applied/Draft for unsaved slots.
+        let mut saved = self.saved_baseline_config()?;
+        let Some(saved_slot) = saved.dock.slots.iter_mut().find(|s| s.id == slot_id) else {
+            return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
+        };
+        match &mut saved_slot.placement {
+            crate::core::config::DockPlacement::Relative {
+                ref mut geometry, ..
+            } => {
+                *geometry = learned;
+            }
+            crate::core::config::DockPlacement::ScreenEdge => {
+                return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
+            }
+        }
+
+        // 2. Update Applied geometry.
+        if let Some(applied_slot) = self.dock_runtime.applied_dock_slots.get_mut(slot_id) {
+            if let crate::core::config::DockPlacement::Relative {
+                ref mut geometry, ..
+            } = applied_slot.placement
+            {
+                *geometry = learned;
+            }
+        }
+
+        // 3. Update Draft ONLY if Draft's placement still matches pre-drag Applied
+        //    (preserving any newer unsaved Draft edits untouched).
+        let mut updated_draft = false;
+        if let Some(pre_applied) = pre_applied_placement.as_ref() {
+            if let Some(draft_slot) = self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id) {
+                if &draft_slot.placement == pre_applied {
+                    if let crate::core::config::DockPlacement::Relative {
+                        ref mut geometry, ..
+                    } = draft_slot.placement
+                    {
+                        *geometry = learned;
+                        updated_draft = true;
+                    }
+                }
+            }
+        }
+        if updated_draft {
+            self.bump_draft_rev();
+        }
+
+        // 4. Persist Saved baseline; roll back Applied/Draft if disk write fails.
+        if let Err(e) = self.persist_patched_saved(&saved) {
+            if let (Some(prev), Some(applied_slot)) = (
+                pre_applied_placement,
+                self.dock_runtime.applied_dock_slots.get_mut(slot_id),
+            ) {
+                applied_slot.placement = prev;
+            }
+            if updated_draft {
+                if let (Some(prev), Some(draft_slot)) = (
+                    pre_draft_placement,
+                    self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id),
+                ) {
+                    draft_slot.placement = prev;
+                }
+                self.draft_rev = pre_draft_rev;
+            }
+            return Err(e);
+        }
+        Ok(DockGeometrySaveOutcome::Saved)
+    }
+
     /// Build the full `GET /api/state` snapshot. `work_area`, the shared
     /// `hotkey_failures` slot and the registry-derived `auto_start_registered`
     /// flag are supplied by the caller (the worker reads the area from

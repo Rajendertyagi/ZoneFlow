@@ -54,6 +54,10 @@ pub trait ShutdownRestoreOps {
         original: Option<&OriginalWindowState>,
         target: Rect,
     );
+    /// Non-activating restore for verified ZoneFlow-minimized windows
+    /// (`MinimizedByZoneFlow` / `CancellingMinimize`). Called on shutdown even
+    /// when `restore_on_exit == false`.
+    fn dispatch_restore_minimized(&mut self, _hwnd: isize) {}
 }
 
 /// Production Win32 implementation of [`ShutdownRestoreOps`].
@@ -83,6 +87,14 @@ impl ShutdownRestoreOps for ProdShutdownRestoreOps {
             let _ = crate::platform::win32::place_window_once(h, target, Some(false), true);
         }
     }
+
+    fn dispatch_restore_minimized(&mut self, hwnd: isize) {
+        let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        let _ = crate::platform::win32::show_window_async(
+            h,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+        );
+    }
 }
 
 /// Execute bounded serialized dock teardown on the worker thread using production Win32 ops.
@@ -110,6 +122,40 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
 
     let total_deadline = ops.now() + SHUTDOWN_TOTAL_BUDGET;
     let restore_on_exit = runtime.applied_dock_global.restore_on_exit;
+
+    // Always restore verified ZoneFlow-minimized windows (`MinimizedByZoneFlow` /
+    // `CancellingMinimize`) before exit, even when `restore_on_exit == false`.
+    // Never touch user-minimized windows (only tokens minted by ZoneFlow).
+    let zf_minimized = super::group_tx::visibility::collect_zoneflow_minimized_tokens(runtime);
+    for (slot_id, tok) in zf_minimized {
+        if ops.now() >= total_deadline {
+            tracing::warn!(
+                slot_id = %slot_id,
+                hwnd = tok.hwnd,
+                "shutdown budget exhausted before restoring ZoneFlow-minimized window"
+            );
+            summary.timed_out += 1;
+            continue;
+        }
+        let identity = runtime
+            .slots
+            .get(&slot_id)
+            .and_then(|s| s.attached_identity.clone())
+            .or_else(|| {
+                runtime
+                    .relative_bindings
+                    .values()
+                    .find(|b| b.hwnd == tok.hwnd && b.identity_epoch == tok.identity_epoch)
+                    .map(|b| b.identity.clone())
+            });
+        let verified = identity
+            .as_ref()
+            .is_some_and(|id| ops.verify_identity(id) == IdentityVerification::Match);
+        if verified {
+            ops.dispatch_restore_minimized(tok.hwnd);
+            runtime.visibility_tokens.remove(&slot_id);
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ShutdownTerminal {
@@ -230,6 +276,23 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                 .retain(|r| r.slot_id != slot_id);
             runtime.occupied_exclusions.remove(&slot_id);
         }
+        // Release idle non-quarantined Stage 2 relative bindings (`MakeRoomTarget`
+        // anchors + companions) without discarding unresolved/quarantined ownership.
+        let idle_rel_keys: Vec<(String, isize)> = runtime
+            .relative_bindings
+            .iter()
+            .filter_map(|(k, b)| {
+                if runtime.queue.is_quarantined(b.hwnd) || runtime.queue.active(b.hwnd).is_some() {
+                    None
+                } else {
+                    Some((k.clone(), b.hwnd))
+                }
+            })
+            .collect();
+        for (key, hwnd) in idle_rel_keys {
+            ownership.release_hwnd(hwnd);
+            runtime.relative_bindings.remove(&key);
+        }
         runtime.mark_native_sync_dirty();
         if target_map.is_empty() {
             return summary;
@@ -241,6 +304,11 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                     .entry(id.hwnd)
                     .or_insert_with(|| (s.slot_id.clone(), id, s.identity_epoch, false));
             }
+        }
+        for (key, b) in &runtime.relative_bindings {
+            target_map
+                .entry(b.hwnd)
+                .or_insert_with(|| (key.clone(), b.identity.clone(), b.identity_epoch, false));
         }
     }
 

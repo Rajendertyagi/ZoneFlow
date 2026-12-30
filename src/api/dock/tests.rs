@@ -9158,3 +9158,410 @@ fn reaudit17e_dock_list_windows_uses_authoritative_runtime_target_not_unsaved_dr
         "DockListWindows must match authoritative applied target even when unsaved Draft differs"
     );
 }
+
+#[test]
+fn m2b_shutdown_restores_zoneflow_minimized_even_when_restore_on_exit_false() {
+    use super::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+    use crate::api::dock::group_tx::visibility::{VisibilityFollowState, VisibilityFollowToken};
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    runtime.applied_dock_global.restore_on_exit = false;
+
+    let t0 = Instant::now();
+    let orig = OriginalWindowState::from_visible_rect(
+        Rect {
+            x: 100,
+            y: 100,
+            w: 500,
+            h: 400,
+        },
+        false,
+        false,
+        false,
+    );
+
+    // s_zf (7001): MinimizedByZoneFlow -> MUST be restored even when restore_on_exit = false.
+    let e1 = runtime.next_identity_epoch();
+    let mut s_zf = ManagedSlotRuntime::new("s_zf", DockSide::Right, true);
+    s_zf.status = DockSlotStatus::Minimized;
+    s_zf.identity_epoch = e1;
+    s_zf.attached_identity = Some(test_identity(7001, 3001));
+    runtime.slots.insert("s_zf".into(), s_zf);
+    runtime.capture_original_state_once(7001, e1, orig);
+    ownership.claim_tentative(7001, "s_zf", false).unwrap();
+    runtime.visibility_tokens.insert(
+        "s_zf".into(),
+        VisibilityFollowToken {
+            hwnd: 7001,
+            identity_epoch: e1,
+            anchor_id: "anchor-1".into(),
+            anchor_visibility_gen: 1,
+            follow_tx_id: 1,
+            state: VisibilityFollowState::MinimizedByZoneFlow,
+        },
+    );
+
+    // s_user (7002): user-minimized (no ZoneFlow token) -> MUST NOT be restored.
+    let e2 = runtime.next_identity_epoch();
+    let mut s_user = ManagedSlotRuntime::new("s_user", DockSide::Left, true);
+    s_user.status = DockSlotStatus::Minimized;
+    s_user.identity_epoch = e2;
+    s_user.attached_identity = Some(test_identity(7002, 3002));
+    runtime.slots.insert("s_user".into(), s_user);
+    runtime.capture_original_state_once(7002, e2, orig);
+    ownership.claim_tentative(7002, "s_user", false).unwrap();
+
+    // Idle relative binding (7003) -> MUST be released when restore_on_exit = false.
+    let e3 = runtime.next_identity_epoch();
+    ownership.claim_tentative(7003, "rel_slot", false).unwrap();
+    runtime.relative_bindings.insert(
+        "rel_slot".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::Slot("rel_slot".into()),
+            hwnd: 7003,
+            identity_epoch: e3,
+            identity: test_identity(7003, 3003),
+        },
+    );
+
+    struct Ops {
+        now: Instant,
+        restored_minimized: Vec<isize>,
+        restored_rects: Vec<isize>,
+    }
+    impl ShutdownRestoreOps for Ops {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, dur: Duration) {
+            self.now += dur;
+        }
+        fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+            None
+        }
+        fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+            IdentityVerification::Match
+        }
+        fn dispatch_restore(
+            &mut self,
+            hwnd: isize,
+            _original: Option<&OriginalWindowState>,
+            _target: Rect,
+        ) {
+            self.restored_rects.push(hwnd);
+        }
+        fn dispatch_restore_minimized(&mut self, hwnd: isize) {
+            self.restored_minimized.push(hwnd);
+        }
+    }
+
+    let mut ops = Ops {
+        now: t0,
+        restored_minimized: Vec::new(),
+        restored_rects: Vec::new(),
+    };
+    let _summary =
+        run_shutdown_dock_release_with(&mut runtime, &mut ownership, RAW_1080P, &mut ops);
+    assert_eq!(ops.restored_minimized, vec![7001]);
+    assert!(!runtime.visibility_tokens.contains_key("s_zf"));
+    assert!(ops.restored_rects.is_empty());
+    assert!(!ownership.is_dock_protected(7003));
+    assert!(!runtime.relative_bindings.contains_key("rel_slot"));
+}
+
+#[test]
+fn m2b_resolve_tracked_target_ref_covers_screen_edge_and_relative_binding() {
+    use super::events::{resolve_tracked_target_ref, TrackedTargetRef};
+
+    let mut runtime = DockRuntime::new();
+    let e_edge = runtime.next_identity_epoch();
+    let mut s = ManagedSlotRuntime::new("edge-1", DockSide::Left, true);
+    s.identity_epoch = e_edge;
+    s.attached_identity = Some(test_identity(8101, 4101));
+    runtime.slots.insert("edge-1".into(), s);
+
+    let e_rel = runtime.next_identity_epoch();
+    let owner_key = crate::core::dock::DockOwnerKey::Slot("rel-1".into());
+    runtime.relative_bindings.insert(
+        "rel-1".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: owner_key.clone(),
+            hwnd: 8102,
+            identity_epoch: e_rel,
+            identity: test_identity(8102, 4102),
+        },
+    );
+
+    assert_eq!(
+        resolve_tracked_target_ref(&runtime, 8101, e_edge),
+        Some(TrackedTargetRef::ScreenEdge("edge-1".into()))
+    );
+    assert_eq!(
+        resolve_tracked_target_ref(&runtime, 8102, e_rel),
+        Some(TrackedTargetRef::RelativeBinding {
+            key: "rel-1".into(),
+            owner_key,
+        })
+    );
+    assert_eq!(resolve_tracked_target_ref(&runtime, 8102, e_edge), None);
+}
+
+#[test]
+fn m2c_anchor_crud_and_atomic_delete_reassignment() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::core::config::{
+        AppAnchorConfig, DockAnchorRef, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let cfg = crate::core::config::default_config();
+    let mut inner = crate::api::state::Inner::new(cfg);
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    // Create two anchors.
+    let a1 = AppAnchorConfig {
+        id: "anchor-a".into(),
+        name: "Anchor A".into(),
+        ..AppAnchorConfig::default()
+    };
+    let a2 = AppAnchorConfig {
+        id: "anchor-b".into(),
+        name: "Anchor B".into(),
+        ..AppAnchorConfig::default()
+    };
+    handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(a1.clone()),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("create anchor-a");
+    handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(a2),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("create anchor-b");
+
+    // Duplicate ID rejected.
+    assert!(handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(a1.clone()),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .is_err());
+
+    // Update anchor-a name.
+    let mut a1_upd = a1;
+    a1_upd.name = "Anchor A Updated".into();
+    handle(
+        CommandPayload::DockAnchorUpdate {
+            anchor: Box::new(a1_upd),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("update anchor-a");
+    assert_eq!(inner.draft.dock.app_anchors[0].name, "Anchor A Updated");
+
+    // Attach a relative slot referencing anchor-a.
+    inner.draft.dock.slots.push(DockSlotConfig {
+        id: "rel-slot-1".into(),
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anchor-a".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    // Deleting referenced anchor without reassignment MUST fail.
+    assert!(handle(
+        CommandPayload::DockAnchorDelete {
+            anchor_id: "anchor-a".into(),
+            reassign_to_anchor_id: None,
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .is_err());
+    assert_eq!(inner.draft.dock.app_anchors.len(), 2);
+
+    // Deleting referenced anchor WITH reassign_to_anchor_id atomically reassigns slot and deletes anchor.
+    handle(
+        CommandPayload::DockAnchorDelete {
+            anchor_id: "anchor-a".into(),
+            reassign_to_anchor_id: Some("anchor-b".into()),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("delete with reassign");
+    assert_eq!(inner.draft.dock.app_anchors.len(), 1);
+    assert_eq!(inner.draft.dock.app_anchors[0].id, "anchor-b");
+    match &inner.draft.dock.slots[0].placement {
+        DockPlacement::Relative {
+            anchor: DockAnchorRef::App { anchor_id },
+            ..
+        } => assert_eq!(anchor_id, "anchor-b"),
+        other => panic!("unexpected placement: {other:?}"),
+    }
+}
+
+#[test]
+fn m2c_save_relative_geometry_only_preserves_dirty_draft_and_skips_unsaved() {
+    use crate::api::state::DockGeometrySaveOutcome;
+    use crate::core::config::{
+        DockAnchorRef, DockLength, DockOffset, DockPlacement, DockSlotConfig, EdgeAlignment,
+        EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination, RelativeGeometry,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "zoneflow_m2c_rel_save_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let cfg_path = tmp_dir.join("config.json");
+
+    let initial_geom = RelativeGeometry::Edge {
+        side: DockSide::Right,
+        relation: EdgeRelation::Inside,
+        thickness: DockLength::Px(320),
+        span: EdgeSpan::Stretch,
+        alignment: EdgeAlignment::Center,
+        along_offset: DockOffset::Px(0),
+        gap: DockLength::Px(0),
+    };
+    let learned_geom = RelativeGeometry::Edge {
+        side: DockSide::Right,
+        relation: EdgeRelation::Inside,
+        thickness: DockLength::Px(420),
+        span: EdgeSpan::Stretch,
+        alignment: EdgeAlignment::Center,
+        along_offset: DockOffset::Px(0),
+        gap: DockLength::Px(0),
+    };
+    let slot = DockSlotConfig {
+        id: "rel-saved".into(),
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor {
+                selector: MonitorSelector::Primary,
+            },
+            geometry: initial_geom,
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    };
+
+    let mut cfg = crate::core::config::default_config();
+    cfg.dock.slots.push(slot);
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let mut inner = crate::api::state::Inner::new(cfg.clone());
+    inner.save_path = Some(cfg_path.clone());
+    inner.last_saved_json = serde_json::to_string(&cfg).unwrap();
+
+    // Unrelated dirty draft edit must NOT be saved by save_relative_geometry_only.
+    inner.draft.dock.enabled = !cfg.dock.enabled;
+    assert_eq!(
+        inner
+            .save_relative_geometry_only("rel-saved", learned_geom)
+            .unwrap(),
+        DockGeometrySaveOutcome::Saved
+    );
+    let on_disk: crate::core::config::AppConfig =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(on_disk.dock.enabled, cfg.dock.enabled);
+    match &on_disk.dock.slots[0].placement {
+        DockPlacement::Relative { geometry, .. } => assert_eq!(*geometry, learned_geom),
+        other => panic!("unexpected placement: {other:?}"),
+    }
+
+    // Unsaved slot returns SkippedUnsavedSlot.
+    assert_eq!(
+        inner
+            .save_relative_geometry_only("does-not-exist", learned_geom)
+            .unwrap(),
+        DockGeometrySaveOutcome::SkippedUnsavedSlot
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m2c_command_emits_state_change_flags() {
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::core::contracts::dto::WindowIdentityDto;
+
+    assert!(!CommandPayload::MonitorsList.emits_state_change());
+    assert!(CommandPayload::DockAnchorCreate {
+        anchor: Box::default()
+    }
+    .emits_state_change());
+    assert!(CommandPayload::DockAnchorUpdate {
+        anchor: Box::default()
+    }
+    .emits_state_change());
+    assert!(CommandPayload::DockAnchorDelete {
+        anchor_id: "a".into(),
+        reassign_to_anchor_id: None,
+    }
+    .emits_state_change());
+    assert!(CommandPayload::DockCaptureCurrentPosition {
+        slot_id: "s".into(),
+        expected_draft_rev: None,
+        identity: WindowIdentityDto {
+            hwnd: 1,
+            pid: 1,
+            process_creation_time: 1,
+            exe_path_normalized: String::new(),
+            class_name: String::new(),
+        },
+    }
+    .emits_state_change());
+}

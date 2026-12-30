@@ -1026,3 +1026,324 @@ pub(super) fn dock_list_windows(slot_id: Option<String>, inner: &Inner) -> Resul
         .collect();
     serde_json::to_value(candidates).map_err(|e| ApiError::Internal(e.to_string()))
 }
+
+/// On-demand read-only enumeration of connected monitors (Stage 2 M2-C).
+pub(super) fn monitors_list() -> Result<Value, ApiError> {
+    let monitors = crate::platform::win32::monitors::enumerate_monitors();
+    let dto: Vec<Value> = monitors
+        .into_iter()
+        .map(|m| {
+            json!({
+                "display_name": m.display_name,
+                "monitor_rect": {
+                    "x": m.monitor_rect.x,
+                    "y": m.monitor_rect.y,
+                    "w": m.monitor_rect.w,
+                    "h": m.monitor_rect.h,
+                },
+                "work_area": {
+                    "x": m.work_area.x,
+                    "y": m.work_area.y,
+                    "w": m.work_area.w,
+                    "h": m.work_area.h,
+                },
+                "is_primary": m.is_primary,
+            })
+        })
+        .collect();
+    Ok(json!({ "ok": true, "monitors": dto }))
+}
+
+fn generate_unique_anchor_id(inner: &Inner) -> String {
+    let mut used: HashSet<String> = inner
+        .draft
+        .dock
+        .app_anchors
+        .iter()
+        .map(|a| a.id.clone())
+        .collect();
+    if let Ok(saved) = inner.saved_baseline_config() {
+        used.extend(saved.dock.app_anchors.into_iter().map(|a| a.id));
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("anchor-{n}");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Draft-only creation of a shared `AppAnchorConfig` (Stage 2 M2-C).
+pub(super) fn dock_anchor_create(
+    mut anchor: crate::core::config::AppAnchorConfig,
+    inner: &mut Inner,
+) -> Result<Value, ApiError> {
+    anchor.validate();
+    if anchor.id.is_empty() {
+        anchor.id = generate_unique_anchor_id(inner);
+    } else if inner
+        .draft
+        .dock
+        .app_anchors
+        .iter()
+        .any(|a| a.id == anchor.id)
+    {
+        return Err(bad_request(format!(
+            "app anchor id '{}' already exists",
+            anchor.id
+        )));
+    }
+    if anchor.name.trim().is_empty() {
+        anchor.name = anchor.id.clone();
+    }
+    let created = anchor.clone();
+    inner.draft.dock.app_anchors.push(anchor);
+    inner.push_history();
+    Ok(json!({ "ok": true, "anchor": created, "draft_rev": inner.draft_rev() }))
+}
+
+/// Draft-only update of an existing `AppAnchorConfig` by immutable ID (Stage 2 M2-C).
+pub(super) fn dock_anchor_update(
+    mut anchor: crate::core::config::AppAnchorConfig,
+    inner: &mut Inner,
+) -> Result<Value, ApiError> {
+    anchor.validate();
+    if anchor.id.is_empty() {
+        return Err(bad_request("app anchor id is required"));
+    }
+    let Some(existing) = inner
+        .draft
+        .dock
+        .app_anchors
+        .iter_mut()
+        .find(|a| a.id == anchor.id)
+    else {
+        return Err(not_found("app_anchor"));
+    };
+    *existing = anchor.clone();
+    inner.push_history();
+    Ok(json!({ "ok": true, "anchor": anchor, "draft_rev": inner.draft_rev() }))
+}
+
+/// Draft-only deletion of an `AppAnchorConfig` by immutable ID (Stage 2 M2-C).
+///
+/// Rejects deleting an anchor still referenced by draft slots unless
+/// `reassign_to_anchor_id` atomically reassigns all referencing slots to another
+/// existing anchor.
+pub(super) fn dock_anchor_delete(
+    anchor_id: String,
+    reassign_to_anchor_id: Option<String>,
+    inner: &mut Inner,
+) -> Result<Value, ApiError> {
+    let target_id = anchor_id.trim();
+    if !inner
+        .draft
+        .dock
+        .app_anchors
+        .iter()
+        .any(|a| a.id == target_id)
+    {
+        return Err(not_found("app_anchor"));
+    }
+    let referencing_slots: Vec<String> = inner
+        .draft
+        .dock
+        .slots
+        .iter()
+        .filter(|s| {
+            matches!(
+                &s.placement,
+                crate::core::config::DockPlacement::Relative {
+                    anchor: crate::core::config::DockAnchorRef::App { anchor_id: ref id },
+                    ..
+                } if id == target_id
+            )
+        })
+        .map(|s| s.id.clone())
+        .collect();
+
+    if !referencing_slots.is_empty() {
+        let Some(ref new_id_raw) = reassign_to_anchor_id else {
+            return Err(bad_request(format!(
+                "app anchor '{target_id}' is still referenced by slots [{}]; pass reassign_to_anchor_id to reassign atomically",
+                referencing_slots.join(", ")
+            )));
+        };
+        let new_id = new_id_raw.trim();
+        if new_id == target_id {
+            return Err(bad_request(
+                "reassign_to_anchor_id must differ from the deleted anchor_id",
+            ));
+        }
+        if !inner.draft.dock.app_anchors.iter().any(|a| a.id == new_id) {
+            return Err(not_found("reassign_target_anchor"));
+        }
+        for slot in &mut inner.draft.dock.slots {
+            if let crate::core::config::DockPlacement::Relative {
+                anchor:
+                    crate::core::config::DockAnchorRef::App {
+                        anchor_id: ref mut id,
+                    },
+                ..
+            } = &mut slot.placement
+            {
+                if id == target_id {
+                    *id = new_id.to_string();
+                }
+            }
+        }
+    }
+
+    inner.draft.dock.app_anchors.retain(|a| a.id != target_id);
+    inner.push_history();
+    Ok(json!({
+        "ok": true,
+        "deleted_anchor_id": target_id,
+        "reassigned_slots": referencing_slots,
+        "draft_rev": inner.draft_rev(),
+    }))
+}
+
+/// Draft-only inverse capture of a verified window's current desktop rect into a
+/// `Relative` slot's `RelativeGeometry`, preserving mode/side/relation/span/alignment/
+/// `allow_overlap`/units and rejecting non-representable positions without mutating Draft.
+pub(super) fn dock_capture_current_position(
+    slot_id: String,
+    expected_draft_rev: Option<u64>,
+    identity_dto: WindowIdentityDto,
+    inner: &mut Inner,
+) -> Result<Value, ApiError> {
+    if let Some(expected) = expected_draft_rev {
+        if expected != inner.draft_rev() {
+            return Err(bad_request(format!(
+                "stale_draft_rev: expected {expected}, current {}",
+                inner.draft_rev()
+            )));
+        }
+    }
+    let Some(slot_idx) = inner.draft.dock.slots.iter().position(|s| s.id == slot_id) else {
+        return Err(not_found("dock_slot"));
+    };
+    let (anchor_ref, current_geometry, destination, min_width_px, min_height_px) =
+        match inner.draft.dock.slots[slot_idx].placement.clone() {
+            crate::core::config::DockPlacement::ScreenEdge => {
+                return Err(bad_request(
+                    "DockCaptureCurrentPosition applies only to Relative dock slots",
+                ));
+            }
+            crate::core::config::DockPlacement::Relative {
+                anchor,
+                geometry,
+                destination,
+                min_width_px,
+                min_height_px,
+                ..
+            } => (anchor, geometry, destination, min_width_px, min_height_px),
+        };
+
+    let identity = WindowIdentity {
+        hwnd: identity_dto.hwnd,
+        pid: identity_dto.pid,
+        process_creation_time: identity_dto.process_creation_time,
+        exe_path_normalized: identity_dto.exe_path_normalized,
+        class_name: identity_dto.class_name,
+    };
+    match verify_window_identity_detailed(&identity) {
+        IdentityVerification::Match => {}
+        IdentityVerification::ConfirmedGoneOrReplaced => {
+            return Err(bad_request(
+                "window identity no longer matches a live desktop window",
+            ));
+        }
+        IdentityVerification::QueryFailure => {
+            return Err(ApiError::Internal(
+                "failed to verify window identity".into(),
+            ));
+        }
+    }
+    let h = windows::Win32::Foundation::HWND(identity.hwnd as *mut _);
+    let Some(observed_state) = crate::platform::win32::observe_window_state(h) else {
+        return Err(bad_request("could not observe target window geometry"));
+    };
+    if observed_state.is_iconic || !observed_state.is_visible {
+        return Err(bad_request(
+            "cannot capture position of a minimized or hidden window",
+        ));
+    }
+
+    let observed_rect = observed_state.visible;
+
+    let monitors = crate::platform::win32::monitors::enumerate_monitors();
+    if monitors.is_empty() {
+        return Err(ApiError::Internal("no monitors enumerated".into()));
+    }
+    let occupied_regions = inner.dock_runtime.all_relative_occupied_regions();
+    let env = crate::core::dock::RelativeSolveEnv {
+        monitors,
+        primary_effective_work_area: Some(inner.effective_work_area()),
+        occupied_regions,
+    };
+
+    let resolved_anchor = match &anchor_ref {
+        crate::core::config::DockAnchorRef::Monitor { selector } => {
+            let on_attach =
+                crate::platform::win32::monitors::monitor_display_name_for_hwnd(identity.hwnd);
+            crate::core::dock::ResolvedAnchorKind::Monitor {
+                selector: selector.clone(),
+                on_attach_display_name: on_attach,
+            }
+        }
+        crate::core::config::DockAnchorRef::App { anchor_id } => {
+            let Some(anchor_cfg) = inner
+                .draft
+                .dock
+                .app_anchors
+                .iter()
+                .find(|a| a.id == *anchor_id)
+                .cloned()
+            else {
+                return Err(not_found("app_anchor"));
+            };
+            let min_px = inner.draft.settings.min_window_px.max(1);
+            let windows = crate::platform::win32::enumerate_real_windows(min_px);
+            let Some(anchor_win) = super::resolve_unambiguous_relative_window(
+                &windows,
+                &anchor_cfg.matcher.exe_path,
+                anchor_cfg.matcher.title_contains.as_deref(),
+                anchor_cfg.matcher.class_name.as_deref(),
+            ) else {
+                return Err(bad_request(format!(
+                    "app anchor '{anchor_id}' window is missing or ambiguous"
+                )));
+            };
+            crate::core::dock::ResolvedAnchorKind::AppObserve {
+                anchor_id: anchor_id.clone(),
+                anchor_rect: anchor_win.current_rect,
+            }
+        }
+    };
+
+    let inverted = crate::core::dock::invert_relative_geometry(
+        &slot_id,
+        observed_rect,
+        current_geometry,
+        &resolved_anchor,
+        &destination,
+        min_width_px,
+        min_height_px,
+        &env,
+    )
+    .map_err(|e| bad_request(format!("position not representable: {e}")))?;
+
+    if let crate::core::config::DockPlacement::Relative {
+        ref mut geometry, ..
+    } = inner.draft.dock.slots[slot_idx].placement
+    {
+        *geometry = inverted;
+    }
+    let updated = inner.draft.dock.slots[slot_idx].clone();
+    inner.push_history();
+    Ok(json!({ "ok": true, "slot": updated, "draft_rev": inner.draft_rev() }))
+}
