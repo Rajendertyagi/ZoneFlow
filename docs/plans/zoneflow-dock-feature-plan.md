@@ -1,9 +1,9 @@
 # ZoneFlow — Dock Feature Plan (Stage 1 Authoritative Architecture — Finalized)
 
-- **Document Status:** PLAN MODE ONLY — Stage 1 Authoritative Architecture (Milestone 1 APPROVED at `52f44a9`; Milestone 2 pre-implementation plan audit corrections applied against `52f44a9`; awaiting Milestone 2 plan sign-off before implementation).
+- **Document Status:** PLAN MODE ONLY — Stage 1 Authoritative Architecture (Milestone 1 APPROVED at `52f44a9`; Milestone 2 APPROVED at `32e27f2`; Milestone 3 plan updated against `32e27f2` per independent plan audit — awaiting independent Milestone 3 plan sign-off before implementation).
 - **Scope:** Stage 1 — Generic Screen-Edge Docking (single-monitor `SPI_GETWORKAREA`, four screen edges, multiple reserved & non-reserved docks, native GPUI UI, hotkeys, tray, atomic persistence).
 - **Deferred Scope (No Premature Infrastructure):** Stage 2 (App-to-App Docking / `make_room` / `hide_with_target`) and Stage 3 (`companion/` WebView2 `zoneflow-web.exe` / GMcp preset).
-- **Repository Baseline:** `main` @ `52f44a9` (Milestone 1 APPROVED; 561 headless / 720 GPUI tests + 3 config roundtrip + 1 layer boundaries passing; GitHub CI green; zero new dependencies).
+- **Repository Baseline:** `main` @ `32e27f2` (Milestone 1 & Milestone 2 APPROVED; all six GitHub CI gates green on run `52703253206`; zero new dependencies).
 
 ---
 
@@ -356,10 +356,128 @@ To keep files lean, single-responsibility, and easy to audit without growing mon
    - *Deterministic Regression Tests:* Apply-no-disk-write & Save-no-window-move isolation; async `Apply` settling `applied_dock_slots` only after verification; **pending Apply snapshot surviving automatic relayout generation bump (`G` → `G+1` partial-failure / display replan) and still promoting on settlement**, **while an older settling transaction (`tx_id` or `apply_epoch` mismatch) never promotes a newer configuration**; failed/quarantined slot retaining prior `applied_dock_slots`; `ClampedByApp` preserving configured `size_value`/`size_unit`; **`save_dock_geometry_only()` preserving `Px` vs `Percent` units across `Saved`, `Applied`, and `Draft` (including mixed-unit `Saved = Percent` vs `Applied = Px` and untouched `Draft` when `Draft` changed `size_unit`)**, preserving unrelated draft edits and newer unsaved geometry edits (`is_dirty()` stays `true`); unsaved-slot `SkippedUnsavedSlot`; `shutdown.trigger()` immediately blocking pending verification `RetryMove`, `replan_after_partial_failure`, `replan_remaining_healthy_slots`, `ReconcileRelayoutNeeded`, and `DeferredTilingOp::ApplyProfile { launch: true }` **both at loop entry AND when triggered mid-verification between actions in a single tick**; shutdown drain-rejecting buffered commands; shutdown reconciliation with pre-queued attach/resize intents verifying zero non-restore promotions; shutdown across settled/active/quarantined/hung docks.
 
 ### 10.4 Milestone 3 — GUI, Hotkeys, Tray & End-to-End Verification (WP-6 + WP-7)
-*Independent audit gate + live Windows 11 E2E & benchmark sign-off required upon completion.*
+*Independent plan approval required before implementation; independent code audit + live Windows 11 E2E & benchmark sign-off required upon completion. Zero new dependencies (`gpui-kit = "=1.0.0"`, `windows = "0.62"`, `global-hotkey = "0.11"`, `tray-icon = "0.28"` suffice).*
 
-6. **WP-6 — Native GPUI Dock Page, Hotkeys & Tray** (`src/core/contracts/{ui,hotkeys}.rs`, `src/platform/system/mod.rs`, `src/gui/dock/{mod,slot_cards,advanced,tests}.rs`, `src/gui/{shell/mod,settings/hotkeys}.rs`): Complete `View::Dock` page (`gpui_kit` + `ActiveTheme`, collapsible Advanced, ambiguity/competing-slot picker, safe Retry/Release — no Force Unmanage), `"dock_toggle_all"` / `"dock_toggle:<slot_id>"` hotkeys, tray `"dock:<slot_id>"` toggles. *Tests:* GPUI render/state tests, hotkey/tray routing, `tests/layer_boundaries.rs`.
-7. **WP-7 — End-to-End Real-Windows Regression & Performance Verification** (`tests/dock_e2e_win32.rs`, `tests/dock_benchmarks.rs`): Full Section 11 test matrix & benchmark execution on live Windows 11.
+#### 10.4.1 GUI Architecture: Dock Commands, Runtime DTOs & `AppStore` Integration
+
+1. **Authoritative Worker Commands (`src/core/contracts/commands.rs` → `src/api/commands/dock.rs`):**
+   Every GUI, hotkey, and tray dock operation routes through `zoneflow-worker` via `CommandPayload` (zero direct Win32 or filesystem access in `src/gui/`). Exhaustive `emits_state_change()` rules prevent idle feedback loops:
+   - **Draft mutations (`emits_state_change() == true`, record `Inner::history` undo snapshot, never move windows, never write `config.json`):**
+     - `DockSettingsSet { enabled: bool, auto_retile_on_dock_change: bool, restore_on_exit: bool, drag_undock_threshold_px: i32 }` — updates all 4 top-level `DockConfig` fields (clamped/validated via `core::config::dock`).
+     - `DockSlotCreate { slot: DockSlotConfig }` — appends a new slot (enforces `MAX_DOCK_SLOTS = 8`, auto-assigns stable `dock-N` ID if empty, validates non-empty unique `id`, min/max/gap/unit ranges).
+     - `DockSlotUpdate { id: String, slot: DockSlotConfig }` — updates an existing slot by immutable `id` (covers all 19 `DockSlotConfig` fields including `saved_floating_rect: Option<RectDto>` clear/set and all 6 `DockTargetSpec` fields: `exe_path`, `launch_args`, `working_dir`, `title_contains`, `class_name`, `launch_mode`).
+     - `DockSlotDelete { id: String }` — removes the slot from `draft.dock.slots` and prunes any `dock_toggle:<id>` hotkey entry on next save/apply/re-registration.
+     - `DockSlotReorder { ordered_ids: Vec<String> }` — deterministic priority ordering for tie-breaking/corner ownership.
+     - `SetDockSlotHotkey { slot_id: String, binding: String }` — mirrors `SetProfileHotkey`: validates grammar via `core::contracts::hotkeys::validate_binding`, persists `dock_toggle:<slot_id>` (or clears on empty string), and triggers `reregister_hotkeys(&combined_bindings(&cfg))`.
+   - **Authoritative runtime operations (`emits_state_change() == true`, routed through existing `PendingMoveQueue` / `Inner::claim_dock_tentative` / `reconcile_live_docks_for_config` — zero duplicated business logic):**
+     - `DockApply` — applies current `draft.dock` without writing `config.json` and without disturbing unrelated zone layout edits (calls `reconcile_live_docks_for_config` under a new `apply_epoch`, triggering `auto_retile_on_dock_change` if enabled and work area changed).
+     - `DockToggleAll` — invokes the shared `toggle_all_docks(inner, ctx)` runtime operation (identical to hotkey `Action::DockToggleAll` and tray `dock_toggle_all`).
+     - `DockToggleSlot { slot_id: String }` — invokes the shared `toggle_dock_slot(inner, ctx, &slot_id)` runtime operation (identical to hotkey `Action::DockToggleSlot(id)` and tray `dock:<slot_id>`).
+     - `DockRetrySlot { slot_id: String }` — clears `LaunchTimedOut` / `Degraded` / manual-detach latch for `slot_id` and dispatches a bounded serialized re-attach or retry through `PendingMoveQueue` (never bypasses quarantine).
+     - `DockReleaseSlot { slot_id: String }` — safe detach/restore through `PendingMoveQueue` (`OriginalWindowState` or `saved_floating_rect` per slot config) and latches manual detach; never offers Force Unmanage.
+     - `DockAttachWindow { slot_id: String, hwnd: isize, pid: u32, process_creation_time: u64 }` — explicitly attaches a user-selected live window (manual pick or `Ambiguous`/`CompetingSlots` resolution) after three-way `WindowIdentity` revalidation (§10.4.3).
+   - **Read-only query (`emits_state_change() == false`):**
+     - `DockListWindows { slot_id: Option<String> }` — enumerates live eligible desktop windows via `platform::win32::matching`, returning `Vec<DockWindowCandidateDto>` (optionally annotated with `matches_slot_target: bool` for `slot_id`) without mutating state or emitting `state-changed`.
+
+2. **Runtime DTOs (`src/core/contracts/dto.rs` / `src/api/dto.rs`) & `StateSnapshot` / `AppStore` Integration:**
+   - **Zero parallel stores:** `StateSnapshot` (`src/api/dto.rs`) gains one field `pub dock: DockStateDto` (built inside `Inner::state_snapshot()`). `AppStore` (`src/gui/state/app_store.rs`) continues to be the sole snapshot mirror updated via SSE `state-changed` + `CommandPayload::StateGet`; `View::Dock` observes `AppStore` via `cx.observe(&app_store, ...)` just like `Home`/`Editor`/`Settings`. Local GPUI inputs (`DockViewState` in `src/gui/dock/mod.rs`) hold only transient UI-only editing buffers (selected slot ID, collapsible Advanced disclosure state, focus-protected numeric/text `InputState`s matching `RootView`'s `gap_signature` pattern).
+   - **`DockStateDto`:**
+     - `draft: DockConfig` (also reachable via `snapshot.draft.dock`, mirrored here for self-contained Dock rendering)
+     - `saved_dock: DockConfig` (from `saved_baseline_config.dock`, enabling exact `Draft` vs `Saved` diff indicators)
+     - `applied_global: DockAppliedGlobalDto` (`enabled`, `auto_retile_on_dock_change`, `restore_on_exit`, `drag_undock_threshold_px`)
+     - `applied_slots: BTreeMap<String, DockSlotConfig>` (authoritative `Inner.applied_dock_slots`, settled only after transaction verification)
+     - `runtime_enabled_override: Option<bool>` and `runtime_slot_enabled_overrides: BTreeMap<String, bool>` (explicit runtime-only toggle state from `DockToggleAll` / `DockToggleSlot`)
+     - `raw_work_area: RectDto` and `effective_work_area: RectDto` (un-clamped combined work area vs raw work area so the UI shows exact reserved strip impact)
+     - `tiling_deferred_for_relayout: bool` and `work_area_constrained_by_quarantine: bool`
+     - `pending_apply_epoch: Option<u64>` (set while async `Apply` verification is in flight)
+     - `slots: Vec<DockSlotRuntimeDto>` (in deterministic slot order)
+   - **`DockSlotRuntimeDto`:**
+     - `slot_id: String`, `status: DockSlotStatusDto` (1:1 serde mirror of `DockSlotStatus`: `Disabled`, `Watching`, `Attached`, `RelayoutInFlight`, `Degraded`, `Quarantined`, `Minimized`, `Ambiguous`, `CompetingSlots`, `LaunchTimedOut`), `status_label: String` (single human-readable badge string shared by GUI and tray), `attached_hwnd: Option<isize>`, `attached_title: Option<String>`, `attached_exe: Option<String>`, `last_landed_rect: Option<RectDto>`, `last_error: Option<String>`, `has_pending_apply: bool`, `has_unsaved_changes: bool`, `has_unapplied_changes: bool`, `is_manually_detached: bool`, `ambiguous_candidates: Vec<DockWindowCandidateDto>` (populated only when `status` is `Ambiguous` or `CompetingSlots`, capped at 16 entries).
+   - **`DockWindowCandidateDto`:**
+     - `hwnd: isize`, `pid: u32`, `process_creation_time: u64`, `exe_path: String`, `title: String`, `class_name: String`, `is_elevated: bool`, `is_minimized: bool`, `already_docked_slot_id: Option<String>`, `matches_slot_target: bool`.
+
+3. **GUI Surface (`View::Dock` in `src/core/contracts/ui.rs`, `src/gui/shell/mod.rs`, `src/gui/dock/{mod,slot_cards,advanced,tests}.rs`):**
+   - `View` gains `View::Dock` in header navigation alongside `Home`, `Editor`, `Hotkeys`, `Settings` (with dirty-state dot and active-dock count badge).
+   - **Complete coverage of every dock option (100% `gpui_kit` + `ActiveTheme`, zero raw hardcoded theme hexes):**
+     - **Header Bar:** Global `enabled` toggle, runtime `Toggle All Docks` button (shared runtime toggle), `Apply Docks` (`DockApply`), `Save` (`Save`), `Revert` (`Revert`), `Undo`/`Redo` (reusing existing `Inner::history`), and compact effective-vs-raw work-area pill.
+     - **Global Settings Strip:** `auto_retile_on_dock_change`, `restore_on_exit`, `drag_undock_threshold_px` (16–200 px).
+     - **Slot Cards (`slot_cards.rs`):** Per-slot basic controls (`name`, `enabled`, `side` 4-edge selector, `size_value` + `size_unit` `Px`/`%`, `reserve_space`, `always_on_top`, target summary + `Pick App / Window` button), live status badge (`DockSlotStatusDto` + `Draft`/`Saved`/`Applied` mismatch pills), inline `Toggle`, `Retry`, `Release` (safe `PendingMoveQueue` restore — zero Force Unmanage), and inline `Ambiguous` / `CompetingSlots` candidate resolution list.
+     - **Collapsible Advanced Panel (`advanced.rs`):** `min_size_px` (120–1200), `max_size_px` (`min..=1600`), `gap_px` (0–32), `allow_min_size_expand`, `drag_to_undock`, `learn_size_on_drag`, `remember_floating_rect` + read-only `saved_floating_rect` indicator with `Clear` button, `auto_reattach`, `auto_attach_on_startup`, `auto_launch_on_startup`, and full `DockTargetSpec` fields (`exe_path`, `launch_args`, `working_dir`, `title_contains`, `class_name`, `launch_mode` selector).
+
+#### 10.4.2 Configuration Model: `Draft`, `Saved`, `Applied` & Live-Runtime Separation
+
+All four state planes remain strictly separated and independently observable in `DockStateDto`, preserving every Milestone 1 & Milestone 2 invariant:
+
+| Plane | Authoritative Storage | Mutated By | Side Effects & Invariants |
+|---|---|---|---|
+| **1. Draft** | `Inner.draft.dock` | `DockSettingsSet`, `DockSlotCreate/Update/Delete/Reorder`, `Undo`, `Redo`, `Revert`, `Reload`, `save_dock_geometry_only` (only when slot has no newer unsaved draft geometry/unit edit) | Participates in `Inner::is_dirty()` (`draft != saved_baseline_config`) and `Inner::history`. **Never** moves windows and **never** writes `config.json`. |
+| **2. Saved** | `config.json` on disk & `Inner.saved_baseline_config.dock` | `Save` (writes full `draft`), `save_dock_geometry_only` (patches only learned slot size in its own `size_unit` via `persist_patched_saved`) | Backup-before-write (`.v2.backup` no-clobber, abort on backup failure). **`Save` never moves windows.** |
+| **3. Applied** | `Inner.applied_dock_global` & `Inner.applied_dock_slots` | Promoted **only** when `Apply` / `DockApply` / `ProfileApply` / startup transactions settle via matching `(apply_epoch, originating_tx_id)` | Failed, `LaunchTimedOut`, or `Quarantined` slots retain their prior `applied_dock_slots` entry (never prematurely promoted). UI compares `draft` vs `applied` per slot to render an `Unapplied changes` badge. |
+| **4. Live Runtime** | `Inner.dock_runtime` (`ManagedSlotRuntime`, `PendingMoveQueue`, `DockOwnershipRegistry`, `runtime_enabled_override`, `runtime_slot_enabled_overrides`) | `DockToggleAll`, `DockToggleSlot`, `DockRetrySlot`, `DockReleaseSlot`, `DockAttachWindow`, WinEvents, drag-to-undock, minimize/restore, display/DPI changes, shutdown | Runtime toggles (`DockToggleAll` / `DockToggleSlot`) mirror `Action::ToggleEnabled`: they flip live runtime state and reconcile/restore windows through `PendingMoveQueue` **without** mutating `Draft`, **without** setting `is_dirty()`, and **without** writing `config.json`. An explicit `DockApply` / `Apply` clears runtime toggle overrides for slots explicitly applied so applied config becomes authoritative again. |
+
+- **Cross-Verb Isolation & Dirty-Draft Guard:**
+  - `Save` writes `draft` to `config.json` and updates `saved_baseline_config` (0 window moves); `Apply` / `DockApply` reconciles live windows from `draft` (0 disk writes); `Revert` restores `draft` from `saved_baseline_config` (0 window moves, 0 disk writes); `Reload` reloads `config.json` from disk and reconciles live docks per existing WP-5 rules.
+  - Switching profiles via tray/hotkey or closing with unsaved dock edits reuses the existing `DialogService` (`DirtyIntent` Save / Discard / Cancel) so dock draft edits obey the exact same unsaved-changes guard as zone edits.
+
+#### 10.4.3 Window Picker, Three-Way Identity Revalidation & Ambiguity Resolution
+
+1. **Reusing `PickerState` (`src/gui/picker/mod.rs`) Without Duplicating Picker Plumbing:**
+   - Generalize `EditorStore.picker_zone: Option<i32>` / `PickerState` with `PickerTarget`:
+     - `PickerTarget::Zone(i32)` — existing zone assignment flow (`Installed` / `Running` / `Browse` → `CommandPayload::ZoneAssign`, unchanged).
+     - `PickerTarget::DockTarget(String)` — configures `DockTargetSpec` in `Draft` for a dock slot (`Installed` / `Running` / `Browse` / `Windows` → `CommandPayload::DockSlotUpdate`, no window movement).
+     - `PickerTarget::DockLiveWindow(String)` — picks one specific live window (`Windows` tab default, powered by `CommandPayload::DockListWindows { slot_id: Some(id) }`) to attach immediately via `CommandPayload::DockAttachWindow`.
+   - **`PickerSource::Windows` tab (individual HWND selection):** Lists every non-cloaked top-level window returned by `DockListWindows` with title, exe basename, class name, PID badge, minimized badge, elevated warning (`Blocked (Elevated)` — disabled for selection with clear tooltip), and `Already docked in <slot>` indicator. Search filter matches title, exe, or class name.
+
+2. **Three-Way `WindowIdentity` Revalidation on `DockAttachWindow`:**
+   - GUI passes `(slot_id, hwnd, pid, process_creation_time)` — never trusts stale picker lists.
+   - Before any Win32 mutation, `zoneflow-worker` executes:
+     1. Reject if `shutdown.is_shutting_down()` (`Err("shutdown_in_progress")`) or slot does not exist (`not_found`).
+     2. Revalidate `WindowIdentity { hwnd, pid, process_creation_time }` via existing three-way `verify_window_identity()`:
+        - `ConfirmedGoneOrReplaced` → return explicit `Err("window_no_longer_exists")` (no state corruption; UI refreshes `DockListWindows`).
+        - `QueryFailure` (e.g., UIPI `ERROR_ACCESS_DENIED` on elevated target) → return explicit `Err("window_access_denied_elevated")` (retains any existing ownership untouched).
+        - `Match` → continue.
+     3. Check `DockOwnershipRegistry`: if `hwnd` is already owned by another slot (or quarantined), return `Err("window_already_docked")` (never steals ownership silently).
+     4. Synchronously call `Inner::claim_dock_tentative()` (handling `native_mutation_in_progress` with existing bounded busy retry) and route exclusively through the authoritative `attach_validated_dock_window()` + `PendingMoveQueue` + `relayout` pipeline (preserving `OriginalWindowState` and `layout_generation` invariants).
+
+3. **Inline `Ambiguous` & `CompetingSlots` Resolution:**
+   - When runtime matching enters `DockSlotStatus::Ambiguous` (multiple windows match one slot's `DockTargetSpec`) or `DockSlotStatus::CompetingSlots` (one window matches multiple enabled slots), the worker populates `DockSlotRuntimeDto.ambiguous_candidates` (capped at 16, each with exact `(hwnd, pid, process_creation_time, title, exe_path, class_name)`).
+   - The slot card renders an inline resolution strip showing the exact matching windows with one-click `Attach` buttons (calling `CommandPayload::DockAttachWindow` with full `WindowIdentity`) plus a `Refine Target…` shortcut opening `PickerTarget::DockTarget(slot_id)` to add `title_contains` or `class_name`. Resolving one competing slot clears the competition on the remaining slot cleanly during the next reconciliation pass without duplicating matching rules in GUI.
+
+#### 10.4.4 Shared Hotkeys & Tray Runtime Operations, Stable Slot IDs & Synchronized Status
+
+1. **Single Authoritative Toggle Logic (`src/api/commands/dock.rs`):**
+   - `toggle_all_docks(inner, ctx)` and `toggle_dock_slot(inner, ctx, &slot_id)` are the **sole** implementations for toggling docking globally or per slot.
+   - GUI (`CommandPayload::DockToggleAll` / `CommandPayload::DockToggleSlot`), global hotkeys (`Action::DockToggleAll` / `Action::DockToggleSlot(String)`), and tray clicks (`MenuId("dock_toggle_all")` / `MenuId("dock:<slot_id>")`) all dispatch into these exact two functions.
+   - Both functions are **runtime-only** (never dirty `Draft`, never write `config.json`), honor `shutdown.is_shutting_down()`, route all attach/detach transitions through `reconcile_live_docks_for_config` + `PendingMoveQueue`, and trigger `flush_worker_side_effects` (syncing `dock_protection`, `rebuild_menu`, and `sse_tx` `state-changed`).
+
+2. **Stable Slot IDs & Dynamic Hotkey Registration (`src/core/contracts/hotkeys.rs`, `src/platform/system/mod.rs`, `src/gui/settings/hotkeys.rs`):**
+   - Action keys use immutable `DockSlotConfig.id` (e.g., `"dock_toggle_all"` and `"dock_toggle:<slot_id>"` such as `"dock_toggle:dock-1"`), **never** display `name`. Renaming a slot's `name` preserves its hotkey and tray binding automatically.
+   - `Action` (`src/core/contracts/hotkeys.rs`) adds `Action::DockToggleAll` and `Action::DockToggleSlot(String)`. `action_for_name(name)` resolves `"dock_toggle_all"` and `"dock_toggle:<id>"` (rejecting empty `<id>`), mirroring `"profile_switch:<name>"`.
+   - `combined_bindings(cfg)` (`src/platform/system/mod.rs`) merges `cfg.hotkeys`, `profile_switch:<name>`, and any non-empty `dock_toggle:<slot_id>` entries (filtering out deleted slot IDs so orphaned bindings are never registered).
+   - `SettingsForm` (`src/gui/settings/hotkeys.rs`) adds a **Dock Hotkeys** section (`dock_toggle_all` + one row per slot in `draft.dock.slots` showing `slot.name` while keying by `slot.id`) participating in the **same** `validate_hotkey_rows` duplicate-detection & capture-suspend (`HotkeysSuspend`/`HotkeysResume`) pipeline as global and profile hotkeys, dispatching `SetDockSlotHotkey` / `HotkeysSet`.
+
+3. **Synchronized Tray Status (`src/core/contracts/commands.rs`, `src/api/state/mod.rs`, `src/platform/system/mod.rs`, `src/api/worker.rs`):**
+   - Extend `TrayMenuState` with:
+     - `pub dock_enabled: bool` (effective runtime global dock enabled state)
+     - `pub dock_slots: Vec<TrayDockSlotState>` where `TrayDockSlotState { pub id: String, pub name: String, pub side: String, pub enabled: bool, pub status_label: String, pub active: bool }`
+   - `System` (`src/platform/system/mod.rs`) adds a `Docks` submenu (hidden or showing `(No docks configured)` when `dock_slots.is_empty()` to preserve no-dock tray minimalism):
+     - Top toggle `MenuId("dock_toggle_all")`: `"Disable all docks"` / `"Enable all docks"`
+     - Per-slot `CheckMenuItem` with stable `MenuId(format!("dock:{}", slot.id))`, label `"{name} ({side}) — {status_label}"`, checked when `slot.enabled && slot.active`.
+   - `System::poll()` maps `"dock_toggle_all"` → `Action::DockToggleAll` and `id.strip_prefix("dock:")` → `Action::DockToggleSlot(id.to_string())`.
+   - **Synchronization guarantee:** `flush_worker_side_effects()` (`src/api/worker.rs`) compares `inner.tray_menu_state()` against the last pushed `TrayMenuState` and emits `notifier.rebuild_menu(state)` whenever applied or runtime dock state changes (including async verification settlement, drag-to-undock, minimize/restore, quarantine, or hotkey/GUI toggle), keeping tray checkmarks, tray status labels, and GPUI `AppStore` badges strictly in sync without redundant menu rebuilds when unchanged.
+
+#### 10.4.5 WP-6 & WP-7 Deliverables & Acceptance Tests
+
+6. **WP-6 — Native GPUI Dock Page, Window Picker, Hotkeys & Tray** (`src/core/contracts/{ui,hotkeys,commands,dto}.rs`, `src/api/{dto,state/mod,worker,commands/mod,commands/actions,commands/dock}.rs`, `src/platform/system/mod.rs`, `src/gui/{shell/mod,picker/mod,settings/hotkeys}.rs`, `src/gui/dock/{mod,slot_cards,advanced,tests}.rs`):
+   - Implements §10.4.1–§10.4.4 completely with focused modules, zero `unsafe` outside `src/platform/`, zero new dependencies, and zero regression to no-dock mode.
+   - *Deterministic Automated Tests:*
+     - Command contract & 4-state separation tests (`Draft`/`Saved`/`Applied`/live runtime isolation, `Save`-no-move, `Apply`-no-write, runtime toggle does not dirty `Draft`, `SetDockSlotHotkey` validation/pruning on slot delete).
+     - `DockListWindows` & `DockAttachWindow` three-way identity revalidation tests (`Match`, `ConfirmedGoneOrReplaced`, `QueryFailure`, already-docked rejection, `Ambiguous`/`CompetingSlots` candidate resolution).
+     - Shared toggle parity tests proving GUI `DockToggleAll`/`DockToggleSlot`, hotkey `Action::DockToggleAll`/`Action::DockToggleSlot`, and tray `dock_toggle_all`/`dock:<slot_id>` execute the exact same runtime path and emit synchronized `TrayMenuState` + `StateSnapshot`.
+     - Dynamic hotkey registration (`action_for_name`, `combined_bindings`, slot rename preserves binding, slot delete prunes binding) & tray label/submenu unit tests.
+     - GPUI render/state tests (`src/gui/dock/tests.rs`) covering all 4 `DockConfig` + 19 `DockSlotConfig` + 6 `DockTargetSpec` controls, collapsible Advanced panel, `Ambiguous`/`CompetingSlots` inline chooser, and `tests/layer_boundaries.rs`.
+7. **WP-7 — End-to-End Real-Windows Regression & Performance Verification** (`tests/dock_e2e_win32.rs`, `tests/dock_benchmarks.rs`):
+   - Executes the full §11.1 Verification Matrix and §11.2 Performance Targets on live Windows 11 using the reproducible fixtures, guaranteed cleanup, and benchmark methodology defined in §11.3.
 
 ---
 
@@ -382,18 +500,42 @@ To keep files lean, single-responsibility, and easy to audit without growing mon
 12. Migration `.v2.backup` abort-on-failure, Apply/Save isolation, asynchronous `Apply` settlement (bound to **both** `originating_tx_id` and `apply_epoch`, surviving automatic relayout generation bumps while rejecting older transactions) & failed-slot retention of `applied_dock_slots`, unit-preserving (`Px`/`Percent`) `save_dock_geometry_only` with 3-way isolation from newer unsaved draft edits (`SkippedUnsavedSlot`, `is_dirty()`), and full no-dock regression parity.
 
 ### 11.2 Achievable Performance Targets (Distinguished From Unconditional OS Guarantees)
-Executed via `cargo test --release --test dock_benchmarks -- --ignored --nocapture` (zero external crates). These are **engineering acceptance targets for responsive desktop windows on unattached input queues**, not unconditional Win32 kernel guarantees (externally attached input queues or severe OS scheduler contention can exceed wall-clock targets):
+Executed via `cargo test --release --test dock_benchmarks -- --ignored --test-threads=1 --nocapture` (zero external crates; methodology in §11.3). These are **engineering acceptance targets for responsive desktop windows on unattached input queues**, not unconditional Win32 kernel guarantees (externally attached input queues or severe OS scheduler contention can exceed wall-clock targets):
 
-| Benchmark | Acceptance Target (Responsive Unattached Windows) |
-|---|---|
-| `effective_work_area()` + `solve_dock_layout()` (≤ 8 slots) | **< 5 µs** median |
-| `win_event_proc` store-only fast path (0 locks, 0 Win32) | **< 1 µs** median |
-| Untracked `LOCATIONCHANGE` drain (1,000 events) | **< 200 µs**, 0 worker commands |
-| Tracked `LOCATIONCHANGE` coalescing (500 events, 1 HWND) | Collapses to **1** worker command (≥ 99% coalesced) |
-| Worker command latency (active docks / hung target) | p50 **≤ 0.5 ms**, p99 **≤ 5 ms** (hung target p99 **≤ 10 ms**) |
-| Idle CPU (60 s `GetProcessTimes`) | Disabled: **≤ 0.05%** delta, 0 wakeups; 2 settled docks: **≤ 0.1%**, 0 verify wakeups |
-| Working-set RSS delta | Disabled: **≤ +256 KiB**; 4 active docks: **≤ +2 MiB** |
-| Bounded shutdown (`ShutdownDockRelease`, 2 active + 1 hung) | **≤ 1,500 ms** target (responsive restored; hung/unresolved logged & skipped) |
+| Benchmark | Sample Plan (§11.3) | Acceptance Target (Responsive Unattached Windows) |
+|---|---|---|
+| `effective_work_area()` + `solve_dock_layout()` (≤ 8 slots) | 1,000 warmup / 10,000 samples | **< 5 µs** median (p50) |
+| `win_event_proc` store-only fast path (0 locks, 0 Win32) | 1,000 warmup / 10,000 samples | **< 1 µs** median (p50) |
+| Untracked `LOCATIONCHANGE` drain (1,000 events) | 100 warmup / 1,000 bursts | **< 200 µs** p50, **0** worker commands |
+| Tracked `LOCATIONCHANGE` coalescing (500 events, 1 HWND) | 100 warmup / 1,000 bursts | Collapses to **1** worker command (≥ 99% coalesced) |
+| Worker command latency (active docks / hung target) | 20 warmup / 200 commands | p50 **≤ 0.5 ms**, p99 **≤ 5 ms** (hung target p99 **≤ 10 ms**) |
+| Idle CPU (60 s `GetProcessTimes`) | 5 s settle + 60 s continuous window | Disabled: **≤ 0.05%** delta, **0** wakeups; 2 settled docks: **≤ 0.1%**, **0** verify wakeups |
+| Working-set RSS delta (`GetProcessMemoryInfo`) | 5 s settle + 3 snapshots @ 20 s | Disabled: **≤ +256 KiB**; 4 active docks: **≤ +2 MiB** |
+| Bounded shutdown (`ShutdownDockRelease`, 2 active + 1 hung) | 5 consecutive trials | **≤ 1,500 ms** max across trials (responsive restored; hung/unresolved logged & skipped) |
+
+### 11.3 Reproducible Windows 11 E2E Fixtures, Cleanup & Benchmark Methodology
+
+1. **Self-Contained Reproducible Child-Process Win32 Fixtures (Zero External Apps, Zero New Crates):**
+   - Both `tests/dock_e2e_win32.rs` and `tests/dock_benchmarks.rs` spawn real cross-process Win32 windows by re-executing their own compiled test binary (`std::env::current_exe()`) with an internal fixture flag (`--zoneflow-test-fixture`) or a small dedicated child helper—**never** depending on Notepad, Calculator, Edge, or user desktop apps.
+   - Each fixture child creates a real top-level `WS_OVERLAPPEDWINDOW` shown non-activating (`SW_SHOWNOACTIVATE` with distinct `pid`, `process_creation_time`, configurable window title/class, optional `WM_GETMINMAXINFO` min-width/min-height floor, and optional stdin/event-controlled `--freeze-pump` mode that intentionally stops calling `GetMessageW`/`DispatchMessageW` to deterministically test hung-window quarantine and bounded shutdown).
+   - Multi-instance ambiguity & competing-slot tests spawn 2–3 fixture children sharing the same executable path with controlled titles/classes so `Ambiguous`, `CompetingSlots`, `DockListWindows`, and `DockAttachWindow` three-way `WindowIdentity` revalidation are 100% deterministic.
+
+2. **Guaranteed RAII Cleanup & Isolation (Zero Orphan Windows, Zero User Config Touch):**
+   - **Process-tree cleanup:** The test harness creates a Windows Job Object (`CreateJobObjectW` + `SetInformationJobObject(JobObjectExtendedLimitInformation)` with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and assigns every spawned fixture process to it. A `FixtureGuard` `Drop` implementation signals graceful exit, waits up to 250 ms, calls `TerminateJobObject`, and closes the handle—guaranteeing zero orphan windows or processes even on assertion panic or `Ctrl+C`.
+   - **Config & registry isolation:** Every E2E test runs against a unique temp directory (`std::env::temp_dir().join(format!("zoneflow-e2e-{pid}-{seq}"))`) for `config.json` and `.v2.backup`, removed automatically on `Drop`, and never touches the user's real `%APPDATA%` config or Windows autostart registry keys.
+   - **Post-test cleanliness assertion:** After worker `ShutdownHandle::trigger()` and thread join, every E2E test asserts that (a) responsive fixture windows were restored within DWM tolerance (or preserved when `restore_on_exit = false`), (b) `DockOwnershipRegistry` and `PendingMoveQueue` are empty, and (c) zero fixture processes remain alive.
+
+3. **Execution Commands & Pre-Flight Environment Checks:**
+   - **Live E2E suite:** `cargo test --release --test dock_e2e_win32 -- --ignored --test-threads=1 --nocapture`
+   - **Live benchmark suite:** `cargo test --release --test dock_benchmarks -- --ignored --test-threads=1 --nocapture`
+   - Both suites use `#[ignore]` so standard headless `cargo test` and GitHub CI stay deterministic and fast; `--test-threads=1` is mandatory so live desktop windows, hooks, and CPU/RSS measurements do not cross-contaminate.
+   - Pre-flight check verifies an interactive Windows 11 desktop session with usable `SPI_GETWORKAREA` (`>= 1024×768`) and logs OS build, monitor work area, and elevation state in the test header.
+
+4. **Benchmark Sampling, Percentiles & Pass/Fail Reporting:**
+   - **Microbenchmarks & latency:** Discard warmup iterations, record raw `std::time::Instant` durations into a `Vec<Duration>`, sort ascending, and compute nearest-rank `p50`, `p95`, and `p99` (`idx = ((pct * n).ceil() as usize).saturating_sub(1).min(n - 1)`).
+   - **Idle CPU (`GetProcessTimes`):** Measure `(kernel_delta + user_delta) / (wall_delta * logical_cpus) * 100.0` over a 60 s steady-state window after a 5 s settle period, and assert `verify_wakeups == 0` via worker instrumentation counters.
+   - **Working-set RSS (`GetProcessMemoryInfo` / `PROCESS_MEMORY_COUNTERS::WorkingSetSize`):** Record baseline RSS before enabling docks, then take 3 snapshots at 20 s intervals after 5 s settle and assert the median delta against the §11.2 ceiling.
+   - **Acceptance gate:** Every benchmark prints a structured summary table (`metric | p50 | p95 | p99 | target | PASS/FAIL`) to stdout and fails the test with an explicit assertion if any §11.2 target is exceeded.
 
 ---
 
@@ -409,12 +551,12 @@ Executed via `cargo test --release --test dock_benchmarks -- --ignored --nocaptu
 
 ---
 
-## 13. Summary of Finalization, `e7f1450` Re-Audit & `52f44a9` Milestone 2 Plan Audit Corrections
+## 13. Summary of Finalization & Independent Audit Resolutions
 
 | Audit / Finalization Item | Architectural Resolution |
 |---|---|
 | **`e7f1450` #1 — Combined geometry envelope invalidity & clamping (§4.1 #4)** | Added pre-dispatch un-clamped `combined_work_area(raw, committed, in_flight, quarantined)`: rejects post-settle floor breaches before dispatch, defers affected tiling (`tiling_deferred_for_relayout` / `WorkAreaConstrainedByQuarantine`) instead of silently clamping occupied space when a transient union drops below `480×320`, and preserves `quarantined_exclusions` across layout generations (`G`, `G+1`, …) until reconciled or `ConfirmedGoneOrReplaced`. |
-| **3-Milestone Consolidation & Responsibility-Based Modularity (§10)** | Consolidated the 7 WPs into 3 audited milestones (**M1:** WP-1+2+3 Headless Engine [APPROVED @ `52f44a9`]; **M2:** WP-4+5 Native/Persistence/Shutdown; **M3:** WP-6+7 GUI/Hotkeys/Tray/E2E) retaining all individual WP acceptance criteria, and specified modular directory layouts (`src/core/dock/`, `src/api/dock/`, `src/gui/dock/`) preserving all existing public interfaces. |
+| **3-Milestone Consolidation & Responsibility-Based Modularity (§10)** | Consolidated the 7 WPs into 3 audited milestones (**M1:** WP-1+2+3 Headless Engine [APPROVED @ `52f44a9`]; **M2:** WP-4+5 Native/Persistence/Shutdown [APPROVED @ `32e27f2`]; **M3:** WP-6+7 GUI/Hotkeys/Tray/E2E) retaining all individual WP acceptance criteria, and specified modular directory layouts (`src/core/dock/`, `src/api/dock/`, `src/gui/dock/`) preserving all existing public interfaces. |
 | **`8be3615` — Shutdown reconciliation & Stage 0 symbol alignment (§3.2, §6.2, §7.3)** | Added mandatory `PendingMoveQueue::clear_all_queued()` before `ShutdownDockRelease`, aligned `ShutdownHandle::is_shutting_down()` (`queue.rs:674`) and `NativeNotifier::post_wake()` (`queue.rs:438`), and preserved all 12 regression-matrix items, CI gates, and zero-new-dependency guarantees. |
 | **`52f44a9` M2 Audit P1 #1 — Event queue fixed global batch credits (§6.2, §10.3, §11.1)** | Replaced per-HWND `location_in_flight` pruning (which broke the queue bound under HWND churn) with **4 fixed global batch credits** (`DockGeometryBatch`, `DockLifecycleBatch`, `DockWorkAreaChanged`, `DockReconcile`) backed by 4 scalar `u64` out-of-band acks; credits are released only on worker ack, guaranteeing a strict constant `<= 4` command cap in `cmd_tx`. |
 | **`52f44a9` M2 Audit P1 #2 — Immediate shutdown blocking of verification retries, relayouts & deferred launches (§7.3, §10.3, §11.1)** | Required `shutdown.is_shutting_down()` check at the top of every `run_worker_loop_with` iteration and inside `run_dock_verification_tick_with` / `handle()`, immediately latching `begin_shutdown()`, discarding `deferred_tiling_op` (`Retile` / `ApplyProfile { launch: true }`), blocking verification-driven retries/relayouts, drain-rejecting buffered commands, and entering `ShutdownDockRelease`. |
@@ -423,3 +565,4 @@ Executed via `cargo test --release --test dock_benchmarks -- --ignored --nocaptu
 | **`52f44a9` M2 Audit P1 #5 — Synchronous native protection via `Inner::claim_dock_tentative()` (§3.1, §10.3, §11.1)** | Mandated synchronous `Inner::claim_dock_tentative()` (`src/api/state/mod.rs:275–299`) before every initial dock mutation across all attachment paths, with bounded non-fatal retry (`50 ms`, max 3 attempts) on `Err("native_mutation_in_progress")`. |
 | **`52f44a9` M2 Audit P2 #6 — Async Apply settlement, failed slots & drag geometry save draft isolation (§7.2, §10.3, §11.1)** | Defined per-slot `pending_apply_slots` keyed by monotonic `apply_epoch` (surviving automatic relayout generation bumps while superseded only by explicit `Apply`, retaining prior `applied_dock_slots` on failure/quarantine, preserving user `size_value`/`size_unit` on `ClampedByApp`), and unit-preserving (`Px` vs `Percent`) 3-way isolation for `save_dock_geometry_only()` preserving both unrelated draft edits and newer unsaved geometry/unit edits on the same slot. |
 | **`c061c9e` M2 Re-Audit — Four final corrections (§6.1–6.2, §7.2, §7.3, §10.3, §11.1)** | (1) Decoupled pending Apply snapshots from `layout_generation` via `apply_epoch` + `originating_tx_id` binding (automatic replans carry forward `apply_epoch` and update `originating_tx_id`; older transactions can never promote newer configs); (2) required live `shutdown.is_shutting_down()` checks immediately before every mutation dispatch inside verification ticks (blocking mid-verification shutdown races); (3) mandated unconditional out-of-band ack advancement on both `Ok` and `Err` command outcomes (preventing credit leaks/stalls); (4) added `size_value_for_unit(landed_px, unit, axis_extent_px)` so learned drag geometry preserves `Px`/`Percent` units across `Saved`, `Applied`, and `Draft`. |
+| **`32e27f2` M3 Plan Audit — Five missing Milestone 3 specifications (§10.4, §11.2, §11.3)** | Updated Milestone 3 (WP-6 + WP-7) against approved Milestone 2 baseline `32e27f2` (CI run `52703253206`): (1) **GUI architecture** — exact `CommandPayload` variants, `emits_state_change()` rules, `DockStateDto`/`DockSlotRuntimeDto`/`DockWindowCandidateDto` in `StateSnapshot`, single `AppStore` mirroring, and full 100% `DockConfig`/`DockSlotConfig`/`DockTargetSpec` coverage in `View::Dock`; (2) **Configuration** — explicit 4-plane `Draft`/`Saved`/`Applied`/live-runtime separation table, cross-verb isolation, and `DialogService` dirty guard; (3) **Window picker** — `PickerState` reuse with `PickerTarget` + `PickerSource::Windows`, per-HWND `DockListWindows`, three-way `WindowIdentity` revalidation on `DockAttachWindow`, and inline `Ambiguous`/`CompetingSlots` resolution; (4) **Hotkeys & tray** — single shared `toggle_all_docks`/`toggle_dock_slot` authority, immutable `slot_id` keys (`dock_toggle:<id>`, `dock:<id>`), dynamic `combined_bindings`/`SettingsForm` registration, and `flush_worker_side_effects`-synchronized `TrayMenuState`; (5) **Testing** — reproducible self-re-exec Win32 child fixtures (including `--freeze-pump`), Job Object RAII cleanup & temp-dir isolation, exact `--ignored --test-threads=1` invocations, and warmup/sample/percentile/`GetProcessTimes`/`GetProcessMemoryInfo` benchmark methodology. |
