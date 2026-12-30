@@ -1293,6 +1293,9 @@ fn handle_dock_lifecycle_cmd(
     if changed {
         inner.dock_runtime.mark_sse_state_dirty();
     }
+    if dock::drain_ready_pending_manual_dock_attaches(inner, &ctx.notifier, &ctx.shutdown, now) {
+        inner.dock_runtime.mark_sse_state_dirty();
+    }
 
     for outcome in movesize_outcomes {
         match outcome {
@@ -1503,6 +1506,9 @@ fn handle_dock_reconcile_cmd(
             },
         );
     if changed {
+        inner.dock_runtime.mark_sse_state_dirty();
+    }
+    if dock::drain_ready_pending_manual_dock_attaches(inner, &ctx.notifier, &ctx.shutdown, now) {
         inner.dock_runtime.mark_sse_state_dirty();
     }
     let startup_claimed = if needs_startup_scan {

@@ -8992,3 +8992,169 @@ fn reaudit_m3_ambiguity_resolution_prioritizes_new_ambiguous_target_over_stale_a
         );
     }
 }
+
+/// Re-audit `17e0335` P1 #2 regression: `DockListWindows` must evaluate `matches_slot_target`
+/// strictly against the authoritative runtime target (matching `DockAttachWindow`), never
+/// unsaved Draft edits or Draft-only unapplied slots.
+#[test]
+fn reaudit17e_dock_list_windows_uses_authoritative_runtime_target_not_unsaved_draft() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, DockSlotConfig, DockTargetSpec};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let mut cfg = default_config();
+    cfg.dock.enabled = true;
+    let mut inner = Inner::new(cfg);
+    inner.dock_runtime.applied_dock_global.enabled = true;
+
+    let min_px = inner.draft.settings.min_window_px.max(1);
+    let Some(lw) = crate::platform::win32::enumerate_live_dock_candidates(min_px)
+        .into_iter()
+        .next()
+    else {
+        // Headless CI with no visible desktop windows: nothing to enumerate.
+        return;
+    };
+
+    let applied_slot = DockSlotConfig {
+        id: "slot-rt".into(),
+        name: "RuntimeSlot".into(),
+        side: DockSide::Right,
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: r"C:\Apps\AuthoritativeAppliedApp.exe".into(),
+            ..Default::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let draft_edited_slot = DockSlotConfig {
+        target: DockTargetSpec {
+            exe_path: lw.identity.exe_path_normalized.clone(),
+            ..Default::default()
+        },
+        ..applied_slot.clone()
+    };
+    let draft_only_slot = DockSlotConfig {
+        id: "slot-draft-only".into(),
+        name: "DraftOnly".into(),
+        side: DockSide::Left,
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: lw.identity.exe_path_normalized.clone(),
+            ..Default::default()
+        },
+        ..DockSlotConfig::default()
+    };
+
+    // Applied slot targets AuthoritativeAppliedApp.exe, while unsaved Draft targets `lw`.
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert(applied_slot.id.clone(), applied_slot.clone());
+    inner.draft.dock.slots.push(draft_edited_slot);
+    inner.draft.dock.slots.push(draft_only_slot.clone());
+
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    // 1. For `slot-rt`, unsaved Draft matches `lw` but authoritative Applied target does NOT.
+    //    `matches_slot_target` MUST be false so picker runs "Update Target & Apply" instead of
+    //    failing direct `DockAttachWindow`.
+    let list_rt = handle(
+        CommandPayload::DockListWindows {
+            slot_id: Some(applied_slot.id.clone()),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("DockListWindows for applied slot");
+    let matched_rt = list_rt
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|w| w["identity"]["hwnd"].as_i64() == Some(lw.identity.hwnd as i64))
+        })
+        .and_then(|w| w["matches_slot_target"].as_bool());
+    assert_eq!(
+        matched_rt,
+        Some(false),
+        "DockListWindows must NOT use unsaved Draft target over authoritative applied target"
+    );
+
+    // 2. For `slot-draft-only` (never applied), `matches_slot_target` MUST be false so picker
+    //    runs "Update Target & Apply" instead of failing direct `DockAttachWindow`.
+    let list_draft_only = handle(
+        CommandPayload::DockListWindows {
+            slot_id: Some(draft_only_slot.id.clone()),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("DockListWindows for draft-only slot");
+    let matched_draft_only = list_draft_only
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|w| w["identity"]["hwnd"].as_i64() == Some(lw.identity.hwnd as i64))
+        })
+        .and_then(|w| w["matches_slot_target"].as_bool());
+    assert_eq!(
+        matched_draft_only,
+        Some(false),
+        "DockListWindows must return matches_slot_target=false for unapplied Draft-only slots"
+    );
+
+    // 3. Flip: Applied slot matches `lw`, while unsaved Draft was edited to UnappliedOther.exe.
+    //    `matches_slot_target` MUST be true (authoritative runtime target wins over Draft).
+    let applied_matching = DockSlotConfig {
+        target: DockTargetSpec {
+            exe_path: lw.identity.exe_path_normalized.clone(),
+            ..Default::default()
+        },
+        ..applied_slot.clone()
+    };
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert(applied_slot.id.clone(), applied_matching);
+    inner.draft.dock.slots[0].target.exe_path = r"C:\Apps\UnsavedDraftOther.exe".into();
+
+    let list_flipped = handle(
+        CommandPayload::DockListWindows {
+            slot_id: Some(applied_slot.id.clone()),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("DockListWindows flipped");
+    let matched_flipped = list_flipped
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|w| w["identity"]["hwnd"].as_i64() == Some(lw.identity.hwnd as i64))
+        })
+        .and_then(|w| w["matches_slot_target"].as_bool());
+    assert_eq!(
+        matched_flipped,
+        Some(true),
+        "DockListWindows must match authoritative applied target even when unsaved Draft differs"
+    );
+}

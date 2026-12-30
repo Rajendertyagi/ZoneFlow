@@ -901,43 +901,85 @@ pub(crate) fn complete_pending_manual_dock_attach(
     false
 }
 
+/// Drain any deferred manual window attachments whose slot is now unattached and
+/// not quarantined (e.g. after `OBJECT_DESTROY` in `DockLifecycleBatch` or `DockReconcile`
+/// cleared a previous window that closed mid-detachment).
+pub(crate) fn drain_ready_pending_manual_dock_attaches(
+    inner: &mut Inner,
+    notifier: &NativeNotifier,
+    shutdown: &ShutdownHandle,
+    now: Instant,
+) -> bool {
+    if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+        return false;
+    }
+    let ready: Vec<(String, DockTargetSpec, WindowIdentity)> = inner
+        .dock_runtime
+        .slots
+        .values_mut()
+        .filter_map(|rt| {
+            if rt.attached_hwnd().is_none()
+                && rt.status != crate::api::dock::DockSlotStatus::Quarantined
+            {
+                rt.pending_manual_attach
+                    .take()
+                    .map(|(target, id)| (rt.slot_id.clone(), target, id))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut attached_any = false;
+    for (slot_id, expected_target, identity) in ready {
+        if complete_pending_manual_dock_attach(
+            inner,
+            notifier,
+            shutdown,
+            &slot_id,
+            &expected_target,
+            identity,
+            now,
+        ) {
+            attached_any = true;
+        }
+    }
+    attached_any
+}
+
 /// On-demand live window enumeration for the Dock window picker (never called per render).
+/// Evaluates `matches_slot_target` strictly against the authoritative runtime target
+/// (matching `dock_attach_window` precedence: active `ambiguous_slot_config`, then
+/// `matching_dock_config()`), never unsaved Draft edits.
 pub(super) fn dock_list_windows(slot_id: Option<String>, inner: &Inner) -> Result<Value, ApiError> {
     let min_px = inner.draft.settings.min_window_px.max(1);
+    let match_cfg = inner.matching_dock_config();
     let slot_cfg = slot_id.as_deref().and_then(|sid| {
+        if !match_cfg.enabled
+            || inner.dock_runtime.runtime_slot_enabled_overrides.get(sid) == Some(&false)
+        {
+            return None;
+        }
         inner
-            .draft
-            .dock
+            .dock_runtime
             .slots
-            .iter()
-            .find(|s| s.id == sid)
-            .cloned()
-            .or_else(|| {
-                inner.dock_runtime.slots.get(sid).and_then(|rt| {
-                    if matches!(
-                        rt.status,
-                        crate::api::dock::DockSlotStatus::Ambiguous
-                            | crate::api::dock::DockSlotStatus::CompetingSlots
-                    ) {
-                        rt.ambiguous_slot_config.clone()
-                    } else {
-                        None
-                    }
-                })
+            .get(sid)
+            .and_then(|rt| {
+                if matches!(
+                    rt.status,
+                    crate::api::dock::DockSlotStatus::Ambiguous
+                        | crate::api::dock::DockSlotStatus::CompetingSlots
+                ) {
+                    rt.ambiguous_slot_config.clone().filter(|c| c.enabled)
+                } else {
+                    None
+                }
             })
             .or_else(|| {
-                inner
-                    .matching_dock_config()
+                match_cfg
                     .slots
-                    .into_iter()
-                    .find(|s| s.id == sid)
-            })
-            .or_else(|| {
-                inner
-                    .dock_runtime
-                    .slots
-                    .get(sid)
-                    .and_then(|rt| rt.ambiguous_slot_config.clone())
+                    .iter()
+                    .find(|s| s.id == sid && s.enabled)
+                    .cloned()
             })
     });
     let candidates: Vec<DockWindowCandidateDto> = enumerate_live_dock_candidates(min_px)

@@ -454,6 +454,46 @@ fn replan_remaining_healthy_slots<O: DockWorkerOps>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_dispatch_pending_manual_attach<O: DockWorkerOps>(
+    inner: &mut Inner,
+    notifier: &NativeNotifier,
+    shutdown: &ShutdownHandle,
+    slot_id: Option<&str>,
+    now: Instant,
+    ops: &mut O,
+    state_changed: &mut bool,
+) {
+    if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+        return;
+    }
+    let Some(sid) = slot_id else {
+        return;
+    };
+    let pending = inner.dock_runtime.slots.get_mut(sid).and_then(|rt| {
+        if rt.attached_hwnd().is_none()
+            && rt.status != crate::api::dock::DockSlotStatus::Quarantined
+        {
+            rt.pending_manual_attach.take()
+        } else {
+            None
+        }
+    });
+    if let Some((expected_target, identity)) = pending {
+        if ops.attach_pending_manual_window(
+            inner,
+            notifier,
+            shutdown,
+            sid,
+            &expected_target,
+            identity,
+            now,
+        ) {
+            *state_changed = true;
+        }
+    }
+}
+
 /// Evaluate one non-blocking dock verification tick on the worker thread,
 /// execute any resulting async placement/retry/restore/replan actions, and
 /// flush side effects if any dock state or reservation changed.
@@ -552,11 +592,6 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 layout_generation,
                 ..
             }
-            | DockDispatchAction::IdentityGone {
-                slot_id,
-                hwnd,
-                layout_generation,
-            }
             | DockDispatchAction::MoveCancelled {
                 slot_id,
                 hwnd,
@@ -588,34 +623,51 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 );
                 reservations_changed = true;
             }
+            DockDispatchAction::IdentityGone {
+                slot_id,
+                hwnd,
+                layout_generation,
+            } => {
+                let outcome = record_relayout_slot_failed(
+                    &mut inner.dock_runtime,
+                    raw_area,
+                    layout_generation,
+                    hwnd,
+                    slot_id.as_deref(),
+                );
+                handle_relayout_outcome(
+                    inner,
+                    shutdown,
+                    raw_area,
+                    outcome,
+                    now,
+                    ops,
+                    &mut reservations_changed,
+                );
+                // If the previous window closed during DetachRestore, complete any deferred
+                // manual attachment queued for this slot now that the slot is free.
+                try_dispatch_pending_manual_attach(
+                    inner,
+                    notifier,
+                    shutdown,
+                    slot_id.as_deref(),
+                    now,
+                    ops,
+                    &mut state_changed,
+                );
+                reservations_changed = true;
+            }
             DockDispatchAction::DetachCompleted { slot_id, .. } => {
                 replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
-                if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
-                    if let Some(sid) = slot_id.as_deref() {
-                        let pending = inner.dock_runtime.slots.get_mut(sid).and_then(|rt| {
-                            if rt.attached_hwnd().is_none()
-                                && rt.status != crate::api::dock::DockSlotStatus::Quarantined
-                            {
-                                rt.pending_manual_attach.take()
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some((expected_target, identity)) = pending {
-                            if ops.attach_pending_manual_window(
-                                inner,
-                                notifier,
-                                shutdown,
-                                sid,
-                                &expected_target,
-                                identity,
-                                now,
-                            ) {
-                                state_changed = true;
-                            }
-                        }
-                    }
-                }
+                try_dispatch_pending_manual_attach(
+                    inner,
+                    notifier,
+                    shutdown,
+                    slot_id.as_deref(),
+                    now,
+                    ops,
+                    &mut state_changed,
+                );
                 reservations_changed = true;
             }
             DockDispatchAction::QuarantineReconciled { .. } => {
@@ -5175,5 +5227,195 @@ mod tests {
                 .pending_manual_attach
                 .is_none());
         }
+    }
+
+    /// Re-audit `17e0335` P1 #1 regression: if the previous window closes (`IdentityGone`)
+    /// while `DetachRestore` is in flight, `run_dock_verification_tick_with` must complete
+    /// the deferred `pending_manual_attach` instead of leaving it stranded.
+    #[test]
+    fn reaudit17e_deferred_manual_attach_completes_when_previous_window_closes_mid_detach() {
+        use crate::api::dock::{DockSlotStatus, ManagedSlotRuntime};
+        use crate::core::config::{default_config, DockSlotConfig, DockTargetSpec};
+        use crate::core::dock::{DockSide, MoveKind, ObservedWindowState, PendingMove};
+        use crate::core::engine_core::Rect;
+        use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+        use crate::platform::win32::{IdentityVerification, OriginalWindowState, WindowIdentity};
+        use std::sync::{Arc, OnceLock};
+        use std::time::Duration;
+
+        struct ClosedWindowOps {
+            attached_calls: Vec<(String, DockTargetSpec, WindowIdentity)>,
+        }
+        impl DockWorkerOps for ClosedWindowOps {
+            fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+                None
+            }
+            fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &PendingMove,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: Rect,
+                _topmost: Option<bool>,
+                _kind: MoveKind,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
+            fn attach_pending_manual_window(
+                &mut self,
+                inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                slot_id: &str,
+                expected_target: &DockTargetSpec,
+                identity: WindowIdentity,
+                _now: Instant,
+            ) -> bool {
+                assert!(
+                    inner.dock_runtime.slots[slot_id].attached_hwnd().is_none(),
+                    "deferred attach must run only after closed window is cleared"
+                );
+                self.attached_calls
+                    .push((slot_id.to_string(), expected_target.clone(), identity));
+                true
+            }
+        }
+
+        let mut cfg = default_config();
+        cfg.dock.enabled = true;
+        let mut inner = Inner::new(cfg);
+        inner.dock_runtime.applied_dock_global.enabled = true;
+
+        let new_target = DockTargetSpec {
+            exe_path: r"C:\Apps\Replacement.exe".into(),
+            ..Default::default()
+        };
+        let slot_cfg = DockSlotConfig {
+            id: "s-close-mid-detach".into(),
+            name: "SwapClose".into(),
+            side: DockSide::Right,
+            enabled: true,
+            target: new_target.clone(),
+            ..DockSlotConfig::default()
+        };
+        inner
+            .dock_runtime
+            .applied_dock_slots
+            .insert(slot_cfg.id.clone(), slot_cfg.clone());
+
+        let old_hwnd: isize = 0x7301;
+        let old_id = WindowIdentity {
+            hwnd: old_hwnd,
+            pid: 731,
+            process_creation_time: 100,
+            exe_path_normalized: r"c:\apps\old.exe".into(),
+            class_name: "OldClass".into(),
+        };
+        let new_id = WindowIdentity {
+            hwnd: 0x7402,
+            pid: 742,
+            process_creation_time: 200,
+            exe_path_normalized: r"c:\apps\replacement.exe".into(),
+            class_name: "NewClass".into(),
+        };
+        let orig_rect = Rect {
+            x: 100,
+            y: 100,
+            w: 600,
+            h: 400,
+        };
+        let raw_area = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let now = Instant::now();
+
+        let mut rt = ManagedSlotRuntime::new(slot_cfg.id.clone(), DockSide::Right, true);
+        rt.status = DockSlotStatus::Attached;
+        rt.attached_identity = Some(old_id);
+        rt.identity_epoch = 1;
+        rt.pending_manual_attach = Some((new_target.clone(), new_id.clone()));
+        inner.dock_runtime.slots.insert(slot_cfg.id.clone(), rt);
+        inner.dock_runtime.capture_original_state_once(
+            old_hwnd,
+            1,
+            OriginalWindowState {
+                placement: Default::default(),
+                visible_rect: orig_rect,
+                was_topmost: false,
+                was_zoomed: false,
+                was_iconic: false,
+            },
+        );
+        let _ = inner
+            .dock_ownership
+            .claim_tentative(old_hwnd, &slot_cfg.id, false);
+        let _ = crate::api::dock::coordinator::detach_slot_with_kind(
+            &mut inner.dock_runtime,
+            &slot_cfg.id,
+            raw_area,
+            orig_rect,
+            MoveKind::DetachRestore,
+            now,
+        )
+        .expect("detach")
+        .expect("move");
+
+        let queue = Arc::new(NativeQueue::new());
+        let hwnd_lock = Arc::new(OnceLock::new());
+        let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            hwnd_lock,
+            tokio::sync::watch::Sender::new(false),
+        );
+        let (sse_tx, _) = tokio::sync::broadcast::channel(8);
+        let mut last_synced = Vec::new();
+        let mut ops = ClosedWindowOps {
+            attached_calls: Vec::new(),
+        };
+
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_synced,
+            now + Duration::from_millis(50),
+            &mut ops,
+        );
+
+        assert_eq!(
+            ops.attached_calls.len(),
+            1,
+            "IdentityGone during DetachRestore must complete deferred manual attach"
+        );
+        assert_eq!(ops.attached_calls[0].0, slot_cfg.id);
+        assert_eq!(ops.attached_calls[0].1, new_target);
+        assert_eq!(ops.attached_calls[0].2, new_id);
+        assert!(
+            inner.dock_runtime.slots[&slot_cfg.id]
+                .pending_manual_attach
+                .is_none(),
+            "pending_manual_attach must not remain stranded after IdentityGone"
+        );
     }
 }
