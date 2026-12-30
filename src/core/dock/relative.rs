@@ -1005,7 +1005,9 @@ pub fn solve_make_room_group(
                 )));
             }
             for occ in &env.occupied_regions {
-                if occ.owner_id == comp.slot_id || occ.owner_id == input.anchor_id {
+                if occ.owner_id == input.anchor_id
+                    || input.companions.iter().any(|c| c.slot_id == occ.owner_id)
+                {
                     continue;
                 }
                 if rect_intersects(strip, occ.rect) {
@@ -1152,7 +1154,9 @@ pub fn invert_make_room_thickness(
 /// `side`, `relation`, `span` variant (`Stretch` vs `Length`), `alignment`, `allow_overlap`,
 /// and `Px`/`Percent` units. Rejects non-representable observed rects with an explicit error
 /// and self-verifies `<= 1 px` roundtrip through the forward solver.
+#[allow(clippy::too_many_arguments)]
 pub fn invert_relative_geometry(
+    slot_id: &str,
     observed: Rect,
     current_geometry: RelativeGeometry,
     anchor: &ResolvedAnchorKind,
@@ -1406,7 +1410,7 @@ pub fn invert_relative_geometry(
 
     // Self-verify <= 1 px roundtrip through the forward solver.
     let verify_input = RelativeSlotInput {
-        slot_id: "__capture_verify__".into(),
+        slot_id: slot_id.to_string(),
         anchor: anchor.clone(),
         geometry: inverted,
         destination: destination.clone(),
@@ -1952,6 +1956,7 @@ mod tests {
             h: 555,
         };
         let inv = invert_relative_geometry(
+            "c",
             observed,
             tpl_edge,
             &anchor,
@@ -1997,6 +2002,7 @@ mod tests {
         };
         assert!(matches!(
             invert_relative_geometry(
+                "c",
                 wrong_side,
                 tpl_edge,
                 &anchor,
@@ -2026,6 +2032,7 @@ mod tests {
         };
         assert!(matches!(
             invert_relative_geometry(
+                "c",
                 overlapping,
                 tpl_free,
                 &anchor,
@@ -2060,5 +2067,182 @@ mod tests {
                 .unwrap(),
             DockLength::Percent(25.0)
         );
+    }
+
+    #[test]
+    fn make_room_multi_companion_resolve_skips_sibling_stale_occupied_rects() {
+        let mut env = dual_monitor_env();
+        let envelope = Rect {
+            x: 100,
+            y: 100,
+            w: 1600,
+            h: 1000,
+        };
+        // Pre-tx occupied rects for both sibling companions in the same MakeRoom group,
+        // plus an unrelated slot outside the envelope.
+        env.occupied_regions = vec![
+            OccupiedRegion {
+                owner_id: "left_1".into(),
+                rect: Rect {
+                    x: 100,
+                    y: 100,
+                    w: 250,
+                    h: 1000,
+                },
+                allow_overlap: false,
+            },
+            OccupiedRegion {
+                owner_id: "left_2".into(),
+                rect: Rect {
+                    x: 350,
+                    y: 100,
+                    w: 250,
+                    h: 1000,
+                },
+                allow_overlap: false,
+            },
+            OccupiedRegion {
+                owner_id: "unrelated".into(),
+                rect: Rect {
+                    x: 2000,
+                    y: 100,
+                    w: 300,
+                    h: 600,
+                },
+                allow_overlap: false,
+            },
+        ];
+
+        // Resize left_1 wider (250 -> 360), so its new strip overlaps left_2's stale pre-tx rect
+        // while left_2 shifts inward atomically in the same MakeRoom group solve.
+        let sol = solve_make_room_group(
+            &MakeRoomGroupInput {
+                anchor_id: "ide".into(),
+                accepted_envelope: envelope,
+                split_precedence: MakeRoomSplitPrecedence::TopBottomFirst,
+                min_target_width_px: 480,
+                min_target_height_px: 320,
+                companions: vec![
+                    MakeRoomCompanionInput {
+                        slot_id: "left_1".into(),
+                        geometry: RelativeGeometry::Edge {
+                            side: DockSide::Left,
+                            relation: EdgeRelation::Inside,
+                            thickness: DockLength::Px(360),
+                            span: EdgeSpan::Stretch,
+                            alignment: EdgeAlignment::Start,
+                            along_offset: DockOffset::Px(0),
+                            gap: DockLength::Px(0),
+                        },
+                        destination: RelativeDestination::AnchorMonitor,
+                        min_width_px: 120,
+                        min_height_px: 120,
+                    },
+                    MakeRoomCompanionInput {
+                        slot_id: "left_2".into(),
+                        geometry: RelativeGeometry::Edge {
+                            side: DockSide::Left,
+                            relation: EdgeRelation::Inside,
+                            thickness: DockLength::Px(250),
+                            span: EdgeSpan::Stretch,
+                            alignment: EdgeAlignment::Start,
+                            along_offset: DockOffset::Px(0),
+                            gap: DockLength::Px(0),
+                        },
+                        destination: RelativeDestination::AnchorMonitor,
+                        min_width_px: 120,
+                        min_height_px: 120,
+                    },
+                ],
+            },
+            &env,
+        )
+        .expect("sibling stale occupied rects in the same MakeRoom group must not self-collide");
+
+        assert_eq!(sol.companions[0].rect.x, 100);
+        assert_eq!(sol.companions[0].rect.w, 360);
+        assert_eq!(sol.companions[1].rect.x, 460);
+        assert_eq!(sol.companions[1].rect.w, 250);
+        assert_eq!(sol.target_interior.x, 710);
+        assert_eq!(sol.target_interior.w, 990);
+    }
+
+    #[test]
+    fn invert_relative_geometry_skips_self_occupied_region_but_rejects_other_slot() {
+        let mut env = dual_monitor_env();
+        let anchor_rect = Rect {
+            x: 400,
+            y: 200,
+            w: 1200,
+            h: 800,
+        };
+        let anchor = ResolvedAnchorKind::AppObserve {
+            anchor_id: "ide".into(),
+            anchor_rect,
+        };
+        let tpl_edge = RelativeGeometry::Edge {
+            side: DockSide::Right,
+            relation: EdgeRelation::Outside,
+            thickness: DockLength::Px(300),
+            span: EdgeSpan::Stretch,
+            alignment: EdgeAlignment::Start,
+            along_offset: DockOffset::Px(0),
+            gap: DockLength::Px(8),
+        };
+        let observed = Rect {
+            x: 1608,
+            y: 200,
+            w: 360,
+            h: 800,
+        };
+        // Live worker env contains the slot's own current occupied rect.
+        env.occupied_regions = vec![OccupiedRegion {
+            owner_id: "comp_right".into(),
+            rect: observed,
+            allow_overlap: false,
+        }];
+        let inv = invert_relative_geometry(
+            "comp_right",
+            observed,
+            tpl_edge,
+            &anchor,
+            &RelativeDestination::AnchorMonitor,
+            120,
+            120,
+            &env,
+        )
+        .expect("capture/inversion must skip the slot's own occupied region");
+        assert!(matches!(
+            inv,
+            RelativeGeometry::Edge {
+                thickness: DockLength::Px(360),
+                ..
+            }
+        ));
+
+        // A real collision with a DIFFERENT slot must still be rejected.
+        env.occupied_regions.push(OccupiedRegion {
+            owner_id: "other_slot".into(),
+            rect: Rect {
+                x: 1700,
+                y: 200,
+                w: 300,
+                h: 400,
+            },
+            allow_overlap: false,
+        });
+        assert!(matches!(
+            invert_relative_geometry(
+                "comp_right",
+                observed,
+                tpl_edge,
+                &anchor,
+                &RelativeDestination::AnchorMonitor,
+                120,
+                120,
+                &env,
+            ),
+            Err(RelativeInvertError::NotRepresentable(_))
+        ));
     }
 }

@@ -63,12 +63,13 @@ pub(super) fn load_config_from(path: &Path) -> AppConfig {
             return default_config();
         }
     };
-    let raw_schema_version = serde_json::from_str::<serde_json::Value>(&text)
+    let text_clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let raw_schema_version = serde_json::from_str::<serde_json::Value>(text_clean)
         .ok()
         .and_then(|v| v.get("schema_version").and_then(|n| n.as_u64()));
     let is_future_schema = raw_schema_version.is_some_and(|v| v > u64::from(SCHEMA_VERSION));
 
-    let mut cfg: AppConfig = match serde_json::from_str(&text) {
+    let mut cfg: AppConfig = match serde_json::from_str(text_clean) {
         Ok(c) => c,
         Err(e) => {
             if is_future_schema {
@@ -174,7 +175,10 @@ fn guard_and_backup_before_write(path: &Path, cfg: &AppConfig) -> std::io::Resul
         return Ok(());
     }
     let existing_bytes = fs::read(path)?;
-    let existing_version = serde_json::from_slice::<serde_json::Value>(&existing_bytes)
+    let existing_clean = existing_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(&existing_bytes);
+    let existing_version = serde_json::from_slice::<serde_json::Value>(existing_clean)
         .ok()
         .and_then(|v| v.get("schema_version").and_then(|n| n.as_u64()))
         .unwrap_or(0);

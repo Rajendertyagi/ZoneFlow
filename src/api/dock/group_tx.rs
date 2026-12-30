@@ -914,6 +914,21 @@ pub struct ActiveGroupTransaction {
     pub proposed_accepted_envelope: Option<Rect>,
     /// Prior `accepted_envelope` preserved for rollback.
     pub prior_accepted_envelope: Option<Rect>,
+    /// Pre-tx snapshot of `runtime.relative_occupied_rects` entries touched by this tx,
+    /// restored cleanly if the transaction rolls back or fails.
+    pub prior_relative_occupied: HashMap<String, Option<OccupiedRegion>>,
+    /// HWNDs whose tentative ownership claim was newly acquired by this transaction
+    /// (not already dock-protected before `start`), released on rollback unless quarantined.
+    pub newly_claimed_hwnds: Vec<isize>,
+    /// Observed rects recorded when rollback begins so `RollbackRestore` uses the window's
+    /// true current rect as `origin_visible` (preventing premature `PendingApply -> Settling`).
+    pub rollback_observed_rects: HashMap<isize, Rect>,
+    /// Quarantined HWNDs whose ownership must remain protected across rollback cleanup.
+    pub rollback_quarantined_hwnds: HashSet<isize>,
+    /// Whether rollback used cycle-fallback ordering.
+    pub rollback_cycle_fallback: bool,
+    /// Whether any `RollbackRestore` move itself failed during `RollingBack`.
+    pub rollback_had_failure: bool,
 }
 
 impl ActiveGroupTransaction {
@@ -949,7 +964,14 @@ impl ActiveGroupTransaction {
         let waves = build_dependency_waves(&participants)
             .map_err(|involved_ids| GroupTxPlanError::CycleConflict { involved_ids })?;
 
-        // 3. Atomically acquire tentative ownership claims for all participants.
+        // 3. Atomically acquire tentative ownership claims for all participants,
+        //    recording which HWNDs were newly claimed so rollback releases only tentative
+        //    claims acquired by this transaction (preserving prior committed claims).
+        let newly_claimed_hwnds: Vec<isize> = participants
+            .iter()
+            .filter(|p| !ownership.is_dock_protected(p.hwnd))
+            .map(|p| p.hwnd)
+            .collect();
         let claim_specs: Vec<(isize, DockOwnerKey)> = participants
             .iter()
             .map(|p| (p.hwnd, p.role.owner_key()))
@@ -970,8 +992,13 @@ impl ActiveGroupTransaction {
             failed_participant_id: None,
             proposed_accepted_envelope,
             prior_accepted_envelope,
+            prior_relative_occupied: HashMap::new(),
+            newly_claimed_hwnds,
+            rollback_observed_rects: HashMap::new(),
+            rollback_quarantined_hwnds: HashSet::new(),
+            rollback_cycle_fallback: false,
+            rollback_had_failure: false,
         };
-
         let dispatched = tx.dispatch_wave(runtime, 0, now);
         Ok((tx, dispatched))
     }
@@ -1026,6 +1053,9 @@ impl ActiveGroupTransaction {
             }
 
             if p.on_primary_monitor {
+                self.prior_relative_occupied
+                    .entry(p.id.clone())
+                    .or_insert_with(|| runtime.relative_occupied_rects.get(&p.id).cloned());
                 runtime.relative_occupied_rects.insert(
                     p.id.clone(),
                     OccupiedRegion {
@@ -1035,7 +1065,6 @@ impl ActiveGroupTransaction {
                     },
                 );
             }
-
             if let Some(active_mv) = runtime.queue.enqueue(mv) {
                 dispatched.push(active_mv.clone());
             }
@@ -1106,11 +1135,16 @@ impl ActiveGroupTransaction {
                     let moves = self.dispatch_rollback_wave(runtime, next_rb, now);
                     GroupTxStepOutcome::RollbackDispatched {
                         rollback_wave_index: next_rb,
-                        cycle_fallback: false,
+                        cycle_fallback: self.rollback_cycle_fallback,
                         moves,
                     }
                 } else {
-                    self.phase = GroupTxPhase::RolledBack;
+                    self.finalize_rollback_cleanup(runtime, ownership);
+                    self.phase = if self.rollback_had_failure {
+                        GroupTxPhase::Failed
+                    } else {
+                        GroupTxPhase::RolledBack
+                    };
                     GroupTxStepOutcome::RolledBack {
                         key: self.key.clone(),
                         failed_participant_id: self
@@ -1143,47 +1177,118 @@ impl ActiveGroupTransaction {
         observed_rects: &HashMap<isize, Rect>,
         now: Instant,
     ) -> GroupTxStepOutcome {
-        let GroupTxPhase::DispatchingWave { .. } = self.phase else {
-            return GroupTxStepOutcome::StaleOrInactive;
-        };
-        let Some(&(idx, expected_tx)) = self.pending_in_wave.get(&failed_hwnd) else {
-            return GroupTxStepOutcome::StaleOrInactive;
-        };
-        if expected_tx != tx_id {
-            return GroupTxStepOutcome::StaleOrInactive;
+        match self.phase {
+            GroupTxPhase::DispatchingWave { .. } => {
+                let Some(&(idx, expected_tx)) = self.pending_in_wave.get(&failed_hwnd) else {
+                    return GroupTxStepOutcome::StaleOrInactive;
+                };
+                if expected_tx != tx_id {
+                    return GroupTxStepOutcome::StaleOrInactive;
+                }
+                self.pending_in_wave.remove(&failed_hwnd);
+                let failed_id = self.participants[idx].id.clone();
+                self.failed_participant_id = Some(failed_id.clone());
+                self.rollback_observed_rects = observed_rects.clone();
+                self.rollback_quarantined_hwnds
+                    .extend(quarantined_hwnds.iter().copied());
+
+                // Release ownership for any GoneOrReplaced HWNDs immediately; retain ownership
+                // for unresolved quarantined HWNDs.
+                for &gone_hwnd in gone_or_replaced_hwnds {
+                    ownership.release_hwnd(gone_hwnd);
+                }
+
+                // Filter mutated participants eligible for compensating RollbackRestore:
+                // exclude GoneOrReplaced and unresolved quarantined HWNDs.
+                self.mutated_participants.retain(|m| {
+                    !gone_or_replaced_hwnds.contains(&m.hwnd)
+                        && !quarantined_hwnds.contains(&m.hwnd)
+                });
+
+                if self.mutated_participants.is_empty() {
+                    self.finalize_rollback_cleanup(runtime, ownership);
+                    self.phase = GroupTxPhase::RolledBack;
+                    return GroupTxStepOutcome::RolledBack {
+                        key: self.key.clone(),
+                        failed_participant_id: failed_id,
+                    };
+                }
+
+                let (rb_waves, cycle_fallback) =
+                    build_rollback_waves(&self.mutated_participants, observed_rects);
+                self.rollback_waves = rb_waves;
+                self.rollback_cycle_fallback = cycle_fallback;
+                let moves = self.dispatch_rollback_wave(runtime, 0, now);
+                GroupTxStepOutcome::RollbackDispatched {
+                    rollback_wave_index: 0,
+                    cycle_fallback,
+                    moves,
+                }
+            }
+            GroupTxPhase::RollingBack {
+                rollback_wave_index,
+            } => {
+                let Some(&(_, expected_tx)) = self.pending_rollback_in_wave.get(&failed_hwnd)
+                else {
+                    return GroupTxStepOutcome::StaleOrInactive;
+                };
+                if expected_tx != tx_id {
+                    return GroupTxStepOutcome::StaleOrInactive;
+                }
+                self.pending_rollback_in_wave.remove(&failed_hwnd);
+                self.rollback_had_failure = true;
+                self.rollback_quarantined_hwnds
+                    .extend(quarantined_hwnds.iter().copied());
+                for &gone_hwnd in gone_or_replaced_hwnds {
+                    ownership.release_hwnd(gone_hwnd);
+                }
+                if !self.pending_rollback_in_wave.is_empty() {
+                    return GroupTxStepOutcome::InProgress {
+                        remaining_in_wave: self.pending_rollback_in_wave.len(),
+                    };
+                }
+                let next_rb = rollback_wave_index + 1;
+                if next_rb < self.rollback_waves.len() {
+                    let moves = self.dispatch_rollback_wave(runtime, next_rb, now);
+                    GroupTxStepOutcome::RollbackDispatched {
+                        rollback_wave_index: next_rb,
+                        cycle_fallback: self.rollback_cycle_fallback,
+                        moves,
+                    }
+                } else {
+                    self.finalize_rollback_cleanup(runtime, ownership);
+                    self.phase = GroupTxPhase::Failed;
+                    GroupTxStepOutcome::RolledBack {
+                        key: self.key.clone(),
+                        failed_participant_id: self
+                            .failed_participant_id
+                            .clone()
+                            .unwrap_or_default(),
+                    }
+                }
+            }
+            GroupTxPhase::Committed | GroupTxPhase::RolledBack | GroupTxPhase::Failed => {
+                GroupTxStepOutcome::StaleOrInactive
+            }
         }
-        self.pending_in_wave.remove(&failed_hwnd);
-        let failed_id = self.participants[idx].id.clone();
-        self.failed_participant_id = Some(failed_id.clone());
+    }
 
-        // Release ownership for any GoneOrReplaced HWNDs immediately; retain ownership
-        // for unresolved quarantined HWNDs.
-        for &gone_hwnd in gone_or_replaced_hwnds {
-            ownership.release_hwnd(gone_hwnd);
+    fn finalize_rollback_cleanup(
+        &mut self,
+        runtime: &mut DockRuntime,
+        ownership: &mut DockOwnershipRegistry,
+    ) {
+        for (id, prev) in self.prior_relative_occupied.drain() {
+            if let Some(region) = prev {
+                runtime.relative_occupied_rects.insert(id, region);
+            } else {
+                runtime.relative_occupied_rects.remove(&id);
+            }
         }
-
-        // Filter mutated participants eligible for compensating RollbackRestore:
-        // exclude GoneOrReplaced and unresolved quarantined HWNDs.
-        self.mutated_participants.retain(|m| {
-            !gone_or_replaced_hwnds.contains(&m.hwnd) && !quarantined_hwnds.contains(&m.hwnd)
-        });
-
-        if self.mutated_participants.is_empty() {
-            self.phase = GroupTxPhase::RolledBack;
-            return GroupTxStepOutcome::RolledBack {
-                key: self.key.clone(),
-                failed_participant_id: failed_id,
-            };
-        }
-
-        let (rb_waves, cycle_fallback) =
-            build_rollback_waves(&self.mutated_participants, observed_rects);
-        self.rollback_waves = rb_waves;
-        let moves = self.dispatch_rollback_wave(runtime, 0, now);
-        GroupTxStepOutcome::RollbackDispatched {
-            rollback_wave_index: 0,
-            cycle_fallback,
-            moves,
+        for hwnd in self.newly_claimed_hwnds.drain(..) {
+            if !self.rollback_quarantined_hwnds.contains(&hwnd) {
+                ownership.release_hwnd(hwnd);
+            }
         }
     }
 
@@ -1205,10 +1310,15 @@ impl ActiveGroupTransaction {
         for idx in indices {
             let m = &self.mutated_participants[idx];
             let rb_tx_id = runtime.next_tx_id();
+            let origin_visible = self
+                .rollback_observed_rects
+                .get(&m.hwnd)
+                .copied()
+                .unwrap_or(m.pre_tx_rect);
             let mv = PendingMove::new(
                 rb_tx_id,
                 m.hwnd,
-                m.pre_tx_rect,
+                origin_visible,
                 m.pre_tx_rect,
                 m.pre_tx_rect,
                 now,
@@ -2127,5 +2237,277 @@ mod tests {
         rt.on_wts_registration_failed();
         assert!(rt.wts_session_notification_degraded);
         assert!(!rt.session_locked);
+    }
+
+    #[test]
+    fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims() {
+        let mut rt = DockRuntime::new();
+        let mut own = DockOwnershipRegistry::new();
+        let now = Instant::now();
+
+        // Pre-existing committed owner for target hwnd 901; companion hwnd 902 is newly claimed.
+        own.claim_tentative_owner(901, DockOwnerKey::AnchorGroup("ide".into()))
+            .unwrap();
+        own.commit_owner(&DockOwnerKey::AnchorGroup("ide".into()));
+
+        let pre_target = rect(0, 0, 1200, 900);
+        let new_target = rect(300, 0, 900, 900);
+        let pre_comp = rect(1300, 0, 300, 900);
+        let new_comp = rect(0, 0, 300, 900);
+
+        let participants = vec![
+            GroupParticipantSpec {
+                id: "ide".into(),
+                role: GroupParticipantRole::MakeRoomTarget {
+                    anchor_id: "ide".into(),
+                },
+                hwnd: 901,
+                identity_epoch: 1,
+                pre_tx_rect: pre_target,
+                pre_tx_accepted_envelope: Some(pre_target),
+                target_rect: new_target,
+                expected_topmost: None,
+                cross_monitor: false,
+                on_primary_monitor: true,
+            },
+            GroupParticipantSpec {
+                id: "comp_left".into(),
+                role: GroupParticipantRole::Companion {
+                    slot_id: "comp_left".into(),
+                    allow_overlap: false,
+                },
+                hwnd: 902,
+                identity_epoch: 1,
+                pre_tx_rect: pre_comp,
+                pre_tx_accepted_envelope: None,
+                target_rect: new_comp,
+                expected_topmost: Some(true),
+                cross_monitor: false,
+                on_primary_monitor: true,
+            },
+        ];
+
+        let (mut tx, w0) = ActiveGroupTransaction::start(
+            &mut rt,
+            &mut own,
+            GroupTxKey {
+                group_id: "ide".into(),
+                topology_gen: 1,
+                layout_generation: 1,
+                apply_epoch: 1,
+            },
+            participants,
+            &[],
+            &[],
+            Some(pre_target),
+            Some(pre_target),
+            now,
+        )
+        .unwrap();
+
+        // Wave 0: target vacates and settles.
+        assert_eq!(w0.len(), 1);
+        assert_eq!(w0[0].hwnd, 901);
+        let _ = rt
+            .queue
+            .finish_active(901, w0[0].tx_id, MoveCompletion::Settled, new_target, now);
+        let step = tx.record_settled(&mut rt, &mut own, 901, w0[0].tx_id, now);
+        let GroupTxStepOutcome::DispatchedNextWave { moves: w1, .. } = step else {
+            panic!("expected Wave 1 dispatch, got {step:?}");
+        };
+        assert_eq!(w1.len(), 1);
+        assert_eq!(w1[0].hwnd, 902);
+        assert!(rt.relative_occupied_rects.contains_key("comp_left"));
+        assert!(own.is_dock_protected(902));
+
+        // Wave 1: companion fails at an intermediate observed rect.
+        let _ = rt.queue.finish_active(
+            902,
+            w1[0].tx_id,
+            MoveCompletion::Settled,
+            rect(50, 0, 300, 900),
+            now,
+        );
+        let mut observed = HashMap::new();
+        observed.insert(901, new_target);
+        observed.insert(902, rect(50, 0, 300, 900));
+        let rb = tx.record_failed(
+            &mut rt,
+            &mut own,
+            902,
+            w1[0].tx_id,
+            &HashSet::new(),
+            &HashSet::new(),
+            &observed,
+            now,
+        );
+        let GroupTxStepOutcome::RollbackDispatched { moves: rb0, .. } = rb else {
+            panic!("expected RollbackDispatched, got {rb:?}");
+        };
+        // Rollback move's origin_visible must be the observed rect, not pre_tx_rect!
+        assert_eq!(rb0.len(), 1);
+        assert_eq!(rb0[0].hwnd, 902);
+        assert_eq!(
+            rb0[0].phase,
+            crate::core::dock::MoveAttemptPhase::PendingApply {
+                origin_visible: rect(50, 0, 300, 900)
+            }
+        );
+
+        // Complete rollback waves 0 and 1.
+        let _ = rt
+            .queue
+            .finish_active(902, rb0[0].tx_id, MoveCompletion::Settled, pre_comp, now);
+        let rb1_step = tx.record_settled(&mut rt, &mut own, 902, rb0[0].tx_id, now);
+        let GroupTxStepOutcome::RollbackDispatched { moves: rb1, .. } = rb1_step else {
+            panic!("expected second rollback wave, got {rb1_step:?}");
+        };
+        assert_eq!(rb1[0].hwnd, 901);
+        assert_eq!(
+            rb1[0].phase,
+            crate::core::dock::MoveAttemptPhase::PendingApply {
+                origin_visible: new_target
+            }
+        );
+        let _ = rt
+            .queue
+            .finish_active(901, rb1[0].tx_id, MoveCompletion::Settled, pre_target, now);
+        let done = tx.record_settled(&mut rt, &mut own, 901, rb1[0].tx_id, now);
+        assert!(matches!(done, GroupTxStepOutcome::RolledBack { .. }));
+        assert_eq!(tx.phase, GroupTxPhase::RolledBack);
+
+        // Phantom relative_occupied_rects must be reverted cleanly.
+        assert!(!rt.relative_occupied_rects.contains_key("ide"));
+        assert!(!rt.relative_occupied_rects.contains_key("comp_left"));
+        // Newly acquired tentative claim (902) must be released; pre-existing committed owner (901) retained.
+        assert!(!own.is_dock_protected(902));
+        assert!(own.is_dock_protected(901));
+    }
+
+    #[test]
+    fn rollback_move_failure_drains_remaining_waves_without_wedging() {
+        let mut rt = DockRuntime::new();
+        let mut own = DockOwnershipRegistry::new();
+        let now = Instant::now();
+
+        let pre_target = rect(0, 0, 1200, 900);
+        let new_target = rect(300, 0, 900, 900);
+        let pre_comp = rect(1300, 0, 300, 900);
+        let new_comp = rect(0, 0, 300, 900);
+
+        let (mut tx, w0) = ActiveGroupTransaction::start(
+            &mut rt,
+            &mut own,
+            GroupTxKey {
+                group_id: "ide".into(),
+                topology_gen: 1,
+                layout_generation: 1,
+                apply_epoch: 1,
+            },
+            vec![
+                GroupParticipantSpec {
+                    id: "ide".into(),
+                    role: GroupParticipantRole::MakeRoomTarget {
+                        anchor_id: "ide".into(),
+                    },
+                    hwnd: 911,
+                    identity_epoch: 1,
+                    pre_tx_rect: pre_target,
+                    pre_tx_accepted_envelope: Some(pre_target),
+                    target_rect: new_target,
+                    expected_topmost: None,
+                    cross_monitor: false,
+                    on_primary_monitor: true,
+                },
+                GroupParticipantSpec {
+                    id: "comp_left".into(),
+                    role: GroupParticipantRole::Companion {
+                        slot_id: "comp_left".into(),
+                        allow_overlap: false,
+                    },
+                    hwnd: 912,
+                    identity_epoch: 1,
+                    pre_tx_rect: pre_comp,
+                    pre_tx_accepted_envelope: None,
+                    target_rect: new_comp,
+                    expected_topmost: None,
+                    cross_monitor: false,
+                    on_primary_monitor: true,
+                },
+            ],
+            &[],
+            &[],
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+
+        let _ = rt
+            .queue
+            .finish_active(911, w0[0].tx_id, MoveCompletion::Settled, new_target, now);
+        let GroupTxStepOutcome::DispatchedNextWave { moves: w1, .. } =
+            tx.record_settled(&mut rt, &mut own, 911, w0[0].tx_id, now)
+        else {
+            panic!("expected Wave 1");
+        };
+        let _ = rt.queue.finish_active(
+            912,
+            w1[0].tx_id,
+            MoveCompletion::Settled,
+            rect(20, 0, 300, 900),
+            now,
+        );
+
+        let mut observed = HashMap::new();
+        observed.insert(911, new_target);
+        observed.insert(912, rect(20, 0, 300, 900));
+        let GroupTxStepOutcome::RollbackDispatched { moves: rb0, .. } = tx.record_failed(
+            &mut rt,
+            &mut own,
+            912,
+            w1[0].tx_id,
+            &HashSet::new(),
+            &HashSet::new(),
+            &observed,
+            now,
+        ) else {
+            panic!("expected Rollback Wave 0");
+        };
+
+        // Rollback Wave 0 (912) ITSELF fails and is quarantined: must NOT wedge!
+        let _ = rt.queue.finish_active(
+            912,
+            rb0[0].tx_id,
+            MoveCompletion::Settled,
+            rect(20, 0, 300, 900),
+            now,
+        );
+        let mut quarantined = HashSet::new();
+        quarantined.insert(912);
+        let rb1_step = tx.record_failed(
+            &mut rt,
+            &mut own,
+            912,
+            rb0[0].tx_id,
+            &HashSet::new(),
+            &quarantined,
+            &observed,
+            now,
+        );
+        let GroupTxStepOutcome::RollbackDispatched { moves: rb1, .. } = rb1_step else {
+            panic!("expected Rollback Wave 1 to still dispatch, got {rb1_step:?}");
+        };
+        assert_eq!(rb1[0].hwnd, 911);
+        let _ = rt
+            .queue
+            .finish_active(911, rb1[0].tx_id, MoveCompletion::Settled, pre_target, now);
+        let done = tx.record_settled(&mut rt, &mut own, 911, rb1[0].tx_id, now);
+        assert!(matches!(done, GroupTxStepOutcome::RolledBack { .. }));
+        assert_eq!(tx.phase, GroupTxPhase::Failed);
+        // Quarantined 912 remains protected; non-quarantined newly-claimed 911 is released.
+        assert!(own.is_dock_protected(912));
+        assert!(!own.is_dock_protected(911));
+        assert!(rt.relative_occupied_rects.is_empty());
     }
 }

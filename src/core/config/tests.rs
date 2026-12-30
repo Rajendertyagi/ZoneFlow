@@ -1173,3 +1173,47 @@ fn v4_roundtrip_and_strict_validation_rules() {
     }
     assert!(bad.validate_strict().is_err());
 }
+
+#[test]
+fn utf8_bom_future_schema_and_v3_backup_guards_hold() {
+    let dir = std::env::temp_dir().join(format!(
+        "zoneflow_bom_guard_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. UTF-8 BOM prefixed v99 future-schema config must load in read-only mode
+    //    and refuse overwrite even if a caller passes a v4 AppConfig.
+    let future_path = dir.join("future_bom.json");
+    let mut future_bytes = vec![0xEF, 0xBB, 0xBF];
+    future_bytes.extend_from_slice(br#"{"schema_version": 99, "future_field": "keep_me"}"#);
+    std::fs::write(&future_path, &future_bytes).unwrap();
+
+    let loaded = load_config_from(&future_path);
+    assert!(loaded.future_schema_readonly);
+    assert_eq!(loaded.schema_version, 99);
+    assert!(save_config_to(&future_path, &AppConfig::default()).is_err());
+    assert_eq!(std::fs::read(&future_path).unwrap(), future_bytes);
+
+    // 2. UTF-8 BOM prefixed v3 config must trigger .v3.backup creation on save.
+    let v3_path = dir.join("v3_bom.json");
+    let mut v3_bytes = vec![0xEF, 0xBB, 0xBF];
+    v3_bytes.extend_from_slice(br#"{"schema_version": 3}"#);
+    std::fs::write(&v3_path, &v3_bytes).unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.schema_version = SCHEMA_VERSION;
+    save_config_to(&v3_path, &cfg).unwrap();
+    let v3_backup = dir.join("v3_bom.json.v3.backup");
+    assert!(
+        v3_backup.exists(),
+        "expected .v3.backup for BOM-prefixed v3 config"
+    );
+    assert_eq!(std::fs::read(&v3_backup).unwrap(), v3_bytes);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
