@@ -767,20 +767,11 @@ impl Inner {
         // Fix 4: a disk reload likewise abandons deferred last-zone
         // mutations (guarded reload + pending clear).
         self.reload_last_zones_guarded();
-        // Reset applied dock snapshot and advance apply_epoch so no stale
-        // pre-reload transaction can promote over the reloaded config (§7.2).
-        self.dock_runtime.bump_apply_epoch();
-        self.dock_runtime.pending_apply_slots.clear();
-        self.dock_runtime.pending_apply_removals.clear();
-        self.dock_runtime.ready_apply_txs.clear();
-        self.dock_runtime.applied_dock_global = self.draft.dock.clone();
-        self.dock_runtime.applied_dock_slots.clear();
-        for slot in &self.draft.dock.slots {
-            self.dock_runtime
-                .applied_dock_slots
-                .insert(slot.id.clone(), slot.clone());
-        }
-        self.dock_runtime.mark_native_sync_dirty();
+        // Stage a new Apply epoch against the reloaded dock config so live docks
+        // can be reconciled (removed slots detached, modified slots relayouted)
+        // without allowing any pre-reload transaction to promote (§7.2).
+        let reloaded_dock = self.draft.dock.clone();
+        self.begin_dock_apply_epoch(&reloaded_dock);
     }
 
     /// Authoritative zone geometry + short labels for the selected profile.
@@ -1140,6 +1131,47 @@ impl Inner {
         Ok(DockGeometrySaveOutcome::Saved)
     }
 
+    /// Persist ONLY the learned floating rect for `slot_id` when
+    /// `remember_floating_rect` is enabled, updating `Applied`, `Draft` (if
+    /// unchanged from pre-undock Applied), and `Saved` baseline without saving
+    /// unrelated dirty Draft edits.
+    pub fn save_dock_floating_rect_only(
+        &mut self,
+        slot_id: &str,
+        floating_rect: crate::core::engine_core::Rect,
+    ) -> Result<DockGeometrySaveOutcome, String> {
+        let dto = RectDto::from(&floating_rect);
+        let pre_applied = self
+            .dock_runtime
+            .applied_dock_slots
+            .get(slot_id)
+            .and_then(|s| s.saved_floating_rect);
+
+        if let Some(applied_slot) = self.dock_runtime.applied_dock_slots.get_mut(slot_id) {
+            if !applied_slot.remember_floating_rect {
+                return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
+            }
+            applied_slot.saved_floating_rect = Some(dto);
+        }
+
+        if let Some(draft_slot) = self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id) {
+            if draft_slot.remember_floating_rect && draft_slot.saved_floating_rect == pre_applied {
+                draft_slot.saved_floating_rect = Some(dto);
+                self.bump_draft_rev();
+            }
+        }
+
+        let mut saved = self.saved_baseline_config()?;
+        let Some(saved_slot) = saved.dock.slots.iter_mut().find(|s| s.id == slot_id) else {
+            return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
+        };
+        if !saved_slot.remember_floating_rect {
+            return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
+        }
+        saved_slot.saved_floating_rect = Some(dto);
+        self.persist_patched_saved(&saved)?;
+        Ok(DockGeometrySaveOutcome::Saved)
+    }
     /// Build the full `GET /api/state` snapshot. `work_area`, the shared
     /// `hotkey_failures` slot and the registry-derived `auto_start_registered`
     /// flag are supplied by the caller (the worker reads the area from

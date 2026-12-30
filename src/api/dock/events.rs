@@ -226,7 +226,13 @@ pub fn finalize_user_movesize(
     let drag_threshold = dock_cfg.drag_undock_threshold_px.max(1);
     let edge_dist = edge_drag_away_distance_px(side, raw_work_area, observed_visible);
 
+    let allow_drag_undock = slot_cfg.as_ref().is_none_or(|c| c.drag_to_undock);
     if edge_dist > drag_threshold {
+        if !allow_drag_undock {
+            return Some(UserMoveSizeOutcome::SnapBack {
+                slot_id: slot_id.to_string(),
+            });
+        }
         // Titlebar drag-away -> cleanly undock without snapping back, save floating rect if
         // configured, and latch `auto_reattach_suppressed = true`.
         let remember_floating = slot_cfg.as_ref().is_some_and(|c| c.remember_floating_rect);
@@ -540,24 +546,27 @@ where
 /// Evaluate delayed minimize/restore verification polls (`40 ms` poll, `600 ms` deadline, §5.3).
 ///
 /// Returns `(relayout_needed, state_changed)`.
-pub fn step_visibility_transitions<FVis>(
+pub fn step_visibility_transitions<FVis, FId>(
     runtime: &mut DockRuntime,
     ownership: &mut DockOwnershipRegistry,
     raw_work_area: Rect,
     now: Instant,
     mut probe_visibility: FVis,
+    mut verify_identity: FId,
 ) -> (bool, bool)
 where
     FVis: FnMut(isize) -> (bool, bool, bool),
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
 {
-    let due_slots: Vec<(String, isize, u64, PendingVisibilityTransition)> = runtime
+    let due_slots: Vec<(String, WindowIdentity, u64, PendingVisibilityTransition)> = runtime
         .slots
         .values()
         .filter_map(|s| {
             let pv = s.pending_visibility?;
             if now >= pv.next_poll_at || now >= pv.deadline {
-                s.attached_hwnd()
-                    .map(|h| (s.slot_id.clone(), h, s.identity_epoch, pv))
+                s.attached_identity
+                    .clone()
+                    .map(|id| (s.slot_id.clone(), id, s.identity_epoch, pv))
             } else {
                 None
             }
@@ -567,8 +576,42 @@ where
     let mut relayout_needed = false;
     let mut state_changed = false;
 
-    for (slot_id, hwnd, identity_epoch, pv) in due_slots {
-        let (is_window, _is_visible, is_iconic) = probe_visibility(hwnd);
+    for (slot_id, identity, identity_epoch, pv) in due_slots {
+        let hwnd = identity.hwnd;
+        // Verify full window identity BEFORE mutating slot visibility state so
+        // a recycled HWND can never masquerade as the previously docked window.
+        match verify_identity(&identity) {
+            IdentityVerification::ConfirmedGoneOrReplaced => {
+                if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                    slot.pending_visibility = None;
+                }
+                if handle_identity_verification(
+                    runtime,
+                    ownership,
+                    raw_work_area,
+                    hwnd,
+                    identity_epoch,
+                    IdentityVerification::ConfirmedGoneOrReplaced,
+                ) {
+                    relayout_needed = true;
+                    state_changed = true;
+                }
+                continue;
+            }
+            IdentityVerification::QueryFailure => {
+                if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                    if now >= pv.deadline {
+                        slot.pending_visibility = None;
+                    } else if let Some(ref mut cur) = slot.pending_visibility {
+                        cur.next_poll_at = (now + VISIBILITY_POLL_INTERVAL).min(cur.deadline);
+                    }
+                }
+                continue;
+            }
+            IdentityVerification::Match => {}
+        }
+
+        let (is_window, is_visible, is_iconic) = probe_visibility(hwnd);
         if !is_window {
             if let Some(slot) = runtime.slots.get_mut(&slot_id) {
                 slot.pending_visibility = None;
@@ -587,7 +630,10 @@ where
             continue;
         }
 
-        let reached = is_iconic == pv.expected_iconic;
+        // Treat both iconic (minimized) and hidden (`!is_visible`, e.g. hide-to-tray)
+        // windows as non-occupying so reservations are never held for invisible windows.
+        let effectively_hidden = is_iconic || !is_visible;
+        let reached = effectively_hidden == pv.expected_iconic;
         let expired = now >= pv.deadline;
         if !reached && !expired {
             if let Some(slot) = runtime.slots.get_mut(&slot_id) {
@@ -599,10 +645,10 @@ where
         }
 
         // Reached target state OR 600 ms deadline expired: clear poll (zero wakeup leak)
-        // and reconcile from actual observed `is_iconic`.
+        // and reconcile from actual observed `effectively_hidden`.
         if let Some(slot) = runtime.slots.get_mut(&slot_id) {
             slot.pending_visibility = None;
-            if is_iconic {
+            if effectively_hidden {
                 if slot.status != DockSlotStatus::Minimized {
                     slot.status = DockSlotStatus::Minimized;
                     runtime

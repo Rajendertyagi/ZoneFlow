@@ -2,7 +2,7 @@
 
 use super::{
     bad_request, enable_and_reapply, guard_dirty, inactive_result, not_found, ok,
-    sync_native_after_draft_restore, CommandContext,
+    reconcile_live_docks_for_config, sync_native_after_draft_restore, CommandContext,
 };
 use crate::api::dto::{ApplyIntent, ApplyResultDto, PreviewDto, ZoneOutcomeDto, ZoneOutcomeStatus};
 use crate::api::state::Inner;
@@ -387,6 +387,16 @@ pub(super) fn profile_apply(
     // native-side) land in the snapshot log Console channel
     // (Task 4.3-C); per-zone failures already surface via
     // last_apply + bridge toast (Task 4.1).
+    let next_dock = inner.draft.dock.clone();
+    reconcile_live_docks_for_config(
+        inner,
+        &ctx.notifier,
+        &ctx.shutdown,
+        &next_dock,
+        false,
+        std::time::Instant::now(),
+        true,
+    );
     let result = match apply_profile(inner, &name, false) {
         Ok(result) => result,
         Err(e) => {
@@ -414,6 +424,16 @@ pub(super) fn apply(
         inner.record_apply_inactive();
         return Ok(inactive_result(inner));
     }
+    let next_dock = inner.draft.dock.clone();
+    reconcile_live_docks_for_config(
+        inner,
+        &ctx.notifier,
+        &ctx.shutdown,
+        &next_dock,
+        false,
+        std::time::Instant::now(),
+        true,
+    );
     let name = inner.selected_profile.clone();
     let result = apply_profile(inner, &name, false)?;
     // Apply changes the applied dimension; refresh the tray checkmark
@@ -432,6 +452,16 @@ pub(super) fn launch_arrange(
         inner.record_apply_inactive();
         return Ok(inactive_result(inner));
     }
+    let next_dock = inner.draft.dock.clone();
+    reconcile_live_docks_for_config(
+        inner,
+        &ctx.notifier,
+        &ctx.shutdown,
+        &next_dock,
+        true,
+        std::time::Instant::now(),
+        true,
+    );
     let name = inner.selected_profile.clone();
     let result = apply_profile(inner, &name, true)?;
     ctx.notifier.rebuild_menu(inner.tray_menu_state());

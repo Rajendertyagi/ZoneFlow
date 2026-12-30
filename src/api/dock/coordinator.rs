@@ -164,6 +164,51 @@ pub fn enqueue_slot_move(
     )
 }
 
+/// Bind a window identity and capture [`OriginalWindowState`] ONCE for a slot
+/// without dispatching a standalone uncoordinated move — callers immediately
+/// dispatch coordinated placement through [`super::relayout::plan_and_dispatch_relayout`].
+pub fn bind_slot_window(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    slot_id: &str,
+    identity: WindowIdentity,
+    original_state: OriginalWindowState,
+    now: Instant,
+) -> Result<u64, String> {
+    if runtime.is_shutting_down() {
+        return Err("shutdown_in_progress".into());
+    }
+    if !runtime.slots.contains_key(slot_id) {
+        return Err(format!("unknown dock slot: {slot_id}"));
+    }
+    let hwnd = identity.hwnd;
+    ownership.claim_tentative(hwnd, slot_id, false)?;
+
+    let epoch = runtime
+        .slots
+        .get(slot_id)
+        .filter(|s| s.attached_identity.as_ref() == Some(&identity) && s.identity_epoch != 0)
+        .map(|s| s.identity_epoch)
+        .unwrap_or_else(|| runtime.next_identity_epoch());
+
+    runtime.capture_original_state_once(hwnd, epoch, original_state);
+    runtime.record_transaction_identity(hwnd, epoch, slot_id.to_string(), identity.clone());
+
+    if let Some(slot) = runtime.slots.get_mut(slot_id) {
+        slot.attached_identity = Some(identity);
+        slot.identity_epoch = epoch;
+        if slot.status != DockSlotStatus::Quarantined {
+            slot.status = DockSlotStatus::RelayoutInFlight;
+        }
+        slot.last_error = None;
+        slot.last_programmatic_move_at = Some(now);
+        slot.auto_reattach_suppressed = false;
+        slot.startup_match_deadline = None;
+    }
+    runtime.mark_native_sync_dirty();
+    Ok(epoch)
+}
+
 /// Serialized Attach for a slot: claims tentative ownership, captures
 /// [`OriginalWindowState`] ONCE per managed lifecycle (preserving it across rapid
 /// attach -> detach -> attach transitions), and enqueues the placement through

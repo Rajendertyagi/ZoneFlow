@@ -3,7 +3,7 @@
 use super::profiles::apply_profile;
 use super::{
     enable_and_reapply, guard_dirty, inactive_result, not_found, ok,
-    sync_native_after_draft_restore, CommandContext,
+    reconcile_live_docks_for_config, sync_native_after_draft_restore, CommandContext,
 };
 use crate::api::state::Inner;
 use crate::api::ApiError;
@@ -58,6 +58,16 @@ pub(super) fn handle_action(
                 inner.record_apply_inactive();
                 return Ok(inactive_result(inner));
             }
+            let next_dock = inner.draft.dock.clone();
+            reconcile_live_docks_for_config(
+                inner,
+                &ctx.notifier,
+                &ctx.shutdown,
+                &next_dock,
+                false,
+                std::time::Instant::now(),
+                true,
+            );
             let result = match apply_profile(inner, &name, false) {
                 Ok(result) => result,
                 Err(e) => {
@@ -95,6 +105,16 @@ pub(super) fn handle_action(
         }
         Action::Reload => {
             inner.reload_from_disk();
+            let reloaded_dock = inner.draft.dock.clone();
+            reconcile_live_docks_for_config(
+                inner,
+                &ctx.notifier,
+                &ctx.shutdown,
+                &reloaded_dock,
+                true,
+                std::time::Instant::now(),
+                false,
+            );
             // A disk reload can change profiles, hotkeys and settings, so push
             // every full-state refresh the native side caches (§3.3 step 4).
             sync_native_after_draft_restore(inner, &ctx.notifier);
@@ -242,6 +262,16 @@ pub(super) fn handle_action(
                 inner.log("info", "Startup auto-apply skipped: unsaved changes");
                 return ok();
             }
+            let next_dock = inner.draft.dock.clone();
+            reconcile_live_docks_for_config(
+                inner,
+                &ctx.notifier,
+                &ctx.shutdown,
+                &next_dock,
+                true,
+                std::time::Instant::now(),
+                true,
+            );
             let name = inner.selected_profile.clone();
             let result = match apply_profile(inner, &name, true) {
                 Ok(result) => result,

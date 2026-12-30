@@ -54,15 +54,17 @@ thread_local! {
     /// pre-filters `EVENT_OBJECT_LOCATIONCHANGE` with zero locks and zero Win32 calls.
     static DOCK_TRACKED_HWNDS: RefCell<HashMap<isize, u64>> =
         RefCell::new(HashMap::new());
-    /// Store-only bounded geometry buffer (`EVENT_OBJECT_LOCATIONCHANGE` only).
-    static WIN_EVENT_GEOMETRY_PENDING: RefCell<Vec<isize>> =
+    /// Store-only bounded geometry buffer (`EVENT_OBJECT_LOCATIONCHANGE` only):
+    /// stores `(hwnd, captured_binding_epoch)` at WinEvent capture time so a later
+    /// `sync_dock_native_state()` can never re-stamp stale events with a newer epoch.
+    static WIN_EVENT_GEOMETRY_PENDING: RefCell<Vec<(isize, u64)>> =
         const { RefCell::new(Vec::new()) };
     /// Store-only latch set when `WIN_EVENT_GEOMETRY_PENDING` overflows.
     static WIN_EVENT_GEOMETRY_OVERFLOW: Cell<bool> = const { Cell::new(false) };
-    /// Store-only bounded lifecycle buffer (`SHOW`, `DESTROY`, `MOVESIZE*`, `MINIMIZE*`).
-    static WIN_EVENT_LIFECYCLE_PENDING: RefCell<VecDeque<(isize, u32, Instant)>> =
+    /// Store-only bounded lifecycle buffer (`SHOW`, `DESTROY`, `MOVESIZE*`, `MINIMIZE*`):
+    /// stores `(hwnd, event, at, captured_binding_epoch)` at capture time.
+    static WIN_EVENT_LIFECYCLE_PENDING: RefCell<VecDeque<(isize, u32, Instant, u64)>> =
         const { RefCell::new(VecDeque::new()) };
-    /// Store-only latch set when `WIN_EVENT_LIFECYCLE_PENDING` overflows.
     static WIN_EVENT_LIFECYCLE_OVERFLOW: Cell<bool> = const { Cell::new(false) };
     /// Store-only latch set by `overlay_wndproc` on display/work-area/DPI changes.
     static WORK_AREA_CHANGED_PENDING: Cell<bool> = const { Cell::new(false) };
@@ -110,13 +112,14 @@ unsafe extern "system" fn win_event_proc(
         }
         guard.set(true);
         let raw_hwnd = hwnd.0 as isize;
+        let captured_epoch = DOCK_TRACKED_HWNDS.with(|t| {
+            t.try_borrow()
+                .ok()
+                .and_then(|m| m.get(&raw_hwnd).copied())
+                .unwrap_or(0)
+        });
         if event == EVENT_OBJECT_LOCATIONCHANGE {
-            let tracked = DOCK_TRACKED_HWNDS.with(|t| {
-                t.try_borrow()
-                    .map(|m| m.contains_key(&raw_hwnd))
-                    .unwrap_or(false)
-            });
-            if tracked {
+            if captured_epoch > 0 {
                 WIN_EVENT_GEOMETRY_PENDING.with(|pending| {
                     if let Ok(mut v) = pending.try_borrow_mut() {
                         if v.len() >= WIN_EVENT_GEOMETRY_PENDING_CAP {
@@ -124,7 +127,7 @@ unsafe extern "system" fn win_event_proc(
                             v.drain(..drop_n);
                             WIN_EVENT_GEOMETRY_OVERFLOW.with(|ov| ov.set(true));
                         }
-                        v.push(raw_hwnd);
+                        v.push((raw_hwnd, captured_epoch));
                     }
                 });
             }
@@ -133,8 +136,9 @@ unsafe extern "system" fn win_event_proc(
                 if let Ok(mut q) = pending.try_borrow_mut() {
                     if q.len() >= WIN_EVENT_LIFECYCLE_PENDING_CAP {
                         // Prefer evicting oldest non-DESTROY; if all are DESTROY, evict oldest DESTROY.
-                        if let Some(pos) =
-                            q.iter().position(|(_, ev, _)| *ev != EVENT_OBJECT_DESTROY)
+                        if let Some(pos) = q
+                            .iter()
+                            .position(|(_, ev, _, _)| *ev != EVENT_OBJECT_DESTROY)
                         {
                             q.remove(pos);
                         } else {
@@ -142,7 +146,7 @@ unsafe extern "system" fn win_event_proc(
                         }
                         WIN_EVENT_LIFECYCLE_OVERFLOW.with(|ov| ov.set(true));
                     }
-                    q.push_back((raw_hwnd, event, Instant::now()));
+                    q.push_back((raw_hwnd, event, Instant::now(), captured_epoch));
                 }
             });
         }
@@ -287,23 +291,32 @@ impl DockEventProducer {
         self.tracked_hwnds.get(&hwnd).copied()
     }
 
+    #[cfg(test)]
     pub fn record_geometry(&mut self, hwnd: isize) {
-        let Some(&binding_epoch) = self.tracked_hwnds.get(&hwnd) else {
+        if let Some(&binding_epoch) = self.tracked_hwnds.get(&hwnd) {
+            self.record_geometry_with_epoch(hwnd, binding_epoch);
+        }
+    }
+
+    /// Record a geometry update stamped with its capture-time `captured_epoch`.
+    /// Drops stale events whose capture-time epoch no longer matches the current
+    /// tracked binding epoch for `hwnd`.
+    pub fn record_geometry_with_epoch(&mut self, hwnd: isize, captured_epoch: u64) {
+        if captured_epoch == 0 || self.tracked_hwnds.get(&hwnd).copied() != Some(captured_epoch) {
             return;
-        };
+        }
         if let std::collections::hash_map::Entry::Occupied(mut e) =
             self.pending_geometry.entry(hwnd)
         {
-            e.insert(binding_epoch);
+            e.insert(captured_epoch);
             return;
         }
         if self.pending_geometry.len() >= DOCK_GEOMETRY_LOCAL_CAP {
             self.pending_reconcile.geometry_overflow = true;
             return;
         }
-        self.pending_geometry.insert(hwnd, binding_epoch);
+        self.pending_geometry.insert(hwnd, captured_epoch);
     }
-
     pub fn record_geometry_overflow(&mut self) {
         self.pending_reconcile.geometry_overflow = true;
     }
@@ -845,9 +858,10 @@ impl NativeLoop {
         if WIN_EVENT_GEOMETRY_OVERFLOW.with(|ov| ov.replace(false)) {
             self.dock_producer.record_geometry_overflow();
         }
-        let geo_hwnds = WIN_EVENT_GEOMETRY_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
-        for hwnd in geo_hwnds {
-            self.dock_producer.record_geometry(hwnd);
+        let geo_events = WIN_EVENT_GEOMETRY_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        for (hwnd, captured_epoch) in geo_events {
+            self.dock_producer
+                .record_geometry_with_epoch(hwnd, captured_epoch);
         }
 
         // 4. Drain store-only lifecycle buffer (`SHOW`, `DESTROY`, `MOVESIZE*`, `MINIMIZE*`).
@@ -856,54 +870,54 @@ impl NativeLoop {
         }
         let events = WIN_EVENT_LIFECYCLE_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
         let now = Instant::now();
-        for (hwnd, event, at) in events {
+        for (hwnd, event, at, captured_epoch) in events {
+            let epoch_matches = captured_epoch > 0
+                && self.dock_producer.tracked_binding_epoch(hwnd) == Some(captured_epoch);
             match event {
                 EVENT_OBJECT_SHOW => self.show_debounce.observe(hwnd, at),
                 EVENT_SYSTEM_MOVESIZESTART => {
-                    if let Some(binding_epoch) = self.dock_producer.tracked_binding_epoch(hwnd) {
+                    if epoch_matches {
                         self.dock_producer
                             .record_lifecycle(DockLifecycleEvent::MoveSizeStart {
                                 hwnd,
-                                binding_epoch,
+                                binding_epoch: captured_epoch,
                             });
                     }
                     self.on_move_size_start(hwnd, cmd_tx);
                 }
                 EVENT_SYSTEM_MOVESIZEEND => {
-                    if let Some(binding_epoch) = self.dock_producer.tracked_binding_epoch(hwnd) {
+                    if epoch_matches {
                         self.dock_producer
                             .record_lifecycle(DockLifecycleEvent::MoveSizeEnd {
                                 hwnd,
-                                binding_epoch,
+                                binding_epoch: captured_epoch,
                             });
                     }
                 }
                 EVENT_SYSTEM_MINIMIZESTART => {
-                    if let Some(binding_epoch) = self.dock_producer.tracked_binding_epoch(hwnd) {
+                    if epoch_matches {
                         self.dock_producer
                             .record_lifecycle(DockLifecycleEvent::MinimizeStart {
                                 hwnd,
-                                binding_epoch,
+                                binding_epoch: captured_epoch,
                             });
                     }
                 }
                 EVENT_SYSTEM_MINIMIZEEND => {
-                    if let Some(binding_epoch) = self.dock_producer.tracked_binding_epoch(hwnd) {
+                    if epoch_matches {
                         self.dock_producer
                             .record_lifecycle(DockLifecycleEvent::MinimizeEnd {
                                 hwnd,
-                                binding_epoch,
+                                binding_epoch: captured_epoch,
                             });
                     }
                 }
-                EVENT_OBJECT_DESTROY => {
-                    if let Some(binding_epoch) = self.dock_producer.tracked_binding_epoch(hwnd) {
-                        self.dock_producer
-                            .record_lifecycle(DockLifecycleEvent::Destroyed {
-                                hwnd,
-                                binding_epoch,
-                            });
-                    }
+                EVENT_OBJECT_DESTROY if epoch_matches => {
+                    self.dock_producer
+                        .record_lifecycle(DockLifecycleEvent::Destroyed {
+                            hwnd,
+                            binding_epoch: captured_epoch,
+                        });
                 }
                 _ => {}
             }
@@ -1136,5 +1150,38 @@ mod lifecycle_eviction_tests {
                 auto_snap_eligible: true,
             })
         );
+    }
+
+    #[test]
+    fn stale_win_event_captured_before_reattach_is_rejected_after_sync() {
+        let mut prod = DockEventProducer::default();
+        // Window 555 is initially synced at binding epoch 1.
+        let mut snap1 = crate::platform::native::DockNativeSyncSnapshot {
+            state_gen: 1,
+            ..Default::default()
+        };
+        snap1.tracked_hwnds.insert(555, 1);
+        prod.apply_sync(&snap1);
+        assert_eq!(prod.tracked_binding_epoch(555), Some(1));
+
+        // Simulate a reattach bumping hwnd 555 to binding epoch 2.
+        let mut snap2 = crate::platform::native::DockNativeSyncSnapshot {
+            state_gen: 2,
+            ..Default::default()
+        };
+        snap2.tracked_hwnds.insert(555, 2);
+        prod.apply_sync(&snap2);
+        assert_eq!(prod.tracked_binding_epoch(555), Some(2));
+
+        // A stale geometry event captured at epoch 1 MUST be rejected (never re-stamped with epoch 2).
+        prod.record_geometry_with_epoch(555, 1);
+        assert!(
+            prod.pending_geometry.is_empty(),
+            "stale geometry event captured before reattach must be dropped"
+        );
+
+        // Fresh geometry event captured at epoch 2 IS accepted with epoch 2.
+        prod.record_geometry_with_epoch(555, 2);
+        assert_eq!(prod.pending_geometry.get(&555), Some(&2));
     }
 }

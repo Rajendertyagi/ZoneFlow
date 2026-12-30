@@ -107,6 +107,30 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
     runtime.begin_shutdown();
 
     let mut summary = ShutdownReleaseSummary::default();
+
+    // Respect `DockConfig::restore_on_exit`: when disabled, release dock
+    // ownership and reservations cleanly without restoring/moving windows.
+    if !runtime.applied_dock_global.restore_on_exit {
+        let attached_hwnds: Vec<isize> = runtime
+            .slots
+            .values()
+            .filter_map(|s| s.attached_hwnd())
+            .collect();
+        for hwnd in attached_hwnds {
+            ownership.release_hwnd(hwnd);
+        }
+        for slot in runtime.slots.values_mut() {
+            slot.attached_identity = None;
+            slot.last_landed_rect = None;
+            slot.last_landed_generation = None;
+            slot.status = super::DockSlotStatus::Disabled;
+        }
+        runtime.committed_reservations.clear();
+        runtime.occupied_exclusions.clear();
+        runtime.mark_native_sync_dirty();
+        return summary;
+    }
+
     let total_deadline = ops.now() + SHUTDOWN_TOTAL_BUDGET;
 
     let mut targets: Vec<(String, WindowIdentity, u64)> = runtime
@@ -176,19 +200,11 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
             .or_else(|| runtime.slots.get(&slot_id).and_then(|s| s.last_landed_rect))
             .unwrap_or(raw_work_area);
 
-        // If a non-restore move is still active on this HWND, clear it before enqueuing
-        // the shutdown restore so restoration can proceed immediately under the 250ms cap.
-        if let Some(active) = runtime.queue.active(hwnd).cloned() {
-            if !active.kind.is_restore() {
-                let _ = runtime.queue.clear_if_identity_gone_scoped(
-                    hwnd,
-                    active.tx_id,
-                    active.identity_epoch,
-                    false,
-                );
-            }
-        }
-
+        // Preserve Milestone 1 per-HWND serialization: NEVER clear an active
+        // transaction without confirmed identity disappearance. If an earlier
+        // move is still active on `hwnd`, `detach_slot_with_kind` queues
+        // `DetachRestore` behind it and `step_verifications` promotes it as
+        // soon as the active transaction settles.
         let dispatched = match detach_slot_with_kind(
             runtime,
             &slot_id,
@@ -198,7 +214,7 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
             now,
         ) {
             Ok(Some(mv)) => Some(mv),
-            Ok(None) => runtime.queue.active(hwnd).cloned(),
+            Ok(None) => None,
             Err(e) => {
                 tracing::warn!(
                     slot_id = %slot_id,
@@ -218,6 +234,7 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
 
         let win_deadline = (now + SHUTDOWN_PER_WINDOW_BUDGET).min(total_deadline);
         let mut settled = false;
+        let mut quarantined = false;
         loop {
             let tick_now = ops.now();
             let step = step_verifications(
@@ -230,13 +247,34 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
             );
             for action in step.actions {
                 match action {
+                    DockDispatchAction::DispatchMove(mv)
+                        if mv.hwnd == hwnd && mv.kind.is_restore() =>
+                    {
+                        let orig = runtime.original_state(mv.hwnd, mv.identity_epoch).copied();
+                        ops.dispatch_restore(mv.hwnd, orig.as_ref(), mv.desired_visible);
+                    }
                     DockDispatchAction::RetryMove {
                         hwnd: retry_hwnd,
                         next_outer,
                         ..
                     } if retry_hwnd == hwnd => {
-                        let orig = runtime.original_state(hwnd, identity_epoch).copied();
-                        ops.dispatch_restore(hwnd, orig.as_ref(), next_outer);
+                        if runtime
+                            .queue
+                            .active(hwnd)
+                            .is_some_and(|m| m.kind.is_restore())
+                        {
+                            let orig = runtime.original_state(hwnd, identity_epoch).copied();
+                            ops.dispatch_restore(hwnd, orig.as_ref(), next_outer);
+                        }
+                    }
+                    DockDispatchAction::MoveQuarantined { hwnd: q_hwnd, .. } if q_hwnd == hwnd => {
+                        tracing::warn!(
+                            slot_id = %slot_id,
+                            hwnd,
+                            "shutdown dock release stopping for window that entered quarantine"
+                        );
+                        summary.skipped += 1;
+                        quarantined = true;
                     }
                     DockDispatchAction::DetachCompleted {
                         hwnd: done_hwnd, ..
@@ -252,6 +290,9 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                     }
                     _ => {}
                 }
+            }
+            if quarantined {
+                break;
             }
             if settled || !ownership.is_dock_protected(hwnd) {
                 if !settled {

@@ -130,6 +130,12 @@ trait DockWorkerOps {
     ) -> bool {
         false
     }
+    fn launch_dock_slot(
+        &mut self,
+        _slot: &crate::core::config::DockSlotConfig,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 struct ProdDockWorkerOps;
@@ -255,6 +261,13 @@ impl DockWorkerOps for ProdDockWorkerOps {
             Some(slot_id),
             now,
         )
+    }
+
+    fn launch_dock_slot(
+        &mut self,
+        slot: &crate::core::config::DockSlotConfig,
+    ) -> Result<(), String> {
+        crate::platform::win32::launch_dock_target(&slot.target)
     }
 }
 
@@ -623,7 +636,14 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                         .update_slot_requested_px(&slot_id, landed_px);
                     need_replan = true;
                 }
-                UserMoveSizeOutcome::Undocked { .. } | UserMoveSizeOutcome::SnapBack { .. } => {
+                UserMoveSizeOutcome::Undocked {
+                    slot_id,
+                    floating_rect,
+                } => {
+                    let _ = inner.save_dock_floating_rect_only(&slot_id, floating_rect);
+                    need_replan = true;
+                }
+                UserMoveSizeOutcome::SnapBack { .. } => {
                     need_replan = true;
                 }
             }
@@ -641,6 +661,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
             raw_area,
             now,
             |h| ops.probe_visibility(h),
+            |id| ops.verify_identity(id),
         );
         if vis_changed {
             state_changed = true;
@@ -689,10 +710,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
             dispatched_busy = true;
             state_changed = true;
         }
-        if dispatched_busy
-            && inner.dock_runtime.last_requests.len() > 1
-            && !shutdown.is_shutting_down()
-            && !inner.dock_runtime.is_shutting_down()
+        if dispatched_busy && !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down()
         {
             replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
             reservations_changed = true;
@@ -734,6 +752,28 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
 
     if !shutdown.is_shutting_down()
         && !inner.dock_runtime.is_shutting_down()
+        && reservations_changed
+        && inner.dock_runtime.in_flight_by_gen.is_empty()
+    {
+        let current_effective = inner.effective_work_area();
+        let last_effective = inner
+            .dock_runtime
+            .last_retiled_effective_area
+            .unwrap_or(raw_area);
+        if current_effective != last_effective {
+            inner.dock_runtime.last_retiled_effective_area = Some(current_effective);
+            if inner.applied_dock_config().auto_retile_on_dock_change
+                && inner.layout_enabled
+                && inner.dock_runtime.deferred_tiling_op.is_none()
+            {
+                inner.dock_runtime.deferred_tiling_op =
+                    Some(crate::api::dock::DeferredTilingOp::Retile);
+            }
+        }
+    }
+
+    if !shutdown.is_shutting_down()
+        && !inner.dock_runtime.is_shutting_down()
         && inner.dock_runtime.deferred_tiling_op.is_some()
     {
         if let Ok(area) = inner.effective_work_area_for_tiling() {
@@ -755,6 +795,73 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     }
     // Always publish any pending native dock state/acks even if no SSE state change fired.
     publish_dock_native_sync_if_needed(inner, notifier);
+}
+
+/// Initialize enabled Applied dock slots on worker startup (§6.2):
+/// seeds slot state & requests, attaches already-running matching windows for
+/// `auto_attach_on_startup || auto_launch_on_startup` slots, launches missing
+/// `auto_launch_on_startup` targets, and arms `startup_match_deadline`.
+fn initialize_dock_startup_with<O: DockWorkerOps>(
+    inner: &mut Inner,
+    notifier: &NativeNotifier,
+    shutdown: &ShutdownHandle,
+    now: Instant,
+    ops: &mut O,
+) {
+    if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+        return;
+    }
+    let applied_cfg = inner.applied_dock_config();
+    if !applied_cfg.enabled {
+        return;
+    }
+    let raw = inner.raw_work_area();
+    for slot_cfg in &applied_cfg.slots {
+        if !slot_cfg.enabled {
+            continue;
+        }
+        let _ = inner.dock_runtime.ensure_slot_and_request(slot_cfg, raw);
+    }
+    for slot_cfg in &applied_cfg.slots {
+        if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+            inner.dock_runtime.begin_shutdown();
+            break;
+        }
+        if !slot_cfg.enabled {
+            continue;
+        }
+        if !slot_cfg.auto_attach_on_startup && !slot_cfg.auto_launch_on_startup {
+            continue;
+        }
+        let already_attached = inner
+            .dock_runtime
+            .slots
+            .get(&slot_cfg.id)
+            .is_some_and(|s| s.attached_hwnd().is_some());
+        if already_attached {
+            continue;
+        }
+        let claimed = ops.scan_startup_slot(inner, notifier, shutdown, &slot_cfg.id, now);
+        if !claimed && slot_cfg.auto_launch_on_startup {
+            match ops.launch_dock_slot(slot_cfg) {
+                Ok(()) => {
+                    if let Some(slot) = inner.dock_runtime.slots.get_mut(&slot_cfg.id) {
+                        slot.startup_match_deadline =
+                            Some(now + super::dock::STARTUP_MATCH_DEADLINE);
+                        slot.last_error = None;
+                    }
+                }
+                Err(e) => {
+                    if let Some(slot) = inner.dock_runtime.slots.get_mut(&slot_cfg.id) {
+                        slot.last_error = Some(e.clone());
+                    }
+                    tracing::warn!(slot_id = %slot_cfg.id, error = %e, "startup dock target launch failed");
+                }
+            }
+        }
+    }
+    inner.dock_runtime.mark_native_sync_dirty();
+    inner.dock_runtime.mark_sse_state_dirty();
 }
 
 /// Production command worker event loop.
@@ -780,6 +887,7 @@ fn run_worker_loop_with<O: DockWorkerOps>(
     let mut last_synced_applied_zones = inner.applied_zone_rects();
     notifier.sync_unsnap_mirror(&inner.unsnap_cache, last_synced_applied_zones.clone());
     inner.unsnap_cache.mark_synced();
+    initialize_dock_startup_with(&mut inner, &notifier, &shutdown, Instant::now(), ops);
     notifier.sync_dock_protected(inner.dock_protected_hwnds());
     inner.dock_ownership.mark_synced();
     inner.dock_runtime.mark_native_sync_dirty();
@@ -3472,6 +3580,421 @@ mod tests {
             inner.dock_runtime.slots["s-start"].status,
             DockSlotStatus::Attached,
             "successful pre-timeout scan must prevent LaunchTimedOut"
+        );
+    }
+
+    #[test]
+    fn worker_startup_launches_auto_launch_dock_slot_and_arms_deadline() {
+        use crate::core::config::{DockConfig, DockSlotConfig, DockTargetSpec};
+        use crate::core::dock::DockSide;
+        use std::sync::Mutex;
+
+        let mut cfg = default_config();
+        cfg.dock = DockConfig {
+            enabled: true,
+            slots: vec![DockSlotConfig {
+                id: "s-launch".into(),
+                enabled: true,
+                side: DockSide::Right,
+                size_value: 320.0,
+                auto_launch_on_startup: true,
+                target: DockTargetSpec {
+                    exe_path: "C:\\Apps\\Tool.exe".into(),
+                    ..DockTargetSpec::default()
+                },
+                ..DockSlotConfig::default()
+            }],
+            ..DockConfig::default()
+        };
+
+        let inner = Inner::new(cfg);
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (sse_tx, _sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let (sse_stop_tx, _sse_stop_rx) = tokio::sync::watch::channel(false);
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            sse_stop_tx,
+        );
+        let launched = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        struct StartupLaunchOps {
+            launched: Arc<Mutex<Vec<String>>>,
+        }
+        impl DockWorkerOps for StartupLaunchOps {
+            fn observe(&self, _: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+            fn verify_identity(
+                &self,
+                _: &crate::platform::win32::WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _: &crate::core::dock::PendingMove,
+                _: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _: isize,
+                _: crate::core::engine_core::Rect,
+                _: Option<bool>,
+                _: crate::core::dock::MoveKind,
+                _: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _: &mut Inner,
+                _: &NativeNotifier,
+                _: crate::api::dock::DeferredTilingOp,
+                _: crate::core::engine_core::Rect,
+            ) {
+            }
+            fn launch_dock_slot(
+                &mut self,
+                slot: &crate::core::config::DockSlotConfig,
+            ) -> Result<(), String> {
+                self.launched.lock().unwrap().push(slot.id.clone());
+                Ok(())
+            }
+        }
+
+        drop(tx);
+        let mut ops = StartupLaunchOps {
+            launched: launched.clone(),
+        };
+        let final_inner = run_worker_loop_with(
+            rx,
+            inner,
+            sse_tx,
+            notifier,
+            shutdown,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+            &mut ops,
+        );
+
+        assert_eq!(
+            *launched.lock().unwrap(),
+            vec!["s-launch".to_string()],
+            "worker startup must launch auto_launch_on_startup dock slot"
+        );
+        assert!(
+            final_inner.dock_runtime.slots["s-launch"]
+                .startup_match_deadline
+                .is_some(),
+            "worker startup must arm startup_match_deadline after launching"
+        );
+    }
+
+    #[test]
+    fn apply_and_reload_commands_reconcile_live_docks_with_epoch_tracking() {
+        use crate::core::config::{DockConfig, DockSlotConfig};
+        use crate::core::dock::DockSide;
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{OriginalWindowState, WindowIdentity};
+
+        let mut cfg = default_config();
+        cfg.dock = DockConfig {
+            enabled: true,
+            slots: vec![DockSlotConfig {
+                id: "s1".into(),
+                enabled: true,
+                side: DockSide::Left,
+                size_value: 320.0,
+                reserve_space: true,
+                ..DockSlotConfig::default()
+            }],
+            ..DockConfig::default()
+        };
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "zoneflow_apply_reload_dock_{}.json",
+            std::process::id()
+        ));
+        crate::core::config::save_config_to(&tmp_path, &cfg).expect("write initial cfg");
+
+        let mut inner = Inner::new(cfg.clone());
+        inner.save_path = Some(tmp_path.clone());
+        let raw = inner.raw_work_area();
+        let strip = inner
+            .dock_runtime
+            .ensure_slot_and_request(&cfg.dock.slots[0], raw);
+        let id = WindowIdentity {
+            hwnd: 601,
+            pid: 60,
+            process_creation_time: 600,
+            exe_path_normalized: "c:/apps/test.exe".into(),
+            class_name: "TestClass".into(),
+        };
+        let _ = crate::api::dock::coordinator::bind_slot_window(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            "s1",
+            id,
+            OriginalWindowState::from_visible_rect(strip, false, false, false),
+            Instant::now(),
+        )
+        .expect("bind s1");
+        inner.dock_runtime.slots.get_mut("s1").unwrap().status =
+            crate::api::dock::DockSlotStatus::Attached;
+
+        // Modify draft dock width to 440px and save so Apply is clean.
+        inner.draft.dock.slots[0].size_value = 440.0;
+        inner.save().expect("save updated draft");
+
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (sse_tx, _sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let (sse_stop_tx, _sse_stop_rx) = tokio::sync::watch::channel(false);
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            sse_stop_tx,
+        );
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(Command {
+            payload: CommandPayload::Apply {
+                discard_dirty: false,
+            },
+            reply: reply_tx,
+        })
+        .unwrap();
+
+        // Also write a disk config disabling s1 and send Action::Reload.
+        let mut disk_cfg = inner.draft.clone();
+        disk_cfg.dock.slots[0].enabled = false;
+        crate::core::config::save_config_to(&tmp_path, &disk_cfg).expect("write reload cfg");
+        let (reload_tx, reload_rx) = oneshot::channel();
+        tx.send(Command {
+            payload: CommandPayload::Action(crate::platform::system::Action::Reload),
+            reply: reload_tx,
+        })
+        .unwrap();
+        drop(tx);
+
+        struct NoopOps;
+        impl DockWorkerOps for NoopOps {
+            fn observe(&self, _: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+            fn verify_identity(
+                &self,
+                _: &WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _: &crate::core::dock::PendingMove,
+                _: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _: isize,
+                _: Rect,
+                _: Option<bool>,
+                _: crate::core::dock::MoveKind,
+                _: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _: &mut Inner,
+                _: &NativeNotifier,
+                _: crate::api::dock::DeferredTilingOp,
+                _: Rect,
+            ) {
+            }
+        }
+
+        let mut ops = NoopOps;
+        let final_inner = run_worker_loop_with(
+            rx,
+            inner,
+            sse_tx,
+            notifier,
+            shutdown,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+            &mut ops,
+        );
+
+        let _ = reply_rx.blocking_recv();
+        let _ = reload_rx.blocking_recv();
+        assert!(
+            final_inner.dock_runtime.apply_epoch() >= 2,
+            "Apply and Reload must each advance apply_epoch"
+        );
+        assert!(
+            final_inner
+                .dock_runtime
+                .pending_apply_removals
+                .contains_key("s1"),
+            "Reload disabling attached slot s1 must stage pending removal until detach verifies"
+        );
+        assert!(
+            final_inner
+                .dock_runtime
+                .applied_dock_slots
+                .contains_key("s1"),
+            "Reload must not prematurely clear applied_dock_slots before detach verifies"
+        );
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn auto_retile_on_dock_change_triggers_retile_when_effective_work_area_changes() {
+        use crate::core::config::{DockConfig, DockSlotConfig};
+        use crate::core::dock::{DockSide, ObservedWindowState};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{OriginalWindowState, WindowIdentity};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut cfg = default_config();
+        cfg.dock = DockConfig {
+            enabled: true,
+            auto_retile_on_dock_change: true,
+            slots: vec![DockSlotConfig {
+                id: "s1".into(),
+                enabled: true,
+                side: DockSide::Left,
+                size_value: 320.0,
+                gap_px: 0,
+                reserve_space: true,
+                ..DockSlotConfig::default()
+            }],
+            ..DockConfig::default()
+        };
+        let mut inner = Inner::new(cfg);
+        let raw = inner.raw_work_area();
+        let strip = inner
+            .dock_runtime
+            .ensure_slot_and_request(&inner.applied_dock_config().slots[0], raw);
+        let id = WindowIdentity {
+            hwnd: 777,
+            pid: 77,
+            process_creation_time: 777,
+            exe_path_normalized: "c:/apps/test.exe".into(),
+            class_name: "TestClass".into(),
+        };
+        let _ = crate::api::dock::coordinator::bind_slot_window(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            "s1",
+            id,
+            OriginalWindowState::from_visible_rect(strip, false, false, false),
+            t0,
+        )
+        .expect("bind");
+        let reqs = inner.dock_runtime.last_requests.clone();
+        let _ = crate::api::dock::relayout::plan_and_dispatch_relayout(
+            &mut inner.dock_runtime,
+            raw,
+            &reqs,
+            |_| strip,
+            t0,
+        )
+        .expect("relayout");
+
+        let (sse_tx, _sse_rx) = broadcast::channel(16);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let (sse_stop_tx, _sse_stop_rx) = tokio::sync::watch::channel(false);
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            sse_stop_tx,
+        );
+        let mut last_zones = Vec::new();
+        let retile_count = Arc::new(AtomicUsize::new(0));
+
+        struct RetileOps {
+            strip: Rect,
+            retile_count: Arc<AtomicUsize>,
+        }
+        impl DockWorkerOps for RetileOps {
+            fn observe(&self, _: isize) -> Option<ObservedWindowState> {
+                Some(ObservedWindowState {
+                    visible: self.strip,
+                    is_zoomed: false,
+                    is_iconic: false,
+                    is_topmost: false,
+                })
+            }
+            fn verify_identity(
+                &self,
+                _: &WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _: &crate::core::dock::PendingMove,
+                _: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _: isize,
+                _: Rect,
+                _: Option<bool>,
+                _: crate::core::dock::MoveKind,
+                _: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _: &mut Inner,
+                _: &NativeNotifier,
+                op: crate::api::dock::DeferredTilingOp,
+                _: Rect,
+            ) {
+                if matches!(op, crate::api::dock::DeferredTilingOp::Retile) {
+                    self.retile_count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let mut ops = RetileOps {
+            strip,
+            retile_count: retile_count.clone(),
+        };
+        // Two verification ticks settle the move and commit the left reservation, shrinking effective_work_area().
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(60),
+            &mut ops,
+        );
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(120),
+            &mut ops,
+        );
+        assert_eq!(
+            retile_count.load(Ordering::SeqCst),
+            1,
+            "auto_retile_on_dock_change must trigger DeferredTilingOp::Retile when effective_work_area changes"
         );
     }
 }

@@ -151,6 +151,17 @@ where
             .filter(|e| e.apply_epoch > 0 && e.apply_epoch == runtime.apply_epoch())
             .map(|e| e.apply_epoch)
             .unwrap_or(0);
+        let expected_topmost = runtime
+            .pending_apply_slots
+            .get(&placement.slot_id)
+            .filter(|e| e.apply_epoch > 0 && e.apply_epoch == runtime.apply_epoch())
+            .map(|e| e.config.always_on_top)
+            .or_else(|| {
+                runtime
+                    .applied_dock_slots
+                    .get(&placement.slot_id)
+                    .map(|c| c.always_on_top)
+            });
         let dispatched_mv = enqueue_slot_move_with_epoch(
             runtime,
             hwnd,
@@ -159,7 +170,7 @@ where
             placement.rect,
             Some(false),
             Some(false),
-            None,
+            expected_topmost,
             generation,
             identity_epoch,
             apply_epoch,

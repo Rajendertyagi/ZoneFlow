@@ -291,6 +291,10 @@ pub struct DockRuntime {
     /// True when a dock event command mutated visible dock runtime state and
     /// the worker should broadcast `state-changed` SSE after the command settles.
     pub sse_state_dirty: bool,
+    /// Last settled `effective_work_area` observed for `auto_retile_on_dock_change`
+    /// so retile fires once per settled work-area transition rather than comparing
+    /// against an already-shrunk in-flight reservation.
+    pub last_retiled_effective_area: Option<Rect>,
 }
 
 impl DockRuntime {
@@ -343,9 +347,11 @@ impl DockRuntime {
     /// and return its initial strip rect along `slot_cfg.side` of `raw_work_area`
     /// (never the full `raw_work_area`).
     pub fn ensure_slot_and_request(&mut self, slot_cfg: &DockSlotConfig, raw: Rect) -> Rect {
-        self.slots.entry(slot_cfg.id.clone()).or_insert_with(|| {
+        let entry = self.slots.entry(slot_cfg.id.clone()).or_insert_with(|| {
             ManagedSlotRuntime::new(slot_cfg.id.clone(), slot_cfg.side, slot_cfg.reserve_space)
         });
+        entry.side = slot_cfg.side;
+        entry.reserve_space = slot_cfg.reserve_space;
 
         let axis_span = match slot_cfg.side {
             DockSide::Left | DockSide::Right => raw.w,
@@ -363,7 +369,7 @@ impl DockRuntime {
             gap_px: slot_cfg.gap_px.clamp(0, 32),
             reserve_space: slot_cfg.reserve_space,
             is_percent: slot_cfg.size_unit == crate::core::config::DockSizeUnit::Percent,
-            allow_min_size_expand: true,
+            allow_min_size_expand: slot_cfg.allow_min_size_expand,
         };
         if let Some(existing) = self
             .last_requests

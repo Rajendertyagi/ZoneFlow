@@ -3476,6 +3476,7 @@ fn delayed_minimize_and_restore_poll_40ms_deadline_600ms_last_event_wins_zero_le
         RAW_1080P,
         t0 + Duration::from_millis(40),
         |_| (true, true, false),
+        |_| IdentityVerification::Match,
     );
     assert!(!rel1 && !ch1);
     assert!(runtime.slots["s1"].pending_visibility.is_some());
@@ -3487,6 +3488,7 @@ fn delayed_minimize_and_restore_poll_40ms_deadline_600ms_last_event_wins_zero_le
         RAW_1080P,
         t0 + Duration::from_millis(80),
         |_| (true, true, true),
+        |_| IdentityVerification::Match,
     );
     assert!(rel2 && ch2);
     assert_eq!(runtime.slots["s1"].status, DockSlotStatus::Minimized);
@@ -3527,6 +3529,7 @@ fn delayed_minimize_and_restore_poll_40ms_deadline_600ms_last_event_wins_zero_le
         RAW_1080P,
         t1 + Duration::from_millis(600),
         |_| (true, true, true),
+        |_| IdentityVerification::Match,
     );
     assert!(runtime.slots["s1"].pending_visibility.is_none());
     assert!(runtime.next_verify_at().is_none());
@@ -4410,4 +4413,511 @@ fn applied_dock_config_stays_isolated_from_unsaved_draft_edits() {
     assert_eq!(applied.drag_undock_threshold_px, 80);
     assert_eq!(applied.slots.len(), 1);
     assert!((applied.slots[0].size_value - 320.0).abs() < 0.01);
+}
+
+#[test]
+fn initial_attach_validation_rejects_oversized_or_conflicting_slot_before_claim() {
+    use crate::api::commands::validate_candidate_dock_slot_attach;
+    use crate::core::config::{DockSizeUnit, DockSlotConfig};
+
+    let mut runtime = DockRuntime::new();
+    // Pre-seed a 900px left slot, then try to attach an 800px right slot on 1920px raw work area
+    // -> only 220px usable left (< 500px floor), so coordinated validation must reject before claim.
+    let existing_left = DockSlotConfig {
+        id: "existing-left".into(),
+        side: DockSide::Left,
+        size_unit: DockSizeUnit::Px,
+        size_value: 900.0,
+        min_size_px: 900,
+        max_size_px: 1000,
+        reserve_space: true,
+        ..DockSlotConfig::default()
+    };
+    let _ = runtime.ensure_slot_and_request(&existing_left, RAW_1080P);
+    let conflicting_right = DockSlotConfig {
+        id: "conflicting-right".into(),
+        side: DockSide::Right,
+        size_unit: DockSizeUnit::Px,
+        size_value: 800.0,
+        min_size_px: 800,
+        max_size_px: 900,
+        reserve_space: true,
+        ..DockSlotConfig::default()
+    };
+    let rejected = validate_candidate_dock_slot_attach(&runtime, &conflicting_right, RAW_1080P);
+    assert!(
+        rejected.is_err(),
+        "slot whose min reservation crushes usable work area below floor must be rejected before claim"
+    );
+    let mut runtime = DockRuntime::new();
+
+    // Valid right slot on clean runtime succeeds and returns coordinated right strip.
+    let valid_right = DockSlotConfig {
+        id: "s-right".into(),
+        side: DockSide::Right,
+        size_unit: DockSizeUnit::Px,
+        size_value: 320.0,
+        min_size_px: 200,
+        max_size_px: 600,
+        gap_px: 0,
+        reserve_space: true,
+        ..DockSlotConfig::default()
+    };
+    let rect = validate_candidate_dock_slot_attach(&runtime, &valid_right, RAW_1080P)
+        .expect("valid right dock slot should pass coordinated validation");
+    assert_eq!(rect.w, 320);
+    assert_eq!(rect.x, RAW_1080P.x + RAW_1080P.w - 320);
+
+    // Adding an existing top slot request means a new left slot gets coordinated corner rect (Top owns corners).
+    let top_slot = DockSlotConfig {
+        id: "s-top".into(),
+        side: DockSide::Top,
+        size_unit: DockSizeUnit::Px,
+        size_value: 200.0,
+        min_size_px: 150,
+        max_size_px: 400,
+        gap_px: 0,
+        reserve_space: true,
+        ..DockSlotConfig::default()
+    };
+    let _ = runtime.ensure_slot_and_request(&top_slot, RAW_1080P);
+    let valid_left = DockSlotConfig {
+        id: "s-left".into(),
+        side: DockSide::Left,
+        size_unit: DockSizeUnit::Px,
+        size_value: 300.0,
+        min_size_px: 200,
+        max_size_px: 600,
+        gap_px: 0,
+        reserve_space: true,
+        ..DockSlotConfig::default()
+    };
+    let left_rect = validate_candidate_dock_slot_attach(&runtime, &valid_left, RAW_1080P)
+        .expect("left slot alongside top slot should pass");
+    assert_eq!(left_rect.w, 300);
+    assert_eq!(left_rect.y, RAW_1080P.y + 200);
+    assert_eq!(left_rect.h, RAW_1080P.h - 200);
+}
+
+#[test]
+fn dock_window_matching_enforces_title_class_and_rejects_ambiguous_multi_window() {
+    use crate::api::commands::{dock_slot_matches_window, select_unambiguous_dock_matches};
+    use crate::core::config::{DockConfig, DockSlotConfig, DockTargetSpec};
+    use crate::core::engine_core::CandidateWindow;
+
+    let mut slot = DockSlotConfig {
+        id: "s-chat".into(),
+        enabled: true,
+        auto_attach_on_startup: true,
+        target: DockTargetSpec {
+            exe_path: "C:\\Apps\\Chat.exe".into(),
+            title_contains: Some("Slack".into()),
+            class_name: Some("Chrome_WidgetWin_1".into()),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+
+    let norm_chat = "c:\\apps\\chat.exe";
+    assert!(dock_slot_matches_window(
+        &slot,
+        norm_chat,
+        "chat.exe",
+        "Team Slack - General",
+        "chrome_widgetwin_1",
+    ));
+    assert!(!dock_slot_matches_window(
+        &slot,
+        norm_chat,
+        "chat.exe",
+        "Other App",
+        "Chrome_WidgetWin_1",
+    ));
+    assert!(!dock_slot_matches_window(
+        &slot,
+        norm_chat,
+        "chat.exe",
+        "Team Slack - General",
+        "WrongClass",
+    ));
+
+    // Two windows matching the same slot -> Ambiguous, 0 selected.
+    let mut dock_cfg = DockConfig {
+        enabled: true,
+        slots: vec![slot.clone()],
+        ..DockConfig::default()
+    };
+    let mut runtime = DockRuntime::new();
+    let _ = runtime.ensure_slot_and_request(&slot, RAW_1080P);
+    let ownership = DockOwnershipRegistry::default();
+
+    let two_matching = vec![
+        CandidateWindow {
+            hwnd: 1001,
+            pid: 10,
+            class: "Chrome_WidgetWin_1".into(),
+            process_path: "C:\\Apps\\Chat.exe".into(),
+            title: "Slack - Workspace A".into(),
+            rect: RAW_1080P,
+        },
+        CandidateWindow {
+            hwnd: 1002,
+            pid: 11,
+            class: "Chrome_WidgetWin_1".into(),
+            process_path: "C:\\Apps\\Chat.exe".into(),
+            title: "Slack - Workspace B".into(),
+            rect: RAW_1080P,
+        },
+    ];
+    let picked =
+        select_unambiguous_dock_matches(&dock_cfg, &mut runtime, &ownership, &two_matching, None);
+    assert!(
+        picked.is_empty(),
+        "ambiguous multi-window match must never pick first window"
+    );
+    assert_eq!(runtime.slots["s-chat"].status, DockSlotStatus::Ambiguous);
+    assert_eq!(
+        runtime.slots["s-chat"].last_error.as_deref(),
+        Some("ambiguous_window")
+    );
+
+    // Narrow title filter -> unique 1-to-1 match succeeds.
+    slot.target.title_contains = Some("Workspace B".into());
+    dock_cfg.slots[0] = slot.clone();
+    let picked_unique =
+        select_unambiguous_dock_matches(&dock_cfg, &mut runtime, &ownership, &two_matching, None);
+    assert_eq!(picked_unique, vec![("s-chat".to_string(), 1002)]);
+}
+
+#[test]
+fn shutdown_preserves_active_transaction_serialization_and_respects_restore_on_exit_false() {
+    use crate::api::dock::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+
+    struct MockShutdownOps {
+        now: Instant,
+        strip_rect: Rect,
+        orig_rect: Rect,
+        restore_dispatches: Vec<(isize, Rect)>,
+    }
+    impl ShutdownRestoreOps for MockShutdownOps {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, dur: Duration) {
+            self.now += dur;
+        }
+        fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+            let rect = if self.restore_dispatches.is_empty() {
+                self.strip_rect
+            } else {
+                self.orig_rect
+            };
+            Some(ObservedWindowState {
+                visible: rect,
+                is_zoomed: false,
+                is_iconic: false,
+                is_topmost: false,
+            })
+        }
+        fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+            IdentityVerification::Match
+        }
+        fn dispatch_restore(
+            &mut self,
+            hwnd: isize,
+            original: Option<&OriginalWindowState>,
+            target: Rect,
+        ) {
+            let r = original.map(|o| o.visible_rect).unwrap_or(target);
+            self.restore_dispatches.push((hwnd, r));
+        }
+    }
+
+    // Part 1: Active AttachOrRelayout move on hwnd 701 must settle BEFORE DetachRestore dispatches.
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::default();
+    runtime.applied_dock_global.restore_on_exit = true;
+    runtime.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Left, true),
+    );
+
+    let orig_rect = Rect {
+        x: 300,
+        y: 120,
+        w: 900,
+        h: 700,
+    };
+    let strip_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 320,
+        h: 1040,
+    };
+    let id = test_identity(701, 70);
+    let orig = OriginalWindowState::from_visible_rect(orig_rect, false, false, false);
+    let _ = attach_slot(
+        &mut runtime,
+        &mut ownership,
+        "s1",
+        id,
+        orig,
+        strip_rect,
+        strip_rect,
+        None,
+        t0,
+    )
+    .expect("attach active");
+    assert!(
+        runtime.queue.active(701).is_some(),
+        "precondition: active attach move in flight"
+    );
+
+    let mut ops1 = MockShutdownOps {
+        now: t0,
+        strip_rect,
+        orig_rect,
+        restore_dispatches: Vec::new(),
+    };
+    let summary =
+        run_shutdown_dock_release_with(&mut runtime, &mut ownership, RAW_1080P, &mut ops1);
+    assert_eq!(
+        ops1.restore_dispatches.len(),
+        1,
+        "DetachRestore must dispatch only after the active move settles (never overlapping)"
+    );
+    assert_eq!(summary.restored, 1);
+    assert!(!ownership.is_dock_protected(701));
+
+    // Part 2: restore_on_exit == false releases ownership without dispatching any restore move.
+    let mut rt2 = DockRuntime::new();
+    let mut own2 = DockOwnershipRegistry::default();
+    rt2.applied_dock_global.restore_on_exit = false;
+    rt2.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Left, true),
+    );
+    let _ = attach_slot(
+        &mut rt2,
+        &mut own2,
+        "s1",
+        test_identity(702, 71),
+        orig,
+        strip_rect,
+        strip_rect,
+        None,
+        t0,
+    )
+    .expect("attach");
+    let mut ops2 = MockShutdownOps {
+        now: t0,
+        strip_rect,
+        orig_rect,
+        restore_dispatches: Vec::new(),
+    };
+    let summary2 = run_shutdown_dock_release_with(&mut rt2, &mut own2, RAW_1080P, &mut ops2);
+    assert!(ops2.restore_dispatches.is_empty());
+    assert_eq!(summary2.restored, 0);
+    assert!(!own2.is_dock_protected(702));
+    assert!(rt2.slots["s1"].attached_hwnd().is_none());
+}
+
+#[test]
+fn visibility_transition_handles_hidden_to_tray_and_recycled_hwnd_identity_gone() {
+    use crate::api::dock::events::{handle_dock_lifecycle_batch, step_visibility_transitions};
+    use crate::core::config::{DockConfig, DockSlotConfig};
+    use crate::core::contracts::commands::DockLifecycleEvent;
+
+    let t0 = Instant::now();
+    let dock_cfg = DockConfig {
+        enabled: true,
+        slots: vec![DockSlotConfig {
+            id: "s1".into(),
+            side: DockSide::Left,
+            ..DockSlotConfig::default()
+        }],
+        ..DockConfig::default()
+    };
+
+    // Case 1: Hidden to tray (!is_visible && !is_iconic) transitions to Minimized and releases reservation.
+    let mut rt = DockRuntime::new();
+    let mut own = DockOwnershipRegistry::default();
+    rt.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Left, true),
+    );
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        w: 320,
+        h: 1040,
+    };
+    let _ = attach_slot(
+        &mut rt,
+        &mut own,
+        "s1",
+        test_identity(801, 80),
+        OriginalWindowState::from_visible_rect(strip, false, false, false),
+        strip,
+        strip,
+        None,
+        t0,
+    )
+    .expect("attach");
+    rt.slots.get_mut("s1").unwrap().status = DockSlotStatus::Attached;
+    rt.committed_reservations.push(SlotDockReservation {
+        slot_id: "s1".into(),
+        side: DockSide::Left,
+        extent_px: 320,
+        gap_px: 0,
+    });
+
+    let _ = handle_dock_lifecycle_batch(
+        &mut rt,
+        &mut own,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeStart {
+            hwnd: 801,
+            binding_epoch: 1,
+        }],
+        t0,
+        |_| None,
+        |_| IdentityVerification::Match,
+    );
+    let (relayout, changed) = step_visibility_transitions(
+        &mut rt,
+        &mut own,
+        RAW_1080P,
+        t0 + Duration::from_millis(60),
+        |_| (true, false, false), // alive, NOT visible, NOT iconic (hidden to tray)
+        |_| IdentityVerification::Match,
+    );
+    assert!(relayout && changed);
+    assert_eq!(rt.slots["s1"].status, DockSlotStatus::Minimized);
+    assert!(rt.committed_reservations.is_empty());
+
+    // Case 2: Recycled HWND (ConfirmedGoneOrReplaced) cleans up attachment instead of false restore.
+    let _ = handle_dock_lifecycle_batch(
+        &mut rt,
+        &mut own,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeEnd {
+            hwnd: 801,
+            binding_epoch: 1,
+        }],
+        t0 + Duration::from_secs(1),
+        |_| None,
+        |_| IdentityVerification::Match,
+    );
+    let (rel2, ch2) = step_visibility_transitions(
+        &mut rt,
+        &mut own,
+        RAW_1080P,
+        t0 + Duration::from_secs(1) + Duration::from_millis(60),
+        |_| (true, true, false),
+        |_| IdentityVerification::ConfirmedGoneOrReplaced,
+    );
+    assert!(rel2 && ch2);
+    assert!(
+        rt.slots["s1"].attached_hwnd().is_none(),
+        "recycled HWND must clean up stale attachment"
+    );
+    assert!(!own.is_dock_protected(801));
+}
+
+#[test]
+fn config_options_always_on_top_drag_to_undock_false_and_floating_rect_persistence() {
+    use crate::api::dock::events::finalize_user_movesize;
+    use crate::core::config::{DockConfig, DockSlotConfig};
+
+    let t0 = Instant::now();
+    let mut cfg = crate::core::config::default_config();
+    cfg.dock = DockConfig {
+        enabled: true,
+        drag_undock_threshold_px: 40,
+        slots: vec![DockSlotConfig {
+            id: "s1".into(),
+            side: DockSide::Right,
+            size_value: 320.0,
+            always_on_top: true,
+            drag_to_undock: false,
+            remember_floating_rect: true,
+            ..DockSlotConfig::default()
+        }],
+        ..DockConfig::default()
+    };
+
+    let mut inner = crate::api::state::Inner::new(cfg);
+    // 1. always_on_top propagates into coordinated relayout PendingMove::expected_topmost.
+    let strip = inner
+        .dock_runtime
+        .ensure_slot_and_request(&inner.applied_dock_config().slots[0], RAW_1080P);
+    let _ = crate::api::dock::coordinator::bind_slot_window(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        "s1",
+        test_identity(901, 90),
+        OriginalWindowState::from_visible_rect(strip, false, false, false),
+        t0,
+    )
+    .expect("bind");
+    let reqs = inner.dock_runtime.last_requests.clone();
+    let dispatch =
+        plan_and_dispatch_relayout(&mut inner.dock_runtime, RAW_1080P, &reqs, |_| strip, t0)
+            .expect("relayout");
+    assert_eq!(dispatch.dispatched_moves.len(), 1);
+    assert_eq!(
+        dispatch.dispatched_moves[0].expected_topmost,
+        Some(true),
+        "always_on_top=true must propagate to expected_topmost"
+    );
+
+    // 2. drag_to_undock == false snaps back even when dragged far from edge.
+    let applied_cfg = inner.applied_dock_config();
+    let far_rect = Rect {
+        x: 500,
+        y: 200,
+        w: 600,
+        h: 500,
+    };
+    let outcome = finalize_user_movesize(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &applied_cfg,
+        RAW_1080P,
+        "s1",
+        far_rect,
+    );
+    assert!(
+        matches!(
+            outcome,
+            Some(crate::api::dock::events::UserMoveSizeOutcome::SnapBack { .. })
+        ),
+        "drag_to_undock=false must SnapBack instead of undocking"
+    );
+
+    // 3. save_dock_floating_rect_only updates Applied/Saved/Draft without persisting unrelated dirty edits.
+    inner.draft.settings.grid_cols = 19;
+    assert!(inner.is_dirty());
+    let saved_path = std::env::temp_dir().join(format!(
+        "zoneflow_floating_rect_{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&saved_path);
+    inner.save_path = Some(saved_path.clone());
+    inner
+        .save_dock_floating_rect_only("s1", far_rect)
+        .expect("save floating rect");
+    assert!(
+        inner.is_dirty(),
+        "unrelated dirty draft edit (settings.grid_cols) must remain dirty"
+    );
+    assert_eq!(
+        inner.applied_dock_config().slots[0].saved_floating_rect,
+        Some(crate::core::contracts::dto::RectDto::from(&far_rect))
+    );
+    let _ = std::fs::remove_file(&saved_path);
 }

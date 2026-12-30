@@ -13,10 +13,10 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
-    ShowWindow, SystemParametersInfoW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
-    SPI_GETWORKAREA, SW_RESTORE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_SIZEBOX,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetForegroundWindow, ShowWindow, SystemParametersInfoW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
+    GWL_STYLE, SPI_GETWORKAREA, SW_RESTORE, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_SIZEBOX,
 };
 
 /// Default number of times a window position is applied to work around DWM's
@@ -200,7 +200,7 @@ pub(crate) fn process_path(pid: u32) -> Option<String> {
     }
 }
 
-pub(super) fn window_title(hwnd: HWND) -> String {
+pub fn window_title(hwnd: HWND) -> String {
     // SAFETY: `hwnd` is valid for the call. `buf` is a 512-element `u16` array;
     // `GetWindowTextW` copies at most 511 characters plus a NUL terminator and
     // returns the character count (excluding NUL). We clamp the slice to the
@@ -208,6 +208,19 @@ pub(super) fn window_title(hwnd: HWND) -> String {
     unsafe {
         let mut buf = [0u16; 512];
         let n = GetWindowTextW(hwnd, &mut buf);
+        let n = (n as usize).min(buf.len());
+        String::from_utf16_lossy(&buf[..n])
+    }
+}
+
+pub fn window_class_name(hwnd: HWND) -> String {
+    // SAFETY: `hwnd` is valid for the call. `buf` is a 256-element `u16` array;
+    // `GetClassNameW` copies at most 255 characters plus a NUL terminator and
+    // returns the character count (excluding NUL). Clamping to `buf.len()` keeps
+    // the slice strictly in bounds.
+    unsafe {
+        let mut buf = [0u16; 256];
+        let n = GetClassNameW(hwnd, &mut buf);
         let n = (n as usize).min(buf.len());
         String::from_utf16_lossy(&buf[..n])
     }

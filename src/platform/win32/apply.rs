@@ -907,3 +907,26 @@ pub fn cycle_window_in_zone(
         focus_window_attached(HWND(order[next] as *mut _));
     }
 }
+
+/// Non-blocking spawn of a dock slot's target executable (`auto_launch_on_startup`
+/// or `LaunchArrange` dock apply). Startup window discovery is event-driven with
+/// a bounded `STARTUP_MATCH_DEADLINE`, so this returns immediately after spawning.
+pub fn launch_dock_target(target: &crate::core::config::DockTargetSpec) -> Result<(), String> {
+    let exe = target.exe_path.trim();
+    if exe.is_empty() {
+        return Err("dock target exe_path is empty".to_string());
+    }
+    let mut cmd = std::process::Command::new(exe);
+    if !target.launch_args.is_empty() {
+        cmd.args(&target.launch_args);
+    }
+    if let Some(ref cwd) = target.working_dir {
+        let cwd = cwd.trim();
+        if !cwd.is_empty() {
+            cmd.current_dir(cwd);
+        }
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to launch dock target {exe}: {e}"))
+}
