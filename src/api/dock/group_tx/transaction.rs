@@ -3,13 +3,13 @@
 //! compensating rollback with quarantined occupancy preservation.
 
 use super::occupancy::{validate_relative_against_shared_occupancy, RelativeOccupancyEntry};
-use crate::api::dock::DockRuntime;
+use crate::api::dock::{DockRuntime, RelativeBinding};
 use crate::core::dock::{
     rect_within_tolerance, rects_overlap, DockOwnerKey, DockOwnershipRegistry, MoveKind,
     OccupiedRegion, PendingMove,
 };
 use crate::core::engine_core::Rect;
-use crate::platform::win32::{IdentityVerification, WindowIdentity};
+use crate::platform::win32::{IdentityVerification, OriginalWindowState, WindowIdentity};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -54,8 +54,16 @@ impl GroupParticipantRole {
     }
 }
 
+/// Captured pre-transaction window state (zoomed / iconic / topmost) restored verbatim on rollback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreTxWindowState {
+    pub is_zoomed: bool,
+    pub is_iconic: bool,
+    pub is_topmost: bool,
+}
+
 /// Pre-flight participant specification for an [`ActiveGroupTransaction`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GroupParticipantSpec {
     pub id: String,
     pub role: GroupParticipantRole,
@@ -63,6 +71,8 @@ pub struct GroupParticipantSpec {
     pub identity: WindowIdentity,
     pub identity_epoch: u64,
     pub pre_tx_rect: Rect,
+    pub pre_tx_state: PreTxWindowState,
+    pub original_state: Option<OriginalWindowState>,
     pub pre_tx_accepted_envelope: Option<Rect>,
     pub target_rect: Rect,
     pub expected_topmost: Option<bool>,
@@ -79,6 +89,7 @@ pub struct MutatedParticipant {
     pub identity: WindowIdentity,
     pub identity_epoch: u64,
     pub pre_tx_rect: Rect,
+    pub pre_tx_state: PreTxWindowState,
     pub pre_tx_accepted_envelope: Option<Rect>,
     pub expected_topmost: Option<bool>,
     pub cross_monitor: bool,
@@ -375,6 +386,14 @@ pub struct ActiveGroupTransaction {
     pub rollback_cycle_blocked_count: usize,
     /// Whether any `GroupRollback` move failed or was cycle-blocked during `RollingBack`.
     pub rollback_had_failure: bool,
+    /// For `AppAnchorMode::Observe` groups (which have no `MakeRoomTarget` participant),
+    /// the anchor ID whose pending Apply config must promote on `Committed` or fail on rollback.
+    pub observe_anchor_id: Option<String>,
+    /// Originating Wave 0 `tx_id` bound to `observe_anchor_id` for atomic Apply settlement.
+    pub observe_anchor_tx_id: u64,
+    /// True when topology/Apply generation advanced while sibling moves were still in-flight,
+    /// so draining completes with `AbortedStaleGeneration` instead of dispatching rollback moves.
+    pub stale_generation_aborted: bool,
 }
 
 impl ActiveGroupTransaction {
@@ -391,11 +410,50 @@ impl ActiveGroupTransaction {
         other_relative_occupied: &[OccupiedRegion],
         prior_accepted_envelope: Option<Rect>,
         proposed_accepted_envelope: Option<Rect>,
-        mut verify_identity: FId,
+        verify_identity: FId,
         now: Instant,
     ) -> Result<(Self, Vec<PendingMove>), GroupTxPlanError>
     where
         FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    {
+        Self::start_with_native_gate(
+            runtime,
+            ownership,
+            key,
+            participants,
+            screen_edge_occupied,
+            other_relative_occupied,
+            prior_accepted_envelope,
+            proposed_accepted_envelope,
+            None,
+            verify_identity,
+            |_| true,
+            now,
+        )
+    }
+
+    /// Pre-flight validate (including full 5-field `WindowIdentity` verification and native
+    /// mutation synchronization gate `try_claim_native`), compute dependency waves, capture
+    /// `OriginalWindowState` for every wave's participants, atomically acquire tentative
+    /// ownership claims, and dispatch Wave 0 through `PendingMoveQueue`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_native_gate<FId, FClaim>(
+        runtime: &mut DockRuntime,
+        ownership: &mut DockOwnershipRegistry,
+        key: GroupTxKey,
+        participants: Vec<GroupParticipantSpec>,
+        screen_edge_occupied: &[OccupiedRegion],
+        other_relative_occupied: &[OccupiedRegion],
+        prior_accepted_envelope: Option<Rect>,
+        proposed_accepted_envelope: Option<Rect>,
+        observe_anchor_id: Option<String>,
+        mut verify_identity: FId,
+        mut try_claim_native: FClaim,
+        now: Instant,
+    ) -> Result<(Self, Vec<PendingMove>), GroupTxPlanError>
+    where
+        FId: FnMut(&WindowIdentity) -> IdentityVerification,
+        FClaim: FnMut(isize) -> bool,
     {
         if runtime.is_dispatch_paused() {
             return Err(GroupTxPlanError::DispatchPaused);
@@ -431,8 +489,7 @@ impl ActiveGroupTransaction {
             .map_err(|involved_ids| GroupTxPlanError::CycleConflict { involved_ids })?;
 
         // 4. Atomically acquire tentative ownership claims for all participants,
-        //    recording which HWNDs were newly claimed so rollback releases only tentative
-        //    claims acquired by this transaction (preserving prior committed claims).
+        //    synchronized with the native Win32 mutation gate (`try_claim_native`).
         let newly_claimed_hwnds: Vec<isize> = participants
             .iter()
             .filter(|p| !ownership.is_dock_protected(p.hwnd))
@@ -445,6 +502,32 @@ impl ActiveGroupTransaction {
         ownership
             .claim_group_atomic(&claim_specs)
             .map_err(|detail| GroupTxPlanError::ClaimConflict { detail })?;
+
+        let mut native_conflict = false;
+        for &hwnd in &newly_claimed_hwnds {
+            if !try_claim_native(hwnd) {
+                native_conflict = true;
+                break;
+            }
+        }
+        if native_conflict {
+            for &hwnd in &newly_claimed_hwnds {
+                ownership.release_hwnd(hwnd);
+            }
+            runtime.mark_native_sync_dirty();
+            return Err(GroupTxPlanError::ClaimConflict {
+                detail: "native_mutation_in_progress".to_string(),
+            });
+        }
+        runtime.mark_native_sync_dirty();
+
+        // 5. Capture pre-dock `OriginalWindowState` for ALL participants across ALL waves
+        //    before Wave 0 dispatches so Wave 1+ windows never lose pre-dock restore state.
+        for p in &participants {
+            if let Some(orig) = p.original_state {
+                runtime.capture_original_state_once(p.hwnd, p.identity_epoch, orig);
+            }
+        }
 
         let mut tx = Self {
             key,
@@ -465,6 +548,9 @@ impl ActiveGroupTransaction {
             rollback_gone_hwnds: HashSet::new(),
             rollback_cycle_blocked_count: 0,
             rollback_had_failure: false,
+            observe_anchor_id,
+            observe_anchor_tx_id: 0,
+            stale_generation_aborted: false,
         };
         let dispatched = tx.dispatch_wave_unchecked(runtime, 0, now);
         Ok((tx, dispatched))
@@ -571,6 +657,16 @@ impl ActiveGroupTransaction {
                         );
                     }
                 }
+                if wave_index == 0 && self.observe_anchor_tx_id == 0 {
+                    if let Some(ref anchor_id) = self.observe_anchor_id {
+                        self.observe_anchor_tx_id = tx_id;
+                        runtime.update_pending_apply_anchor_tx_for_epoch(
+                            anchor_id,
+                            self.key.apply_epoch,
+                            tx_id,
+                        );
+                    }
+                }
             }
 
             if !self
@@ -585,6 +681,7 @@ impl ActiveGroupTransaction {
                     identity: p.identity.clone(),
                     identity_epoch: p.identity_epoch,
                     pre_tx_rect: p.pre_tx_rect,
+                    pre_tx_state: p.pre_tx_state,
                     pre_tx_accepted_envelope: p.pre_tx_accepted_envelope,
                     expected_topmost: p.expected_topmost,
                     cross_monitor: p.cross_monitor,
@@ -717,6 +814,13 @@ impl ActiveGroupTransaction {
                 self.rollback_observed_rects.insert(hwnd, landed);
 
                 if !self.is_generation_current(runtime) {
+                    self.stale_generation_aborted = true;
+                    if !self.pending_in_wave.is_empty() {
+                        self.phase = GroupTxPhase::DrainingForRollback;
+                        return GroupTxStepOutcome::DrainingForRollback {
+                            remaining_in_wave: self.pending_in_wave.len(),
+                        };
+                    }
                     self.abort_stale_generation(runtime, ownership);
                     return GroupTxStepOutcome::AbortedStaleGeneration {
                         key: self.key.clone(),
@@ -753,9 +857,20 @@ impl ActiveGroupTransaction {
                     }
                 } else {
                     // All waves settled cleanly under current topology/Apply generations:
-                    // atomically promote ownership, committed occupancy, and pending Apply configs.
+                    // atomically promote ownership, live bindings, committed occupancy, and
+                    // pending Apply configs (including `Observe` anchors).
                     for p in &self.participants {
                         ownership.commit_owner(&p.role.owner_key());
+
+                        runtime.relative_bindings.insert(
+                            p.id.clone(),
+                            RelativeBinding {
+                                owner_key: p.role.owner_key(),
+                                hwnd: p.hwnd,
+                                identity_epoch: p.identity_epoch,
+                                identity: p.identity.clone(),
+                            },
+                        );
 
                         let occ = runtime
                             .relative_occupancy
@@ -803,6 +918,16 @@ impl ActiveGroupTransaction {
                                 .insert(anchor_id.clone(), env_rect);
                         }
                     }
+                    if self.key.apply_epoch > 0 {
+                        if let Some(ref anchor_id) = self.observe_anchor_id {
+                            let _ = runtime.settle_pending_apply_anchor(
+                                anchor_id,
+                                self.key.apply_epoch,
+                                self.observe_anchor_tx_id,
+                            );
+                        }
+                    }
+                    runtime.mark_native_sync_dirty();
                     self.phase = GroupTxPhase::Committed;
                     GroupTxStepOutcome::Committed {
                         key: self.key.clone(),
@@ -821,6 +946,12 @@ impl ActiveGroupTransaction {
                 if !self.pending_in_wave.is_empty() {
                     return GroupTxStepOutcome::DrainingForRollback {
                         remaining_in_wave: self.pending_in_wave.len(),
+                    };
+                }
+                if self.stale_generation_aborted {
+                    self.abort_stale_generation(runtime, ownership);
+                    return GroupTxStepOutcome::AbortedStaleGeneration {
+                        key: self.key.clone(),
                     };
                 }
                 for m in &self.mutated_participants {
@@ -959,6 +1090,13 @@ impl ActiveGroupTransaction {
                 if !self.pending_in_wave.is_empty() {
                     return GroupTxStepOutcome::DrainingForRollback {
                         remaining_in_wave: self.pending_in_wave.len(),
+                    };
+                }
+
+                if self.stale_generation_aborted {
+                    self.abort_stale_generation(runtime, ownership);
+                    return GroupTxStepOutcome::AbortedStaleGeneration {
+                        key: self.key.clone(),
                     };
                 }
 
@@ -1105,7 +1243,9 @@ impl ActiveGroupTransaction {
         ownership: &mut DockOwnershipRegistry,
     ) {
         for p in &self.participants {
-            let is_quarantined = self.rollback_quarantined_hwnds.contains(&p.hwnd);
+            let still_unresolved_in_queue = runtime.queue.has_any_for_hwnd(p.hwnd);
+            let is_quarantined =
+                self.rollback_quarantined_hwnds.contains(&p.hwnd) || still_unresolved_in_queue;
             if let Some(entry) = runtime.relative_occupancy.get_mut(&p.id) {
                 entry.inflight_target_rect = None;
                 if is_quarantined {
@@ -1156,11 +1296,27 @@ impl ActiveGroupTransaction {
             }
         }
 
+        if self.key.apply_epoch > 0 {
+            if let Some(ref anchor_id) = self.observe_anchor_id {
+                runtime.fail_pending_apply_anchor(
+                    anchor_id,
+                    self.key.apply_epoch,
+                    self.observe_anchor_tx_id,
+                );
+            }
+        }
+
+        let waves_drained =
+            self.pending_in_wave.is_empty() && self.pending_rollback_in_wave.is_empty();
         for hwnd in self.newly_claimed_hwnds.drain(..) {
-            if !self.rollback_quarantined_hwnds.contains(&hwnd) {
+            if waves_drained
+                && !self.rollback_quarantined_hwnds.contains(&hwnd)
+                && !runtime.queue.has_any_for_hwnd(hwnd)
+            {
                 ownership.release_hwnd(hwnd);
             }
         }
+        runtime.mark_native_sync_dirty();
     }
 
     fn dispatch_rollback_wave<FId>(
@@ -1215,7 +1371,11 @@ impl ActiveGroupTransaction {
                 crate::core::dock::DEFAULT_MOVE_MAX_ATTEMPTS,
             )
             .with_kind(MoveKind::GroupRollback)
-            .with_expected_state(Some(false), Some(false), m.expected_topmost)
+            .with_expected_state(
+                Some(m.pre_tx_state.is_zoomed),
+                Some(m.pre_tx_state.is_iconic),
+                Some(m.pre_tx_state.is_topmost),
+            )
             .with_layout_generation(self.key.layout_generation)
             .with_identity_epoch(m.identity_epoch)
             .with_cross_monitor(m.cross_monitor, now);

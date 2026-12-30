@@ -230,6 +230,19 @@ impl DockWorkerOps for ProdDockWorkerOps {
         }
         let _ =
             crate::platform::win32::place_window_once(h, mv.last_outer, mv.expected_topmost, true);
+        if mv.kind == crate::core::dock::MoveKind::GroupRollback {
+            if mv.expected_zoomed == Some(true) {
+                let _ = crate::platform::win32::show_window_async(
+                    h,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
+                );
+            } else if mv.expected_iconic == Some(true) {
+                let _ = crate::platform::win32::show_window_async(
+                    h,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE,
+                );
+            }
+        }
     }
 
     fn retry_move(
@@ -6007,6 +6020,8 @@ mod tests {
                     },
                     identity_epoch: 1,
                     pre_tx_rect: pre_target,
+                    pre_tx_state: crate::api::dock::group_tx::PreTxWindowState::default(),
+                    original_state: None,
                     pre_tx_accepted_envelope: Some(pre_target),
                     target_rect: new_target,
                     expected_topmost: None,
@@ -6029,6 +6044,8 @@ mod tests {
                     },
                     identity_epoch: 1,
                     pre_tx_rect: pre_comp,
+                    pre_tx_state: crate::api::dock::group_tx::PreTxWindowState::default(),
+                    original_state: None,
                     pre_tx_accepted_envelope: None,
                     target_rect: new_comp,
                     expected_topmost: None,
@@ -6388,6 +6405,8 @@ mod tests {
                     identity: anchor_id.clone(),
                     identity_epoch: 1,
                     current_rect: pre_anchor,
+                    pre_tx_state: crate::api::dock::group_tx::PreTxWindowState::default(),
+                    original_state: None,
                     origin_monitor: Some(mon.display_name.clone()),
                 })
             },
@@ -6396,6 +6415,8 @@ mod tests {
                     identity: comp_id.clone(),
                     identity_epoch: 1,
                     current_rect: pre_comp,
+                    pre_tx_state: crate::api::dock::group_tx::PreTxWindowState::default(),
+                    original_state: None,
                     origin_monitor: Some(mon.display_name.clone()),
                 })
             },
@@ -6619,6 +6640,8 @@ mod tests {
                     },
                     identity_epoch: 1,
                     pre_tx_rect: pre_target,
+                    pre_tx_state: crate::api::dock::group_tx::PreTxWindowState::default(),
+                    original_state: None,
                     pre_tx_accepted_envelope: Some(pre_target),
                     target_rect: new_target,
                     expected_topmost: None,
@@ -6641,6 +6664,8 @@ mod tests {
                     },
                     identity_epoch: 1,
                     pre_tx_rect: pre_comp,
+                    pre_tx_state: crate::api::dock::group_tx::PreTxWindowState::default(),
+                    original_state: None,
                     pre_tx_accepted_envelope: None,
                     target_rect: new_comp,
                     expected_topmost: None,
@@ -6826,6 +6851,8 @@ mod tests {
                     },
                     identity_epoch: 1,
                     pre_tx_rect: pre_target,
+                    pre_tx_state: crate::api::dock::group_tx::PreTxWindowState::default(),
+                    original_state: None,
                     pre_tx_accepted_envelope: Some(pre_target),
                     target_rect: new_target,
                     expected_topmost: None,
@@ -6848,6 +6875,8 @@ mod tests {
                     },
                     identity_epoch: 1,
                     pre_tx_rect: pre_comp,
+                    pre_tx_state: crate::api::dock::group_tx::PreTxWindowState::default(),
+                    original_state: None,
                     pre_tx_accepted_envelope: None,
                     target_rect: new_comp,
                     expected_topmost: None,
@@ -7004,5 +7033,559 @@ mod tests {
             .is_err(),
             "LaunchArrange must reject invalid v4 dock config via validate_strict"
         );
+    }
+
+    #[test]
+    fn prod_full_relative_lifecycle_apply_settlement_reapply_rollback_and_removal() {
+        use crate::api::dock::group_tx::{
+            advance_active_group_tx_on_failed, advance_active_group_tx_on_settled,
+            reconcile_relative_groups_for_config_with_native_gate, PreTxWindowState,
+            ResolvedRelativeWindow,
+        };
+        use crate::core::config::{
+            AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, AppConfig, DockAnchorRef,
+            DockAnchorTargetSpec, DockConfig, DockLength, DockOffset, DockPlacement,
+            DockSlotConfig, DockTargetSpec, EdgeAlignment, EdgeRelation, EdgeSpan,
+            MakeRoomSplitPrecedence, RelativeDestination, RelativeGeometry,
+        };
+        use crate::core::dock::{DockSide, MonitorInfo, ObservedWindowState};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{IdentityVerification, OriginalWindowState, WindowIdentity};
+        use std::time::Duration;
+
+        let mut inner = Inner::new(AppConfig::default());
+        let raw = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        let mon = MonitorInfo {
+            display_name: r"\\.\DISPLAY1".into(),
+            work_area: raw,
+            monitor_rect: Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            is_primary: true,
+        };
+        let t0 = Instant::now();
+
+        let anchor_ident = WindowIdentity {
+            hwnd: 9101,
+            pid: 19101,
+            process_creation_time: 1001,
+            class_name: "Editor".into(),
+            exe_path_normalized: "editor.exe".into(),
+        };
+        let comp_ident = WindowIdentity {
+            hwnd: 9102,
+            pid: 19102,
+            process_creation_time: 1002,
+            class_name: "Chat".into(),
+            exe_path_normalized: "chat.exe".into(),
+        };
+        let orig_anchor_rect = Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 800,
+        };
+        let orig_comp_rect = Rect {
+            x: 1200,
+            y: 100,
+            w: 300,
+            h: 800,
+        };
+        let orig_anchor_state =
+            OriginalWindowState::from_visible_rect(orig_anchor_rect, false, false, false);
+        let orig_comp_state =
+            OriginalWindowState::from_visible_rect(orig_comp_rect, false, false, false);
+
+        let build_dock = |comp_width: i32| {
+            let mut dock = DockConfig {
+                enabled: true,
+                ..DockConfig::default()
+            };
+            dock.app_anchors.push(AppAnchorConfig {
+                id: "anchor_life".into(),
+                name: "Editor".into(),
+                matcher: DockAnchorTargetSpec {
+                    exe_path: "editor.exe".into(),
+                    ..Default::default()
+                },
+                mode: AppAnchorMode::MakeRoom,
+                split_precedence: MakeRoomSplitPrecedence::LeftRightFirst,
+                min_target_width_px: 400,
+                min_target_height_px: 300,
+            });
+            dock.slots.push(DockSlotConfig {
+                id: "comp_life".into(),
+                enabled: true,
+                always_on_top: true,
+                target: DockTargetSpec {
+                    exe_path: "chat.exe".into(),
+                    ..Default::default()
+                },
+                placement: DockPlacement::Relative {
+                    anchor: DockAnchorRef::App {
+                        anchor_id: "anchor_life".into(),
+                    },
+                    geometry: RelativeGeometry::Edge {
+                        side: DockSide::Right,
+                        relation: EdgeRelation::Inside,
+                        thickness: DockLength::Px(comp_width),
+                        span: EdgeSpan::Stretch,
+                        alignment: EdgeAlignment::Start,
+                        along_offset: DockOffset::Px(0),
+                        gap: DockLength::Px(0),
+                    },
+                    destination: RelativeDestination::AnchorMonitor,
+                    hide_with_target: false,
+                    on_anchor_maximize: AnchorMaximizePolicy::default(),
+                    min_width_px: 200,
+                    min_height_px: 200,
+                },
+                ..DockSlotConfig::default()
+            });
+            dock
+        };
+
+        // --- Phase 1: Apply -> Settlement (2 waves: Wave 0 anchor, Wave 1 companion) ---
+        let dock_v1 = build_dock(300);
+        let epoch1 = inner.begin_dock_apply_epoch(&dock_v1);
+        let w0_moves = reconcile_relative_groups_for_config_with_native_gate(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            &dock_v1,
+            epoch1,
+            std::slice::from_ref(&mon),
+            Some(raw),
+            |_| {
+                Some(ResolvedRelativeWindow {
+                    identity: anchor_ident.clone(),
+                    identity_epoch: 0,
+                    current_rect: orig_anchor_rect,
+                    pre_tx_state: PreTxWindowState::default(),
+                    original_state: Some(orig_anchor_state),
+                    origin_monitor: Some(mon.display_name.clone()),
+                })
+            },
+            |_| {
+                Some(ResolvedRelativeWindow {
+                    identity: comp_ident.clone(),
+                    identity_epoch: 0,
+                    current_rect: orig_comp_rect,
+                    pre_tx_state: PreTxWindowState::default(),
+                    original_state: Some(orig_comp_state),
+                    origin_monitor: Some(mon.display_name.clone()),
+                })
+            },
+            |_| IdentityVerification::Match,
+            |_| true,
+            t0,
+        );
+        assert_eq!(w0_moves.len(), 1);
+        let w0_mv = &w0_moves[0];
+        assert_eq!(w0_mv.hwnd, 9101);
+        let anchor_epoch = w0_mv.identity_epoch;
+        let comp_epoch = inner
+            .dock_runtime
+            .active_group_transactions
+            .get("anchor_life")
+            .unwrap()
+            .participants
+            .iter()
+            .find(|p| p.hwnd == 9102)
+            .unwrap()
+            .identity_epoch;
+
+        // Both Wave 0 AND Wave 1 OriginalWindowStates must be captured before Wave 0 settles.
+        assert_eq!(
+            inner.dock_runtime.original_state(9101, anchor_epoch),
+            Some(&orig_anchor_state)
+        );
+        assert_eq!(
+            inner.dock_runtime.original_state(9102, comp_epoch),
+            Some(&orig_comp_state)
+        );
+
+        // Settle Wave 0 via production `step_verifications`.
+        let expected_interior_v1 = Rect {
+            x: 0,
+            y: 0,
+            w: 700,
+            h: 800,
+        };
+        let expected_comp_v1 = Rect {
+            x: 700,
+            y: 0,
+            w: 300,
+            h: 800,
+        };
+        let t1 = t0 + Duration::from_millis(60);
+        let obs_w0 = |h: isize| {
+            Some(ObservedWindowState {
+                visible: if h == 9101 {
+                    expected_interior_v1
+                } else {
+                    orig_comp_rect
+                },
+                is_zoomed: false,
+                is_iconic: false,
+                is_topmost: false,
+                is_visible: true,
+            })
+        };
+        let _ = crate::api::dock::coordinator::step_verifications(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            raw,
+            t1,
+            obs_w0,
+            |_| IdentityVerification::Match,
+        );
+        let t1b = t1 + Duration::from_millis(30);
+        let step0 = crate::api::dock::coordinator::step_verifications(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            raw,
+            t1b,
+            obs_w0,
+            |_| IdentityVerification::Match,
+        );
+        assert!(step0.actions.iter().any(|a| matches!(
+            a,
+            crate::api::dock::coordinator::DockDispatchAction::MoveSettled { hwnd: 9101, .. }
+        )));
+        // Neither anchor nor companion may promote before the whole group commits.
+        assert!(!inner
+            .dock_runtime
+            .applied_dock_anchors
+            .contains_key("anchor_life"));
+        assert!(!inner
+            .dock_runtime
+            .applied_dock_slots
+            .contains_key("comp_life"));
+
+        let (_, w1_moves) = advance_active_group_tx_on_settled(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            9101,
+            w0_mv.tx_id,
+            expected_interior_v1,
+            false,
+            |_| IdentityVerification::Match,
+            |_| None,
+            t1,
+        );
+        assert_eq!(w1_moves.len(), 1);
+        let w1_mv = &w1_moves[0];
+        assert_eq!(w1_mv.hwnd, 9102);
+
+        // Settle Wave 1 via production `step_verifications`: coordinator MUST NOT prematurely
+        // promote `comp_life` before `advance_active_group_tx_on_settled` commits the group!
+        let t2 = t1b + Duration::from_millis(60);
+        let obs_w1 = |h: isize| {
+            Some(ObservedWindowState {
+                visible: if h == 9102 {
+                    expected_comp_v1
+                } else {
+                    expected_interior_v1
+                },
+                is_zoomed: false,
+                is_iconic: false,
+                is_topmost: h == 9102,
+                is_visible: true,
+            })
+        };
+        let _ = crate::api::dock::coordinator::step_verifications(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            raw,
+            t2,
+            obs_w1,
+            |_| IdentityVerification::Match,
+        );
+        let t2b = t2 + Duration::from_millis(30);
+        let step1 = crate::api::dock::coordinator::step_verifications(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            raw,
+            t2b,
+            obs_w1,
+            |_| IdentityVerification::Match,
+        );
+        assert!(step1.actions.iter().any(|a| matches!(
+            a,
+            crate::api::dock::coordinator::DockDispatchAction::MoveSettled { hwnd: 9102, .. }
+        )));
+        assert!(
+            !inner.dock_runtime.applied_dock_slots.contains_key("comp_life"),
+            "coordinator::step_verifications must defer Relative slot promotion to atomic group commit"
+        );
+
+        let (_, after_commit) = advance_active_group_tx_on_settled(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            9102,
+            w1_mv.tx_id,
+            expected_comp_v1,
+            false,
+            |_| IdentityVerification::Match,
+            |_| None,
+            t2,
+        );
+        assert!(after_commit.is_empty());
+        assert!(inner
+            .dock_runtime
+            .applied_dock_anchors
+            .contains_key("anchor_life"));
+        assert!(inner
+            .dock_runtime
+            .applied_dock_slots
+            .contains_key("comp_life"));
+        assert!(inner
+            .dock_runtime
+            .relative_bindings
+            .contains_key("anchor_life"));
+        assert!(inner
+            .dock_runtime
+            .relative_bindings
+            .contains_key("comp_life"));
+        assert_eq!(
+            inner
+                .dock_runtime
+                .make_room_accepted_envelopes
+                .get("anchor_life"),
+            Some(&orig_anchor_rect)
+        );
+        // Pruning after settlement must preserve OriginalWindowState for committed relative bindings.
+        inner.dock_runtime.prune_stale_transaction_identities();
+        assert_eq!(
+            inner.dock_runtime.original_state(9101, anchor_epoch),
+            Some(&orig_anchor_state)
+        );
+        assert_eq!(
+            inner.dock_runtime.original_state(9102, comp_epoch),
+            Some(&orig_comp_state)
+        );
+
+        // --- Phase 2: Re-Apply -> Wave 1 failure -> Rollback preserves Epoch 1 + OriginalWindowState ---
+        let dock_v2 = build_dock(350);
+        let epoch2 = inner.begin_dock_apply_epoch(&dock_v2);
+        let t3 = t2 + Duration::from_millis(60);
+        let re_moves = reconcile_relative_groups_for_config_with_native_gate(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            &dock_v2,
+            epoch2,
+            std::slice::from_ref(&mon),
+            Some(raw),
+            |_| {
+                Some(ResolvedRelativeWindow {
+                    identity: anchor_ident.clone(),
+                    identity_epoch: 0,
+                    current_rect: expected_interior_v1,
+                    pre_tx_state: PreTxWindowState::default(),
+                    original_state: Some(OriginalWindowState::from_visible_rect(
+                        expected_interior_v1,
+                        false,
+                        false,
+                        false,
+                    )),
+                    origin_monitor: Some(mon.display_name.clone()),
+                })
+            },
+            |_| {
+                Some(ResolvedRelativeWindow {
+                    identity: comp_ident.clone(),
+                    identity_epoch: 0,
+                    current_rect: expected_comp_v1,
+                    pre_tx_state: PreTxWindowState {
+                        is_zoomed: false,
+                        is_iconic: false,
+                        is_topmost: true,
+                    },
+                    original_state: Some(OriginalWindowState::from_visible_rect(
+                        expected_comp_v1,
+                        false,
+                        false,
+                        true,
+                    )),
+                    origin_monitor: Some(mon.display_name.clone()),
+                })
+            },
+            |_| IdentityVerification::Match,
+            |_| true,
+            t3,
+        );
+        assert_eq!(re_moves.len(), 1);
+        assert_eq!(
+            re_moves[0].identity_epoch, anchor_epoch,
+            "re-Apply must reuse existing identity_epoch so original pre-dock state is preserved"
+        );
+        assert_eq!(
+            inner.dock_runtime.original_state(9101, anchor_epoch),
+            Some(&orig_anchor_state),
+            "re-Apply must NEVER overwrite original pre-dock OriginalWindowState"
+        );
+        // Settle Wave 0 of Epoch 2, then fail Wave 1 -> rollback restores Wave 0 to expected_interior_v1.
+        let expected_interior_v2 = Rect {
+            x: 0,
+            y: 0,
+            w: 650,
+            h: 800,
+        };
+        let _ = inner.dock_runtime.queue.clear_if_identity_gone_scoped(
+            9101,
+            re_moves[0].tx_id,
+            anchor_epoch,
+            false,
+        );
+        let (_, re_w1) = advance_active_group_tx_on_settled(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            9101,
+            re_moves[0].tx_id,
+            expected_interior_v2,
+            false,
+            |_| IdentityVerification::Match,
+            |_| None,
+            t3 + Duration::from_millis(20),
+        );
+        assert_eq!(re_w1.len(), 1);
+        let _ = inner.dock_runtime.queue.clear_if_identity_gone_scoped(
+            9102,
+            re_w1[0].tx_id,
+            comp_epoch,
+            false,
+        );
+        let (_, rb_moves) = advance_active_group_tx_on_failed(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            9102,
+            re_w1[0].tx_id,
+            false,
+            true,
+            |_| IdentityVerification::Match,
+            |h| (h == 9101).then_some(expected_interior_v2),
+            t3 + Duration::from_millis(40),
+        );
+        assert_eq!(rb_moves.len(), 1);
+        assert_eq!(rb_moves[0].kind, crate::core::dock::MoveKind::GroupRollback);
+        assert_eq!(rb_moves[0].desired_visible, expected_interior_v1);
+        // Settle rollback move cleanly.
+        let _ = inner.dock_runtime.queue.clear_if_identity_gone_scoped(
+            9101,
+            rb_moves[0].tx_id,
+            anchor_epoch,
+            false,
+        );
+        let _ = advance_active_group_tx_on_settled(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            9101,
+            rb_moves[0].tx_id,
+            expected_interior_v1,
+            false,
+            |_| IdentityVerification::Match,
+            |_| None,
+            t3 + Duration::from_millis(60),
+        );
+        assert!(inner.dock_runtime.active_group_transactions.is_empty());
+        assert!(
+            inner.dock_ownership.is_dock_protected(9101)
+                && inner.dock_ownership.is_dock_protected(9102)
+        );
+
+        // --- Phase 3: Removal -> DetachRestore via PendingMoveQueue -> verified settlement ---
+        let empty_dock = DockConfig {
+            enabled: true,
+            ..DockConfig::default()
+        };
+        let epoch3 = inner.begin_dock_apply_epoch(&empty_dock);
+        let t4 = t3 + Duration::from_millis(100);
+        let detach_anchor = crate::api::dock::coordinator::detach_relative_binding(
+            &mut inner.dock_runtime,
+            "anchor_life",
+            expected_interior_v1,
+            epoch3,
+            t4,
+        )
+        .expect("anchor removal must enqueue DetachRestore");
+        let detach_comp = crate::api::dock::coordinator::detach_relative_binding(
+            &mut inner.dock_runtime,
+            "comp_life",
+            expected_comp_v1,
+            epoch3,
+            t4,
+        )
+        .expect("companion removal must enqueue DetachRestore");
+        assert_eq!(detach_anchor.desired_visible, orig_anchor_rect);
+        assert_eq!(detach_comp.desired_visible, orig_comp_rect);
+
+        // While DetachRestore moves are in-flight, ownership and applied configs remain protected!
+        assert!(inner.dock_ownership.is_dock_protected(9101));
+        assert!(inner.dock_ownership.is_dock_protected(9102));
+        assert!(inner
+            .dock_runtime
+            .applied_dock_anchors
+            .contains_key("anchor_life"));
+        assert!(inner
+            .dock_runtime
+            .applied_dock_slots
+            .contains_key("comp_life"));
+
+        // Verify both DetachRestore moves through production `step_verifications`.
+        let t5 = t4 + Duration::from_millis(60);
+        let obs_restore = |h: isize| {
+            Some(ObservedWindowState {
+                visible: if h == 9101 {
+                    orig_anchor_rect
+                } else {
+                    orig_comp_rect
+                },
+                is_zoomed: false,
+                is_iconic: false,
+                is_topmost: false,
+                is_visible: true,
+            })
+        };
+        let _ = crate::api::dock::coordinator::step_verifications(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            raw,
+            t5,
+            obs_restore,
+            |_| IdentityVerification::Match,
+        );
+        let t5b = t5 + Duration::from_millis(30);
+        let _step_restore = crate::api::dock::coordinator::step_verifications(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            raw,
+            t5b,
+            obs_restore,
+            |_| IdentityVerification::Match,
+        );
+        assert!(
+            !inner.dock_ownership.is_dock_protected(9101)
+                && !inner.dock_ownership.is_dock_protected(9102),
+            "ownership must be released only after verified DetachRestore settlement"
+        );
+        assert!(inner.dock_runtime.relative_bindings.is_empty());
+        assert!(inner.dock_runtime.relative_occupancy.is_empty());
+        assert!(inner.dock_runtime.make_room_accepted_envelopes.is_empty());
+        assert!(!inner
+            .dock_runtime
+            .applied_dock_anchors
+            .contains_key("anchor_life"));
+        assert!(!inner
+            .dock_runtime
+            .applied_dock_slots
+            .contains_key("comp_life"));
     }
 }

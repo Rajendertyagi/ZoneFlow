@@ -461,6 +461,71 @@ pub fn detach_slot(
     )
 }
 
+/// Serialized DetachRestore for a committed Stage 2 relative binding (companion slot or
+/// `MakeRoomTarget` anchor): enqueues a verified restore move targeting the window's
+/// captured [`OriginalWindowState`] through [`PendingMoveQueue`] without releasing
+/// ownership or settling pending Apply removals until restoration verifies or the window
+/// is confirmed `ConfirmedGoneOrReplaced`.
+pub fn detach_relative_binding(
+    runtime: &mut DockRuntime,
+    binding_id: &str,
+    current_visible: Rect,
+    apply_epoch: u64,
+    now: Instant,
+) -> Option<PendingMove> {
+    let binding = runtime.relative_bindings.get(binding_id)?.clone();
+    if runtime.is_hwnd_restoring(binding.hwnd) {
+        return None;
+    }
+    let orig = runtime
+        .original_state(binding.hwnd, binding.identity_epoch)
+        .copied();
+    let target_rect = orig.map(|o| o.visible_rect).unwrap_or(current_visible);
+    let expected_zoomed = orig.map(|o| o.was_zoomed).or(Some(false));
+    let expected_iconic = orig.map(|o| o.was_iconic).or(Some(false));
+    let expected_topmost = orig.map(|o| o.was_topmost);
+    let tx_id = runtime.next_tx_id();
+    let mv = PendingMove::new(
+        tx_id,
+        binding.hwnd,
+        current_visible,
+        target_rect,
+        target_rect,
+        now,
+        crate::core::dock::DEFAULT_MOVE_MAX_ATTEMPTS,
+    )
+    .with_kind(MoveKind::DetachRestore)
+    .with_expected_state(expected_zoomed, expected_iconic, expected_topmost)
+    .with_layout_generation(0)
+    .with_identity_epoch(binding.identity_epoch)
+    .with_apply_epoch(apply_epoch);
+
+    runtime.record_transaction_identity(
+        binding.hwnd,
+        binding.identity_epoch,
+        binding_id.to_string(),
+        binding.identity.clone(),
+    );
+    let dispatched = runtime.queue.enqueue(mv).cloned();
+    if apply_epoch > 0 {
+        let bound_tx_id = dispatched
+            .as_ref()
+            .map(|m| m.tx_id)
+            .or_else(|| runtime.queue.queued(binding.hwnd).map(|m| m.tx_id))
+            .unwrap_or(tx_id);
+        match &binding.owner_key {
+            crate::core::dock::DockOwnerKey::Slot(sid) => {
+                runtime.update_pending_apply_tx_for_epoch(sid, apply_epoch, bound_tx_id);
+            }
+            crate::core::dock::DockOwnerKey::AnchorGroup(aid) => {
+                runtime.update_pending_apply_anchor_tx_for_epoch(aid, apply_epoch, bound_tx_id);
+            }
+        }
+    }
+    runtime.mark_native_sync_dirty();
+    dispatched
+}
+
 /// Serialized Disable for all attached dock slots: enqueues a restore move for
 /// every attached slot through [`PendingMoveQueue`] (zero quarantine bypasses).
 pub fn disable_all_slots(
@@ -531,27 +596,27 @@ pub fn handle_identity_verification(
             false
         }
         IdentityVerification::ConfirmedGoneOrReplaced => {
-            let matching_tx = runtime
+            let matching_tx_meta = runtime
                 .queue
                 .active(hwnd)
                 .filter(|m| m.identity_epoch == identity_epoch)
-                .map(|m| m.tx_id)
+                .map(|m| (m.tx_id, m.apply_epoch))
                 .or_else(|| {
                     runtime
                         .queue
                         .quarantine(hwnd)
                         .filter(|q| q.identity_epoch == identity_epoch)
-                        .map(|q| q.tx_id)
+                        .map(|q| (q.tx_id, runtime.apply_epoch))
                 })
                 .or_else(|| {
                     runtime
                         .queue
                         .queued(hwnd)
                         .filter(|m| m.identity_epoch == identity_epoch)
-                        .map(|m| m.tx_id)
+                        .map(|m| (m.tx_id, m.apply_epoch))
                 });
-            let queue_cleared = matching_tx
-                .map(|tx_id| {
+            let queue_cleared = matching_tx_meta
+                .map(|(tx_id, _)| {
                     runtime
                         .queue
                         .clear_if_identity_gone_scoped(hwnd, tx_id, identity_epoch, false)
@@ -579,12 +644,28 @@ pub fn handle_identity_verification(
                     slot_cleared = true;
                 }
             }
-            if slot_cleared {
+            let cleared_relative_ids: Vec<String> = runtime
+                .relative_bindings
+                .iter()
+                .filter(|(_, b)| b.hwnd == hwnd && b.identity_epoch == identity_epoch)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for rid in &cleared_relative_ids {
+                runtime.relative_bindings.remove(rid);
+                runtime.relative_occupancy.remove(rid);
+                runtime.make_room_accepted_envelopes.remove(rid);
+                if let Some((tx_id, apply_epoch)) = matching_tx_meta {
+                    let _ = runtime.settle_pending_apply_removal(rid, apply_epoch, tx_id);
+                    let _ = runtime.settle_pending_apply_anchor_removal(rid, apply_epoch, tx_id);
+                }
+            }
+            if slot_cleared || !cleared_relative_ids.is_empty() {
                 runtime.mark_native_sync_dirty();
                 let held_by_newer = runtime
                     .slots
                     .values()
-                    .any(|s| s.attached_hwnd() == Some(hwnd));
+                    .any(|s| s.attached_hwnd() == Some(hwnd))
+                    || runtime.relative_bindings.values().any(|b| b.hwnd == hwnd);
                 if !held_by_newer {
                     ownership.release_hwnd(hwnd);
                 }
@@ -910,11 +991,18 @@ where
                     if let Some(ref sid) = slot_id {
                         if !stale_generation {
                             if active_snapshot.layout_generation == 0 {
-                                let _ = runtime.settle_pending_apply_slot(
-                                    sid,
-                                    active_snapshot.apply_epoch,
-                                    active_snapshot.tx_id,
-                                );
+                                // Stage 2 group moves are promoted atomically ONLY when the
+                                // entire `ActiveGroupTransaction` commits — never promote an
+                                // individual Relative slot early from `step_verifications`.
+                                if !runtime
+                                    .is_tracked_by_active_group_tx(hwnd, active_snapshot.tx_id)
+                                {
+                                    let _ = runtime.settle_pending_apply_slot(
+                                        sid,
+                                        active_snapshot.apply_epoch,
+                                        active_snapshot.tx_id,
+                                    );
+                                }
                             } else if let Some(active) = runtime.active_relayout.as_mut() {
                                 if active.generation == active_snapshot.layout_generation {
                                     active.settled_apply_txs.insert(
@@ -1249,10 +1337,25 @@ fn complete_restore_settlement(
     }
 
     runtime.take_original_state(hwnd, identity_epoch);
+    if let Some(ref sid) = slot_id {
+        if runtime
+            .relative_bindings
+            .get(sid)
+            .is_some_and(|b| b.hwnd == hwnd && b.identity_epoch == identity_epoch)
+        {
+            runtime.relative_bindings.remove(sid);
+            runtime.relative_occupancy.remove(sid);
+            runtime.make_room_accepted_envelopes.remove(sid);
+        }
+    }
     let held_by_newer = runtime
         .slots
         .values()
-        .any(|s| s.attached_hwnd() == Some(hwnd) && s.identity_epoch != identity_epoch);
+        .any(|s| s.attached_hwnd() == Some(hwnd) && s.identity_epoch != identity_epoch)
+        || runtime
+            .relative_bindings
+            .values()
+            .any(|b| b.hwnd == hwnd && b.identity_epoch != identity_epoch);
     if !held_by_newer {
         ownership.release_hwnd(hwnd);
     }
@@ -1264,8 +1367,11 @@ fn complete_restore_settlement(
             runtime.prune_in_flight_slot(g, sid);
         }
         let settled_removal = runtime.settle_pending_apply_removal(sid, apply_epoch, tx_id);
-        let settled_target_swap =
-            !settled_removal && runtime.settle_pending_apply_slot(sid, apply_epoch, tx_id);
+        let settled_anchor_removal =
+            runtime.settle_pending_apply_anchor_removal(sid, apply_epoch, tx_id);
+        let settled_target_swap = !settled_removal
+            && !settled_anchor_removal
+            && runtime.settle_pending_apply_slot(sid, apply_epoch, tx_id);
         if let Some(slot) = runtime.slots.get_mut(sid) {
             if slot.attached_hwnd() == Some(hwnd) && slot.identity_epoch == identity_epoch {
                 slot.attached_identity = None;

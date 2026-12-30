@@ -363,6 +363,19 @@ fn dispatch_dock_move_prod(inner: &Inner, mv: &crate::core::dock::PendingMove) {
         );
     }
     let _ = crate::platform::win32::place_window_once(h, mv.last_outer, mv.expected_topmost, true);
+    if mv.kind == crate::core::dock::MoveKind::GroupRollback {
+        if mv.expected_zoomed == Some(true) {
+            let _ = crate::platform::win32::show_window_async(
+                h,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
+            );
+        } else if mv.expected_iconic == Some(true) {
+            let _ = crate::platform::win32::show_window_async(
+                h,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE,
+            );
+        }
+    }
 }
 
 /// Enforce strict v4 dock configuration validation across every Apply entry point.
@@ -427,18 +440,27 @@ fn resolve_unambiguous_relative_window(
     if observed.is_iconic || !observed.is_visible {
         return None;
     }
+    let original_state = crate::platform::win32::capture_window_state(h);
+    let pre_tx_state = crate::api::dock::group_tx::PreTxWindowState {
+        is_zoomed: observed.is_zoomed,
+        is_iconic: observed.is_iconic,
+        is_topmost: observed.is_topmost,
+    };
     let origin_monitor =
         crate::platform::win32::monitors::monitor_display_name_for_hwnd(first.hwnd);
     Some(crate::api::dock::group_tx::ResolvedRelativeWindow {
         identity,
         identity_epoch: 0,
         current_rect: observed.visible,
+        pre_tx_state,
+        original_state,
         origin_monitor,
     })
 }
 
 fn reconcile_relative_groups_prod(
     inner: &mut Inner,
+    notifier: &crate::platform::native::NativeNotifier,
     shutdown: &ShutdownHandle,
     next_dock: &crate::core::config::DockConfig,
     apply_epoch: u64,
@@ -465,7 +487,7 @@ fn reconcile_relative_groups_prod(
     let min_px = inner.draft.settings.min_window_px.max(1);
     let windows = crate::platform::win32::enumerate_real_windows(min_px);
     let primary_effective = inner.effective_work_area_for_tiling().ok();
-    let moves = crate::api::dock::group_tx::reconcile_relative_groups_for_config(
+    let moves = crate::api::dock::group_tx::reconcile_relative_groups_for_config_with_native_gate(
         &mut inner.dock_runtime,
         &mut inner.dock_ownership,
         next_dock,
@@ -489,23 +511,10 @@ fn reconcile_relative_groups_prod(
             )
         },
         crate::platform::win32::verify_window_identity_detailed,
+        |hwnd| notifier.try_claim_dock_protected(hwnd),
         now,
     );
-    for mv in &moves {
-        if inner
-            .dock_runtime
-            .original_state(mv.hwnd, mv.identity_epoch)
-            .is_none()
-        {
-            if let Some(orig) = crate::platform::win32::capture_window_state(
-                windows::Win32::Foundation::HWND(mv.hwnd as *mut _),
-            ) {
-                inner
-                    .dock_runtime
-                    .capture_original_state_once(mv.hwnd, mv.identity_epoch, orig);
-            }
-        }
-    }
+    notifier.sync_dock_protected(inner.dock_ownership.protected_hwnds());
     for mv in moves {
         if shutdown.is_shutting_down() {
             break;
@@ -1085,6 +1094,7 @@ pub(crate) fn reconcile_live_docks_for_config(
         || !inner.dock_runtime.pending_apply_removals.is_empty()
         || !inner.dock_runtime.pending_apply_anchors.is_empty()
         || !inner.dock_runtime.pending_apply_anchor_removals.is_empty()
+        || !inner.dock_runtime.relative_bindings.is_empty()
         || (next_dock.enabled
             && (next_dock.slots.iter().any(|s| s.enabled) || !next_dock.app_anchors.is_empty()));
     if !has_live_or_pending {
@@ -1132,6 +1142,16 @@ pub(crate) fn reconcile_live_docks_for_config(
         );
         live_ids.extend(inner.dock_runtime.occupied_exclusions.keys().cloned());
         live_ids.extend(inner.dock_runtime.pending_apply_slots.keys().cloned());
+        live_ids.extend(
+            inner
+                .dock_runtime
+                .relative_bindings
+                .iter()
+                .filter(|(_, binding)| {
+                    matches!(binding.owner_key, crate::core::dock::DockOwnerKey::Slot(_))
+                })
+                .map(|(id, _)| id.clone()),
+        );
         live_ids
             .into_iter()
             .filter(|id| !enabled_ids.contains(id.as_str()))
@@ -1180,6 +1200,21 @@ pub(crate) fn reconcile_live_docks_for_config(
                     tracing::warn!(slot_id = %sid, error = %e, "dock removal detach failed");
                 }
             }
+        } else if let Some(binding) = inner.dock_runtime.relative_bindings.get(&sid).cloned() {
+            let current = crate::platform::win32::observe_window_state(
+                windows::Win32::Foundation::HWND(binding.hwnd as *mut _),
+            )
+            .map(|o| o.visible)
+            .unwrap_or(raw);
+            if let Some(mv) = crate::api::dock::coordinator::detach_relative_binding(
+                &mut inner.dock_runtime,
+                &sid,
+                current,
+                if stage_epoch { epoch } else { 0 },
+                now,
+            ) {
+                dispatch_dock_move_prod(inner, &mv);
+            }
         } else {
             let has_active_or_quarantined = inner
                 .dock_runtime
@@ -1213,9 +1248,9 @@ pub(crate) fn reconcile_live_docks_for_config(
         }
     }
 
-    // 1a. Reconcile removed / disabled Stage 2 app anchors so `pending_apply_anchor_removals`,
-    //     `relative_occupancy`, `make_room_accepted_envelopes`, and `MakeRoomTarget` ownership
-    //     never stay orphaned after an Apply or global dock disable.
+    // 1a. Reconcile removed / disabled Stage 2 app anchors: restore any bound `MakeRoomTarget`
+    //     window via `PendingMoveQueue` (`DetachRestore`) before releasing ownership, occupancy,
+    //     `make_room_accepted_envelopes`, or settling `pending_apply_anchor_removals`.
     let anchor_removal_ids: Vec<String> = if stage_epoch {
         inner
             .dock_runtime
@@ -1230,6 +1265,16 @@ pub(crate) fn reconcile_live_docks_for_config(
             .keys()
             .chain(inner.dock_runtime.make_room_accepted_envelopes.keys())
             .cloned()
+            .chain(
+                inner
+                    .dock_runtime
+                    .relative_bindings
+                    .iter()
+                    .filter(|(_, b)| {
+                        matches!(b.owner_key, crate::core::dock::DockOwnerKey::AnchorGroup(_))
+                    })
+                    .map(|(id, _)| id.clone()),
+            )
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -1237,28 +1282,46 @@ pub(crate) fn reconcile_live_docks_for_config(
         Vec::new()
     };
     for aid in anchor_removal_ids {
-        let has_active_tx = inner
-            .dock_runtime
-            .active_group_transactions
-            .contains_key(&aid)
-            || inner
-                .dock_runtime
-                .transaction_identities
-                .values()
-                .any(|(tx_owner, _)| tx_owner == &aid);
-        if !has_active_tx {
-            if stage_epoch {
-                let _ = inner
-                    .dock_runtime
-                    .settle_pending_apply_anchor_removal(&aid, epoch, 0);
+        if let Some(binding) = inner.dock_runtime.relative_bindings.get(&aid).cloned() {
+            let current = crate::platform::win32::observe_window_state(
+                windows::Win32::Foundation::HWND(binding.hwnd as *mut _),
+            )
+            .map(|o| o.visible)
+            .unwrap_or(raw);
+            if let Some(mv) = crate::api::dock::coordinator::detach_relative_binding(
+                &mut inner.dock_runtime,
+                &aid,
+                current,
+                if stage_epoch { epoch } else { 0 },
+                now,
+            ) {
+                dispatch_dock_move_prod(inner, &mv);
             }
-            inner.dock_runtime.relative_occupancy.remove(&aid);
-            inner.dock_runtime.make_room_accepted_envelopes.remove(&aid);
-            inner
-                .dock_ownership
-                .release_owner(&crate::core::dock::DockOwnerKey::AnchorGroup(aid));
+        } else {
+            let has_active_tx = inner
+                .dock_runtime
+                .active_group_transactions
+                .contains_key(&aid)
+                || inner
+                    .dock_runtime
+                    .transaction_identities
+                    .values()
+                    .any(|(tx_owner, _)| tx_owner == &aid);
+            if !has_active_tx {
+                if stage_epoch {
+                    let _ = inner
+                        .dock_runtime
+                        .settle_pending_apply_anchor_removal(&aid, epoch, 0);
+                }
+                inner.dock_runtime.relative_occupancy.remove(&aid);
+                inner.dock_runtime.make_room_accepted_envelopes.remove(&aid);
+                inner
+                    .dock_ownership
+                    .release_owner(&crate::core::dock::DockOwnerKey::AnchorGroup(aid));
+            }
         }
     }
+    notifier.sync_dock_protected(inner.dock_ownership.protected_hwnds());
     // 1b. Detach any already-attached enabled slot whose target identity changed
     //     in this Apply epoch BEFORE seeding/scanning, so the old window restores
     //     cleanly via PendingMoveQueue instead of remaining docked under the new target.
@@ -1462,7 +1525,7 @@ pub(crate) fn reconcile_live_docks_for_config(
         }
 
         // 5b. Reconcile Stage 2 relative / Make-Room dock groups through ActiveGroupTransaction.
-        reconcile_relative_groups_prod(inner, shutdown, next_dock, epoch, now);
+        reconcile_relative_groups_prod(inner, notifier, shutdown, next_dock, epoch, now);
 
         // 6. Settle modified Minimized attached slots that were intentionally skipped
         //    by relayout (`!is_relayout_eligible()`): their updated DockLayoutRequest

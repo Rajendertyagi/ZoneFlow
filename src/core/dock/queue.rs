@@ -581,6 +581,14 @@ impl PendingMoveQueue {
                 .is_some_and(|m| m.identity_epoch == identity_epoch)
     }
 
+    /// Whether `hwnd` currently has any active, queued, quarantined, or suspended move.
+    pub fn has_any_for_hwnd(&self, hwnd: isize) -> bool {
+        self.active.contains_key(&hwnd)
+            || self.queued.contains_key(&hwnd)
+            || self.quarantined.contains_key(&hwnd)
+            || self.suspended_pending_verify.contains_key(&hwnd)
+    }
+
     /// Earliest next verification tick or deadline across all active moves.
     pub fn next_verify_at(&self) -> Option<Instant> {
         self.active

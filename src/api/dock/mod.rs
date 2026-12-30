@@ -286,6 +286,19 @@ pub enum DeferredTilingOp {
     ApplyProfile { name: String, launch: bool },
 }
 
+/// Committed live window binding for a Stage 2 relative companion slot or `MakeRoomTarget` anchor.
+///
+/// Populated atomically on `GroupTxPhase::Committed` and retained until verified `DetachRestore`
+/// settlement or `ConfirmedGoneOrReplaced`, preserving identity epoch, `OriginalWindowState`,
+/// and ownership lifecycle across re-Apply, rollback, and removal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelativeBinding {
+    pub owner_key: crate::core::dock::DockOwnerKey,
+    pub hwnd: isize,
+    pub identity_epoch: u64,
+    pub identity: WindowIdentity,
+}
+
 /// Authoritative headless dock runtime owned by [`crate::api::state::Inner`].
 ///
 /// Single source of truth for transactions, slot lifecycles, captured Win32
@@ -394,6 +407,11 @@ pub struct DockRuntime {
     /// only on verified `GroupTxPhase::Committed` so re-applying never re-shrinks an
     /// already-shrunk live target interior).
     pub make_room_accepted_envelopes: BTreeMap<String, Rect>,
+    /// Committed live window bindings for Stage 2 relative companion slots and `MakeRoomTarget`
+    /// anchors, keyed by slot ID or anchor ID. Retained until verified `DetachRestore` or
+    /// `ConfirmedGoneOrReplaced` so re-Apply preserves `OriginalWindowState` and removals
+    /// restore before releasing ownership.
+    pub relative_bindings: BTreeMap<String, RelativeBinding>,
     /// Identity- & transaction-scoped visibility-follow tokens keyed by companion `slot_id`.
     pub visibility_tokens: HashMap<String, VisibilityFollowToken>,
     /// Per-slot `anchor_visibility_gen` manual override guard so ZoneFlow never fights user hides/restores.
@@ -1078,6 +1096,9 @@ impl DockRuntime {
                     }
                 }
             }
+            for binding in self.relative_bindings.values() {
+                tracked_hwnds.insert(binding.hwnd, binding.identity_epoch);
+            }
             let hooks_needed = !self.shutting_down
                 && (!tracked_hwnds.is_empty()
                     || self.queue.has_any_pending()
@@ -1177,17 +1198,36 @@ impl DockRuntime {
         }
     }
 
+    /// True when `(hwnd, tx_id)` is currently tracked by an active Stage 2 group transaction
+    /// so individual slot promotion in `step_verifications` defers to atomic group settlement.
+    pub fn is_tracked_by_active_group_tx(&self, hwnd: isize, tx_id: u64) -> bool {
+        self.active_group_transactions
+            .values()
+            .any(|tx| tx.tracks_move(hwnd, tx_id))
+    }
+
     /// Prune transaction identity and captured original-state entries that are
-    /// no longer referenced by any active, queued, or quarantined move and no
-    /// longer held by any managed slot.
+    /// no longer referenced by any active, queued, or quarantined move, any
+    /// managed ScreenEdge slot, any committed relative binding, or any active
+    /// group transaction participant.
     pub fn prune_stale_transaction_identities(&mut self) {
         let slots = &self.slots;
         let queue = &self.queue;
+        let relative_bindings = &self.relative_bindings;
+        let active_group_txs = &self.active_group_transactions;
         let is_live = |hwnd: isize, epoch: u64| {
             queue.has_any_for_hwnd_epoch(hwnd, epoch)
                 || slots
                     .values()
                     .any(|s| s.attached_hwnd() == Some(hwnd) && s.identity_epoch == epoch)
+                || relative_bindings
+                    .values()
+                    .any(|b| b.hwnd == hwnd && b.identity_epoch == epoch)
+                || active_group_txs.values().any(|tx| {
+                    tx.participants
+                        .iter()
+                        .any(|p| p.hwnd == hwnd && p.identity_epoch == epoch)
+                })
         };
         self.transaction_identities
             .retain(|&(hwnd, epoch), _| is_live(hwnd, epoch));

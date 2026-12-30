@@ -21,7 +21,7 @@ pub use transaction::{
     advance_active_group_tx_on_failed, advance_active_group_tx_on_settled, build_dependency_waves,
     build_rollback_waves, handle_active_group_tx_on_identity_gone, pair_overlap_permitted,
     ActiveGroupTransaction, GroupParticipantRole, GroupParticipantSpec, GroupTxKey, GroupTxPhase,
-    GroupTxPlanError, GroupTxStepOutcome, MutatedParticipant, RollbackWavePlan,
+    GroupTxPlanError, GroupTxStepOutcome, MutatedParticipant, PreTxWindowState, RollbackWavePlan,
 };
 pub use visibility::{
     collect_zoneflow_minimized_tokens, on_anchor_visible_return, on_companion_visibility_winevent,
@@ -42,7 +42,7 @@ use crate::core::dock::{
     SuspendedResumeOutcome,
 };
 use crate::core::engine_core::Rect;
-use crate::platform::win32::{IdentityVerification, WindowIdentity};
+use crate::platform::win32::{IdentityVerification, OriginalWindowState, WindowIdentity};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -249,18 +249,59 @@ pub struct ResolvedRelativeWindow {
     pub identity: WindowIdentity,
     pub identity_epoch: u64,
     pub current_rect: Rect,
+    pub pre_tx_state: PreTxWindowState,
+    pub original_state: Option<OriginalWindowState>,
     pub origin_monitor: Option<String>,
 }
 
 /// Production relative / Make-Room group reconciliation for Apply / Reload / Toggle paths.
 ///
-/// Groups enabled `DockPlacement::Relative` slots by anchor, solves target rectangles using
-/// the pure WP-2 solvers (`solve_make_room_group` / `solve_relative_slot`), verifies full
-/// 5-field `WindowIdentity` via `ActiveGroupTransaction::start`, records each started
-/// transaction in `runtime.active_group_transactions`, and returns all Wave 0 `PendingMove`s
-/// for immediate async dispatch.
+/// Delegates to [`reconcile_relative_groups_for_config_with_native_gate`] with a pass-through
+/// native claim gate for headless tests.
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_relative_groups_for_config<FResAnchor, FResSlot, FId>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    next_dock: &DockConfig,
+    apply_epoch: u64,
+    monitors: &[MonitorInfo],
+    primary_effective_work_area: Option<Rect>,
+    resolve_anchor_window: FResAnchor,
+    resolve_slot_window: FResSlot,
+    verify_identity: FId,
+    now: Instant,
+) -> Vec<PendingMove>
+where
+    FResAnchor: FnMut(&AppAnchorConfig) -> Option<ResolvedRelativeWindow>,
+    FResSlot: FnMut(&DockSlotConfig) -> Option<ResolvedRelativeWindow>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
+    reconcile_relative_groups_for_config_with_native_gate(
+        runtime,
+        ownership,
+        next_dock,
+        apply_epoch,
+        monitors,
+        primary_effective_work_area,
+        resolve_anchor_window,
+        resolve_slot_window,
+        verify_identity,
+        |_| true,
+        now,
+    )
+}
+
+/// Production relative / Make-Room group reconciliation with native mutation gate synchronization.
+///
+/// Groups enabled `DockPlacement::Relative` slots by anchor, solves target rectangles using
+/// the pure WP-2 solvers (`solve_make_room_group` / `solve_relative_slot`), verifies full
+/// 5-field `WindowIdentity` and `try_claim_native` via
+/// `ActiveGroupTransaction::start_with_native_gate`, preserves prior identity epochs across
+/// re-Apply so `OriginalWindowState` is never overwritten, records each started transaction
+/// in `runtime.active_group_transactions`, and returns all Wave 0 `PendingMove`s for immediate
+/// async dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_relative_groups_for_config_with_native_gate<FResAnchor, FResSlot, FId, FClaim>(
     runtime: &mut DockRuntime,
     ownership: &mut DockOwnershipRegistry,
     next_dock: &DockConfig,
@@ -270,12 +311,14 @@ pub fn reconcile_relative_groups_for_config<FResAnchor, FResSlot, FId>(
     mut resolve_anchor_window: FResAnchor,
     mut resolve_slot_window: FResSlot,
     mut verify_identity: FId,
+    mut try_claim_native: FClaim,
     now: Instant,
 ) -> Vec<PendingMove>
 where
     FResAnchor: FnMut(&AppAnchorConfig) -> Option<ResolvedRelativeWindow>,
     FResSlot: FnMut(&DockSlotConfig) -> Option<ResolvedRelativeWindow>,
     FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    FClaim: FnMut(isize) -> bool,
 {
     if !next_dock.enabled || runtime.is_dispatch_paused() || monitors.is_empty() {
         return Vec::new();
@@ -397,14 +440,24 @@ where
             continue;
         };
         if anchor_win.identity_epoch == 0 {
-            anchor_win.identity_epoch = runtime.next_identity_epoch();
+            anchor_win.identity_epoch = runtime
+                .relative_bindings
+                .get(&anchor_id)
+                .filter(|b| b.identity == anchor_win.identity)
+                .map(|b| b.identity_epoch)
+                .unwrap_or_else(|| runtime.next_identity_epoch());
         }
 
         let mut resolved_companions: Vec<(&DockSlotConfig, ResolvedRelativeWindow)> = Vec::new();
         for slot_cfg in group_slots {
             if let Some(mut win) = resolve_slot_window(slot_cfg) {
                 if win.identity_epoch == 0 {
-                    win.identity_epoch = runtime.next_identity_epoch();
+                    win.identity_epoch = runtime
+                        .relative_bindings
+                        .get(&slot_cfg.id)
+                        .filter(|b| b.identity == win.identity)
+                        .map(|b| b.identity_epoch)
+                        .unwrap_or_else(|| runtime.next_identity_epoch());
                 }
                 resolved_companions.push((slot_cfg, win));
             }
@@ -484,6 +537,8 @@ where
                     identity: anchor_win.identity.clone(),
                     identity_epoch: anchor_win.identity_epoch,
                     pre_tx_rect: anchor_win.current_rect,
+                    pre_tx_state: anchor_win.pre_tx_state,
+                    original_state: anchor_win.original_state,
                     pre_tx_accepted_envelope: prior_accepted,
                     target_rect: sol.target_interior,
                     expected_topmost: None,
@@ -509,6 +564,8 @@ where
                             identity: win.identity.clone(),
                             identity_epoch: win.identity_epoch,
                             pre_tx_rect: win.current_rect,
+                            pre_tx_state: win.pre_tx_state,
+                            original_state: win.original_state,
                             pre_tx_accepted_envelope: None,
                             target_rect: comp_sol.rect,
                             expected_topmost: if slot_cfg.always_on_top {
@@ -571,6 +628,8 @@ where
                         identity: win.identity.clone(),
                         identity_epoch: win.identity_epoch,
                         pre_tx_rect: win.current_rect,
+                        pre_tx_state: win.pre_tx_state,
+                        original_state: win.original_state,
                         pre_tx_accepted_envelope: None,
                         target_rect: sol.rect,
                         expected_topmost: if slot_cfg.always_on_top {
@@ -590,13 +649,18 @@ where
             continue;
         }
 
+        let observe_anchor_id = if anchor_cfg.mode == AppAnchorMode::Observe {
+            Some(anchor_id.clone())
+        } else {
+            None
+        };
         let key = GroupTxKey {
             group_id: anchor_id.clone(),
             topology_gen: runtime.topology_gen,
             layout_generation: 0,
             apply_epoch,
         };
-        if let Ok((tx, moves)) = ActiveGroupTransaction::start(
+        if let Ok((tx, moves)) = ActiveGroupTransaction::start_with_native_gate(
             runtime,
             ownership,
             key,
@@ -605,7 +669,9 @@ where
             &other_relative_occupied,
             prior_env,
             proposed_env,
+            observe_anchor_id,
             &mut verify_identity,
+            &mut try_claim_native,
             now,
         ) {
             runtime.active_group_transactions.insert(anchor_id, tx);
@@ -634,7 +700,12 @@ where
             continue;
         };
         if win.identity_epoch == 0 {
-            win.identity_epoch = runtime.next_identity_epoch();
+            win.identity_epoch = runtime
+                .relative_bindings
+                .get(&slot_cfg.id)
+                .filter(|b| b.identity == win.identity)
+                .map(|b| b.identity_epoch)
+                .unwrap_or_else(|| runtime.next_identity_epoch());
         }
         let other_relative_occupied: Vec<OccupiedRegion> =
             all_relative_occupied_regions(&runtime.relative_occupancy)
@@ -678,6 +749,8 @@ where
             identity: win.identity.clone(),
             identity_epoch: win.identity_epoch,
             pre_tx_rect: win.current_rect,
+            pre_tx_state: win.pre_tx_state,
+            original_state: win.original_state,
             pre_tx_accepted_envelope: None,
             target_rect: sol.rect,
             expected_topmost: if slot_cfg.always_on_top {
@@ -694,7 +767,7 @@ where
             layout_generation: 0,
             apply_epoch,
         };
-        if let Ok((tx, moves)) = ActiveGroupTransaction::start(
+        if let Ok((tx, moves)) = ActiveGroupTransaction::start_with_native_gate(
             runtime,
             ownership,
             key,
@@ -703,7 +776,9 @@ where
             &other_relative_occupied,
             None,
             None,
+            None,
             &mut verify_identity,
+            &mut try_claim_native,
             now,
         ) {
             runtime.active_group_transactions.insert(group_id, tx);

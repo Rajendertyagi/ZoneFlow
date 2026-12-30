@@ -143,6 +143,8 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
         identity: ident(101),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 500, 500),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(100, 0, 500, 500),
         expected_topmost: None,
@@ -161,6 +163,8 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
         identity: ident(201),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 1000, 800),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: Some(rect(0, 0, 1000, 800)),
         target_rect: rect(0, 0, 700, 800),
         expected_topmost: None,
@@ -177,6 +181,8 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
         identity: ident(202),
         identity_epoch: 1,
         pre_tx_rect: rect(1100, 0, 300, 800),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(700, 0, 300, 800),
         expected_topmost: None,
@@ -196,6 +202,8 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
         identity: ident(301),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 400, 400),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(400, 0, 400, 400),
         expected_topmost: None,
@@ -212,6 +220,8 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
         identity: ident(302),
         identity_epoch: 1,
         pre_tx_rect: rect(400, 0, 400, 400),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(0, 0, 400, 400),
         expected_topmost: None,
@@ -278,6 +288,8 @@ fn bidirectional_screen_edge_and_relative_occupancy_blocks_before_dispatch() {
         identity: ident(401),
         identity_epoch: 1,
         pre_tx_rect: rect(500, 100, 300, 400),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(100, 100, 300, 400),
         expected_topmost: None,
@@ -373,6 +385,8 @@ fn multi_monitor_occupancy_preserves_committed_while_inflight_and_promotes_on_co
         identity: ident(777),
         identity_epoch: 1,
         pre_tx_rect: old_rect,
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: new_rect,
         expected_topmost: None,
@@ -455,6 +469,8 @@ fn group_tx_enforces_generations_and_promotes_pending_anchor_on_commit() {
         identity: ident(810),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 1000, 800),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: Some(rect(0, 0, 1000, 800)),
         target_rect: rect(0, 0, 700, 800),
         expected_topmost: None,
@@ -543,6 +559,8 @@ fn group_tx_aborts_cleanly_when_topology_or_apply_epoch_advances_mid_flight() {
         identity: ident(820),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 300, 400),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(400, 0, 300, 400),
         expected_topmost: None,
@@ -613,6 +631,8 @@ fn group_tx_multi_wave_partial_failure_rolls_back_all_mutated_in_dependency_orde
         identity: ident(601),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 1000, 800),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: Some(rect(0, 0, 1000, 800)),
         target_rect: rect(0, 0, 700, 800),
         expected_topmost: None,
@@ -629,6 +649,8 @@ fn group_tx_multi_wave_partial_failure_rolls_back_all_mutated_in_dependency_orde
         identity: ident(602),
         identity_epoch: 1,
         pre_tx_rect: rect(1100, 0, 300, 800),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(700, 0, 300, 800),
         expected_topmost: None,
@@ -796,6 +818,8 @@ fn rollback_cycle_quarantines_blocked_participants_instead_of_dispatching_overla
         identity: ident(951),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 300, 300),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(600, 0, 300, 300),
         expected_topmost: None,
@@ -812,6 +836,8 @@ fn rollback_cycle_quarantines_blocked_participants_instead_of_dispatching_overla
         identity: ident(952),
         identity_epoch: 1,
         pre_tx_rect: rect(300, 0, 300, 300),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(900, 0, 300, 300),
         expected_topmost: None,
@@ -1217,6 +1243,8 @@ fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims
             identity: ident(901),
             identity_epoch: 1,
             pre_tx_rect: pre_target,
+            pre_tx_state: PreTxWindowState::default(),
+            original_state: None,
             pre_tx_accepted_envelope: Some(pre_target),
             target_rect: new_target,
             expected_topmost: None,
@@ -1233,6 +1261,8 @@ fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims
             identity: ident(902),
             identity_epoch: 1,
             pre_tx_rect: pre_comp,
+            pre_tx_state: PreTxWindowState::default(),
+            original_state: None,
             pre_tx_accepted_envelope: None,
             target_rect: new_comp,
             expected_topmost: Some(true),
@@ -1394,6 +1424,8 @@ fn rollback_move_failure_preserves_quarantined_occupancy_and_drains_remaining_wa
                 identity: ident(911),
                 identity_epoch: 1,
                 pre_tx_rect: pre_target,
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
                 pre_tx_accepted_envelope: Some(pre_target),
                 target_rect: new_target,
                 expected_topmost: None,
@@ -1410,6 +1442,8 @@ fn rollback_move_failure_preserves_quarantined_occupancy_and_drains_remaining_wa
                 identity: ident(912),
                 identity_epoch: 1,
                 pre_tx_rect: pre_comp,
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
                 pre_tx_accepted_envelope: None,
                 target_rect: new_comp,
                 expected_topmost: None,
@@ -1537,6 +1571,8 @@ fn group_tx_fail_closed_identity_verification_at_start_and_wave_transition() {
         identity: ident(961),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 1000, 800),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: Some(rect(0, 0, 1000, 800)),
         target_rect: rect(0, 0, 700, 800),
         expected_topmost: None,
@@ -1553,6 +1589,8 @@ fn group_tx_fail_closed_identity_verification_at_start_and_wave_transition() {
         identity: ident(962),
         identity_epoch: 1,
         pre_tx_rect: rect(1100, 0, 300, 800),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(700, 0, 300, 800),
         expected_topmost: None,
@@ -1675,6 +1713,8 @@ fn group_tx_drains_outstanding_siblings_before_starting_rollback() {
         identity: ident(971),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 300, 300),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(600, 0, 300, 300),
         expected_topmost: None,
@@ -1691,6 +1731,8 @@ fn group_tx_drains_outstanding_siblings_before_starting_rollback() {
         identity: ident(972),
         identity_epoch: 1,
         pre_tx_rect: rect(300, 0, 300, 300),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
         pre_tx_accepted_envelope: None,
         target_rect: rect(900, 0, 300, 300),
         expected_topmost: None,
@@ -1891,6 +1933,8 @@ fn in_flight_screen_edge_reservation_blocks_overlapping_relative_reconcile() {
                 identity: ident(8101),
                 identity_epoch: 0,
                 current_rect: rect(600, 100, 400, 400),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
                 origin_monitor: Some(r"\\.\DISPLAY1".into()),
             })
         },
@@ -1987,6 +2031,8 @@ fn make_room_persists_accepted_envelope_and_never_reshrinks_on_reapply() {
                 identity: ident(8201),
                 identity_epoch: 0,
                 current_rect: outer_envelope,
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
                 origin_monitor: Some(r"\\.\DISPLAY1".into()),
             })
         },
@@ -1995,6 +2041,8 @@ fn make_room_persists_accepted_envelope_and_never_reshrinks_on_reapply() {
                 identity: ident(8202),
                 identity_epoch: 0,
                 current_rect: rect(1200, 100, 300, 800),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
                 origin_monitor: Some(r"\\.\DISPLAY1".into()),
             })
         },
@@ -2075,6 +2123,8 @@ fn make_room_persists_accepted_envelope_and_never_reshrinks_on_reapply() {
                 identity: ident(8201),
                 identity_epoch: 0,
                 current_rect: expected_interior,
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
                 origin_monitor: Some(r"\\.\DISPLAY1".into()),
             })
         },
@@ -2083,6 +2133,8 @@ fn make_room_persists_accepted_envelope_and_never_reshrinks_on_reapply() {
                 identity: ident(8202),
                 identity_epoch: 0,
                 current_rect: expected_comp,
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
                 origin_monitor: Some(r"\\.\DISPLAY1".into()),
             })
         },
@@ -2096,5 +2148,504 @@ fn make_room_persists_accepted_envelope_and_never_reshrinks_on_reapply() {
     assert_eq!(
         target_mv.desired_visible, expected_interior,
         "re-applying must keep 700x800 interior from persisted 1000x800 envelope, never re-shrink to 400x800"
+    );
+}
+
+#[test]
+fn native_mutation_gate_blocks_group_claim_atomically_without_partial_ownership() {
+    use crate::core::config::{
+        AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockAnchorTargetSpec,
+        DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig, DockTargetSpec,
+        EdgeAlignment, EdgeRelation, EdgeSpan, MakeRoomSplitPrecedence, RelativeDestination,
+        RelativeGeometry,
+    };
+    use crate::core::dock::MonitorInfo;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: rect(0, 0, 1920, 1080),
+        work_area: rect(0, 0, 1920, 1040),
+        is_primary: true,
+    }];
+
+    let mut dock = DockConfig {
+        enabled: true,
+        ..DockConfig::default()
+    };
+    dock.app_anchors.push(AppAnchorConfig {
+        id: "anchor_native_gate".into(),
+        name: "Editor".into(),
+        matcher: DockAnchorTargetSpec {
+            exe_path: "editor.exe".into(),
+            ..Default::default()
+        },
+        mode: AppAnchorMode::MakeRoom,
+        split_precedence: MakeRoomSplitPrecedence::LeftRightFirst,
+        min_target_width_px: 400,
+        min_target_height_px: 300,
+    });
+    dock.slots.push(DockSlotConfig {
+        id: "comp_native_gate".into(),
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: "chat.exe".into(),
+            ..Default::default()
+        },
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anchor_native_gate".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::default(),
+            min_width_px: 200,
+            min_height_px: 200,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    // Simulate a native mutation already in progress on the companion HWND (8302):
+    // anchor (8301) passes the native gate, companion (8302) fails.
+    let moves = reconcile_relative_groups_for_config_with_native_gate(
+        &mut runtime,
+        &mut ownership,
+        &dock,
+        1,
+        &monitors,
+        Some(rect(0, 0, 1920, 1040)),
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8301),
+                identity_epoch: 0,
+                current_rect: rect(0, 0, 1000, 800),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8302),
+                identity_epoch: 0,
+                current_rect: rect(1200, 100, 300, 800),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| IdentityVerification::Match,
+        |hwnd| hwnd != 8302,
+        t0,
+    );
+
+    assert!(
+        moves.is_empty(),
+        "group dispatch must abort when native mutation gate rejects any participant"
+    );
+    assert!(runtime.active_group_transactions.is_empty());
+    assert!(
+        !ownership.is_dock_protected(8301) && !ownership.is_dock_protected(8302),
+        "tentative ownership claims must roll back atomically on native gate conflict"
+    );
+}
+
+#[test]
+fn superseded_group_tx_drains_siblings_before_releasing_ownership() {
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+    runtime.apply_epoch = 1;
+
+    let sib_a = GroupParticipantSpec {
+        id: "slot_sup_a".into(),
+        role: GroupParticipantRole::Companion {
+            slot_id: "slot_sup_a".into(),
+            allow_overlap: false,
+        },
+        hwnd: 8401,
+        identity: ident(8401),
+        identity_epoch: 1,
+        pre_tx_rect: rect(0, 0, 300, 300),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
+        pre_tx_accepted_envelope: None,
+        target_rect: rect(600, 0, 300, 300),
+        expected_topmost: None,
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+    let sib_b = GroupParticipantSpec {
+        id: "slot_sup_b".into(),
+        role: GroupParticipantRole::Companion {
+            slot_id: "slot_sup_b".into(),
+            allow_overlap: false,
+        },
+        hwnd: 8402,
+        identity: ident(8402),
+        identity_epoch: 1,
+        pre_tx_rect: rect(300, 0, 300, 300),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
+        pre_tx_accepted_envelope: None,
+        target_rect: rect(900, 0, 300, 300),
+        expected_topmost: None,
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+
+    let key = GroupTxKey {
+        group_id: "sup_group".into(),
+        topology_gen: runtime.topology_gen,
+        layout_generation: 0,
+        apply_epoch: 1,
+    };
+    let (mut tx, wave0) = ActiveGroupTransaction::start(
+        &mut runtime,
+        &mut ownership,
+        key,
+        vec![sib_a, sib_b],
+        &[],
+        &[],
+        None,
+        None,
+        |_| IdentityVerification::Match,
+        t0,
+    )
+    .expect("both non-overlapping siblings start in Wave 0");
+    assert_eq!(wave0.len(), 2);
+    let tx_a = wave0.iter().find(|m| m.hwnd == 8401).unwrap().tx_id;
+    let tx_b = wave0.iter().find(|m| m.hwnd == 8402).unwrap().tx_id;
+
+    // Supersede the Apply epoch while both sibling moves are still active in PendingMoveQueue.
+    runtime.apply_epoch = 2;
+
+    // Sibling A finishes in queue and settles in tx; Sibling B is STILL active in queue.
+    let _ = runtime
+        .queue
+        .clear_if_identity_gone_scoped(8401, tx_a, 1, false);
+    let out_a = tx.record_settled(
+        &mut runtime,
+        &mut ownership,
+        8401,
+        tx_a,
+        rect(600, 0, 300, 300),
+        false,
+        |_| IdentityVerification::Match,
+        |_| None,
+        t0 + Duration::from_millis(20),
+    );
+    assert_eq!(
+        out_a,
+        GroupTxStepOutcome::DrainingForRollback {
+            remaining_in_wave: 1,
+        },
+        "superseded tx must drain unresolved siblings before aborting"
+    );
+    assert!(
+        ownership.is_dock_protected(8401) && ownership.is_dock_protected(8402),
+        "ownership must NOT be released while sibling 8402 is still unresolved"
+    );
+
+    // Sibling B now finishes in queue and settles in tx -> safe to abort and release ownership.
+    let _ = runtime
+        .queue
+        .clear_if_identity_gone_scoped(8402, tx_b, 1, false);
+    let out_b = tx.record_settled(
+        &mut runtime,
+        &mut ownership,
+        8402,
+        tx_b,
+        rect(900, 0, 300, 300),
+        false,
+        |_| IdentityVerification::Match,
+        |_| None,
+        t0 + Duration::from_millis(40),
+    );
+    assert!(
+        matches!(out_b, GroupTxStepOutcome::AbortedStaleGeneration { .. }),
+        "expected AbortedStaleGeneration after final sibling drained, got {out_b:?}"
+    );
+    assert!(
+        !ownership.is_dock_protected(8401) && !ownership.is_dock_protected(8402),
+        "tentative ownership must be released once all siblings have drained"
+    );
+}
+
+#[test]
+fn observe_anchor_promotes_on_commit_and_fails_on_rollback() {
+    use crate::core::config::{
+        AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, AppConfig, DockAnchorRef,
+        DockAnchorTargetSpec, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        DockTargetSpec, EdgeAlignment, EdgeRelation, EdgeSpan, MakeRoomSplitPrecedence,
+        RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::MonitorInfo;
+
+    let mut inner = crate::api::state::Inner::new(AppConfig::default());
+    let t0 = Instant::now();
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: rect(0, 0, 1920, 1080),
+        work_area: rect(0, 0, 1920, 1040),
+        is_primary: true,
+    }];
+
+    let mut dock = DockConfig {
+        enabled: true,
+        ..DockConfig::default()
+    };
+    let observe_anchor = AppAnchorConfig {
+        id: "anchor_obs".into(),
+        name: "Browser".into(),
+        matcher: DockAnchorTargetSpec {
+            exe_path: "browser.exe".into(),
+            ..Default::default()
+        },
+        mode: AppAnchorMode::Observe,
+        split_precedence: MakeRoomSplitPrecedence::LeftRightFirst,
+        min_target_width_px: 400,
+        min_target_height_px: 300,
+    };
+    dock.app_anchors.push(observe_anchor.clone());
+    dock.slots.push(DockSlotConfig {
+        id: "comp_obs".into(),
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: "notes.exe".into(),
+            ..Default::default()
+        },
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anchor_obs".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::default(),
+            min_width_px: 200,
+            min_height_px: 200,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let epoch1 = inner.begin_dock_apply_epoch(&dock);
+    let moves = reconcile_relative_groups_for_config(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &dock,
+        epoch1,
+        &monitors,
+        Some(rect(0, 0, 1920, 1040)),
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8501),
+                identity_epoch: 0,
+                current_rect: rect(100, 100, 800, 600),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: ident(8502),
+                identity_epoch: 0,
+                current_rect: rect(1200, 100, 300, 600),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| IdentityVerification::Match,
+        t0,
+    );
+    assert_eq!(moves.len(), 1);
+    assert!(
+        !inner
+            .dock_runtime
+            .applied_dock_anchors
+            .contains_key("anchor_obs"),
+        "Observe anchor must not promote before companion settles"
+    );
+
+    let comp_mv = &moves[0];
+    let _ = inner.dock_runtime.queue.clear_if_identity_gone_scoped(
+        comp_mv.hwnd,
+        comp_mv.tx_id,
+        comp_mv.identity_epoch,
+        false,
+    );
+    let (_, next) = advance_active_group_tx_on_settled(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        comp_mv.hwnd,
+        comp_mv.tx_id,
+        comp_mv.desired_visible,
+        false,
+        |_| IdentityVerification::Match,
+        |_| None,
+        t0 + Duration::from_millis(20),
+    );
+    assert!(next.is_empty());
+    assert_eq!(
+        inner.dock_runtime.applied_dock_anchors.get("anchor_obs"),
+        Some(&observe_anchor),
+        "Observe anchor must promote into applied_dock_anchors on group commit"
+    );
+    assert!(inner
+        .dock_runtime
+        .applied_dock_slots
+        .contains_key("comp_obs"));
+}
+
+#[test]
+fn rollback_preserves_complete_pre_tx_window_state_not_target_topmost() {
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    // Wave 0 participant was originally maximized and NOT topmost, while its forward target
+    // requests `always_on_top = Some(true)`. Wave 1 fails -> rollback must restore
+    // `expected_zoomed = Some(true)` and `expected_topmost = Some(false)`.
+    let wave0_p = GroupParticipantSpec {
+        id: "comp_w0".into(),
+        role: GroupParticipantRole::Companion {
+            slot_id: "comp_w0".into(),
+            allow_overlap: false,
+        },
+        hwnd: 8601,
+        identity: ident(8601),
+        identity_epoch: 1,
+        pre_tx_rect: rect(0, 0, 1000, 800),
+        pre_tx_state: PreTxWindowState {
+            is_zoomed: true,
+            is_iconic: false,
+            is_topmost: false,
+        },
+        original_state: None,
+        pre_tx_accepted_envelope: None,
+        target_rect: rect(0, 0, 700, 800),
+        expected_topmost: Some(true),
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+    let wave1_p = GroupParticipantSpec {
+        id: "comp_w1".into(),
+        role: GroupParticipantRole::Companion {
+            slot_id: "comp_w1".into(),
+            allow_overlap: false,
+        },
+        hwnd: 8602,
+        identity: ident(8602),
+        identity_epoch: 1,
+        pre_tx_rect: rect(1100, 0, 300, 800),
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
+        pre_tx_accepted_envelope: None,
+        target_rect: rect(700, 0, 300, 800),
+        expected_topmost: None,
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+
+    let key = GroupTxKey {
+        group_id: "rb_state_group".into(),
+        topology_gen: runtime.topology_gen,
+        layout_generation: 0,
+        apply_epoch: 0,
+    };
+    let (mut tx, w0_moves) = ActiveGroupTransaction::start(
+        &mut runtime,
+        &mut ownership,
+        key,
+        vec![wave0_p, wave1_p],
+        &[],
+        &[],
+        None,
+        None,
+        |_| IdentityVerification::Match,
+        t0,
+    )
+    .expect("2-wave group starts");
+    assert_eq!(w0_moves.len(), 1);
+    let w0_tx_id = w0_moves[0].tx_id;
+    let _ = runtime
+        .queue
+        .clear_if_identity_gone_scoped(8601, w0_tx_id, 1, false);
+
+    let out1 = tx.record_settled(
+        &mut runtime,
+        &mut ownership,
+        8601,
+        w0_tx_id,
+        rect(0, 0, 700, 800),
+        false,
+        |_| IdentityVerification::Match,
+        |_| None,
+        t0 + Duration::from_millis(20),
+    );
+    let w1_moves = match out1 {
+        GroupTxStepOutcome::DispatchedNextWave { moves, .. } => moves,
+        other => panic!("expected DispatchedNextWave, got {other:?}"),
+    };
+    let w1_tx_id = w1_moves[0].tx_id;
+    let _ = runtime
+        .queue
+        .clear_if_identity_gone_scoped(8602, w1_tx_id, 1, false);
+
+    let mut obs = HashMap::new();
+    obs.insert(8601, rect(0, 0, 700, 800));
+    let out_rb = tx.record_failed(
+        &mut runtime,
+        &mut ownership,
+        8602,
+        w1_tx_id,
+        &HashSet::new(),
+        &HashSet::from([8602]),
+        &obs,
+        |_| IdentityVerification::Match,
+        t0 + Duration::from_millis(40),
+    );
+    let rb_moves = match out_rb {
+        GroupTxStepOutcome::RollbackDispatched { moves, .. } => moves,
+        other => panic!("expected RollbackDispatched, got {other:?}"),
+    };
+    assert_eq!(rb_moves.len(), 1);
+    let rb = &rb_moves[0];
+    assert_eq!(rb.kind, MoveKind::GroupRollback);
+    assert_eq!(
+        rb.expected_zoomed,
+        Some(true),
+        "rollback must restore pre-tx maximized state"
+    );
+    assert_eq!(
+        rb.expected_iconic,
+        Some(false),
+        "rollback must restore pre-tx iconic state"
+    );
+    assert_eq!(
+        rb.expected_topmost,
+        Some(false),
+        "rollback must restore pre-tx topmost state (false), NOT forward target's Some(true)"
     );
 }
