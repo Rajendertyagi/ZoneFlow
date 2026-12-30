@@ -472,7 +472,7 @@ pub(crate) enum DockScanSlotOutcome {
 /// matches as `Ambiguous`, multi-slot matches as `CompetingSlots`, and returning both
 /// unambiguous 1-to-1 `(slot_id, hwnd)` pairs AND the set of all slots that matched at
 /// least one candidate window (including ambiguous or competing slots).
-fn select_dock_matches_with_status(
+pub(crate) fn select_dock_matches_with_status(
     dock_cfg: &crate::core::config::DockConfig,
     runtime: &mut crate::api::dock::DockRuntime,
     ownership: &crate::core::dock::DockOwnershipRegistry,
@@ -549,6 +549,8 @@ fn select_dock_matches_with_status(
                                 .collect()
                         })
                         .unwrap_or_default();
+                    slot.ambiguous_slot_config =
+                        dock_cfg.slots.iter().find(|s| s.id == *sid).cloned();
                     dirty = true;
                 }
             }
@@ -572,6 +574,7 @@ fn select_dock_matches_with_status(
                         )
                     })
                     .collect();
+                slot.ambiguous_slot_config = dock_cfg.slots.iter().find(|s| s.id == *sid).cloned();
                 dirty = true;
             }
             continue;
@@ -953,6 +956,7 @@ pub(crate) fn reconcile_live_docks_for_config(
                 .map(|r| r.slot_id.clone()),
         );
         live_ids.extend(inner.dock_runtime.occupied_exclusions.keys().cloned());
+        live_ids.extend(inner.dock_runtime.pending_apply_slots.keys().cloned());
         live_ids
             .into_iter()
             .filter(|id| !enabled_ids.contains(id.as_str()))
@@ -963,6 +967,18 @@ pub(crate) fn reconcile_live_docks_for_config(
             .dock_runtime
             .last_requests
             .retain(|r| r.slot_id != sid);
+        if !stage_epoch {
+            // Runtime toggle-off cancels conflicting pending Apply entries, startup
+            // match deadlines, busy-claim retries, and ambiguity state for `sid`
+            // without mutating `applied_dock_slots` or creating an Apply epoch.
+            inner.dock_runtime.pending_apply_slots.remove(&sid);
+            inner.dock_runtime.busy_claims.retain(|b| b.slot_id != sid);
+            if let Some(rt) = inner.dock_runtime.slots.get_mut(&sid) {
+                rt.startup_match_deadline = None;
+                rt.ambiguous_candidates.clear();
+                rt.ambiguous_slot_config = None;
+            }
+        }
         let attached_hwnd = inner
             .dock_runtime
             .slots
@@ -1076,6 +1092,12 @@ pub(crate) fn reconcile_live_docks_for_config(
         for slot_cfg in &next_dock.slots {
             if !slot_cfg.enabled {
                 continue;
+            }
+            if !stage_epoch {
+                inner
+                    .dock_runtime
+                    .pending_apply_removals
+                    .remove(&slot_cfg.id);
             }
             let _ = inner.dock_runtime.ensure_slot_and_request(slot_cfg, raw);
         }

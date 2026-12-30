@@ -7705,7 +7705,7 @@ fn wp6_draft_saved_applied_isolation_and_stale_rev_guard() {
     assert!(rev1 > rev0);
     assert!(inner.is_dirty());
     assert!(inner.dock_runtime.applied_dock_slots.is_empty());
-    assert!(inner.saved_or_applied_dock_slot_ids().is_empty());
+    assert!(inner.saved_dock_slot_ids().is_empty());
 
     // 2. Stale expected_draft_rev on a geometry-sensitive field must be rejected without mutating Draft.
     let stale_res = handle(
@@ -8064,4 +8064,497 @@ fn wp6_self_audit_max_slots_quarantine_retry_and_toggle_effective_enabled() {
         serde_json::json!(false),
         "Slot toggle while global docking is off must report effective_enabled=false"
     );
+}
+
+/// Audit Finding 1 regression: runtime toggles (per-slot and global) must cancel
+/// conflicting `pending_apply_slots`, `pending_apply_removals`, `startup_match_deadline`,
+/// `busy_claims`, and ambiguity state without mutating `applied_dock_slots` or creating
+/// a new Apply epoch.
+#[test]
+fn audit_m3_runtime_toggle_cancels_pending_apply_and_startup_deadline() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::dock::{PendingApplyRemoval, PendingApplySlot, PendingBusyClaim};
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, DockSlotConfig, DockTargetSpec};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let mut cfg = default_config();
+    cfg.dock.enabled = true;
+    let mut inner = Inner::new(cfg);
+    inner.dock_runtime.applied_dock_global.enabled = true;
+    inner.dock_runtime.apply_epoch = 3;
+
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    let s1 = DockSlotConfig {
+        id: "slot-pending".into(),
+        name: "Pending".into(),
+        side: DockSide::Right,
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: r"C:\Apps\Pending.exe".into(),
+            ..Default::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let s2 = DockSlotConfig {
+        id: "slot-global".into(),
+        name: "GlobalPending".into(),
+        side: DockSide::Left,
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: r"C:\Apps\Global.exe".into(),
+            ..Default::default()
+        },
+        ..DockSlotConfig::default()
+    };
+
+    // Stage s1 as a pending Apply slot with active startup deadline, busy claim, and ambiguity.
+    let now = Instant::now();
+    inner.dock_runtime.pending_apply_slots.insert(
+        s1.id.clone(),
+        PendingApplySlot {
+            apply_epoch: 3,
+            originating_tx_id: 0,
+            config: s1.clone(),
+        },
+    );
+    let mut rt1 = ManagedSlotRuntime::new(s1.id.clone(), s1.side, s1.reserve_space);
+    rt1.startup_match_deadline = Some(now + Duration::from_secs(10));
+    rt1.ambiguous_slot_config = Some(s1.clone());
+    inner.dock_runtime.slots.insert(s1.id.clone(), rt1);
+    inner.dock_runtime.busy_claims.push(PendingBusyClaim {
+        slot_id: s1.id.clone(),
+        target: s1.target.clone(),
+        identity: WindowIdentity {
+            hwnd: 0x1111,
+            pid: 100,
+            process_creation_time: 100,
+            exe_path_normalized: r"c:\apps\pending.exe".into(),
+            class_name: "TestClass".into(),
+        },
+        next_retry_at: now + Duration::from_millis(50),
+        deadline: now + Duration::from_secs(1),
+        attempts: 1,
+    });
+
+    // Per-slot runtime toggle OFF must cancel pending apply + startup deadline + busy claim
+    // without touching applied_dock_slots or bumping apply_epoch.
+    handle(
+        CommandPayload::DockToggleSlot {
+            slot_id: s1.id.clone(),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("toggle pending slot off");
+    assert_eq!(
+        inner.dock_runtime.apply_epoch, 3,
+        "must not bump apply_epoch"
+    );
+    assert!(inner.dock_runtime.applied_dock_slots.is_empty());
+    assert!(
+        !inner.dock_runtime.pending_apply_slots.contains_key(&s1.id),
+        "per-slot toggle off must cancel pending_apply_slots"
+    );
+    assert!(
+        inner.dock_runtime.busy_claims.is_empty(),
+        "per-slot toggle off must drop busy_claims"
+    );
+    assert!(
+        inner.dock_runtime.slots[&s1.id]
+            .startup_match_deadline
+            .is_none(),
+        "per-slot toggle off must clear startup_match_deadline"
+    );
+    assert!(
+        inner.dock_runtime.slots[&s1.id]
+            .ambiguous_slot_config
+            .is_none(),
+        "per-slot toggle off must clear ambiguous_slot_config"
+    );
+
+    // Stage s2 as a pending Apply slot and toggle ALL docks OFF.
+    inner.dock_runtime.pending_apply_slots.insert(
+        s2.id.clone(),
+        PendingApplySlot {
+            apply_epoch: 3,
+            originating_tx_id: 0,
+            config: s2.clone(),
+        },
+    );
+    let mut rt2 = ManagedSlotRuntime::new(s2.id.clone(), s2.side, s2.reserve_space);
+    rt2.startup_match_deadline = Some(now + Duration::from_secs(10));
+    inner.dock_runtime.slots.insert(s2.id.clone(), rt2);
+
+    handle(CommandPayload::DockToggleAll, &mut inner, &mut ctx).expect("toggle all off");
+    assert_eq!(
+        inner.dock_runtime.apply_epoch, 3,
+        "must not bump apply_epoch"
+    );
+    assert!(
+        inner.dock_runtime.pending_apply_slots.is_empty(),
+        "global toggle off must cancel all pending_apply_slots"
+    );
+    assert!(
+        inner.dock_runtime.slots[&s2.id]
+            .startup_match_deadline
+            .is_none(),
+        "global toggle off must clear startup_match_deadline"
+    );
+
+    // Toggle ALL docks back ON while an applied slot has a conflicting pending removal.
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert(s2.id.clone(), s2.clone());
+    inner.dock_runtime.pending_apply_removals.insert(
+        s2.id.clone(),
+        PendingApplyRemoval {
+            apply_epoch: 3,
+            originating_tx_id: 0,
+        },
+    );
+    handle(CommandPayload::DockToggleAll, &mut inner, &mut ctx).expect("toggle all on");
+    assert_eq!(
+        inner.dock_runtime.apply_epoch, 3,
+        "must not bump apply_epoch"
+    );
+    assert!(
+        !inner
+            .dock_runtime
+            .pending_apply_removals
+            .contains_key(&s2.id),
+        "global toggle on must cancel conflicting pending_apply_removals"
+    );
+}
+
+/// Audit Finding 2 regression: ambiguity resolution for a newly created slot without a
+/// previously applied configuration must preserve `ambiguous_slot_config` and allow
+/// `DockAttachWindow` to resolve the slot instead of failing with `enabled_dock_slot not found`.
+#[test]
+fn audit_m3_ambiguity_resolution_works_for_newly_created_unapplied_slot() {
+    use crate::api::commands::{
+        finalize_unattached_apply_slot_outcome, handle, select_dock_matches_with_status,
+        CommandContext,
+    };
+    use crate::api::dock::PendingApplySlot;
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, DockSlotConfig, DockTargetSpec};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::core::contracts::dto::WindowIdentityDto;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let mut cfg = default_config();
+    cfg.dock.enabled = true;
+    let mut inner = Inner::new(cfg);
+    inner.dock_runtime.applied_dock_global.enabled = true;
+    inner.dock_runtime.apply_epoch = 1;
+
+    let new_slot = DockSlotConfig {
+        id: "brand-new-slot".into(),
+        name: "Brand New".into(),
+        side: DockSide::Right,
+        enabled: true,
+        auto_attach_on_startup: true,
+        target: DockTargetSpec {
+            exe_path: r"C:\Apps\DupApp.exe".into(),
+            ..Default::default()
+        },
+        ..DockSlotConfig::default()
+    };
+
+    // Stage brand-new slot in pending_apply_slots (NOT in applied_dock_slots).
+    inner.dock_runtime.pending_apply_slots.insert(
+        new_slot.id.clone(),
+        PendingApplySlot {
+            apply_epoch: 1,
+            originating_tx_id: 0,
+            config: new_slot.clone(),
+        },
+    );
+    let mut next_dock = inner.matching_dock_config();
+    assert!(
+        next_dock.slots.iter().any(|s| s.id == new_slot.id),
+        "staged new slot should be in matching_dock_config during Apply"
+    );
+
+    // Two candidate windows match -> Ambiguous with preserved ambiguous_slot_config.
+    let raw_area = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+    };
+    let _ = inner
+        .dock_runtime
+        .ensure_slot_and_request(&new_slot, raw_area);
+    let candidates = vec![
+        crate::core::engine_core::CandidateWindow {
+            hwnd: 0xA001,
+            pid: 501,
+            process_path: r"C:\Apps\DupApp.exe".to_string(),
+            class: "TestClass".to_string(),
+            title: "Win 1".to_string(),
+            rect: Rect {
+                x: 100,
+                y: 100,
+                w: 800,
+                h: 600,
+            },
+        },
+        crate::core::engine_core::CandidateWindow {
+            hwnd: 0xA002,
+            pid: 502,
+            process_path: r"C:\Apps\DupApp.exe".to_string(),
+            class: "TestClass".to_string(),
+            title: "Win 2".to_string(),
+            rect: Rect {
+                x: 200,
+                y: 100,
+                w: 800,
+                h: 600,
+            },
+        },
+    ];
+    let _ = select_dock_matches_with_status(
+        &next_dock,
+        &mut inner.dock_runtime,
+        &inner.dock_ownership,
+        &candidates,
+        None,
+        true,
+    );
+    let rt = inner
+        .dock_runtime
+        .slots
+        .get(&new_slot.id)
+        .expect("runtime slot created");
+    assert_eq!(rt.status, DockSlotStatus::Ambiguous);
+    assert_eq!(rt.ambiguous_slot_config.as_ref(), Some(&new_slot));
+
+    // Apply finalization removes the unattached ambiguous slot from pending_apply_slots
+    // so it does NOT falsely promote into applied_dock_slots.
+    finalize_unattached_apply_slot_outcome(
+        &mut inner.dock_runtime,
+        &new_slot.id,
+        raw_area,
+        1,
+        true,
+    );
+    assert!(inner.dock_runtime.applied_dock_slots.is_empty());
+    assert!(inner.dock_runtime.pending_apply_slots.is_empty());
+    next_dock = inner.matching_dock_config();
+    assert!(
+        !next_dock.slots.iter().any(|s| s.id == new_slot.id),
+        "unapplied ambiguous slot is absent from matching_dock_config before resolution"
+    );
+
+    // DockAttachWindow must still locate the slot via ambiguous_slot_config (reaching
+    // identity verification instead of failing with `enabled_dock_slot not found`).
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+    let res = handle(
+        CommandPayload::DockAttachWindow {
+            slot_id: new_slot.id.clone(),
+            identity: WindowIdentityDto {
+                hwnd: 0xA001,
+                pid: 501,
+                process_creation_time: 100,
+                exe_path_normalized: r"c:\apps\dupapp.exe".into(),
+                class_name: "TestClass".into(),
+            },
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    let err = res.expect_err("synthetic hwnd must fail live identity verification");
+    let msg = format!("{err:?}");
+    assert!(
+        !msg.contains("enabled_dock_slot"),
+        "newly created ambiguous slot must not fail with not_found(enabled_dock_slot): {msg}"
+    );
+    assert!(
+        inner.dock_runtime.applied_dock_slots.is_empty(),
+        "failed verification must not promote applied_dock_slots"
+    );
+    assert_eq!(
+        inner.dock_runtime.slots[&new_slot.id]
+            .ambiguous_slot_config
+            .as_ref(),
+        Some(&new_slot),
+        "failed verification must preserve ambiguous_slot_config for retry"
+    );
+}
+
+/// Audit Finding 3 regression: dock hotkey registration (`live_hotkey_bindings`),
+/// `SetDockSlotHotkey`, and persistence (`save_hotkey_bindings_only`) must all use
+/// Saved configuration as their single authoritative source.
+#[test]
+fn audit_m3_hotkey_registration_and_persistence_use_single_saved_source() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, AppConfig, DockSlotConfig};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let tmp = std::env::temp_dir().join(format!("zoneflow-audit-m3-hk-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg_path = tmp.join("config.json");
+
+    let cfg = default_config();
+    crate::core::config::save_config_to(&cfg_path, &cfg).unwrap();
+    let mut inner = Inner::with_config_path(cfg, cfg_path.clone());
+
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    // 1. Create a slot in Draft AND mark it in applied_dock_slots WITHOUT saving to disk.
+    let unsaved_slot = DockSlotConfig {
+        id: "applied-unsaved".into(),
+        name: "AppliedUnsaved".into(),
+        side: DockSide::Right,
+        enabled: true,
+        ..DockSlotConfig::default()
+    };
+    handle(
+        CommandPayload::DockSlotCreate {
+            slot: Box::new(unsaved_slot.clone()),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .unwrap();
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert(unsaved_slot.id.clone(), unsaved_slot.clone());
+
+    // Even when applied, an unsaved slot must be rejected by SetDockSlotHotkey and excluded
+    // from live_hotkey_bindings() so registration and persistence never diverge.
+    let res = handle(
+        CommandPayload::SetDockSlotHotkey {
+            slot_id: unsaved_slot.id.clone(),
+            binding: "Ctrl+Alt+9".into(),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(
+        res.is_err(),
+        "SetDockSlotHotkey must reject applied-but-unsaved slot"
+    );
+    inner
+        .draft
+        .hotkeys
+        .insert("dock_toggle:applied-unsaved".into(), "Ctrl+Alt+9".into());
+    assert!(
+        !inner
+            .live_hotkey_bindings()
+            .contains_key("dock_toggle:applied-unsaved"),
+        "live_hotkey_bindings must not register unsaved dock slot hotkeys"
+    );
+    inner.draft.hotkeys.remove("dock_toggle:applied-unsaved");
+
+    // 2. Save the slot, then bind its hotkey: both live_hotkey_bindings() and disk match.
+    inner.save().unwrap();
+    handle(
+        CommandPayload::SetDockSlotHotkey {
+            slot_id: unsaved_slot.id.clone(),
+            binding: "Ctrl+Alt+9".into(),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("SetDockSlotHotkey on saved slot");
+    assert_eq!(
+        inner
+            .live_hotkey_bindings()
+            .get("dock_toggle:applied-unsaved")
+            .map(String::as_str),
+        Some("Ctrl+Alt+9")
+    );
+
+    // 3. Delete the slot in Draft ONLY (unsaved) and persist an unrelated hotkey change:
+    //    the Saved slot's hotkey must remain both registered and persisted until full Save.
+    handle(
+        CommandPayload::DockSlotDelete {
+            id: unsaved_slot.id.clone(),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        inner
+            .live_hotkey_bindings()
+            .get("dock_toggle:applied-unsaved")
+            .map(String::as_str),
+        Some("Ctrl+Alt+9"),
+        "unsaved Draft deletion must not unregister Saved dock hotkey"
+    );
+    inner.save_hotkey_bindings_only().unwrap();
+    let on_disk: AppConfig =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        on_disk
+            .hotkeys
+            .get("dock_toggle:applied-unsaved")
+            .map(String::as_str),
+        Some("Ctrl+Alt+9"),
+        "save_hotkey_bindings_only must preserve Saved dock hotkey across unsaved Draft delete"
+    );
+
+    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_dir_all(&tmp);
 }

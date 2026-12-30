@@ -19,10 +19,11 @@ use screenlayout::core::config::{
 };
 use screenlayout::core::contracts::commands::{ApiError, Command, CommandPayload};
 use screenlayout::core::contracts::dto::{DockSlotStatusDto, DockWindowCandidateDto};
+use screenlayout::core::contracts::ui::UiEvent;
 use screenlayout::core::dock::DockSide;
 use screenlayout::core::engine_core::Rect;
 use screenlayout::platform::native::{
-    HwndSend, NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle,
+    HwndSend, NativeLoop, NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle,
 };
 use screenlayout::platform::system::HotkeyFailures;
 use screenlayout::platform::win32::work_area;
@@ -460,21 +461,77 @@ struct E2EWorker {
     cmd_tx: Option<mpsc::Sender<Command>>,
     shutdown: ShutdownHandle,
     join: Option<std::thread::JoinHandle<Inner>>,
+    finish_tx: Option<mpsc::Sender<()>>,
+    native_join: Option<std::thread::JoinHandle<()>>,
+    _to_ui_rx: Option<tokio::sync::mpsc::UnboundedReceiver<UiEvent>>,
 }
 
 impl E2EWorker {
     fn spawn(cfg: screenlayout::core::config::AppConfig, config_path: PathBuf) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (sse_tx, _sse_rx) = broadcast::channel(64);
+        let (to_ui_tx, mut to_ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+        let (finish_tx, finish_rx) = mpsc::channel::<()>();
         let queue = Arc::new(NativeQueue::new());
-        let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
+        let hwnd_slot = Arc::new(OnceLock::<HwndSend>::new());
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .expect("CreateEventW shutdown");
+        let show_event =
+            unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.expect("CreateEventW show");
+        let notifier = NativeNotifier::new(queue.clone(), hwnd_slot.clone());
         let shutdown = ShutdownHandle::new(
-            queue,
-            SharedEvent::new_test(),
-            Arc::new(OnceLock::<HwndSend>::new()),
+            queue.clone(),
+            SharedEvent(event),
+            hwnd_slot.clone(),
             tokio::sync::watch::Sender::new(false),
         );
         let hotkey_failures = HotkeyFailures::default();
+
+        let native_cfg = cfg.clone();
+        let native_queue = queue.clone();
+        let native_shutdown = shutdown.clone();
+        let native_hotkey_failures = hotkey_failures.clone();
+        let native_hwnd_slot = hwnd_slot.clone();
+        let native_cmd_tx = cmd_tx.clone();
+        let native_to_ui_tx = to_ui_tx.clone();
+        let native_event = SharedEvent(event);
+        let native_show_event = SharedEvent(show_event);
+        let native_join = std::thread::Builder::new()
+            .name("zoneflow-native".into())
+            .spawn(move || {
+                let mut native = NativeLoop::new(
+                    &native_cfg,
+                    native_queue.clone(),
+                    native_event.handle(),
+                    native_show_event.handle(),
+                    native_hotkey_failures,
+                )
+                .expect("NativeLoop::new");
+                native.publish_hwnd(&native_hwnd_slot);
+                let _ = native_to_ui_tx.send(UiEvent::NativeReady);
+                native.run(native_cmd_tx, &native_shutdown, &native_to_ui_tx);
+                let _ = finish_rx.recv();
+                native.finish(&native_queue);
+            })
+            .expect("spawn zoneflow-native");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        let mut native_ready = false;
+        while Instant::now() < ready_deadline {
+            match to_ui_rx.try_recv() {
+                Ok(UiEvent::NativeReady) => {
+                    native_ready = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        assert!(native_ready, "zoneflow-native did not signal NativeReady");
+
         let join = spawn_worker_with_config_path(
             cmd_rx,
             cfg,
@@ -489,6 +546,9 @@ impl E2EWorker {
             cmd_tx: Some(cmd_tx),
             shutdown,
             join: Some(join),
+            finish_tx: Some(finish_tx),
+            native_join: Some(native_join),
+            _to_ui_rx: Some(to_ui_rx),
         }
     }
 
@@ -534,7 +594,29 @@ impl E2EWorker {
             .expect("worker already joined")
             .join()
             .expect("worker thread panicked");
+        if let Some(tx) = self.finish_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(nh) = self.native_join.take() {
+            nh.join().expect("zoneflow-native thread panicked");
+        }
         (t0.elapsed(), inner)
+    }
+}
+
+impl Drop for E2EWorker {
+    fn drop(&mut self) {
+        self.shutdown.trigger();
+        self.cmd_tx.take();
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+        if let Some(tx) = self.finish_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(nh) = self.native_join.take() {
+            let _ = nh.join();
+        }
     }
 }
 

@@ -58,7 +58,8 @@ fn generate_unique_slot_id(inner: &Inner) -> String {
         .iter()
         .map(|s| s.id.clone())
         .collect();
-    used.extend(inner.saved_or_applied_dock_slot_ids());
+    used.extend(inner.saved_dock_slot_ids());
+    used.extend(inner.dock_runtime.applied_dock_slots.keys().cloned());
     used.extend(inner.dock_runtime.slots.keys().cloned());
     let mut n = 1usize;
     loop {
@@ -272,12 +273,12 @@ pub(super) fn set_dock_slot_hotkey(
     inner: &mut Inner,
     ctx: &mut CommandContext<'_>,
 ) -> Result<Value, ApiError> {
-    // Anchored to Saved/Applied slot IDs so unsaved Draft slots can never persist
-    // orphaned bindings or alter live OS registrations before being saved/applied.
-    let allowed = inner.saved_or_applied_dock_slot_ids();
+    // Anchored strictly to Saved slot IDs so registration (`live_hotkey_bindings`)
+    // and persistence (`save_hotkey_bindings_only`) share one authoritative source.
+    let allowed = inner.saved_dock_slot_ids();
     if !allowed.contains(&slot_id) {
         return Err(bad_request(
-            "Save or apply this dock slot before assigning a global hotkey",
+            "Save this dock slot before assigning a global hotkey",
         ));
     }
     let key = format!("dock_toggle:{slot_id}");
@@ -412,7 +413,19 @@ pub(super) fn toggle_dock_slot(
     inner: &mut Inner,
     ctx: &mut CommandContext<'_>,
 ) -> Result<Value, ApiError> {
-    let Some(applied_slot) = inner.dock_runtime.applied_dock_slots.get(&slot_id).cloned() else {
+    let Some(base_slot) = inner
+        .dock_runtime
+        .applied_dock_slots
+        .get(&slot_id)
+        .cloned()
+        .or_else(|| {
+            inner
+                .dock_runtime
+                .pending_apply_slots
+                .get(&slot_id)
+                .map(|p| p.config.clone())
+        })
+    else {
         return Err(not_found("applied_dock_slot"));
     };
     let current = inner
@@ -420,7 +433,7 @@ pub(super) fn toggle_dock_slot(
         .runtime_slot_enabled_overrides
         .get(&slot_id)
         .copied()
-        .unwrap_or(applied_slot.enabled);
+        .unwrap_or(base_slot.enabled);
     let next = enabled.unwrap_or(!current);
     inner
         .dock_runtime
@@ -431,6 +444,7 @@ pub(super) fn toggle_dock_slot(
         if next {
             rt.last_error = None;
             rt.ambiguous_candidates.clear();
+            rt.ambiguous_slot_config = None;
         }
     }
     if !next {
@@ -438,6 +452,14 @@ pub(super) fn toggle_dock_slot(
             .dock_runtime
             .busy_claims
             .retain(|b| b.slot_id != slot_id);
+        inner.dock_runtime.pending_apply_slots.remove(&slot_id);
+        if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
+            rt.startup_match_deadline = None;
+            rt.ambiguous_candidates.clear();
+            rt.ambiguous_slot_config = None;
+        }
+    } else {
+        inner.dock_runtime.pending_apply_removals.remove(&slot_id);
     }
     let eff = inner.effective_runtime_dock_config();
     reconcile_live_docks_for_config(
@@ -497,6 +519,7 @@ pub(super) fn dock_retry_slot(
         rt.auto_reattach_suppressed = false;
         rt.last_error = None;
         rt.ambiguous_candidates.clear();
+        rt.ambiguous_slot_config = None;
         rt.status = crate::api::dock::DockSlotStatus::Watching;
     }
     inner.dock_runtime.mark_native_sync_dirty();
@@ -560,6 +583,7 @@ pub(super) fn dock_release_slot(
         rt.auto_reattach_suppressed = true;
         rt.startup_match_deadline = None;
         rt.ambiguous_candidates.clear();
+        rt.ambiguous_slot_config = None;
         rt.attached_hwnd()
     } else {
         return Err(not_found("dock_slot"));
@@ -605,12 +629,39 @@ pub(super) fn dock_attach_window(
     if !match_cfg.enabled {
         return Err(bad_request("Docking is currently disabled"));
     }
-    let Some(slot_cfg) = match_cfg
+    let mut staged_from_ambiguity = false;
+    let slot_cfg = if let Some(cfg) = match_cfg
         .slots
         .iter()
         .find(|s| s.id == slot_id && s.enabled)
         .cloned()
-    else {
+    {
+        cfg
+    } else if inner
+        .dock_runtime
+        .runtime_slot_enabled_overrides
+        .get(&slot_id)
+        != Some(&false)
+    {
+        let Some(cand_cfg) = inner.dock_runtime.slots.get(&slot_id).and_then(|rt| {
+            if matches!(
+                rt.status,
+                crate::api::dock::DockSlotStatus::Ambiguous
+                    | crate::api::dock::DockSlotStatus::CompetingSlots
+            ) {
+                rt.ambiguous_slot_config.clone()
+            } else {
+                None
+            }
+        }) else {
+            return Err(not_found("enabled_dock_slot"));
+        };
+        if !cand_cfg.enabled {
+            return Err(not_found("enabled_dock_slot"));
+        }
+        staged_from_ambiguity = true;
+        cand_cfg
+    } else {
         return Err(not_found("enabled_dock_slot"));
     };
 
@@ -674,13 +725,33 @@ pub(super) fn dock_attach_window(
     let raw = inner.raw_work_area();
     let now = Instant::now();
 
+    if staged_from_ambiguity {
+        if inner.dock_runtime.apply_epoch == 0 {
+            inner.dock_runtime.apply_epoch = 1;
+        }
+        let epoch = inner.dock_runtime.apply_epoch;
+        inner.dock_runtime.pending_apply_slots.insert(
+            slot_id.clone(),
+            crate::api::dock::PendingApplySlot {
+                apply_epoch: epoch,
+                originating_tx_id: 0,
+                config: slot_cfg.clone(),
+            },
+        );
+    }
+    let effective_match_cfg = if staged_from_ambiguity {
+        inner.matching_dock_config()
+    } else {
+        match_cfg
+    };
+
     // Delegate single ownership claim + capture + request seeding + relayout to the
     // authoritative path so failed claims never leave mutated requests or wipe ambiguity state.
     let outcome = claim_and_attach_dock_identity(
         inner,
         &ctx.notifier,
         &ctx.shutdown,
-        &match_cfg,
+        &effective_match_cfg,
         &slot_id,
         identity,
         raw,
@@ -693,8 +764,11 @@ pub(super) fn dock_attach_window(
         if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
             rt.auto_reattach_suppressed = false;
             rt.ambiguous_candidates.clear();
+            rt.ambiguous_slot_config = None;
             rt.last_error = None;
         }
+    } else if staged_from_ambiguity {
+        inner.dock_runtime.pending_apply_slots.remove(&slot_id);
     }
     ctx.notifier.rebuild_menu(inner.tray_menu_state());
     match outcome {
@@ -723,6 +797,13 @@ pub(super) fn dock_list_windows(slot_id: Option<String>, inner: &Inner) -> Resul
                     .slots
                     .into_iter()
                     .find(|s| s.id == sid)
+            })
+            .or_else(|| {
+                inner
+                    .dock_runtime
+                    .slots
+                    .get(sid)
+                    .and_then(|rt| rt.ambiguous_slot_config.clone())
             })
     });
     let candidates: Vec<DockWindowCandidateDto> = enumerate_live_dock_candidates(min_px)

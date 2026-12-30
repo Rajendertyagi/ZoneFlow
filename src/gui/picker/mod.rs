@@ -587,10 +587,29 @@ impl PickerState {
             panel.push(Label::new(err.clone()).into_any_element());
         }
         panel.extend(rows);
+        let selected_mismatches_target = matches!(&target, PickerTarget::DockLiveWindow(_))
+            && self
+                .selected_window
+                .as_ref()
+                .is_some_and(|w| !w.matches_slot_target);
+        if selected_mismatches_target {
+            panel.push(
+                Label::new(
+                    "Selected window does not match this slot's target. \"Update Target & Apply\" will update the target, apply, and attach it.",
+                )
+                .into_any_element(),
+            );
+        }
         let confirm_label = match &target {
             PickerTarget::Zone(_) => "Assign to zone",
             PickerTarget::DockTarget(_) => "Set dock target",
-            PickerTarget::DockLiveWindow(_) => "Attach window",
+            PickerTarget::DockLiveWindow(_) => {
+                if selected_mismatches_target {
+                    "Update Target & Apply"
+                } else {
+                    "Attach window"
+                }
+            }
         };
         let target_confirm = target.clone();
         panel.push(
@@ -697,23 +716,11 @@ impl PickerState {
                                 let Some(win) = this_assign.read(cx).selected_window.clone() else {
                                     return;
                                 };
-                                let close_target = this_assign.clone();
-                                crate::gui::commands::run_command_capture(
+                                dispatch_dock_live_window_action(
+                                    this_assign.clone(),
+                                    slot_id.clone(),
+                                    win,
                                     cx,
-                                    CommandPayload::DockAttachWindow {
-                                        slot_id: slot_id.clone(),
-                                        identity: win.identity,
-                                    },
-                                    move |app, res| {
-                                        if let Err(e) = res {
-                                            crate::gui::commands::push_error(
-                                                app,
-                                                &format!("attach window failed: {e}"),
-                                            );
-                                        } else {
-                                            close_target.update(app, |p, cx| p.close(cx));
-                                        }
-                                    },
                                 );
                             }
                         })
@@ -737,6 +744,97 @@ impl PickerState {
             .children(panel)
             .into_any_element()
     }
+}
+
+/// Executes the Dock live-window picker confirmation:
+/// - If the selected window matches the slot's configured target, attaches it directly.
+/// - Otherwise ("Update Target & Apply"), patches the slot target to the selected window's
+///   executable/class (clearing any stale title filter), applies the dock configuration, and
+///   attaches the selected window.
+pub(crate) fn dispatch_dock_live_window_action(
+    picker: Entity<PickerState>,
+    slot_id: String,
+    win: DockWindowCandidateDto,
+    cx: &mut App,
+) {
+    if win.matches_slot_target {
+        crate::gui::commands::run_command_capture(
+            cx,
+            CommandPayload::DockAttachWindow {
+                slot_id,
+                identity: win.identity,
+            },
+            move |app, res| {
+                if let Err(e) = res {
+                    crate::gui::commands::push_error(app, &format!("attach window failed: {e}"));
+                } else {
+                    picker.update(app, |p, cx| p.close(cx));
+                }
+            },
+        );
+        return;
+    }
+
+    let target_patch = DockTargetPatchDto {
+        exe_path: Some(win.exe_path.clone()),
+        class_name: if win.identity.class_name.trim().is_empty() {
+            Some(None)
+        } else {
+            Some(Some(win.identity.class_name.clone()))
+        },
+        title_contains: Some(None),
+        ..Default::default()
+    };
+    let identity = win.identity;
+    let slot_for_attach = slot_id.clone();
+    crate::gui::commands::run_command_capture(
+        cx,
+        CommandPayload::DockSlotPatch {
+            id: slot_id,
+            expected_draft_rev: None,
+            patch: Box::new(DockSlotPatchDto {
+                target: Some(target_patch),
+                ..Default::default()
+            }),
+        },
+        move |app, res| {
+            if let Err(e) = res {
+                crate::gui::commands::push_error(app, &format!("dock target update failed: {e}"));
+                return;
+            }
+            let picker_apply = picker.clone();
+            let slot_attach = slot_for_attach.clone();
+            let ident_attach = identity.clone();
+            crate::gui::commands::run_command_capture(
+                app,
+                CommandPayload::DockApply,
+                move |app, res| {
+                    if let Err(e) = res {
+                        crate::gui::commands::push_error(app, &format!("dock apply failed: {e}"));
+                        return;
+                    }
+                    let picker_done = picker_apply.clone();
+                    crate::gui::commands::run_command_capture(
+                        app,
+                        CommandPayload::DockAttachWindow {
+                            slot_id: slot_attach.clone(),
+                            identity: ident_attach.clone(),
+                        },
+                        move |app, res| {
+                            if let Err(e) = res {
+                                crate::gui::commands::push_error(
+                                    app,
+                                    &format!("attach window failed: {e}"),
+                                );
+                            } else {
+                                picker_done.update(app, |p, cx| p.close(cx));
+                            }
+                        },
+                    );
+                },
+            );
+        },
+    );
 }
 
 #[cfg(all(test, feature = "gui-test"))]
@@ -872,5 +970,150 @@ mod tests {
                 assert!(!p.loading);
             });
         });
+    }
+
+    /// Audit Finding 4 regression: selecting a non-matching live window in the
+    /// `DockLiveWindow` picker must chain `DockSlotPatch` -> `DockApply` -> `DockAttachWindow`
+    /// ("Update Target & Apply") and close the picker on success.
+    #[gpui_kit::test]
+    fn picker_update_target_and_apply_chains_patch_apply_attach(cx: &mut gpui_kit::TestAppContext) {
+        let window = cx.add_empty_window();
+        let (picker, editor_store, mut cmd_requests_rx) = window.update(|window, app| {
+            gpui_kit::init(app);
+            let (cmd_requests_tx, cmd_requests_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::gui::bridge::CommandRequest>();
+            let (to_ui_tx, _to_ui_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+            let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
+            let app_store = app.new(|_| AppStore::new());
+            let editor_store = app.new(|_| EditorStore::new());
+            let dialog_service = app.new(|_| DialogService::new());
+            let canvas_store = app.new(|cx| CanvasStore::new(cx));
+            let apply_results = app.new(|_| ApplyResultsStore::default());
+            let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+            app.set_global(AppServices {
+                app_store: app_store.clone(),
+                editor_store: editor_store.clone(),
+                dialog_service,
+                canvas_store,
+                apply_results,
+                resizable_state,
+                cmd_requests_tx,
+                to_ui_tx,
+                shutdown,
+                startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bridge_task: None,
+                shutdown_task: None,
+                exit_task: None,
+                quit_subscription: None,
+                window_closed_sub: None,
+                appearance_sub: None,
+                window_open: true,
+                window_handle: None,
+                close_in_progress: false,
+                exiting: false,
+                last_window_bounds: None,
+                settings_form: None,
+                window_opening: false,
+                open_generation: 0,
+                open_task: None,
+                open_waiters: Vec::new(),
+            });
+            let picker = app.new(|cx| {
+                PickerState::new(
+                    window,
+                    cx,
+                    PickerStores {
+                        app_store: app_store.clone(),
+                        editor_store: editor_store.clone(),
+                    },
+                )
+            });
+            editor_store.update(app, |ed, _| {
+                ed.picker_target = Some(crate::gui::state::PickerTarget::DockLiveWindow(
+                    "slot-1".to_string(),
+                ));
+            });
+            let candidate = crate::api::dto::DockWindowCandidateDto {
+                identity: crate::api::dto::WindowIdentityDto {
+                    hwnd: 0x4242,
+                    pid: 9001,
+                    process_creation_time: 123456,
+                    exe_path_normalized: r"c:\apps\newapp.exe".to_string(),
+                    class_name: "NewAppClass".to_string(),
+                },
+                exe_path: r"C:\Apps\NewApp.exe".to_string(),
+                title: "New App".to_string(),
+                is_elevated: false,
+                is_minimized: false,
+                already_docked_slot_id: None,
+                matches_slot_target: false,
+            };
+            super::dispatch_dock_live_window_action(
+                picker.clone(),
+                "slot-1".to_string(),
+                candidate,
+                app,
+            );
+            (picker, editor_store, cmd_requests_rx)
+        });
+
+        // Step 1: DockSlotPatch
+        window.run_until_parked();
+        let req1 = cmd_requests_rx
+            .try_recv()
+            .expect("expected DockSlotPatch command");
+        match &req1.payload {
+            CommandPayload::DockSlotPatch { id, patch, .. } => {
+                assert_eq!(id, "slot-1");
+                let target = patch.target.as_ref().expect("target patch must be set");
+                assert_eq!(target.exe_path.as_deref(), Some(r"C:\Apps\NewApp.exe"));
+                assert_eq!(
+                    target.class_name.as_ref().and_then(|v| v.as_deref()),
+                    Some("NewAppClass")
+                );
+                assert_eq!(target.title_contains, Some(None));
+            }
+            other => panic!("expected DockSlotPatch, got {other:?}"),
+        }
+        let _ = req1.reply.send(Ok(serde_json::json!({ "ok": true })));
+        window.run_until_parked();
+
+        // Step 2: DockApply
+        let req2 = cmd_requests_rx
+            .try_recv()
+            .expect("expected DockApply command");
+        assert!(
+            matches!(req2.payload, CommandPayload::DockApply),
+            "expected DockApply, got {:?}",
+            req2.payload
+        );
+        let _ = req2.reply.send(Ok(serde_json::json!({ "ok": true })));
+        window.run_until_parked();
+
+        // Step 3: DockAttachWindow
+        let req3 = cmd_requests_rx
+            .try_recv()
+            .expect("expected DockAttachWindow command");
+        match &req3.payload {
+            CommandPayload::DockAttachWindow { slot_id, identity } => {
+                assert_eq!(slot_id, "slot-1");
+                assert_eq!(identity.hwnd, 0x4242);
+                assert_eq!(identity.pid, 9001);
+            }
+            other => panic!("expected DockAttachWindow, got {other:?}"),
+        }
+        let _ = req3.reply.send(Ok(serde_json::json!({ "ok": true })));
+        window.run_until_parked();
+
+        // Picker must close once all three steps succeed.
+        let still_open = window.update(|_, app| {
+            let _ = &picker;
+            editor_store.read(app).picker_target.is_some()
+        });
+        assert!(
+            !still_open,
+            "picker must close after Update Target & Apply succeeds"
+        );
     }
 }

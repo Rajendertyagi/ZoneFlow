@@ -4,8 +4,8 @@
 //! - `NativeQueue::inner` (`Mutex<QueueInner>`): acquired from any producer thread
 //!   (worker, GUI, Tokio) and drained from `zoneflow-native` (`wndproc` / `finish`).
 //!   Never nested with any other lock; poison-safe via `unwrap_or_else(into_inner)`.
-//! - `WND_QUEUE` (`OnceLock<Arc<NativeQueue>>`): initialized once on `zoneflow-native`
-//!   in `NativeLoop::new()` before `CreateWindowExW`, then read-only from `wndproc`.
+//! - `WND_QUEUE` (`thread_local! RefCell<Option<Arc<NativeQueue>>>`): initialized on `zoneflow-native`
+//!   in `NativeLoop::new()` before `CreateWindowExW`, read by `wndproc`, and cleared in `finish()`.
 //! - `NativeNotifier::hwnd` / `ShutdownHandle::hwnd` (`OnceLock<HwndSend>`): published
 //!   once on `zoneflow-native` via `NativeLoop::publish_hwnd()` before producers post.
 
@@ -24,9 +24,13 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub(super) const QUEUE_CAP: usize = 256;
 
-/// Process-wide queue read by `wndproc` on `zoneflow-native`.
-/// Set once at startup in `NativeLoop::new()` before the hidden window is created.
-pub(super) static WND_QUEUE: OnceLock<Arc<NativeQueue>> = OnceLock::new();
+thread_local! {
+    /// Thread-local queue read by `wndproc` on `zoneflow-native`.
+    /// Set at startup in `NativeLoop::new()` before the hidden window is created,
+    /// and cleared in `NativeLoop::finish()`.
+    pub(super) static WND_QUEUE: std::cell::RefCell<Option<Arc<NativeQueue>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Messages sent from the worker (or main) to the native thread. Variants are
 /// either *replaceable state notifications* (idempotent full-state refreshes)

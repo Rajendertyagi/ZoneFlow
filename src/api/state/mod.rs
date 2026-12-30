@@ -869,30 +869,35 @@ impl Inner {
         self.draft_rev
     }
 
-    /// Union of Saved (`saved_baseline_config`) and Applied (`applied_dock_slots`)
-    /// dock slot IDs. Live hotkey registration and `SetDockSlotHotkey` persistence
-    /// anchor to this set so unsaved Draft slot changes never alter live OS
-    /// registrations or persist orphaned bindings.
-    pub fn saved_or_applied_dock_slot_ids(&self) -> std::collections::HashSet<String> {
-        let mut ids: std::collections::HashSet<String> = self
-            .dock_runtime
-            .applied_dock_slots
-            .keys()
-            .cloned()
-            .collect();
-        if let Ok(saved) = self.saved_baseline_config() {
-            for slot in saved.dock.slots {
-                ids.insert(slot.id);
-            }
-        }
-        ids
+    /// Saved (`saved_baseline_config`) dock slot IDs. Live dock hotkey registration,
+    /// `SetDockSlotHotkey` eligibility, and `save_hotkey_bindings_only` persistence all
+    /// anchor to this single Saved source so unsaved Draft or Applied-only slots never
+    /// alter live OS registrations or persist orphaned bindings.
+    pub fn saved_dock_slot_ids(&self) -> std::collections::HashSet<String> {
+        self.saved_baseline_config()
+            .map(|saved| saved.dock.slots.into_iter().map(|s| s.id).collect())
+            .unwrap_or_default()
     }
 
-    /// Authoritative live OS hotkey binding map anchored to Saved/Applied dock
-    /// slot IDs (never unsaved Draft dock slots).
+    /// Authoritative live OS hotkey binding map: non-dock bindings follow the active
+    /// hotkey map while `dock_toggle:<id>` bindings come strictly from Saved config
+    /// (`saved_baseline_config`) anchored to Saved dock slot IDs.
     pub fn live_hotkey_bindings(&self) -> std::collections::BTreeMap<String, String> {
-        let allowed = self.saved_or_applied_dock_slot_ids();
-        crate::platform::system::combined_bindings_with_allowed_dock_slots(&self.draft, &allowed)
+        let empty = std::collections::HashSet::new();
+        let mut map =
+            crate::platform::system::combined_bindings_with_allowed_dock_slots(&self.draft, &empty);
+        if let Ok(saved) = self.saved_baseline_config() {
+            let saved_ids: std::collections::HashSet<&str> =
+                saved.dock.slots.iter().map(|s| s.id.as_str()).collect();
+            for (name, binding) in saved.hotkeys {
+                if let Some(slot_id) = name.strip_prefix("dock_toggle:") {
+                    if saved_ids.contains(slot_id) && !binding.trim().is_empty() {
+                        map.insert(name, binding);
+                    }
+                }
+            }
+        }
+        map
     }
 
     /// Remove orphaned `dock_toggle:<id>` keys from `self.draft.hotkeys` whose
@@ -1073,6 +1078,13 @@ impl Inner {
         let mut saved = self.saved_baseline_config()?;
         let saved_slot_ids: std::collections::HashSet<&str> =
             saved.dock.slots.iter().map(|s| s.id.as_str()).collect();
+        let draft_slot_ids: std::collections::HashSet<&str> = self
+            .draft
+            .dock
+            .slots
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
         let mut next_hotkeys = std::collections::BTreeMap::new();
         for (name, binding) in &self.draft.hotkeys {
             if let Some(slot_id) = name.strip_prefix("dock_toggle:") {
@@ -1081,6 +1093,17 @@ impl Inner {
                 }
             }
             next_hotkeys.insert(name.clone(), binding.clone());
+        }
+        // Preserve saved dock_toggle:<id> bindings for saved slots deleted only in unsaved Draft.
+        for (name, binding) in &saved.hotkeys {
+            if let Some(slot_id) = name.strip_prefix("dock_toggle:") {
+                if saved_slot_ids.contains(slot_id)
+                    && !draft_slot_ids.contains(slot_id)
+                    && !next_hotkeys.contains_key(name)
+                {
+                    next_hotkeys.insert(name.clone(), binding.clone());
+                }
+            }
         }
         saved.hotkeys = next_hotkeys;
         for (name, profile) in &self.draft.profiles {

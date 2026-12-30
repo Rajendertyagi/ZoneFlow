@@ -147,7 +147,7 @@ pub struct PendingApplyRemoval {
 }
 
 /// Authoritative per-slot runtime tracking inside [`DockRuntime`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ManagedSlotRuntime {
     pub slot_id: String,
     pub side: DockSide,
@@ -189,6 +189,10 @@ pub struct ManagedSlotRuntime {
     /// Candidate window identities captured when status is `Ambiguous` or `CompetingSlots`
     /// so the UI can offer inline one-click manual attachment via `DockAttachWindow`.
     pub ambiguous_candidates: Vec<WindowIdentity>,
+    /// Candidate slot config captured when status is `Ambiguous` or `CompetingSlots`
+    /// so manual `DockAttachWindow` can resolve ambiguity even for newly created or
+    /// modified-target slots without promoting prematurely into `applied_dock_slots`.
+    pub ambiguous_slot_config: Option<DockSlotConfig>,
 }
 impl ManagedSlotRuntime {
     pub fn new(slot_id: impl Into<String>, side: DockSide, reserve_space: bool) -> Self {
@@ -214,6 +218,7 @@ impl ManagedSlotRuntime {
             auto_reattach_suppressed: false,
             saved_floating_rect: None,
             ambiguous_candidates: Vec::new(),
+            ambiguous_slot_config: None,
         }
     }
 

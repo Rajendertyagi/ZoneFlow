@@ -373,7 +373,8 @@ thread_local! {
 }
 
 fn drain_into_pending() {
-    if let Some(queue) = WND_QUEUE.get() {
+    let queue = WND_QUEUE.with(|cell| cell.borrow().clone());
+    if let Some(queue) = queue {
         let messages = queue.drain();
         if messages.is_empty() {
             return;
@@ -599,7 +600,9 @@ impl NativeLoop {
 
         // Publish the queue before creating the window so WndProc can never
         // observe an uninitialized queue.
-        let _ = WND_QUEUE.set(queue.clone());
+        WND_QUEUE.with(|cell| {
+            *cell.borrow_mut() = Some(queue.clone());
+        });
 
         // SAFETY: CLASS is a registered 'static wide string; HWND_MESSAGE is a
         // valid parent constant; all other arguments are by value. The returned
@@ -1318,6 +1321,11 @@ impl NativeLoop {
                 }
             }
         }
+
+        // Clear thread-local queue reference after the hidden window is destroyed.
+        WND_QUEUE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
 
         // Unregistering classes at process exit is optional; skip it to avoid
         // racing any other in-process instance.
