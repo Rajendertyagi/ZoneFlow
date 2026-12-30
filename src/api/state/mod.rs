@@ -1099,32 +1099,28 @@ impl Inner {
         cfg
     }
 
-    /// Reconstruct the [`DockConfig`] used for live window matching (`WindowShown`,
-    /// pre-timeout startup scans, and `step_busy_claims`): overlays current-epoch
-    /// `pending_apply_slots` that are actively awaiting a launched window
-    /// (`startup_match_deadline.is_some()`) or a `PendingBusyClaim` retry onto
-    /// [`Self::applied_dock_config`] without promoting them into `applied_dock_slots`.
+    /// Reconstruct the single authoritative [`DockConfig`] used for live window matching
+    /// and attachment across `WindowShown`, overflow recovery (`DockReconcile`),
+    /// pre-timeout startup scans, `step_busy_claims`, and native `watching_show` sync:
+    /// overlays current-epoch `pending_apply_slots` (and excludes `pending_apply_removals`
+    /// or pending-disabled slots) onto [`Self::applied_dock_config`] without promoting
+    /// them into `applied_dock_slots`.
     pub fn matching_dock_config(&self) -> crate::core::config::DockConfig {
         let mut cfg = self.applied_dock_config();
         let cur_epoch = self.dock_runtime.apply_epoch();
-        if cur_epoch == 0 || self.dock_runtime.pending_apply_slots.is_empty() {
+        if cur_epoch == 0 {
             return cfg;
         }
+        if !self.dock_runtime.pending_apply_removals.is_empty() {
+            cfg.slots
+                .retain(|s| !self.dock_runtime.pending_apply_removals.contains_key(&s.id));
+        }
         for (sid, entry) in &self.dock_runtime.pending_apply_slots {
-            if entry.apply_epoch != cur_epoch || !entry.config.enabled {
+            if entry.apply_epoch != cur_epoch {
                 continue;
             }
-            let awaiting_launch = self
-                .dock_runtime
-                .slots
-                .get(sid)
-                .is_some_and(|s| s.startup_match_deadline.is_some());
-            let awaiting_busy = self
-                .dock_runtime
-                .busy_claims
-                .iter()
-                .any(|b| b.slot_id == *sid);
-            if !awaiting_launch && !awaiting_busy {
+            if !entry.config.enabled {
+                cfg.slots.retain(|s| s.id != *sid);
                 continue;
             }
             cfg.enabled = true;

@@ -1098,14 +1098,23 @@ where
     if runtime.is_shutting_down() || !dock_cfg.enabled {
         return AttachAttemptOutcome::Rejected;
     }
+    if runtime.pending_apply_removals.contains_key(slot_id) {
+        return AttachAttemptOutcome::Rejected;
+    }
+    let Some(matched_slot) = dock_cfg.slots.iter().find(|s| s.id == slot_id && s.enabled) else {
+        return AttachAttemptOutcome::Rejected;
+    };
     let pending_cfg = runtime
         .pending_apply_slots
         .get(slot_id)
         .filter(|e| e.apply_epoch > 0 && e.apply_epoch == runtime.apply_epoch())
         .map(|e| &e.config);
-    let slot_cfg = match pending_cfg.or_else(|| dock_cfg.slots.iter().find(|s| s.id == slot_id)) {
-        Some(c) if c.enabled => c.clone(),
-        _ => return AttachAttemptOutcome::Rejected,
+    let slot_cfg = match pending_cfg {
+        Some(pending) if pending.enabled && pending.target == matched_slot.target => {
+            pending.clone()
+        }
+        Some(_) => return AttachAttemptOutcome::Rejected,
+        None => matched_slot.clone(),
     };
     let hwnd = identity.hwnd;
     if runtime.queue.is_quarantined(hwnd) {

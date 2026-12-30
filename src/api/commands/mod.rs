@@ -757,6 +757,8 @@ pub(crate) fn scan_existing_windows_for_dock_slot(
     .unwrap_or(DockScanSlotOutcome::NoMatch)
 }
 
+/// Scan existing windows for unattached slots using the single authoritative
+/// matching dock config (used by overflow recovery and startup-hook reconciliation).
 pub(crate) fn scan_existing_windows_for_dock(
     inner: &mut Inner,
     notifier: &crate::platform::native::NativeNotifier,
@@ -764,7 +766,7 @@ pub(crate) fn scan_existing_windows_for_dock(
     target_slot_id: Option<&str>,
     now: Instant,
 ) -> bool {
-    let dock_cfg = inner.applied_dock_config();
+    let dock_cfg = inner.matching_dock_config();
     scan_existing_windows_for_dock_detailed(
         inner,
         notifier,

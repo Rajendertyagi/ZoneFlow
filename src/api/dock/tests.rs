@@ -5952,11 +5952,11 @@ fn self_audit_p1_reconcile_live_docks_handles_target_change_busy_claim_and_minim
         !inner.dock_runtime.applied_dock_slots.contains_key("s2"),
         "slot with PendingBusyClaim must not prematurely settle during Apply"
     );
-    let applied_cfg = inner.applied_dock_config();
+    let match_cfg = inner.matching_dock_config();
     let busy_moves = step_busy_claims(
         &mut inner.dock_runtime,
         &mut inner.dock_ownership,
-        &applied_cfg,
+        &match_cfg,
         RAW_1080P,
         t0 + Duration::from_millis(120),
         |_| IdentityVerification::Match,
@@ -7444,5 +7444,186 @@ fn reaudit41c_p1_apply_launched_slot_does_not_promote_before_attach_and_timeout_
     assert_eq!(
         inner.dock_runtime.busy_claims[0].next_retry_at,
         saved_next_retry
+    );
+}
+
+#[test]
+fn reaudit2d_p1_overflow_recovery_uses_authoritative_matching_config_and_rejects_stale_target_attach(
+) {
+    use super::events::{
+        attach_validated_dock_window, handle_dock_reconcile, AttachAttemptOutcome,
+    };
+    use crate::api::commands::select_unambiguous_dock_matches;
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, DockConfig, DockSlotConfig, DockTargetSpec};
+    use crate::core::contracts::commands::DockReconcileReasons;
+    use crate::core::engine_core::CandidateWindow;
+
+    let old_slot = DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Left,
+        enabled: true,
+        auto_reattach: true,
+        target: DockTargetSpec {
+            exe_path: "old_app.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let mut cfg = default_config();
+    cfg.dock = DockConfig {
+        enabled: true,
+        slots: vec![old_slot],
+        ..DockConfig::default()
+    };
+    let mut inner = Inner::new(cfg);
+    let raw = inner.raw_work_area();
+    let t0 = Instant::now();
+
+    // Stage an unfinished Apply epoch changing s1 from old_app.exe -> new_app.exe.
+    let new_slot = DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Left,
+        enabled: true,
+        auto_reattach: true,
+        auto_launch_on_startup: true,
+        target: DockTargetSpec {
+            exe_path: "new_app.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let next_dock = DockConfig {
+        enabled: true,
+        slots: vec![new_slot.clone()],
+        ..DockConfig::default()
+    };
+    let _epoch = inner.begin_dock_apply_epoch(&next_dock);
+    let _ = inner.dock_runtime.ensure_slot_and_request(&new_slot, raw);
+    inner
+        .dock_runtime
+        .slots
+        .get_mut("s1")
+        .unwrap()
+        .startup_match_deadline = Some(t0 + Duration::from_secs(10));
+
+    // Overflow recovery triggers a rescan.
+    let applied_cfg = inner.applied_dock_config();
+    let (_, needs_scan, _, _) = handle_dock_reconcile(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &applied_cfg,
+        raw,
+        DockReconcileReasons {
+            lifecycle_overflow: true,
+            ..DockReconcileReasons::default()
+        },
+        t0,
+        |_| None,
+        |_| IdentityVerification::Match,
+        |_| crate::platform::win32::MoveSizeProbe::Inactive,
+    );
+    assert!(needs_scan);
+
+    // Overflow recovery's scan uses inner.matching_dock_config() — when both old_app.exe and
+    // new_app.exe are open, ONLY new_app.exe may match s1.
+    let match_cfg = inner.matching_dock_config();
+    let candidates = vec![
+        CandidateWindow {
+            hwnd: 9951,
+            pid: 7951,
+            class: "OldClass".into(),
+            process_path: "C:\\Apps\\old_app.exe".into(),
+            title: "Old App".into(),
+            rect: raw,
+        },
+        CandidateWindow {
+            hwnd: 9952,
+            pid: 7952,
+            class: "NewClass".into(),
+            process_path: "C:\\Apps\\new_app.exe".into(),
+            title: "New App".into(),
+            rect: raw,
+        },
+    ];
+    let matches = select_unambiguous_dock_matches(
+        &match_cfg,
+        &mut inner.dock_runtime,
+        &inner.dock_ownership,
+        &candidates,
+        None,
+        false,
+    );
+    assert_eq!(
+        matches,
+        vec![("s1".into(), 9952)],
+        "overflow recovery must match pending target new_app.exe, never stale old_app.exe"
+    );
+
+    // Defense in depth: attach_validated_dock_window MUST reject a stale applied_dock_config()
+    // whose target disagrees with pending_apply_slots rather than docking the wrong app.
+    let orig_rect = Rect {
+        x: 200,
+        y: 120,
+        w: 800,
+        h: 600,
+    };
+    let stale_outcome = attach_validated_dock_window(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &applied_cfg,
+        "s1",
+        test_identity(9951, 7951),
+        raw,
+        t0,
+        |_| IdentityVerification::Match,
+        |_| {
+            Some(OriginalWindowState::from_visible_rect(
+                orig_rect, false, false, false,
+            ))
+        },
+        |o, h, sid| o.claim_tentative(h, sid, false),
+        |o, h| o.release_hwnd(h),
+        |_| orig_rect,
+    );
+    assert_eq!(
+        stale_outcome,
+        AttachAttemptOutcome::Rejected,
+        "attach must reject when caller dock_cfg target disagrees with pending_apply_slots"
+    );
+    assert!(!inner.dock_ownership.is_dock_protected(9951));
+
+    // Using the authoritative matching_dock_config() attaches new_app.exe cleanly.
+    let ok_outcome = attach_validated_dock_window(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &match_cfg,
+        "s1",
+        test_identity(9952, 7952),
+        raw,
+        t0,
+        |_| IdentityVerification::Match,
+        |_| {
+            Some(OriginalWindowState::from_visible_rect(
+                orig_rect, false, false, false,
+            ))
+        },
+        |o, h, sid| o.claim_tentative(h, sid, false),
+        |o, h| o.release_hwnd(h),
+        |_| orig_rect,
+    );
+    assert!(matches!(ok_outcome, AttachAttemptOutcome::Attached(_)));
+    assert!(inner.dock_ownership.is_dock_protected(9952));
+
+    // When a slot is in pending_apply_removals, matching_dock_config() excludes it.
+    let empty_dock = DockConfig {
+        enabled: true,
+        slots: vec![],
+        ..DockConfig::default()
+    };
+    let _epoch2 = inner.begin_dock_apply_epoch(&empty_dock);
+    assert!(
+        inner.matching_dock_config().slots.is_empty(),
+        "pending_apply_removals must be excluded from matching_dock_config"
     );
 }
