@@ -1055,10 +1055,24 @@ impl Inner {
                 );
             }
         }
-        // Drop any queued busy-claim retries for slots disabled or removed in this Apply epoch.
-        self.dock_runtime
-            .busy_claims
-            .retain(|b| enabled_ids.contains(b.slot_id.as_str()));
+        // Drop any queued busy-claim retries for slots disabled, removed, or whose target
+        // spec changed in this Apply epoch so a stale busy retry can never attach the wrong window.
+        let enabled_targets: std::collections::HashMap<&str, &crate::core::config::DockTargetSpec> =
+            if next_dock.enabled {
+                next_dock
+                    .slots
+                    .iter()
+                    .filter(|s| s.enabled)
+                    .map(|s| (s.id.as_str(), &s.target))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
+        self.dock_runtime.busy_claims.retain(|b| {
+            enabled_targets
+                .get(b.slot_id.as_str())
+                .is_some_and(|t| **t == b.target)
+        });
         self.dock_runtime.mark_native_sync_dirty();
         epoch
     }

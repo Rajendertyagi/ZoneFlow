@@ -568,6 +568,7 @@ pub fn handle_identity_verification(
             for slot in runtime.slots.values_mut() {
                 if slot.attached_hwnd() == Some(hwnd) && slot.identity_epoch == identity_epoch {
                     slot.attached_identity = None;
+                    slot.bound_target = None;
                     slot.last_landed_rect = None;
                     slot.last_landed_generation = None;
                     slot.status = DockSlotStatus::Watching;
@@ -1268,6 +1269,7 @@ fn complete_restore_settlement(
         if let Some(slot) = runtime.slots.get_mut(sid) {
             if slot.attached_hwnd() == Some(hwnd) && slot.identity_epoch == identity_epoch {
                 slot.attached_identity = None;
+                slot.bound_target = None;
                 slot.last_landed_rect = None;
                 slot.last_landed_generation = None;
                 slot.clear_movesize_tracking();

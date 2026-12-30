@@ -54,17 +54,6 @@ pub trait ShutdownRestoreOps {
         original: Option<&OriginalWindowState>,
         target: Rect,
     );
-    /// Dispatch a corrective retry for a non-restore move that was already
-    /// active when shutdown began so any queued `DetachRestore` promotes
-    /// promptly instead of stalling until the 600ms move timeout.
-    fn dispatch_retry_move(
-        &mut self,
-        hwnd: isize,
-        next_outer: Rect,
-        expected_topmost: Option<bool>,
-    ) {
-        let _ = (hwnd, next_outer, expected_topmost);
-    }
 }
 
 /// Production Win32 implementation of [`ShutdownRestoreOps`].
@@ -94,16 +83,6 @@ impl ShutdownRestoreOps for ProdShutdownRestoreOps {
             let _ = crate::platform::win32::place_window_once(h, target, Some(false), true);
         }
     }
-
-    fn dispatch_retry_move(
-        &mut self,
-        hwnd: isize,
-        next_outer: Rect,
-        expected_topmost: Option<bool>,
-    ) {
-        let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-        let _ = crate::platform::win32::place_window_once(h, next_outer, expected_topmost, true);
-    }
 }
 
 /// Execute bounded serialized dock teardown on the worker thread using production Win32 ops.
@@ -132,6 +111,57 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
     let total_deadline = ops.now() + SHUTDOWN_TOTAL_BUDGET;
     let restore_on_exit = runtime.applied_dock_global.restore_on_exit;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ShutdownTerminal {
+        Restored,
+        ConfirmedGone,
+        Skipped,
+    }
+    // Track terminal outcomes across ALL HWNDs so sibling actions produced by
+    // `step_verifications` (including the initial quarantine reconciliation pass)
+    // are NEVER dropped or double-counted.
+    let mut terminals: std::collections::HashMap<isize, ShutdownTerminal> =
+        std::collections::HashMap::new();
+
+    // Reconcile any quarantined HWNDs up front before building the shutdown release
+    // set so windows whose hung/out-of-band move already settled or disappeared can
+    // unquarantine and be restored (or cleaned up) instead of being blindly skipped.
+    if !runtime.queue.quarantined_hwnds().is_empty() {
+        runtime.force_quarantine_check_now();
+        let q_step = step_verifications(
+            runtime,
+            ownership,
+            raw_work_area,
+            ops.now(),
+            |h| ops.observe(h),
+            |id| ops.verify_identity(id),
+        );
+        for action in q_step.actions {
+            match action {
+                DockDispatchAction::DispatchMove(mv) if mv.kind.is_restore() => {
+                    let orig = runtime.original_state(mv.hwnd, mv.identity_epoch).copied();
+                    ops.dispatch_restore(mv.hwnd, orig.as_ref(), mv.desired_visible);
+                }
+                DockDispatchAction::DetachCompleted {
+                    hwnd: done_hwnd, ..
+                } if terminals
+                    .insert(done_hwnd, ShutdownTerminal::Restored)
+                    .is_none() =>
+                {
+                    summary.restored += 1;
+                }
+                DockDispatchAction::IdentityGone {
+                    hwnd: gone_hwnd, ..
+                } if terminals
+                    .insert(gone_hwnd, ShutdownTerminal::ConfirmedGone)
+                    .is_none() =>
+                {
+                    summary.confirmed_gone += 1;
+                }
+                _ => {}
+            }
+        }
+    }
     // Collect every HWND with an already-active restore transaction (e.g. a
     // DetachRestore/RollbackRestore in flight before shutdown began) so pending
     // restores are NEVER ignored even when `slot.attached_identity` is already cleared
@@ -183,6 +213,7 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
             ownership.release_hwnd(hwnd);
             if let Some(slot) = runtime.slots.get_mut(&slot_id) {
                 slot.attached_identity = None;
+                slot.bound_target = None;
                 slot.last_landed_rect = None;
                 slot.last_landed_generation = None;
                 slot.status = super::DockSlotStatus::Disabled;
@@ -209,18 +240,6 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
     let mut targets: Vec<(String, WindowIdentity, u64, bool)> = target_map.into_values().collect();
     targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.hwnd.cmp(&b.1.hwnd)));
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum ShutdownTerminal {
-        Restored,
-        ConfirmedGone,
-        Skipped,
-    }
-    // Track terminal outcomes across ALL HWNDs so sibling actions produced by
-    // `step_verifications` during one window's poll loop are NEVER dropped or
-    // double-counted.
-    let mut terminals: std::collections::HashMap<isize, ShutdownTerminal> =
-        std::collections::HashMap::new();
-
     for (slot_id, identity, identity_epoch, already_restoring) in targets {
         let hwnd = identity.hwnd;
         if let Some(done) = terminals.get(&hwnd).copied() {
@@ -231,7 +250,6 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
             }
             continue;
         }
-
         let now = ops.now();
         if now >= total_deadline {
             tracing::warn!(
@@ -348,18 +366,14 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                         next_outer,
                         ..
                     } => {
+                        // Shutdown MUST NEVER retry non-restore moves; only active restore
+                        // transactions may be retried while draining.
                         if let Some(active) = runtime.queue.active(retry_hwnd) {
                             if active.kind.is_restore() {
                                 let orig = runtime
                                     .original_state(retry_hwnd, active.identity_epoch)
                                     .copied();
                                 ops.dispatch_restore(retry_hwnd, orig.as_ref(), next_outer);
-                            } else {
-                                ops.dispatch_retry_move(
-                                    retry_hwnd,
-                                    next_outer,
-                                    active.expected_topmost,
-                                );
                             }
                         }
                     }

@@ -241,6 +241,7 @@ fn undock_slot_immediately(
             slot.saved_floating_rect = Some(rect);
         }
         slot.attached_identity = None;
+        slot.bound_target = None;
         slot.last_landed_rect = None;
         slot.last_landed_generation = None;
         slot.status = DockSlotStatus::Watching;
@@ -822,20 +823,27 @@ where
             let Some(id) = identity else {
                 continue;
             };
-            let id_res = verify_identity(id);
-            if id_res == IdentityVerification::ConfirmedGoneOrReplaced {
-                if handle_identity_verification(
-                    runtime,
-                    ownership,
-                    raw_work_area,
-                    id.hwnd,
-                    *epoch,
-                    id_res,
-                ) {
-                    relayout_needed = true;
-                    state_changed = true;
+            match verify_identity(id) {
+                IdentityVerification::ConfirmedGoneOrReplaced => {
+                    if handle_identity_verification(
+                        runtime,
+                        ownership,
+                        raw_work_area,
+                        id.hwnd,
+                        *epoch,
+                        IdentityVerification::ConfirmedGoneOrReplaced,
+                    ) {
+                        relayout_needed = true;
+                        state_changed = true;
+                    }
+                    continue;
                 }
-                continue;
+                IdentityVerification::QueryFailure => {
+                    // Fail closed on identity QueryFailure: never mutate visibility,
+                    // movesize, or exclusions when identity cannot be verified.
+                    continue;
+                }
+                IdentityVerification::Match => {}
             }
             if let Some(obs) = observe(id.hwnd) {
                 let (relayout, changed) = apply_slot_visibility_state(
@@ -879,7 +887,7 @@ where
     }
 
     if reasons.geometry_overflow {
-        for (slot_id, identity, _epoch, status, in_movesize, last_rect) in &slot_snapshot {
+        for (slot_id, identity, epoch, status, in_movesize, last_rect) in &slot_snapshot {
             if *in_movesize || *status != DockSlotStatus::Attached {
                 continue;
             }
@@ -888,6 +896,28 @@ where
             };
             if runtime.queue.active(id.hwnd).is_some() || runtime.queue.is_quarantined(id.hwnd) {
                 continue;
+            }
+            match verify_identity(id) {
+                IdentityVerification::ConfirmedGoneOrReplaced => {
+                    if handle_identity_verification(
+                        runtime,
+                        ownership,
+                        raw_work_area,
+                        id.hwnd,
+                        *epoch,
+                        IdentityVerification::ConfirmedGoneOrReplaced,
+                    ) {
+                        relayout_needed = true;
+                        state_changed = true;
+                    }
+                    continue;
+                }
+                IdentityVerification::QueryFailure => {
+                    // Fail closed on identity QueryFailure: never mark drift or
+                    // mutate slot state when identity cannot be verified.
+                    continue;
+                }
+                IdentityVerification::Match => {}
             }
             let Some(obs) = observe(id.hwnd) else {
                 continue;
@@ -902,7 +932,6 @@ where
             }
         }
     }
-
     let _ = now;
     let needs_startup_scan = reasons.startup_hook_ready || reasons.lifecycle_overflow;
     (
@@ -1066,10 +1095,8 @@ where
         return AttachAttemptOutcome::Rejected;
     }
 
-    let orig = capture_original(hwnd).unwrap_or_else(|| {
-        OriginalWindowState::from_visible_rect(raw_work_area, false, false, false)
-    });
-
+    // Acquire exclusive ownership BEFORE capturing `OriginalWindowState` so no
+    // concurrent Auto-Snap/tile mutation can race between capture and claim.
     match try_claim(ownership, hwnd, slot_id) {
         Ok(()) => {}
         Err(e) if e == "native_mutation_in_progress" => return AttachAttemptOutcome::BusyRetry,
@@ -1078,6 +1105,29 @@ where
             return AttachAttemptOutcome::Rejected;
         }
     }
+
+    // Post-claim identity verification under exclusive ownership before capturing state.
+    match verify_identity(&identity) {
+        IdentityVerification::ConfirmedGoneOrReplaced => {
+            release_claim(ownership, hwnd);
+            return AttachAttemptOutcome::Rejected;
+        }
+        IdentityVerification::QueryFailure => {
+            release_claim(ownership, hwnd);
+            return AttachAttemptOutcome::QueryFailure;
+        }
+        IdentityVerification::Match => {}
+    }
+
+    let Some(orig) = capture_original(hwnd) else {
+        release_claim(ownership, hwnd);
+        tracing::warn!(
+            slot_id = %slot_id,
+            hwnd,
+            "dock attach rejected: failed to capture OriginalWindowState under ownership"
+        );
+        return AttachAttemptOutcome::Rejected;
+    };
 
     let prev_request = runtime
         .last_requests
@@ -1110,6 +1160,9 @@ where
         );
         return AttachAttemptOutcome::Rejected;
     }
+    if let Some(slot) = runtime.slots.get_mut(slot_id) {
+        slot.bound_target = Some(slot_cfg.target.clone());
+    }
 
     let reqs = runtime.last_requests.clone();
     match plan_and_dispatch_relayout(runtime, raw_work_area, &reqs, &mut observe_origin, now) {
@@ -1120,6 +1173,7 @@ where
         Err(e) => {
             if let Some(slot) = runtime.slots.get_mut(slot_id) {
                 slot.attached_identity = None;
+                slot.bound_target = None;
                 slot.last_landed_rect = None;
                 slot.last_landed_generation = None;
                 slot.status = DockSlotStatus::Degraded;
@@ -1146,6 +1200,7 @@ where
 pub fn queue_busy_claim_retry(
     runtime: &mut DockRuntime,
     slot_id: String,
+    target: crate::core::config::DockTargetSpec,
     identity: WindowIdentity,
     now: Instant,
 ) {
@@ -1155,6 +1210,7 @@ pub fn queue_busy_claim_retry(
         .retain(|b| b.slot_id != slot_id && b.identity.hwnd != identity.hwnd);
     runtime.busy_claims.push(super::PendingBusyClaim {
         slot_id,
+        target,
         identity,
         attempts: 0,
         next_retry_at: now + BUSY_CLAIM_RETRY_INTERVAL,
@@ -1197,6 +1253,20 @@ where
     for mut item in pending {
         if now < item.next_retry_at && now < item.deadline {
             remaining.push(item);
+            continue;
+        }
+        let cur_epoch = runtime.apply_epoch();
+        let active_target = runtime
+            .pending_apply_slots
+            .get(&item.slot_id)
+            .filter(|e| e.apply_epoch > 0 && e.apply_epoch == cur_epoch)
+            .map(|e| &e.config)
+            .or_else(|| dock_cfg.slots.iter().find(|s| s.id == item.slot_id))
+            .filter(|s| s.enabled)
+            .map(|s| &s.target);
+        if active_target != Some(&item.target) {
+            // Slot was disabled, removed, or retargeted since this busy retry was queued;
+            // drop it so a stale candidate can never attach under the new target.
             continue;
         }
         item.attempts = item.attempts.saturating_add(1);

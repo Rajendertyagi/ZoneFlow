@@ -3715,7 +3715,13 @@ fn pending_busy_claim_bounded_retries_and_budget_exhaustion() {
         h: 1040,
     };
     let orig = OriginalWindowState::from_visible_rect(rect, false, false, false);
-    queue_busy_claim_retry(&mut runtime, "s1".into(), test_identity(701, 1001), t0);
+    queue_busy_claim_retry(
+        &mut runtime,
+        "s1".into(),
+        dock_cfg.slots[0].target.clone(),
+        test_identity(701, 1001),
+        t0,
+    );
     assert_eq!(runtime.busy_claims.len(), 1);
     assert!(runtime.next_verify_at().is_some());
 
@@ -3739,7 +3745,13 @@ fn pending_busy_claim_bounded_retries_and_budget_exhaustion() {
     assert!(runtime.next_verify_at().is_none());
 
     // Re-queue and let attempt 2 succeed once native lock clears -> dispatches attach move!
-    queue_busy_claim_retry(&mut runtime, "s1".into(), test_identity(702, 1002), t0);
+    queue_busy_claim_retry(
+        &mut runtime,
+        "s1".into(),
+        dock_cfg.slots[0].target.clone(),
+        test_identity(702, 1002),
+        t0,
+    );
     let m1 = step_busy_claims(
         &mut runtime,
         &mut ownership,
@@ -5023,10 +5035,10 @@ fn reaudit_p1_apply_cancellation_detaches_unsettled_disabled_and_deleted_slots()
     queue_busy_claim_retry(
         &mut inner.dock_runtime,
         "s2".into(),
+        s2.target.clone(),
         test_identity(9102, 2002),
         t0,
     );
-
     // Apply #2 deletes s1 and disables s2 BEFORE Apply #1 settles.
     let mut s2_disabled = s2;
     s2_disabled.enabled = false;
@@ -5084,7 +5096,13 @@ fn reaudit_p1_busy_claim_retry_revalidates_identity_geometry_and_fresh_original_
             "s1".into(),
             ManagedSlotRuntime::new("s1", DockSide::Right, true),
         );
-        queue_busy_claim_retry(&mut runtime, "s1".into(), test_identity(9201, 3001), t0);
+        queue_busy_claim_retry(
+            &mut runtime,
+            "s1".into(),
+            dock_cfg.slots[0].target.clone(),
+            test_identity(9201, 3001),
+            t0,
+        );
         let moves = step_busy_claims(
             &mut runtime,
             &mut ownership,
@@ -5114,7 +5132,13 @@ fn reaudit_p1_busy_claim_retry_revalidates_identity_geometry_and_fresh_original_
             "s1".into(),
             ManagedSlotRuntime::new("s1", DockSide::Right, true),
         );
-        queue_busy_claim_retry(&mut runtime, "s1".into(), test_identity(9202, 3002), t0);
+        queue_busy_claim_retry(
+            &mut runtime,
+            "s1".into(),
+            dock_cfg.slots[0].target.clone(),
+            test_identity(9202, 3002),
+            t0,
+        );
         let tiny_raw = Rect {
             x: 0,
             y: 0,
@@ -5150,7 +5174,13 @@ fn reaudit_p1_busy_claim_retry_revalidates_identity_geometry_and_fresh_original_
             "s1".into(),
             ManagedSlotRuntime::new("s1", DockSide::Right, true),
         );
-        queue_busy_claim_retry(&mut runtime, "s1".into(), test_identity(9203, 3003), t0);
+        queue_busy_claim_retry(
+            &mut runtime,
+            "s1".into(),
+            dock_cfg.slots[0].target.clone(),
+            test_identity(9203, 3003),
+            t0,
+        );
         let fresh_rect = Rect {
             x: 120,
             y: 80,
@@ -5856,10 +5886,10 @@ fn self_audit_p1_reconcile_live_docks_handles_target_change_busy_claim_and_minim
     queue_busy_claim_retry(
         &mut inner.dock_runtime,
         "s2".into(),
+        s2_cfg.target.clone(),
         test_identity(9802, 7202),
         t0,
     );
-
     let next_dock = DockConfig {
         enabled: true,
         slots: vec![s1_new.clone(), s2_cfg.clone(), s3_new.clone()],
@@ -6040,7 +6070,7 @@ fn self_audit_p1_shutdown_dispatches_non_restore_retry_and_exits_fast_on_clamped
                     false,
                 ))
             } else {
-                // Moved partially away from origin -> triggers RetryMove on active AttachOrRelayout.
+                // Non-restore move never settles on its own; shutdown must NEVER retry it.
                 Some(ObservedWindowState::new(
                     Rect {
                         x: self.dock_rect.x + 20,
@@ -6065,17 +6095,11 @@ fn self_audit_p1_shutdown_dispatches_non_restore_retry_and_exits_fast_on_clamped
         ) {
             self.restore_dispatches += 1;
         }
-        fn dispatch_retry_move(
-            &mut self,
-            _hwnd: isize,
-            _next_outer: Rect,
-            _expected_topmost: Option<bool>,
-        ) {
-            self.retry_dispatches += 1;
-        }
     }
 
-    // Part 1: Active AttachOrRelayout needs a RetryMove before queued DetachRestore promotes.
+    // Part 1: Active non-restore AttachOrRelayout is NEVER retried during shutdown;
+    // shutdown waits within the bounded per-window budget and never dispatches a
+    // non-restore move.
     let t0 = Instant::now();
     let mut rt = DockRuntime::new();
     let mut own = DockOwnershipRegistry::new();
@@ -6132,12 +6156,11 @@ fn self_audit_p1_shutdown_dispatches_non_restore_retry_and_exits_fast_on_clamped
         clamped_rect: Rect::default(),
     };
     let summary = run_shutdown_dock_release_with(&mut rt, &mut own, RAW_1080P, &mut ops);
-    assert!(
-        ops.retry_dispatches >= 1,
-        "active non-restore retry must be dispatched"
+    assert_eq!(
+        ops.retry_dispatches, 0,
+        "shutdown must NEVER retry non-restore moves"
     );
-    assert_eq!(summary.restored, 1);
-    assert_eq!(summary.timed_out, 0);
+    assert_eq!(summary.timed_out, 1);
 
     // Part 2: Clamped DetachRestore exits promptly as skipped (NOT timed_out).
     let mut rt2 = DockRuntime::new();
@@ -6256,5 +6279,607 @@ fn self_audit_p2_auto_retile_respects_pending_queue_deferred_and_preserves_basel
             w: raw.w - 300,
             h: raw.h,
         })
+    );
+}
+
+#[test]
+fn reaudit9b_p1_target_change_during_unfinished_apply_purges_busy_claim_and_detaches_old_window() {
+    use crate::api::commands::reconcile_live_docks_for_config;
+    use crate::api::dock::coordinator::bind_slot_window;
+    use crate::api::dock::events::{queue_busy_claim_retry, step_busy_claims};
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, DockConfig, DockSlotConfig, DockTargetSpec};
+    use crate::platform::native::{
+        HwndSend, NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle,
+    };
+    use std::sync::{Arc, OnceLock};
+
+    let t0 = Instant::now();
+    let mut inner = Inner::new(default_config());
+    let queue = Arc::new(NativeQueue::new());
+    let notifier = NativeNotifier::new(queue.clone(), Arc::new(OnceLock::new()));
+    let (sse_stop_tx, _sse_stop_rx) = tokio::sync::watch::channel(false);
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        Arc::new(OnceLock::<HwndSend>::new()),
+        sse_stop_tx,
+    );
+
+    let s1_a = DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Left,
+        enabled: true,
+        size_value: 320.0,
+        target: DockTargetSpec {
+            exe_path: "notepad.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let s2_a = DockSlotConfig {
+        id: "s2".into(),
+        side: DockSide::Right,
+        enabled: true,
+        size_value: 320.0,
+        target: DockTargetSpec {
+            exe_path: "alpha.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let cfg_a = DockConfig {
+        enabled: true,
+        slots: vec![s1_a.clone(), s2_a.clone()],
+        ..DockConfig::default()
+    };
+    // Apply #1 begins (unsettled: applied_dock_slots is STILL empty).
+    let _ep1 = inner.begin_dock_apply_epoch(&cfg_a);
+    let raw = inner.raw_work_area();
+    let _ = inner.dock_runtime.ensure_slot_and_request(&s1_a, raw);
+    let _ = inner.dock_runtime.ensure_slot_and_request(&s2_a, raw);
+
+    // s1 binds notepad.exe under Apply #1 (before Apply #1 settles into applied_dock_slots).
+    inner
+        .dock_ownership
+        .claim_tentative(9961, "s1", false)
+        .unwrap();
+    bind_slot_window(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        "s1",
+        test_identity(9961, 7501),
+        OriginalWindowState::from_visible_rect(raw, false, false, false),
+        t0,
+    )
+    .unwrap();
+    inner.dock_runtime.slots.get_mut("s1").unwrap().bound_target = Some(s1_a.target.clone());
+
+    // s2 queues a PendingBusyClaim for alpha.exe under Apply #1.
+    queue_busy_claim_retry(
+        &mut inner.dock_runtime,
+        "s2".into(),
+        s2_a.target.clone(),
+        test_identity(9962, 7502),
+        t0,
+    );
+    assert_eq!(inner.dock_runtime.busy_claims.len(), 1);
+
+    // Apply #2 changes BOTH s1 (notepad -> calc) and s2 (alpha -> beta) BEFORE Apply #1 settles.
+    let mut s1_b = s1_a.clone();
+    s1_b.target.exe_path = "calc.exe".into();
+    let mut s2_b = s2_a.clone();
+    s2_b.target.exe_path = "beta.exe".into();
+    let cfg_b = DockConfig {
+        enabled: true,
+        slots: vec![s1_b.clone(), s2_b.clone()],
+        ..DockConfig::default()
+    };
+    reconcile_live_docks_for_config(&mut inner, &notifier, &shutdown, &cfg_b, false, t0, true);
+
+    assert!(
+        inner.dock_runtime.busy_claims.is_empty(),
+        "Apply #2 target change must purge stale PendingBusyClaim for s2 (alpha.exe)"
+    );
+    assert!(
+        inner.dock_runtime.is_hwnd_restoring(9961),
+        "Apply #2 target change during unfinished Apply #1 must detach old bound notepad window"
+    );
+
+    // Defense-in-depth: even if a stale-target PendingBusyClaim reaches step_busy_claims,
+    // it is dropped without ever attaching the wrong window.
+    queue_busy_claim_retry(
+        &mut inner.dock_runtime,
+        "s2".into(),
+        s2_a.target.clone(),
+        test_identity(9963, 7503),
+        t0,
+    );
+    let moves = step_busy_claims(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &cfg_b,
+        raw,
+        t0 + Duration::from_millis(60),
+        |_| IdentityVerification::Match,
+        |_| {
+            Some(OriginalWindowState::from_visible_rect(
+                raw, false, false, false,
+            ))
+        },
+        |own, h, sid| own.claim_tentative(h, sid, false),
+        |own, h| own.release_hwnd(h),
+        |_| raw,
+    );
+    assert!(moves.is_empty());
+    assert!(!inner.dock_ownership.is_dock_protected(9963));
+    assert!(inner.dock_runtime.busy_claims.is_empty());
+}
+
+#[test]
+fn reaudit9b_p1_attach_claims_exclusive_ownership_before_capturing_original_state() {
+    use super::events::{attach_validated_dock_window, AttachAttemptOutcome};
+    use crate::core::config::{DockConfig, DockSlotConfig};
+    use std::cell::{Cell, RefCell};
+
+    let t0 = Instant::now();
+    let slot_cfg = DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Right,
+        enabled: true,
+        size_value: 360.0,
+        ..DockSlotConfig::default()
+    };
+    let dock_cfg = DockConfig {
+        enabled: true,
+        slots: vec![slot_cfg],
+        ..DockConfig::default()
+    };
+    let orig_rect = Rect {
+        x: 200,
+        y: 120,
+        w: 800,
+        h: 600,
+    };
+
+    // Case 1: Successful attach must claim exclusive ownership BEFORE capturing OriginalWindowState.
+    let order = RefCell::new(Vec::<&'static str>::new());
+    let mut rt = DockRuntime::new();
+    let mut own = DockOwnershipRegistry::new();
+    rt.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+    let outcome = attach_validated_dock_window(
+        &mut rt,
+        &mut own,
+        &dock_cfg,
+        "s1",
+        test_identity(9971, 7601),
+        RAW_1080P,
+        t0,
+        |_| {
+            order.borrow_mut().push("verify");
+            IdentityVerification::Match
+        },
+        |_| {
+            order.borrow_mut().push("capture");
+            Some(OriginalWindowState::from_visible_rect(
+                orig_rect, false, false, false,
+            ))
+        },
+        |o, h, sid| {
+            order.borrow_mut().push("claim");
+            o.claim_tentative(h, sid, false)
+        },
+        |o, h| o.release_hwnd(h),
+        |_| orig_rect,
+    );
+    assert!(matches!(outcome, AttachAttemptOutcome::Attached(_)));
+    assert_eq!(
+        *order.borrow(),
+        vec!["verify", "claim", "verify", "capture"],
+        "must verify -> claim exclusive ownership -> post-claim verify -> capture OriginalWindowState"
+    );
+
+    // Case 2: Busy claim must NEVER call capture_original.
+    let capture_called = Cell::new(false);
+    let mut rt2 = DockRuntime::new();
+    let mut own2 = DockOwnershipRegistry::new();
+    rt2.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+    let outcome2 = attach_validated_dock_window(
+        &mut rt2,
+        &mut own2,
+        &dock_cfg,
+        "s1",
+        test_identity(9972, 7602),
+        RAW_1080P,
+        t0,
+        |_| IdentityVerification::Match,
+        |_| {
+            capture_called.set(true);
+            Some(OriginalWindowState::from_visible_rect(
+                orig_rect, false, false, false,
+            ))
+        },
+        |_, _, _| Err("native_mutation_in_progress".into()),
+        |o, h| o.release_hwnd(h),
+        |_| orig_rect,
+    );
+    assert_eq!(outcome2, AttachAttemptOutcome::BusyRetry);
+    assert!(!capture_called.get());
+
+    // Case 3: Capture failure under ownership must release ownership and reject (no fabricated rect).
+    let mut rt3 = DockRuntime::new();
+    let mut own3 = DockOwnershipRegistry::new();
+    rt3.slots.insert(
+        "s1".into(),
+        ManagedSlotRuntime::new("s1", DockSide::Right, true),
+    );
+    let outcome3 = attach_validated_dock_window(
+        &mut rt3,
+        &mut own3,
+        &dock_cfg,
+        "s1",
+        test_identity(9973, 7603),
+        RAW_1080P,
+        t0,
+        |_| IdentityVerification::Match,
+        |_| None,
+        |o, h, sid| o.claim_tentative(h, sid, false),
+        |o, h| o.release_hwnd(h),
+        |_| orig_rect,
+    );
+    assert_eq!(outcome3, AttachAttemptOutcome::Rejected);
+    assert!(!own3.is_dock_protected(9973));
+}
+
+#[test]
+fn reaudit9b_p1_overflow_recovery_fails_closed_on_identity_query_failure() {
+    use super::events::handle_dock_reconcile;
+    use crate::core::config::{DockConfig, DockSlotConfig};
+    use crate::core::contracts::commands::DockReconcileReasons;
+    use crate::platform::win32::MoveSizeProbe;
+
+    let t0 = Instant::now();
+    let dock_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 320,
+        h: 1040,
+    };
+    let drifted_rect = Rect {
+        x: 120,
+        y: 40,
+        w: 320,
+        h: 1040,
+    };
+    let dock_cfg = DockConfig {
+        enabled: true,
+        slots: vec![DockSlotConfig {
+            id: "s1".into(),
+            side: DockSide::Left,
+            enabled: true,
+            size_value: 320.0,
+            ..DockSlotConfig::default()
+        }],
+        ..DockConfig::default()
+    };
+
+    let mut rt = DockRuntime::new();
+    let mut own = DockOwnershipRegistry::new();
+    let mut slot = ManagedSlotRuntime::new("s1", DockSide::Left, true);
+    slot.attached_identity = Some(test_identity(9981, 7701));
+    slot.identity_epoch = 1;
+    slot.status = DockSlotStatus::Attached;
+    slot.last_landed_rect = Some(dock_rect);
+    slot.in_user_movesize = true;
+    rt.slots.insert("s1".into(), slot);
+    rt.committed_reservations.push(SlotDockReservation {
+        slot_id: "s1".into(),
+        side: DockSide::Left,
+        extent_px: 320,
+        gap_px: 0,
+    });
+    own.claim_tentative(9981, "s1", false).unwrap();
+
+    // 1. lifecycle_overflow + drag_recovery with QueryFailure must NOT mutate visibility or movesize.
+    let (drifted, _scan, relayout, changed) = handle_dock_reconcile(
+        &mut rt,
+        &mut own,
+        &dock_cfg,
+        RAW_1080P,
+        DockReconcileReasons {
+            lifecycle_overflow: true,
+            drag_recovery: true,
+            geometry_overflow: false,
+            startup_hook_ready: false,
+        },
+        t0,
+        |_| Some(ObservedWindowState::new(drifted_rect, true, false, false)),
+        |_| IdentityVerification::QueryFailure,
+        |_| MoveSizeProbe::Inactive,
+    );
+    assert!(drifted.is_empty());
+    assert!(!relayout);
+    assert!(!changed);
+    assert_eq!(rt.slots["s1"].status, DockSlotStatus::Attached);
+    assert!(rt.slots["s1"].in_user_movesize);
+    assert_eq!(rt.committed_reservations.len(), 1);
+
+    // 2. geometry_overflow with QueryFailure must NOT flag drift or mutate slot state.
+    rt.slots.get_mut("s1").unwrap().in_user_movesize = false;
+    let (drifted2, _scan2, relayout2, changed2) = handle_dock_reconcile(
+        &mut rt,
+        &mut own,
+        &dock_cfg,
+        RAW_1080P,
+        DockReconcileReasons {
+            lifecycle_overflow: false,
+            drag_recovery: false,
+            geometry_overflow: true,
+            startup_hook_ready: false,
+        },
+        t0,
+        |_| Some(ObservedWindowState::new(drifted_rect, false, false, false)),
+        |_| IdentityVerification::QueryFailure,
+        |_| MoveSizeProbe::Inactive,
+    );
+    assert!(drifted2.is_empty());
+    assert!(!relayout2);
+    assert!(!changed2);
+    assert_eq!(rt.slots["s1"].status, DockSlotStatus::Attached);
+}
+
+#[test]
+fn reaudit9b_p1_shutdown_reconciles_quarantine_before_releasing() {
+    use super::coordinator::{bind_slot_window, enqueue_slot_move_with_epoch};
+    use super::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+    use std::cell::Cell;
+
+    struct QuarantineShutdownOps {
+        now: Cell<Instant>,
+        id_result: IdentityVerification,
+        observed_before_restore: Rect,
+        orig_rect: Rect,
+        restore_dispatches: usize,
+    }
+
+    impl ShutdownRestoreOps for QuarantineShutdownOps {
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+        fn sleep(&mut self, dur: Duration) {
+            self.now.set(self.now.get() + dur);
+        }
+        fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+            let rect = if self.restore_dispatches > 0 {
+                self.orig_rect
+            } else {
+                self.observed_before_restore
+            };
+            Some(ObservedWindowState::new(rect, false, false, false))
+        }
+        fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+            self.id_result
+        }
+        fn dispatch_restore(
+            &mut self,
+            _hwnd: isize,
+            _original: Option<&OriginalWindowState>,
+            _target: Rect,
+        ) {
+            self.restore_dispatches += 1;
+        }
+    }
+
+    let t0 = Instant::now();
+    let orig_rect = Rect {
+        x: 200,
+        y: 120,
+        w: 600,
+        h: 500,
+    };
+    let dock_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 320,
+        h: 1040,
+    };
+    let diverged_rect = Rect {
+        x: 60,
+        y: 60,
+        w: 320,
+        h: 1040,
+    };
+
+    let make_quarantined = |hwnd: isize, pid: u32| {
+        let mut rt = DockRuntime::new();
+        let mut own = DockOwnershipRegistry::new();
+        rt.slots.insert(
+            "s1".into(),
+            ManagedSlotRuntime::new("s1", DockSide::Left, true),
+        );
+        own.claim_tentative(hwnd, "s1", false).unwrap();
+        bind_slot_window(
+            &mut rt,
+            &mut own,
+            "s1",
+            test_identity(hwnd, pid),
+            OriginalWindowState::from_visible_rect(orig_rect, false, false, false),
+            t0,
+        )
+        .unwrap();
+        let epoch = rt.slots["s1"].identity_epoch;
+        let _ = enqueue_slot_move_with_epoch(
+            &mut rt,
+            hwnd,
+            orig_rect,
+            dock_rect,
+            dock_rect,
+            Some(false),
+            Some(false),
+            Some(false),
+            1,
+            epoch,
+            0,
+            MoveKind::AttachOrRelayout,
+            t0,
+        );
+        // Drive active move past timeout into Quarantine, with next check scheduled in the future.
+        let _ = step_verifications(
+            &mut rt,
+            &mut own,
+            RAW_1080P,
+            t0 + Duration::from_millis(700),
+            |_| Some(ObservedWindowState::new(orig_rect, false, false, false)),
+            |_| IdentityVerification::Match,
+        );
+        assert!(rt.queue.is_quarantined(hwnd));
+        rt.schedule_quarantine_check(t0 + Duration::from_secs(60));
+        (rt, own)
+    };
+
+    // Case A: Quarantined window settled at dock_rect -> shutdown reconciles quarantine,
+    // unquarantines it, and restores it cleanly!
+    {
+        let (mut rt, mut own) = make_quarantined(9991, 7801);
+        let mut ops = QuarantineShutdownOps {
+            now: Cell::new(t0 + Duration::from_millis(710)),
+            id_result: IdentityVerification::Match,
+            observed_before_restore: dock_rect,
+            orig_rect,
+            restore_dispatches: 0,
+        };
+        let summary = run_shutdown_dock_release_with(&mut rt, &mut own, RAW_1080P, &mut ops);
+        assert_eq!(summary.restored, 1);
+        assert_eq!(summary.skipped, 0);
+        assert!(!own.is_dock_protected(9991));
+    }
+
+    // Case B: Quarantined window disappeared -> shutdown reconciliation cleans it up!
+    {
+        let (mut rt, mut own) = make_quarantined(9992, 7802);
+        let mut ops = QuarantineShutdownOps {
+            now: Cell::new(t0 + Duration::from_millis(710)),
+            id_result: IdentityVerification::ConfirmedGoneOrReplaced,
+            observed_before_restore: diverged_rect,
+            orig_rect,
+            restore_dispatches: 0,
+        };
+        let summary = run_shutdown_dock_release_with(&mut rt, &mut own, RAW_1080P, &mut ops);
+        assert_eq!(summary.confirmed_gone, 1);
+        assert_eq!(summary.skipped, 0);
+        assert!(!own.is_dock_protected(9992));
+    }
+
+    // Case C: Quarantined window remains diverged -> stays protected & skipped!
+    {
+        let (mut rt, mut own) = make_quarantined(9993, 7803);
+        let mut ops = QuarantineShutdownOps {
+            now: Cell::new(t0 + Duration::from_millis(710)),
+            id_result: IdentityVerification::Match,
+            observed_before_restore: diverged_rect,
+            orig_rect,
+            restore_dispatches: 0,
+        };
+        let summary = run_shutdown_dock_release_with(&mut rt, &mut own, RAW_1080P, &mut ops);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.restored, 0);
+        assert!(own.is_dock_protected(9993));
+    }
+}
+
+#[test]
+fn reaudit9b_work_area_change_preserves_pending_apply_slot_config_and_removals() {
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, DockConfig, DockSizeUnit, DockSlotConfig};
+
+    let mut inner = Inner::new(default_config());
+    let s1_settled = DockSlotConfig {
+        id: "s1".into(),
+        side: DockSide::Left,
+        enabled: true,
+        size_unit: DockSizeUnit::Percent,
+        size_value: 20.0,
+        min_size_px: 200,
+        max_size_px: 1200,
+        ..DockSlotConfig::default()
+    };
+    let s2_settled = DockSlotConfig {
+        id: "s2".into(),
+        side: DockSide::Right,
+        enabled: true,
+        size_unit: DockSizeUnit::Px,
+        size_value: 300.0,
+        ..DockSlotConfig::default()
+    };
+    let settled_cfg = DockConfig {
+        enabled: true,
+        slots: vec![s1_settled.clone(), s2_settled.clone()],
+        ..DockConfig::default()
+    };
+    inner.dock_runtime.applied_dock_global = settled_cfg.clone();
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert("s1".into(), s1_settled.clone());
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert("s2".into(), s2_settled.clone());
+    let _ = inner
+        .dock_runtime
+        .ensure_slot_and_request(&s1_settled, RAW_1080P);
+    let _ = inner
+        .dock_runtime
+        .ensure_slot_and_request(&s2_settled, RAW_1080P);
+
+    // Stage an unsettled Apply epoch: s1 changes 20% -> 30%, s2 is removed.
+    let mut s1_pending = s1_settled;
+    s1_pending.size_value = 30.0;
+    let next_cfg = DockConfig {
+        enabled: true,
+        slots: vec![s1_pending],
+        ..DockConfig::default()
+    };
+    let _epoch = inner.begin_dock_apply_epoch(&next_cfg);
+    inner
+        .dock_runtime
+        .last_requests
+        .retain(|r| r.slot_id != "s2");
+
+    // Work-area resize arrives while Apply epoch is still unsettled.
+    let raw_1440p = Rect {
+        x: 0,
+        y: 0,
+        w: 2560,
+        h: 1400,
+    };
+    let applied_cfg = inner.applied_dock_config();
+    inner
+        .dock_runtime
+        .refresh_slot_requests_for_work_area(&applied_cfg, raw_1440p);
+
+    let req_s1 = inner
+        .dock_runtime
+        .last_requests
+        .iter()
+        .find(|r| r.slot_id == "s1")
+        .expect("s1 request preserved");
+    assert_eq!(
+        req_s1.requested_px, 768,
+        "work-area refresh must preserve pending Apply 30% of 2560 (768px), not stale settled 20% (512px)"
+    );
+    assert!(
+        !inner
+            .dock_runtime
+            .last_requests
+            .iter()
+            .any(|r| r.slot_id == "s2"),
+        "work-area refresh must not re-add slot pending Apply removal"
     );
 }

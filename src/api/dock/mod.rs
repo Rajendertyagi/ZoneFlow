@@ -11,7 +11,7 @@ pub mod shutdown;
 #[cfg(test)]
 mod tests;
 
-use crate::core::config::{DockConfig, DockSlotConfig};
+use crate::core::config::{DockConfig, DockSlotConfig, DockTargetSpec};
 use crate::core::dock::{
     combined_work_area_slots, validate_dock_reservation_set, DockLayoutRequest,
     DockReservationError, DockSide, DockSlotPlacement, PendingMoveQueue, QuarantinedExclusion,
@@ -72,12 +72,13 @@ pub struct PendingVisibilityTransition {
 /// Bounded non-fatal retry entry queued when `Inner::claim_dock_tentative`
 /// returns `Err("native_mutation_in_progress")` (§3.1).
 ///
-/// Stores ONLY `(slot_id, identity)` and retry timestamps — never stale geometry
-/// or pre-captured `OriginalWindowState` — so every retry re-verifies identity,
+/// Stores ONLY `(slot_id, target, identity)` and retry timestamps — never stale geometry
+/// or pre-captured `OriginalWindowState` — so every retry re-verifies identity and target,
 /// re-validates coordinated geometry/reservations, and captures fresh state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingBusyClaim {
     pub slot_id: String,
+    pub target: DockTargetSpec,
     pub identity: WindowIdentity,
     pub attempts: u8,
     pub next_retry_at: Instant,
@@ -112,6 +113,10 @@ pub struct ManagedSlotRuntime {
     pub reserve_space: bool,
     pub status: DockSlotStatus,
     pub attached_identity: Option<WindowIdentity>,
+    /// Target spec that was active when `attached_identity` was bound, so a target
+    /// change during an unfinished Apply epoch always detects the mismatch and detaches
+    /// the old window cleanly.
+    pub bound_target: Option<DockTargetSpec>,
     pub identity_epoch: u64,
     pub last_landed_rect: Option<Rect>,
     /// Layout generation in which this slot most recently physically landed,
@@ -150,6 +155,7 @@ impl ManagedSlotRuntime {
             reserve_space,
             status: DockSlotStatus::Disabled,
             attached_identity: None,
+            bound_target: None,
             identity_epoch: 0,
             last_landed_rect: None,
             last_landed_generation: None,
@@ -427,19 +433,34 @@ impl DockRuntime {
         }
     }
 
-    /// Recompute `last_requests` for all enabled slots in `dock_cfg` against the
-    /// current `raw` work area (so `Percent` slots resize accurately on monitor /
-    /// taskbar changes).
+    /// Recompute `last_requests` for all enabled slots against the current `raw`
+    /// work area (so `Percent` slots resize accurately on monitor / taskbar changes),
+    /// preserving current-epoch pending Apply slot configs over settled `applied_dock_slots`
+    /// and excluding current-epoch pending Apply removals.
     pub fn refresh_slot_requests_for_work_area(&mut self, dock_cfg: &DockConfig, raw: Rect) {
-        if !dock_cfg.enabled {
-            return;
-        }
-        for slot_cfg in &dock_cfg.slots {
-            if !slot_cfg.enabled {
-                continue;
+        let cur_epoch = self.apply_epoch;
+        let mut effective_slots: BTreeMap<String, DockSlotConfig> = BTreeMap::new();
+        if dock_cfg.enabled {
+            for slot_cfg in &dock_cfg.slots {
+                if slot_cfg.enabled {
+                    effective_slots.insert(slot_cfg.id.clone(), slot_cfg.clone());
+                }
             }
-            if self.slots.contains_key(&slot_cfg.id) {
-                let _ = self.ensure_slot_and_request(slot_cfg, raw);
+        }
+        for (sid, pending) in &self.pending_apply_slots {
+            if pending.apply_epoch > 0 && pending.apply_epoch == cur_epoch && pending.config.enabled
+            {
+                effective_slots.insert(sid.clone(), pending.config.clone());
+            }
+        }
+        for (sid, removal) in &self.pending_apply_removals {
+            if removal.apply_epoch > 0 && removal.apply_epoch == cur_epoch {
+                effective_slots.remove(sid);
+            }
+        }
+        for (sid, slot_cfg) in effective_slots {
+            if self.slots.contains_key(&sid) {
+                let _ = self.ensure_slot_and_request(&slot_cfg, raw);
             }
         }
     }
@@ -1009,6 +1030,12 @@ impl DockRuntime {
     pub fn quarantine_check_due(&self, now: Instant) -> bool {
         !self.queue.quarantined_hwnds().is_empty()
             && self.next_quarantine_check_at.is_none_or(|t| now >= t)
+    }
+
+    /// Force the next `step_verifications` call to run quarantine reconciliation
+    /// immediately (used during bounded shutdown teardown).
+    pub fn force_quarantine_check_now(&mut self) {
+        self.next_quarantine_check_at = None;
     }
 
     pub fn schedule_quarantine_check(&mut self, at: Instant) {

@@ -127,8 +127,8 @@ trait DockWorkerOps {
         _shutdown: &ShutdownHandle,
         _slot_id: &str,
         _now: Instant,
-    ) -> bool {
-        false
+    ) -> super::commands::DockScanSlotOutcome {
+        super::commands::DockScanSlotOutcome::NoMatch
     }
     fn launch_dock_slot(
         &mut self,
@@ -272,13 +272,9 @@ impl DockWorkerOps for ProdDockWorkerOps {
         shutdown: &ShutdownHandle,
         slot_id: &str,
         now: Instant,
-    ) -> bool {
-        super::commands::scan_existing_windows_for_dock(
-            inner,
-            notifier,
-            shutdown,
-            Some(slot_id),
-            now,
+    ) -> super::commands::DockScanSlotOutcome {
+        super::commands::scan_existing_windows_for_dock_slot(
+            inner, notifier, shutdown, slot_id, now,
         )
     }
 
@@ -764,7 +760,11 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 inner.dock_runtime.begin_shutdown();
                 break;
             }
-            if ops.scan_startup_slot(inner, notifier, shutdown, sid, now) {
+            if matches!(
+                ops.scan_startup_slot(inner, notifier, shutdown, sid, now),
+                super::commands::DockScanSlotOutcome::Claimed
+                    | super::commands::DockScanSlotOutcome::BusyRetry
+            ) {
                 pre_claimed.insert(sid.clone());
                 state_changed = true;
             }
@@ -838,6 +838,11 @@ fn initialize_dock_startup_with<O: DockWorkerOps>(
         }
         let _ = inner.dock_runtime.ensure_slot_and_request(slot_cfg, raw);
     }
+    // Arm `EVENT_OBJECT_SHOW` BEFORE scanning/launching startup targets so fast-starting
+    // applications launched below cannot race ahead of hook installation (§6.2).
+    inner.dock_runtime.mark_native_sync_dirty();
+    publish_dock_native_sync_if_needed(inner, notifier);
+
     for slot_cfg in &applied_cfg.slots {
         if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
             inner.dock_runtime.begin_shutdown();
@@ -857,8 +862,10 @@ fn initialize_dock_startup_with<O: DockWorkerOps>(
         if already_attached {
             continue;
         }
-        let claimed = ops.scan_startup_slot(inner, notifier, shutdown, &slot_cfg.id, now);
-        if !claimed && slot_cfg.auto_launch_on_startup {
+        let outcome = ops.scan_startup_slot(inner, notifier, shutdown, &slot_cfg.id, now);
+        if outcome == super::commands::DockScanSlotOutcome::NoMatch
+            && slot_cfg.auto_launch_on_startup
+        {
             match ops.launch_dock_slot(slot_cfg) {
                 Ok(()) => {
                     if let Some(slot) = inner.dock_runtime.slots.get_mut(&slot_cfg.id) {
@@ -3565,13 +3572,13 @@ mod tests {
                 _shutdown: &ShutdownHandle,
                 slot_id: &str,
                 _now: Instant,
-            ) -> bool {
+            ) -> crate::api::commands::DockScanSlotOutcome {
                 self.scan_calls.fetch_add(1, Ordering::SeqCst);
                 if let Some(slot) = inner.dock_runtime.slots.get_mut(slot_id) {
                     slot.startup_match_deadline = None;
                     slot.status = DockSlotStatus::Attached;
                 }
-                true
+                crate::api::commands::DockScanSlotOutcome::Claimed
             }
         }
 
@@ -4163,5 +4170,135 @@ mod tests {
             1,
             "worker verification tick must execute queued auto-retile even when in_flight_by_gen was empty"
         );
+    }
+
+    #[test]
+    fn reaudit9b_p1_startup_arms_show_hook_before_launch_and_skips_duplicate_launch_when_blocked_or_busy(
+    ) {
+        use crate::api::commands::DockScanSlotOutcome;
+        use crate::core::config::{DockConfig, DockSlotConfig, DockTargetSpec};
+        use crate::core::dock::DockSide;
+        use crate::core::engine_core::Rect;
+        use crate::platform::native::{HwndSend, NativeQueue, SharedEvent};
+
+        let mut cfg = default_config();
+        let make_slot = |id: &str, exe: &str| DockSlotConfig {
+            id: id.into(),
+            side: DockSide::Left,
+            enabled: true,
+            auto_attach_on_startup: true,
+            auto_launch_on_startup: true,
+            target: DockTargetSpec {
+                exe_path: exe.into(),
+                ..DockTargetSpec::default()
+            },
+            ..DockSlotConfig::default()
+        };
+        let s_ambig = make_slot("s_ambig", "ambig.exe");
+        let s_busy = make_slot("s_busy", "busy.exe");
+        let s_missing = make_slot("s_missing", "missing.exe");
+        cfg.dock = DockConfig {
+            enabled: true,
+            slots: vec![s_ambig, s_busy, s_missing],
+            ..DockConfig::default()
+        };
+
+        let mut inner = Inner::new(cfg);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let (sse_stop_tx, _sse_stop_rx) = tokio::sync::watch::channel(false);
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            sse_stop_tx,
+        );
+
+        struct StartupCheckOps {
+            native_gen_at_first_scan: Option<u64>,
+            launched_slots: Vec<String>,
+        }
+
+        impl DockWorkerOps for StartupCheckOps {
+            fn observe(&self, _: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+            fn verify_identity(
+                &self,
+                _: &crate::platform::win32::WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _: &crate::core::dock::PendingMove,
+                _: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _: isize,
+                _: Rect,
+                _: Option<bool>,
+                _: crate::core::dock::MoveKind,
+                _: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _: &mut Inner,
+                _: &NativeNotifier,
+                _: crate::api::dock::DeferredTilingOp,
+                _: Rect,
+            ) {
+            }
+            fn scan_startup_slot(
+                &mut self,
+                inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                slot_id: &str,
+                _now: Instant,
+            ) -> DockScanSlotOutcome {
+                if self.native_gen_at_first_scan.is_none() {
+                    self.native_gen_at_first_scan = Some(inner.dock_runtime.native_state_gen);
+                }
+                match slot_id {
+                    "s_ambig" => DockScanSlotOutcome::ExistingBlocked,
+                    "s_busy" => DockScanSlotOutcome::BusyRetry,
+                    "s_missing" => DockScanSlotOutcome::NoMatch,
+                    _ => DockScanSlotOutcome::NoMatch,
+                }
+            }
+            fn launch_dock_slot(&mut self, slot: &DockSlotConfig) -> Result<(), String> {
+                self.launched_slots.push(slot.id.clone());
+                Ok(())
+            }
+        }
+
+        let mut ops = StartupCheckOps {
+            native_gen_at_first_scan: None,
+            launched_slots: Vec::new(),
+        };
+        initialize_dock_startup_with(&mut inner, &notifier, &shutdown, Instant::now(), &mut ops);
+
+        assert!(
+            ops.native_gen_at_first_scan.unwrap_or(0) >= 1,
+            "EVENT_OBJECT_SHOW native sync must be published BEFORE scanning/launching startup targets"
+        );
+        assert_eq!(
+            ops.launched_slots,
+            vec!["s_missing".to_string()],
+            "startup must launch ONLY NoMatch slots — never duplicate-launch ExistingBlocked or BusyRetry slots"
+        );
+        assert!(inner.dock_runtime.slots["s_missing"]
+            .startup_match_deadline
+            .is_some());
+        assert!(inner.dock_runtime.slots["s_ambig"]
+            .startup_match_deadline
+            .is_none());
+        assert!(inner.dock_runtime.slots["s_busy"]
+            .startup_match_deadline
+            .is_none());
     }
 }
