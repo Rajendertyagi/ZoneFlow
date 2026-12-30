@@ -751,8 +751,42 @@ pub fn restore_window_state_async(hwnd: HWND, state: &OriginalWindowState) -> bo
     }
 }
 
+/// Asynchronously clear `WS_EX_TOPMOST` (`HWND_NOTOPMOST`) without moving,
+/// resizing, or activating `hwnd` (used when an `always_on_top` docked window
+/// is undocked via drag-away or external maximize).
+pub fn clear_window_topmost_async(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    // SAFETY: `hwnd` is null-checked and validated with `IsWindow`; `SetWindowPos`
+    // uses `SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE`.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        if let Err(e) = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        ) {
+            tracing::warn!(
+                error = %e,
+                hwnd = hwnd.0 as isize,
+                "async HWND_NOTOPMOST clear failed on undock"
+            );
+            return false;
+        }
+        true
+    }
+}
+
 /// Non-blocking snapshot of a live window's DWM visible frame, show-state
-/// (`IsZoomed`, `IsIconic`), and z-order topmost flag (`WS_EX_TOPMOST`).
+/// (`IsZoomed`, `IsIconic`, `IsWindowVisible`), and z-order topmost flag
+/// (`WS_EX_TOPMOST`).
 ///
 /// Returns `None` if `hwnd` is null, no longer a valid window, or its visible
 /// frame cannot be read cleanly.
@@ -768,10 +802,12 @@ pub fn observe_window_state(hwnd: HWND) -> Option<crate::core::dock::ObservedWin
         let visible = read_visible_frame(hwnd).ok()?;
         let is_zoomed = IsZoomed(hwnd).as_bool();
         let is_iconic = IsIconic(hwnd).as_bool();
+        let is_visible = IsWindowVisible(hwnd).as_bool();
         let is_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-        Some(crate::core::dock::ObservedWindowState::new(
-            visible, is_zoomed, is_iconic, is_topmost,
-        ))
+        Some(
+            crate::core::dock::ObservedWindowState::new(visible, is_zoomed, is_iconic, is_topmost)
+                .with_visibility(is_visible),
+        )
     }
 }
 

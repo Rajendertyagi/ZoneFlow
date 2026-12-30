@@ -174,23 +174,22 @@ where
 
         // External maximize override: cleanly undock and latch `auto_reattach_suppressed`.
         if observed.is_zoomed {
-            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
-                slot.attached_identity = None;
-                slot.last_landed_rect = None;
-                slot.last_landed_generation = None;
-                slot.status = DockSlotStatus::Watching;
-                slot.auto_reattach_suppressed = true;
-                slot.clear_movesize_tracking();
-                slot.pending_visibility = None;
+            let had_always_on_top = runtime
+                .applied_dock_slots
+                .get(&slot_id)
+                .is_some_and(|c| c.always_on_top);
+            if undock_slot_immediately(
+                runtime,
+                ownership,
+                raw_work_area,
+                &slot_id,
+                None,
+                had_always_on_top,
+            )
+            .is_some()
+            {
+                state_changed = true;
             }
-            runtime.occupied_exclusions.remove(&slot_id);
-            runtime
-                .committed_reservations
-                .retain(|r| r.slot_id != slot_id);
-            ownership.release_hwnd(hwnd);
-            runtime.mark_native_sync_dirty();
-            runtime.refresh_tiling_deferred(raw_work_area);
-            state_changed = true;
             continue;
         }
 
@@ -200,6 +199,68 @@ where
     }
 
     (needs_snapback, state_changed)
+}
+
+/// Shared immediate-undock helper used by drag-to-undock (`finalize_user_movesize`)
+/// and external maximize override (`handle_dock_geometry_batch`).
+///
+/// Preserves Milestone 1 quarantine and active-transaction invariants: refuses to
+/// mutate quarantined or active-move slots, prunes `in_flight_by_gen`,
+/// `transaction_identities`, and `original_states`, and queues an async
+/// `HWND_NOTOPMOST` clear whenever `had_always_on_top` was applied over a
+/// non-topmost original window.
+fn undock_slot_immediately(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    raw_work_area: Rect,
+    slot_id: &str,
+    saved_floating_rect: Option<Rect>,
+    had_always_on_top: bool,
+) -> Option<isize> {
+    let (hwnd, epoch) = {
+        let slot = runtime.slots.get(slot_id)?;
+        if slot.status == DockSlotStatus::Quarantined {
+            return None;
+        }
+        let hwnd = slot.attached_hwnd()?;
+        (hwnd, slot.identity_epoch)
+    };
+    if runtime.queue.is_quarantined(hwnd) || runtime.queue.active(hwnd).is_some() {
+        return None;
+    }
+
+    let was_originally_topmost = runtime
+        .original_state(hwnd, epoch)
+        .is_some_and(|o| o.was_topmost);
+    if had_always_on_top && !was_originally_topmost {
+        runtime.push_pending_topmost_clear(hwnd);
+    }
+
+    if let Some(slot) = runtime.slots.get_mut(slot_id) {
+        if let Some(rect) = saved_floating_rect {
+            slot.saved_floating_rect = Some(rect);
+        }
+        slot.attached_identity = None;
+        slot.last_landed_rect = None;
+        slot.last_landed_generation = None;
+        slot.status = DockSlotStatus::Watching;
+        slot.auto_reattach_suppressed = true;
+        slot.clear_movesize_tracking();
+        slot.pending_visibility = None;
+    }
+    runtime.occupied_exclusions.remove(slot_id);
+    runtime
+        .committed_reservations
+        .retain(|r| r.slot_id != slot_id);
+    let gens: Vec<u64> = runtime.in_flight_by_gen.keys().copied().collect();
+    for g in gens {
+        runtime.prune_in_flight_slot(g, slot_id);
+    }
+    runtime.prune_stale_transaction_identities();
+    ownership.release_hwnd(hwnd);
+    runtime.mark_native_sync_dirty();
+    runtime.refresh_tiling_deferred(raw_work_area);
+    Some(hwnd)
 }
 
 /// Finalize a confirmed user drag/resize on `slot_id` (either from `MoveSizeEnd` or from
@@ -212,17 +273,22 @@ pub fn finalize_user_movesize(
     slot_id: &str,
     observed_visible: Rect,
 ) -> Option<UserMoveSizeOutcome> {
-    let (hwnd, side, expected_rect, slot_cfg) = {
+    let (side, expected_rect, slot_cfg, blocked) = {
         let slot = runtime.slots.get_mut(slot_id)?;
         slot.clear_movesize_tracking();
         let hwnd = slot.attached_hwnd()?;
+        let blocked =
+            slot.status == DockSlotStatus::Quarantined || runtime.queue.is_quarantined(hwnd);
         let cfg = runtime
             .applied_dock_slots
             .get(slot_id)
             .or_else(|| dock_cfg.slots.iter().find(|s| s.id == slot_id))
             .cloned();
-        (hwnd, slot.side, slot.last_landed_rect, cfg)
+        (slot.side, slot.last_landed_rect, cfg, blocked)
     };
+    if blocked {
+        return None;
+    }
 
     let drag_threshold = dock_cfg.drag_undock_threshold_px.max(1);
     let edge_dist = edge_drag_away_distance_px(side, raw_work_area, observed_visible);
@@ -235,26 +301,18 @@ pub fn finalize_user_movesize(
             });
         }
         // Titlebar drag-away -> cleanly undock without snapping back, save floating rect if
-        // configured, and latch `auto_reattach_suppressed = true`.
+        // configured, restore non-topmost if `always_on_top` was applied, and latch
+        // `auto_reattach_suppressed = true`.
         let remember_floating = slot_cfg.as_ref().is_some_and(|c| c.remember_floating_rect);
-        if let Some(slot) = runtime.slots.get_mut(slot_id) {
-            if remember_floating {
-                slot.saved_floating_rect = Some(observed_visible);
-            }
-            slot.attached_identity = None;
-            slot.last_landed_rect = None;
-            slot.last_landed_generation = None;
-            slot.status = DockSlotStatus::Watching;
-            slot.auto_reattach_suppressed = true;
-            slot.pending_visibility = None;
-        }
-        runtime.occupied_exclusions.remove(slot_id);
-        runtime
-            .committed_reservations
-            .retain(|r| r.slot_id != slot_id);
-        ownership.release_hwnd(hwnd);
-        runtime.mark_native_sync_dirty();
-        runtime.refresh_tiling_deferred(raw_work_area);
+        let had_always_on_top = slot_cfg.as_ref().is_some_and(|c| c.always_on_top);
+        undock_slot_immediately(
+            runtime,
+            ownership,
+            raw_work_area,
+            slot_id,
+            remember_floating.then_some(observed_visible),
+            had_always_on_top,
+        )?;
         return Some(UserMoveSizeOutcome::Undocked {
             slot_id: slot_id.to_string(),
             floating_rect: observed_visible,
@@ -785,7 +843,7 @@ where
                     slot_id,
                     id.hwnd,
                     raw_work_area,
-                    obs.is_iconic,
+                    obs.is_effectively_hidden(),
                 );
                 if relayout {
                     relayout_needed = true;
@@ -834,7 +892,7 @@ where
             let Some(obs) = observe(id.hwnd) else {
                 continue;
             };
-            if obs.is_iconic {
+            if obs.is_effectively_hidden() {
                 continue;
             }
             if last_rect
@@ -966,8 +1024,14 @@ where
     if runtime.is_shutting_down() || !dock_cfg.enabled {
         return AttachAttemptOutcome::Rejected;
     }
-    let Some(slot_cfg) = dock_cfg.slots.iter().find(|s| s.id == slot_id && s.enabled) else {
-        return AttachAttemptOutcome::Rejected;
+    let pending_cfg = runtime
+        .pending_apply_slots
+        .get(slot_id)
+        .filter(|e| e.apply_epoch > 0 && e.apply_epoch == runtime.apply_epoch())
+        .map(|e| &e.config);
+    let slot_cfg = match pending_cfg.or_else(|| dock_cfg.slots.iter().find(|s| s.id == slot_id)) {
+        Some(c) if c.enabled => c.clone(),
+        _ => return AttachAttemptOutcome::Rejected,
     };
     let hwnd = identity.hwnd;
     if runtime.queue.is_quarantined(hwnd) {
@@ -987,7 +1051,7 @@ where
         IdentityVerification::Match => {}
     }
 
-    if let Err(reason) = runtime.validate_candidate_slot_attach(slot_cfg, raw_work_area) {
+    if let Err(reason) = runtime.validate_candidate_slot_attach(&slot_cfg, raw_work_area) {
         if let Some(slot) = runtime.slots.get_mut(slot_id) {
             slot.status = DockSlotStatus::Degraded;
             slot.last_error = Some(reason.clone());
@@ -1015,8 +1079,28 @@ where
         }
     }
 
-    let _ = runtime.ensure_slot_and_request(slot_cfg, raw_work_area);
+    let prev_request = runtime
+        .last_requests
+        .iter()
+        .find(|r| r.slot_id == slot_id)
+        .cloned();
+    let _ = runtime.ensure_slot_and_request(&slot_cfg, raw_work_area);
+    let rollback_last_request =
+        |rt: &mut DockRuntime, prev: Option<crate::core::dock::DockLayoutRequest>| {
+            if let Some(old_req) = prev {
+                if let Some(existing) = rt.last_requests.iter_mut().find(|r| r.slot_id == slot_id) {
+                    *existing = old_req;
+                } else {
+                    rt.last_requests.push(old_req);
+                }
+            } else {
+                rt.last_requests.retain(|r| r.slot_id != slot_id);
+            }
+        };
+
     if let Err(e) = bind_slot_window(runtime, ownership, slot_id, identity, orig, now) {
+        rollback_last_request(runtime, prev_request);
+        runtime.prune_stale_transaction_identities();
         release_claim(ownership, hwnd);
         tracing::warn!(
             slot_id = %slot_id,
@@ -1036,9 +1120,13 @@ where
         Err(e) => {
             if let Some(slot) = runtime.slots.get_mut(slot_id) {
                 slot.attached_identity = None;
+                slot.last_landed_rect = None;
+                slot.last_landed_generation = None;
                 slot.status = DockSlotStatus::Degraded;
                 slot.last_error = Some(format!("{e:?}"));
             }
+            rollback_last_request(runtime, prev_request);
+            runtime.prune_stale_transaction_identities();
             release_claim(ownership, hwnd);
             runtime.mark_native_sync_dirty();
             runtime.mark_sse_state_dirty();
@@ -1134,6 +1222,8 @@ where
                     item.next_retry_at = (now + BUSY_CLAIM_RETRY_INTERVAL).min(item.deadline);
                     remaining.push(item);
                 } else {
+                    let cur_epoch = runtime.apply_epoch();
+                    runtime.fail_pending_apply_slot(&item.slot_id, cur_epoch, 0);
                     tracing::warn!(
                         slot_id = %item.slot_id,
                         hwnd = item.identity.hwnd,
@@ -1142,7 +1232,10 @@ where
                     );
                 }
             }
-            AttachAttemptOutcome::Rejected => {}
+            AttachAttemptOutcome::Rejected => {
+                let cur_epoch = runtime.apply_epoch();
+                runtime.fail_pending_apply_slot(&item.slot_id, cur_epoch, 0);
+            }
         }
     }
 

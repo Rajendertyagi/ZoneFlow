@@ -54,6 +54,17 @@ pub trait ShutdownRestoreOps {
         original: Option<&OriginalWindowState>,
         target: Rect,
     );
+    /// Dispatch a corrective retry for a non-restore move that was already
+    /// active when shutdown began so any queued `DetachRestore` promotes
+    /// promptly instead of stalling until the 600ms move timeout.
+    fn dispatch_retry_move(
+        &mut self,
+        hwnd: isize,
+        next_outer: Rect,
+        expected_topmost: Option<bool>,
+    ) {
+        let _ = (hwnd, next_outer, expected_topmost);
+    }
 }
 
 /// Production Win32 implementation of [`ShutdownRestoreOps`].
@@ -82,6 +93,16 @@ impl ShutdownRestoreOps for ProdShutdownRestoreOps {
         } else {
             let _ = crate::platform::win32::place_window_once(h, target, Some(false), true);
         }
+    }
+
+    fn dispatch_retry_move(
+        &mut self,
+        hwnd: isize,
+        next_outer: Rect,
+        expected_topmost: Option<bool>,
+    ) {
+        let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        let _ = crate::platform::win32::place_window_once(h, next_outer, expected_topmost, true);
     }
 }
 
@@ -333,6 +354,12 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                                     .original_state(retry_hwnd, active.identity_epoch)
                                     .copied();
                                 ops.dispatch_restore(retry_hwnd, orig.as_ref(), next_outer);
+                            } else {
+                                ops.dispatch_retry_move(
+                                    retry_hwnd,
+                                    next_outer,
+                                    active.expected_topmost,
+                                );
                             }
                         }
                     }
@@ -362,6 +389,17 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                     } => {
                         terminals
                             .entry(cancel_hwnd)
+                            .or_insert(ShutdownTerminal::Skipped);
+                    }
+                    DockDispatchAction::MoveSettled {
+                        hwnd: settled_hwnd,
+                        clamped: true,
+                        ..
+                    } if runtime.queue.active(settled_hwnd).is_none()
+                        && runtime.queue.queued(settled_hwnd).is_none() =>
+                    {
+                        terminals
+                            .entry(settled_hwnd)
                             .or_insert(ShutdownTerminal::Skipped);
                     }
                     _ => {}

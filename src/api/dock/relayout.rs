@@ -81,17 +81,7 @@ where
     // Only plan for slots that currently have an attached live window and are not
     // quarantined, restoring, or holding an unresolved occupied exclusion, so every
     // planned reservation corresponds 1:1 to a real HWND that must land and verify.
-    let attached_requests: Vec<DockLayoutRequest> = requests
-        .iter()
-        .filter(|r| {
-            runtime.slots.get(&r.slot_id).is_some_and(|s| {
-                s.attached_hwnd().is_some_and(|h| {
-                    !runtime.is_hwnd_restoring(h) && runtime.queue.quarantine(h).is_none()
-                }) && s.is_relayout_eligible()
-            }) && !runtime.occupied_exclusions.contains_key(&r.slot_id)
-        })
-        .cloned()
-        .collect();
+    let attached_requests = runtime.relayout_eligible_requests(requests);
 
     let active_exclusions = runtime.active_exclusions_vec();
     let solution = solve_dock_layout(raw_work_area, &attached_requests, &active_exclusions)?;

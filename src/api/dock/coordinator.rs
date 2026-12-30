@@ -405,6 +405,13 @@ pub fn detach_slot_with_kind(
         .get(slot_id)
         .filter(|e| e.apply_epoch > 0 && e.apply_epoch == runtime.apply_epoch())
         .map(|e| e.apply_epoch)
+        .or_else(|| {
+            runtime
+                .pending_apply_slots
+                .get(slot_id)
+                .filter(|e| e.apply_epoch > 0 && e.apply_epoch == runtime.apply_epoch())
+                .map(|e| e.apply_epoch)
+        })
         .unwrap_or(0);
     let dispatched = enqueue_slot_move_with_epoch(
         runtime,
@@ -1255,6 +1262,9 @@ fn complete_restore_settlement(
         for g in gens {
             runtime.prune_in_flight_slot(g, sid);
         }
+        let settled_removal = runtime.settle_pending_apply_removal(sid, apply_epoch, tx_id);
+        let settled_target_swap =
+            !settled_removal && runtime.settle_pending_apply_slot(sid, apply_epoch, tx_id);
         if let Some(slot) = runtime.slots.get_mut(sid) {
             if slot.attached_hwnd() == Some(hwnd) && slot.identity_epoch == identity_epoch {
                 slot.attached_identity = None;
@@ -1262,14 +1272,18 @@ fn complete_restore_settlement(
                 slot.last_landed_generation = None;
                 slot.clear_movesize_tracking();
                 slot.pending_visibility = None;
-                slot.status = match kind {
-                    MoveKind::DetachRestore => DockSlotStatus::Disabled,
-                    MoveKind::RollbackRestore => DockSlotStatus::Degraded,
-                    MoveKind::AttachOrRelayout => DockSlotStatus::Disabled,
-                };
+                if settled_target_swap {
+                    slot.auto_reattach_suppressed = false;
+                    slot.status = DockSlotStatus::Watching;
+                } else {
+                    slot.status = match kind {
+                        MoveKind::DetachRestore => DockSlotStatus::Disabled,
+                        MoveKind::RollbackRestore => DockSlotStatus::Degraded,
+                        MoveKind::AttachOrRelayout => DockSlotStatus::Disabled,
+                    };
+                }
             }
         }
-        let _ = runtime.settle_pending_apply_removal(sid, apply_epoch, tx_id);
     }
     runtime.mark_native_sync_dirty();
     runtime.prune_superseded_in_flight();

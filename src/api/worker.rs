@@ -142,6 +142,7 @@ trait DockWorkerOps {
     ) -> Option<crate::platform::win32::OriginalWindowState> {
         None
     }
+    fn clear_window_topmost(&mut self, _hwnd: isize) {}
 }
 
 struct ProdDockWorkerOps;
@@ -164,6 +165,12 @@ impl DockWorkerOps for ProdDockWorkerOps {
         crate::platform::win32::capture_window_state(windows::Win32::Foundation::HWND(
             hwnd as *mut _,
         ))
+    }
+
+    fn clear_window_topmost(&mut self, hwnd: isize) {
+        let _ = crate::platform::win32::clear_window_topmost_async(
+            windows::Win32::Foundation::HWND(hwnd as *mut _),
+        );
     }
 
     fn dispatch_move(
@@ -659,6 +666,9 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                     need_replan = true;
                 }
             }
+        }
+        for hwnd in inner.dock_runtime.take_pending_topmost_clears() {
+            ops.clear_window_topmost(hwnd);
         }
         if need_replan && !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
             replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
@@ -3950,6 +3960,7 @@ mod tests {
                     is_zoomed: false,
                     is_iconic: false,
                     is_topmost: false,
+                    is_visible: true,
                 })
             }
             fn verify_identity(

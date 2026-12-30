@@ -295,6 +295,10 @@ pub struct DockRuntime {
     /// so retile fires once per settled work-area transition rather than comparing
     /// against an already-shrunk in-flight reservation.
     pub last_retiled_effective_area: Option<Rect>,
+    /// HWNDs whose `WS_EX_TOPMOST` must be cleared asynchronously after an
+    /// immediate undock (drag-to-undock or external maximize) of an
+    /// `always_on_top` slot whose original window was not topmost.
+    pub pending_topmost_clears: Vec<isize>,
 }
 
 impl DockRuntime {
@@ -331,6 +335,16 @@ impl DockRuntime {
 
     pub fn take_sse_state_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.sse_state_dirty, false)
+    }
+
+    pub fn push_pending_topmost_clear(&mut self, hwnd: isize) {
+        if !self.pending_topmost_clears.contains(&hwnd) {
+            self.pending_topmost_clears.push(hwnd);
+        }
+    }
+
+    pub fn take_pending_topmost_clears(&mut self) -> Vec<isize> {
+        std::mem::take(&mut self.pending_topmost_clears)
     }
 
     /// Update `last_requests` for `slot_id` with a newly learned drag thickness
@@ -430,15 +444,44 @@ impl DockRuntime {
         }
     }
 
+    /// Authoritative filter selecting only requests for slots that currently
+    /// hold a live, non-restoring, non-quarantined, relayout-eligible window
+    /// without an unresolved occupied exclusion. Shared by both
+    /// [`validate_candidate_slot_attach`] and `plan_and_dispatch_relayout`.
+    pub fn relayout_eligible_requests(
+        &self,
+        requests: &[DockLayoutRequest],
+    ) -> Vec<DockLayoutRequest> {
+        requests
+            .iter()
+            .filter(|r| {
+                self.slots.get(&r.slot_id).is_some_and(|s| {
+                    s.attached_hwnd().is_some_and(|h| {
+                        !self.is_hwnd_restoring(h) && self.queue.quarantine(h).is_none()
+                    }) && s.is_relayout_eligible()
+                }) && !self.occupied_exclusions.contains_key(&r.slot_id)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Validate that attaching `slot_cfg` produces a valid, non-shed coordinated dock
-    /// geometry and valid reservation set against all existing requests and exclusions
-    /// BEFORE any window is claimed or moved.
+    /// geometry and valid reservation set against all currently relayout-eligible
+    /// attached slots and active exclusions BEFORE any window is claimed or moved.
     pub fn validate_candidate_slot_attach(
         &self,
         slot_cfg: &DockSlotConfig,
         raw: Rect,
     ) -> Result<Rect, String> {
-        let mut candidate_requests = self.last_requests.clone();
+        if self.occupied_exclusions.contains_key(&slot_cfg.id)
+            || self
+                .slots
+                .get(&slot_cfg.id)
+                .is_some_and(|s| s.status == DockSlotStatus::Quarantined)
+        {
+            return Err("dock_slot_quarantined_or_excluded".into());
+        }
+        let mut candidate_requests = self.relayout_eligible_requests(&self.last_requests);
         let req = Self::build_layout_request(slot_cfg, raw);
         if let Some(existing) = candidate_requests
             .iter_mut()

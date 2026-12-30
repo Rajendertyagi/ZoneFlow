@@ -77,6 +77,7 @@ pub struct ObservedWindowState {
     pub is_zoomed: bool,
     pub is_iconic: bool,
     pub is_topmost: bool,
+    pub is_visible: bool,
 }
 
 impl ObservedWindowState {
@@ -86,7 +87,19 @@ impl ObservedWindowState {
             is_zoomed,
             is_iconic,
             is_topmost,
+            is_visible: true,
         }
+    }
+
+    pub const fn with_visibility(mut self, is_visible: bool) -> Self {
+        self.is_visible = is_visible;
+        self
+    }
+
+    /// True when the window is either minimized (`IsIconic`) or hidden to tray
+    /// (`!IsWindowVisible`).
+    pub const fn is_effectively_hidden(&self) -> bool {
+        self.is_iconic || !self.is_visible
     }
 
     /// Convenience constructor for geometry-only checks where no show-state
@@ -97,6 +110,7 @@ impl ObservedWindowState {
             is_zoomed: false,
             is_iconic: false,
             is_topmost: false,
+            is_visible: true,
         }
     }
 }

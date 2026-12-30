@@ -359,10 +359,19 @@ fn handle_dock_geometry_cmd(
     if changed {
         inner.dock_runtime.mark_sse_state_dirty();
     }
+    flush_pending_topmost_clears(inner);
     if !needs_snapback.is_empty() || changed {
         trigger_dock_relayout_prod(inner, &ctx.shutdown);
     }
     ok()
+}
+
+fn flush_pending_topmost_clears(inner: &mut Inner) {
+    for hwnd in inner.dock_runtime.take_pending_topmost_clears() {
+        let _ = crate::platform::win32::clear_window_topmost_async(
+            windows::Win32::Foundation::HWND(hwnd as *mut _),
+        );
+    }
 }
 
 pub(crate) fn dock_slot_matches_window(
@@ -783,6 +792,55 @@ pub(crate) fn reconcile_live_docks_for_config(
         }
     }
 
+    // 1b. Detach any already-attached enabled slot whose target identity changed
+    //     in this Apply epoch BEFORE seeding/scanning, so the old window restores
+    //     cleanly via PendingMoveQueue instead of remaining docked under the new target.
+    if next_dock.enabled {
+        for slot_cfg in &next_dock.slots {
+            if !slot_cfg.enabled {
+                continue;
+            }
+            let target_changed = inner
+                .dock_runtime
+                .applied_dock_slots
+                .get(&slot_cfg.id)
+                .is_some_and(|prev| prev.target != slot_cfg.target);
+            if !target_changed {
+                continue;
+            }
+            if let Some(hwnd) = inner
+                .dock_runtime
+                .slots
+                .get(&slot_cfg.id)
+                .and_then(|s| s.attached_hwnd())
+            {
+                let current = crate::platform::win32::observe_window_state(
+                    windows::Win32::Foundation::HWND(hwnd as *mut _),
+                )
+                .map(|o| o.visible)
+                .unwrap_or(raw);
+                match crate::api::dock::coordinator::detach_slot_with_kind(
+                    &mut inner.dock_runtime,
+                    &slot_cfg.id,
+                    raw,
+                    current,
+                    crate::core::dock::MoveKind::DetachRestore,
+                    now,
+                ) {
+                    Ok(Some(mv)) => dispatch_dock_move_prod(inner, &mv),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            slot_id = %slot_cfg.id,
+                            error = %e,
+                            "dock target-change detach failed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // 2. Seed/update enabled slots and requests.
     if next_dock.enabled {
         for slot_cfg in &next_dock.slots {
@@ -799,8 +857,9 @@ pub(crate) fn reconcile_live_docks_for_config(
             inner, notifier, shutdown, next_dock, None, now,
         );
 
-        // 4. For slots that are still unattached, optionally launch when `allow_launch`
-        //    is true and promote their watching config so `WindowShown` can match them.
+        // 4. For slots that are still unattached and NOT awaiting a PendingBusyClaim
+        //    retry, optionally launch when `allow_launch` is true and promote their
+        //    watching config so `WindowShown` can match them.
         for slot_cfg in &next_dock.slots {
             if !slot_cfg.enabled {
                 continue;
@@ -810,7 +869,12 @@ pub(crate) fn reconcile_live_docks_for_config(
                 .slots
                 .get(&slot_cfg.id)
                 .is_some_and(|s| s.attached_hwnd().is_some());
-            if !is_attached {
+            let has_pending_busy = inner
+                .dock_runtime
+                .busy_claims
+                .iter()
+                .any(|b| b.slot_id == slot_cfg.id);
+            if !is_attached && !has_pending_busy {
                 if allow_launch && slot_cfg.auto_launch_on_startup {
                     match crate::platform::win32::launch_dock_target(&slot_cfg.target) {
                         Ok(()) => {
@@ -843,6 +907,25 @@ pub(crate) fn reconcile_live_docks_for_config(
             .any(|s| s.attached_hwnd().is_some());
         if has_attached {
             trigger_dock_relayout_prod(inner, shutdown);
+        }
+
+        // 6. Settle modified Minimized attached slots that were intentionally skipped
+        //    by relayout (`!is_relayout_eligible()`): their updated DockLayoutRequest
+        //    is already stored in `last_requests` and will apply on restore.
+        for slot_cfg in &next_dock.slots {
+            if !slot_cfg.enabled {
+                continue;
+            }
+            let is_minimized_attached =
+                inner.dock_runtime.slots.get(&slot_cfg.id).is_some_and(|s| {
+                    s.attached_hwnd().is_some()
+                        && s.status == crate::api::dock::DockSlotStatus::Minimized
+                });
+            if is_minimized_attached {
+                let _ = inner
+                    .dock_runtime
+                    .settle_pending_apply_slot(&slot_cfg.id, epoch, 0);
+            }
         }
     } else {
         inner.dock_runtime.last_requests.clear();
@@ -992,6 +1075,7 @@ fn handle_dock_lifecycle_cmd(
         }
     }
 
+    flush_pending_topmost_clears(inner);
     if relayout_needed {
         trigger_dock_relayout_prod(inner, &ctx.shutdown);
     }
@@ -1004,10 +1088,16 @@ pub(crate) fn reconcile_auto_retile_if_settled(
     inner: &mut Inner,
     raw_area: crate::core::engine_core::Rect,
 ) -> bool {
-    if inner.dock_runtime.is_shutting_down() || !inner.dock_runtime.in_flight_by_gen.is_empty() {
+    if inner.dock_runtime.is_shutting_down()
+        || !inner.dock_runtime.in_flight_by_gen.is_empty()
+        || inner.dock_runtime.queue.has_any_pending()
+        || inner.dock_runtime.is_tiling_deferred(raw_area)
+    {
         return false;
     }
-    let current_effective = inner.effective_work_area();
+    let Ok(current_effective) = inner.effective_work_area_checked() else {
+        return false;
+    };
     let last_effective = inner
         .dock_runtime
         .last_retiled_effective_area
@@ -1015,11 +1105,12 @@ pub(crate) fn reconcile_auto_retile_if_settled(
     if current_effective == last_effective {
         return false;
     }
-    inner.dock_runtime.last_retiled_effective_area = Some(current_effective);
-    if inner.applied_dock_config().auto_retile_on_dock_change
-        && inner.layout_enabled
-        && inner.dock_runtime.deferred_tiling_op.is_none()
-    {
+    if !inner.applied_dock_config().auto_retile_on_dock_change {
+        inner.dock_runtime.last_retiled_effective_area = Some(current_effective);
+        return false;
+    }
+    if inner.layout_enabled && inner.dock_runtime.deferred_tiling_op.is_none() {
+        inner.dock_runtime.last_retiled_effective_area = Some(current_effective);
         inner.dock_runtime.deferred_tiling_op = Some(crate::api::dock::DeferredTilingOp::Retile);
         return true;
     }
@@ -1085,6 +1176,7 @@ fn handle_dock_reconcile_cmd(
     } else {
         false
     };
+    flush_pending_topmost_clears(inner);
     if relayout_needed || !drifted.is_empty() || startup_claimed {
         trigger_dock_relayout_prod(inner, &ctx.shutdown);
     }
