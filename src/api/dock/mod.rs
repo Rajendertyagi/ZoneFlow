@@ -71,14 +71,14 @@ pub struct PendingVisibilityTransition {
 
 /// Bounded non-fatal retry entry queued when `Inner::claim_dock_tentative`
 /// returns `Err("native_mutation_in_progress")` (§3.1).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Stores ONLY `(slot_id, identity)` and retry timestamps — never stale geometry
+/// or pre-captured `OriginalWindowState` — so every retry re-verifies identity,
+/// re-validates coordinated geometry/reservations, and captures fresh state.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingBusyClaim {
     pub slot_id: String,
     pub identity: WindowIdentity,
-    pub original_state: OriginalWindowState,
-    pub desired_visible: Rect,
-    pub initial_outer: Rect,
-    pub expected_topmost: Option<bool>,
     pub attempts: u8,
     pub next_retry_at: Instant,
     pub deadline: Instant,
@@ -353,24 +353,8 @@ impl DockRuntime {
         entry.side = slot_cfg.side;
         entry.reserve_space = slot_cfg.reserve_space;
 
-        let axis_span = match slot_cfg.side {
-            DockSide::Left | DockSide::Right => raw.w,
-            DockSide::Top | DockSide::Bottom => raw.h,
-        };
-        let thickness = slot_cfg.resolved_px(axis_span).min(axis_span.max(1));
-        let req = DockLayoutRequest {
-            slot_id: slot_cfg.id.clone(),
-            side: slot_cfg.side,
-            requested_px: thickness,
-            min_px: slot_cfg.min_size_px.clamp(120, 1200),
-            max_px: slot_cfg
-                .max_size_px
-                .clamp(slot_cfg.min_size_px.clamp(120, 1200), 1600),
-            gap_px: slot_cfg.gap_px.clamp(0, 32),
-            reserve_space: slot_cfg.reserve_space,
-            is_percent: slot_cfg.size_unit == crate::core::config::DockSizeUnit::Percent,
-            allow_min_size_expand: slot_cfg.allow_min_size_expand,
-        };
+        let req = Self::build_layout_request(slot_cfg, raw);
+        let thickness = req.requested_px;
         if let Some(existing) = self
             .last_requests
             .iter_mut()
@@ -380,7 +364,6 @@ impl DockRuntime {
         } else {
             self.last_requests.push(req);
         }
-
         match slot_cfg.side {
             DockSide::Left => Rect {
                 x: raw.x,
@@ -409,6 +392,93 @@ impl DockRuntime {
         }
     }
 
+    /// Build a canonical [`DockLayoutRequest`] from `slot_cfg` for `raw` work area.
+    pub fn build_layout_request(slot_cfg: &DockSlotConfig, raw: Rect) -> DockLayoutRequest {
+        let axis_span = match slot_cfg.side {
+            DockSide::Left | DockSide::Right => raw.w,
+            DockSide::Top | DockSide::Bottom => raw.h,
+        };
+        let thickness = slot_cfg.resolved_px(axis_span).min(axis_span.max(1));
+        let min_px = slot_cfg.min_size_px.clamp(120, 1200);
+        DockLayoutRequest {
+            slot_id: slot_cfg.id.clone(),
+            side: slot_cfg.side,
+            requested_px: thickness,
+            min_px,
+            max_px: slot_cfg.max_size_px.clamp(min_px, 1600),
+            gap_px: slot_cfg.gap_px.clamp(0, 32),
+            reserve_space: slot_cfg.reserve_space,
+            is_percent: slot_cfg.size_unit == crate::core::config::DockSizeUnit::Percent,
+            allow_min_size_expand: slot_cfg.allow_min_size_expand,
+        }
+    }
+
+    /// Recompute `last_requests` for all enabled slots in `dock_cfg` against the
+    /// current `raw` work area (so `Percent` slots resize accurately on monitor /
+    /// taskbar changes).
+    pub fn refresh_slot_requests_for_work_area(&mut self, dock_cfg: &DockConfig, raw: Rect) {
+        if !dock_cfg.enabled {
+            return;
+        }
+        for slot_cfg in &dock_cfg.slots {
+            if !slot_cfg.enabled {
+                continue;
+            }
+            if self.slots.contains_key(&slot_cfg.id) {
+                let _ = self.ensure_slot_and_request(slot_cfg, raw);
+            }
+        }
+    }
+
+    /// Validate that attaching `slot_cfg` produces a valid, non-shed coordinated dock
+    /// geometry and valid reservation set against all existing requests and exclusions
+    /// BEFORE any window is claimed or moved.
+    pub fn validate_candidate_slot_attach(
+        &self,
+        slot_cfg: &DockSlotConfig,
+        raw: Rect,
+    ) -> Result<Rect, String> {
+        let mut candidate_requests = self.last_requests.clone();
+        let req = Self::build_layout_request(slot_cfg, raw);
+        if let Some(existing) = candidate_requests
+            .iter_mut()
+            .find(|r| r.slot_id == slot_cfg.id)
+        {
+            *existing = req;
+        } else {
+            candidate_requests.push(req);
+        }
+        let exclusions = self.active_exclusions_vec();
+        let solved = crate::core::dock::solve_dock_layout(raw, &candidate_requests, &exclusions)
+            .map_err(|e| format!("dock_layout_invalid: {e:?}"))?;
+        if solved
+            .detached_for_display_shrink
+            .iter()
+            .any(|id| id == &slot_cfg.id)
+        {
+            return Err("dock_slot_shed_by_solver".into());
+        }
+        let placement = solved
+            .placements
+            .iter()
+            .find(|p| p.slot_id == slot_cfg.id)
+            .ok_or_else(|| "dock_slot_missing_from_solution".to_string())?;
+        let reservation_entries: Vec<(SlotDockReservation, Rect)> = solved
+            .reservations
+            .iter()
+            .filter_map(|res| {
+                solved
+                    .placements
+                    .iter()
+                    .find(|p| p.slot_id == res.slot_id)
+                    .map(|p| (res.clone(), p.rect))
+            })
+            .collect();
+        if let Err(e) = validate_dock_reservation_set(raw, &reservation_entries, &exclusions) {
+            return Err(format!("dock_reservation_invalid: {e:?}"));
+        }
+        Ok(placement.rect)
+    }
     pub fn begin_shutdown(&mut self) {
         self.shutting_down = true;
         // Shutdown reconciliation: drop all queued intents, deferred tiling,

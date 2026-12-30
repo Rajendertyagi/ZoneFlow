@@ -397,72 +397,13 @@ pub(crate) fn dock_slot_matches_window(
 /// Validate that attaching `slot_cfg` produces a valid, non-shed coordinated dock
 /// geometry and valid reservation set against all existing requests and exclusions
 /// BEFORE any window is claimed or moved.
+#[cfg(test)]
 pub(crate) fn validate_candidate_dock_slot_attach(
     runtime: &crate::api::dock::DockRuntime,
     slot_cfg: &crate::core::config::DockSlotConfig,
     raw: crate::core::engine_core::Rect,
 ) -> Result<crate::core::engine_core::Rect, String> {
-    let mut candidate_requests = runtime.last_requests.clone();
-    let axis_span = match slot_cfg.side {
-        crate::core::dock::DockSide::Left | crate::core::dock::DockSide::Right => raw.w,
-        crate::core::dock::DockSide::Top | crate::core::dock::DockSide::Bottom => raw.h,
-    };
-    let thickness = slot_cfg.resolved_px(axis_span).min(axis_span.max(1));
-    let min_px = slot_cfg.min_size_px.clamp(120, 1200);
-    let req = crate::core::dock::DockLayoutRequest {
-        slot_id: slot_cfg.id.clone(),
-        side: slot_cfg.side,
-        requested_px: thickness,
-        min_px,
-        max_px: slot_cfg.max_size_px.clamp(min_px, 1600),
-        gap_px: slot_cfg.gap_px.clamp(0, 32),
-        reserve_space: slot_cfg.reserve_space,
-        is_percent: slot_cfg.size_unit == crate::core::config::DockSizeUnit::Percent,
-        allow_min_size_expand: slot_cfg.allow_min_size_expand,
-    };
-    if let Some(existing) = candidate_requests
-        .iter_mut()
-        .find(|r| r.slot_id == slot_cfg.id)
-    {
-        *existing = req;
-    } else {
-        candidate_requests.push(req);
-    }
-    let exclusions: Vec<_> = runtime.occupied_exclusions.values().cloned().collect();
-    let solved = crate::core::dock::solve_dock_layout(raw, &candidate_requests, &exclusions)
-        .map_err(|e| format!("dock_layout_invalid: {e:?}"))?;
-    if solved
-        .detached_for_display_shrink
-        .iter()
-        .any(|id| id == &slot_cfg.id)
-    {
-        return Err("dock_slot_shed_by_solver".into());
-    }
-    let placement = solved
-        .placements
-        .iter()
-        .find(|p| p.slot_id == slot_cfg.id)
-        .ok_or_else(|| "dock_slot_missing_from_solution".to_string())?;
-    let reservation_entries: Vec<(
-        crate::core::dock::SlotDockReservation,
-        crate::core::engine_core::Rect,
-    )> = solved
-        .reservations
-        .iter()
-        .filter_map(|res| {
-            solved
-                .placements
-                .iter()
-                .find(|p| p.slot_id == res.slot_id)
-                .map(|p| (res.clone(), p.rect))
-        })
-        .collect();
-    if let Err(e) =
-        crate::core::dock::validate_dock_reservation_set(raw, &reservation_entries, &exclusions)
-    {
-        return Err(format!("dock_reservation_invalid: {e:?}"));
-    }
-    Ok(placement.rect)
+    runtime.validate_candidate_slot_attach(slot_cfg, raw)
 }
 
 /// Evaluate all visible candidate windows against armed dock slots in a single pass.
@@ -498,11 +439,8 @@ pub(crate) fn select_unambiguous_dock_matches(
             if !slot_cfg.enabled {
                 continue;
             }
-            if let Some(target_sid) = target_slot_id {
-                if slot_cfg.id != target_sid {
-                    continue;
-                }
-            }
+            // Always evaluate ALL eligible enabled slots globally before filtering by
+            // `target_slot_id` so cross-slot `CompetingSlots` conflicts are never hidden.
             let slot_rt = runtime.slots.get(&slot_cfg.id);
             if slot_rt.is_some_and(|s| {
                 s.attached_hwnd().is_some()
@@ -562,7 +500,9 @@ pub(crate) fn select_unambiguous_dock_matches(
             continue;
         }
         if let Some(&hwnd) = hwnds.first() {
-            if window_to_slots.get(&hwnd).is_some_and(|s| s.len() == 1) {
+            if target_slot_id.is_none_or(|t| t == sid)
+                && window_to_slots.get(&hwnd).is_some_and(|s| s.len() == 1)
+            {
                 selected.push((sid.clone(), hwnd));
             }
         }
@@ -572,6 +512,27 @@ pub(crate) fn select_unambiguous_dock_matches(
         runtime.mark_sse_state_dirty();
     }
     selected
+}
+
+/// Verify that a `WindowShown` candidate `(slot_id, shown)` is globally unambiguous
+/// against all visible `existing_candidates` using [`select_unambiguous_dock_matches`]
+/// (detecting both multi-window `Ambiguous` and multi-slot `CompetingSlots`).
+pub(crate) fn verify_window_shown_unambiguous_in_candidates(
+    dock_cfg: &crate::core::config::DockConfig,
+    runtime: &mut crate::api::dock::DockRuntime,
+    ownership: &crate::core::dock::DockOwnershipRegistry,
+    slot_id: &str,
+    shown: crate::core::engine_core::CandidateWindow,
+    existing_candidates: &[crate::core::engine_core::CandidateWindow],
+) -> bool {
+    let hwnd = shown.hwnd;
+    let mut windows = existing_candidates.to_vec();
+    if !windows.iter().any(|w| w.hwnd == hwnd) {
+        windows.push(shown);
+    }
+    let selected =
+        select_unambiguous_dock_matches(dock_cfg, runtime, ownership, &windows, Some(slot_id));
+    selected.iter().any(|(sid, h)| sid == slot_id && *h == hwnd)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -585,104 +546,76 @@ fn claim_and_attach_dock_window(
     raw: crate::core::engine_core::Rect,
     now: Instant,
 ) -> bool {
-    let Some(slot_cfg) = dock_cfg.slots.iter().find(|s| s.id == slot_id) else {
-        return false;
-    };
-    let solved_rect = match validate_candidate_dock_slot_attach(&inner.dock_runtime, slot_cfg, raw)
-    {
-        Ok(rect) => rect,
-        Err(reason) => {
-            if let Some(slot) = inner.dock_runtime.slots.get_mut(slot_id) {
-                slot.status = crate::api::dock::DockSlotStatus::Degraded;
-                slot.last_error = Some(reason.clone());
-            }
-            inner.dock_runtime.mark_sse_state_dirty();
-            tracing::warn!(slot_id = %slot_id, hwnd, reason = %reason, "rejected dock attach: coordinated geometry/reservation validation failed");
-            return false;
-        }
-    };
     let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
     let Some(identity) = crate::platform::win32::capture_window_identity(h) else {
         return false;
     };
-    let orig = crate::platform::win32::capture_window_state(h).unwrap_or_else(|| {
-        crate::platform::win32::OriginalWindowState::from_visible_rect(raw, false, false, false)
-    });
-    match inner.claim_dock_tentative(hwnd, slot_id, false, notifier) {
-        Ok(()) => {
-            let _ = inner.dock_runtime.ensure_slot_and_request(slot_cfg, raw);
-            if let Err(e) = crate::api::dock::coordinator::bind_slot_window(
-                &mut inner.dock_runtime,
-                &mut inner.dock_ownership,
-                slot_id,
-                identity,
-                orig,
-                now,
-            ) {
-                inner.dock_ownership.release_hwnd(hwnd);
-                notifier.sync_dock_protected(inner.dock_protected_hwnds());
-                inner.dock_ownership.mark_synced();
-                tracing::warn!(slot_id = %slot_id, hwnd, error = %e, "dock bind_slot_window failed; released tentative claim");
-                return false;
-            }
-            let reqs = inner.dock_runtime.last_requests.clone();
-            match crate::api::dock::relayout::plan_and_dispatch_relayout(
-                &mut inner.dock_runtime,
-                raw,
-                &reqs,
-                |target_h| {
-                    crate::platform::win32::observe_window_state(windows::Win32::Foundation::HWND(
-                        target_h as *mut _,
-                    ))
-                    .map(|o| o.visible)
-                    .unwrap_or(raw)
-                },
-                now,
-            ) {
-                Ok(dispatch) => {
-                    for mv in dispatch.dispatched_moves {
-                        if shutdown.is_shutting_down() {
-                            break;
-                        }
-                        dispatch_dock_move_prod(inner, &mv);
+    let outcome = crate::api::dock::events::attach_validated_dock_window(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        dock_cfg,
+        slot_id,
+        identity.clone(),
+        raw,
+        now,
+        crate::platform::win32::verify_window_identity_detailed,
+        |target_h| {
+            crate::platform::win32::capture_window_state(windows::Win32::Foundation::HWND(
+                target_h as *mut _,
+            ))
+        },
+        |ownership, target_h, sid| {
+            let was_dirty = ownership.is_dirty();
+            let prev_protected = ownership.is_dock_protected(target_h);
+            ownership.claim_tentative(target_h, sid, false)?;
+            if !notifier.try_claim_dock_protected(target_h) {
+                if !prev_protected {
+                    ownership.release_hwnd(target_h);
+                    if !was_dirty {
+                        ownership.mark_synced();
                     }
-                    inner.dock_runtime.mark_sse_state_dirty();
-                    true
                 }
-                Err(e) => {
-                    if let Some(slot) = inner.dock_runtime.slots.get_mut(slot_id) {
-                        slot.attached_identity = None;
-                        slot.status = crate::api::dock::DockSlotStatus::Degraded;
-                        slot.last_error = Some(format!("{e:?}"));
-                    }
-                    inner.dock_ownership.release_hwnd(hwnd);
-                    notifier.sync_dock_protected(inner.dock_protected_hwnds());
-                    inner.dock_ownership.mark_synced();
-                    inner.dock_runtime.mark_native_sync_dirty();
-                    inner.dock_runtime.mark_sse_state_dirty();
-                    tracing::warn!(slot_id = %slot_id, hwnd, error = ?e, "coordinated dock attach relayout failed; released tentative claim");
-                    false
-                }
+                return Err("native_mutation_in_progress".to_string());
             }
+            if !was_dirty {
+                ownership.mark_synced();
+            }
+            Ok(())
+        },
+        |ownership, target_h| {
+            ownership.release_hwnd(target_h);
+            notifier.sync_dock_protected(ownership.protected_hwnds());
+            ownership.mark_synced();
+        },
+        |target_h| {
+            crate::platform::win32::observe_window_state(windows::Win32::Foundation::HWND(
+                target_h as *mut _,
+            ))
+            .map(|o| o.visible)
+            .unwrap_or(raw)
+        },
+    );
+    match outcome {
+        crate::api::dock::events::AttachAttemptOutcome::Attached(moves) => {
+            for mv in moves {
+                if shutdown.is_shutting_down() {
+                    break;
+                }
+                dispatch_dock_move_prod(inner, &mv);
+            }
+            true
         }
-        Err(e) if e == "native_mutation_in_progress" => {
-            let _ = inner.dock_runtime.ensure_slot_and_request(slot_cfg, raw);
+        crate::api::dock::events::AttachAttemptOutcome::BusyRetry
+        | crate::api::dock::events::AttachAttemptOutcome::QueryFailure => {
             crate::api::dock::events::queue_busy_claim_retry(
                 &mut inner.dock_runtime,
                 slot_id.to_string(),
                 identity,
-                orig,
-                solved_rect,
-                solved_rect,
-                Some(slot_cfg.always_on_top),
                 now,
             );
             false
         }
-        Err(e) => {
-            tracing::warn!(slot_id = %slot_id, hwnd, error = %e, "dock tentative claim failed");
-            false
-        }
+        crate::api::dock::events::AttachAttemptOutcome::Rejected => false,
     }
 }
 
@@ -826,15 +759,27 @@ pub(crate) fn reconcile_live_docks_for_config(
                 }
             }
         } else {
-            let _ = inner
+            let has_active_or_quarantined = inner
                 .dock_runtime
-                .settle_pending_apply_removal(&sid, epoch, 0);
-            inner.dock_runtime.slots.remove(&sid);
-            inner
-                .dock_runtime
-                .committed_reservations
-                .retain(|r| r.slot_id != sid);
-            inner.dock_runtime.occupied_exclusions.remove(&sid);
+                .slots
+                .get(&sid)
+                .is_some_and(|s| s.status == crate::api::dock::DockSlotStatus::Quarantined)
+                || inner
+                    .dock_runtime
+                    .transaction_identities
+                    .values()
+                    .any(|(tx_sid, _)| tx_sid == &sid);
+            if !has_active_or_quarantined {
+                let _ = inner
+                    .dock_runtime
+                    .settle_pending_apply_removal(&sid, epoch, 0);
+                inner.dock_runtime.slots.remove(&sid);
+                inner
+                    .dock_runtime
+                    .committed_reservations
+                    .retain(|r| r.slot_id != sid);
+                inner.dock_runtime.occupied_exclusions.remove(&sid);
+            }
         }
     }
 
@@ -1003,16 +948,35 @@ fn handle_dock_lifecycle_cmd(
                 if auto_snap_eligible {
                     ctx.notifier.auto_snap_result(hwnd, false);
                 }
-                let _ = claim_and_attach_dock_window(
-                    inner,
-                    &ctx.notifier,
-                    &ctx.shutdown,
-                    &dock_cfg,
-                    &slot_id,
+                let min_px = inner.draft.settings.min_window_px.max(1);
+                let existing = crate::platform::win32::enumerate_real_windows(min_px);
+                let shown_cand = crate::core::engine_core::CandidateWindow {
                     hwnd,
-                    raw,
-                    now,
-                );
+                    pid,
+                    class: class_name,
+                    process_path: exe_path,
+                    title,
+                    rect: crate::core::engine_core::Rect::default(),
+                };
+                if verify_window_shown_unambiguous_in_candidates(
+                    &dock_cfg,
+                    &mut inner.dock_runtime,
+                    &inner.dock_ownership,
+                    &slot_id,
+                    shown_cand,
+                    &existing,
+                ) {
+                    let _ = claim_and_attach_dock_window(
+                        inner,
+                        &ctx.notifier,
+                        &ctx.shutdown,
+                        &dock_cfg,
+                        &slot_id,
+                        hwnd,
+                        raw,
+                        now,
+                    );
+                }
             }
             crate::api::dock::events::WindowShownDecision::CompetingSlots { .. } => {
                 inner.dock_runtime.mark_sse_state_dirty();
@@ -1034,11 +998,53 @@ fn handle_dock_lifecycle_cmd(
     ok()
 }
 
+/// Reconcile automatic retiling whenever dock transactions have settled and
+/// the effective work area changed since the last retiled baseline.
+pub(crate) fn reconcile_auto_retile_if_settled(
+    inner: &mut Inner,
+    raw_area: crate::core::engine_core::Rect,
+) -> bool {
+    if inner.dock_runtime.is_shutting_down() || !inner.dock_runtime.in_flight_by_gen.is_empty() {
+        return false;
+    }
+    let current_effective = inner.effective_work_area();
+    let last_effective = inner
+        .dock_runtime
+        .last_retiled_effective_area
+        .unwrap_or(raw_area);
+    if current_effective == last_effective {
+        return false;
+    }
+    inner.dock_runtime.last_retiled_effective_area = Some(current_effective);
+    if inner.applied_dock_config().auto_retile_on_dock_change
+        && inner.layout_enabled
+        && inner.dock_runtime.deferred_tiling_op.is_none()
+    {
+        inner.dock_runtime.deferred_tiling_op = Some(crate::api::dock::DeferredTilingOp::Retile);
+        return true;
+    }
+    false
+}
+
+/// Authoritative work-area change reconciliation: refreshes Percent slot
+/// requests for the new monitor work area, triggers coordinated dock relayout,
+/// refreshes deferred tiling safety, and reconciles auto-retile if settled.
+pub(crate) fn reconcile_work_area_change(inner: &mut Inner, shutdown: &ShutdownHandle) {
+    let raw = inner.raw_work_area();
+    let applied_cfg = inner.applied_dock_config();
+    inner
+        .dock_runtime
+        .refresh_slot_requests_for_work_area(&applied_cfg, raw);
+    trigger_dock_relayout_prod(inner, shutdown);
+    inner.dock_runtime.refresh_tiling_deferred(raw);
+    let _ = reconcile_auto_retile_if_settled(inner, raw);
+}
+
 fn handle_dock_work_area_changed(
     inner: &mut Inner,
     ctx: &mut CommandContext<'_>,
 ) -> Result<Value, ApiError> {
-    trigger_dock_relayout_prod(inner, &ctx.shutdown);
+    reconcile_work_area_change(inner, &ctx.shutdown);
     ctx.notifier.set_zones(inner.drag_zones());
     ok()
 }

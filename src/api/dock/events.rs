@@ -2,7 +2,8 @@
 //! DockReconcile, Dock-before-Auto-Snap `WindowShown`, and bounded busy-claim retries
 //! (WP-4 + WP-5, §§5.3, 6.2, 6.3).
 
-use super::coordinator::{attach_slot, detach_slot, handle_identity_verification};
+use super::coordinator::{bind_slot_window, detach_slot, handle_identity_verification};
+use super::relayout::plan_and_dispatch_relayout;
 use super::{
     DockRuntime, DockSlotStatus, ManagedSlotRuntime, PendingVisibilityTransition,
     BUSY_CLAIM_DEADLINE, BUSY_CLAIM_MAX_ATTEMPTS, BUSY_CLAIM_RETRY_INTERVAL, DRAG_PROBE_INTERVAL,
@@ -645,31 +646,69 @@ where
         }
 
         // Reached target state OR 600 ms deadline expired: clear poll (zero wakeup leak)
-        // and reconcile from actual observed `effectively_hidden`.
+        // and reconcile from actual observed `effectively_hidden` via the shared
+        // quarantine-safe visibility transition helper.
         if let Some(slot) = runtime.slots.get_mut(&slot_id) {
             slot.pending_visibility = None;
-            if effectively_hidden {
-                if slot.status != DockSlotStatus::Minimized {
-                    slot.status = DockSlotStatus::Minimized;
-                    runtime
-                        .committed_reservations
-                        .retain(|r| r.slot_id != slot_id);
-                    runtime.occupied_exclusions.remove(&slot_id);
-                    runtime.mark_native_sync_dirty();
-                    runtime.refresh_tiling_deferred(raw_work_area);
-                    relayout_needed = true;
-                    state_changed = true;
-                }
-            } else if slot.status == DockSlotStatus::Minimized {
-                slot.status = DockSlotStatus::Attached;
-                runtime.mark_native_sync_dirty();
-                relayout_needed = true;
-                state_changed = true;
-            }
+        }
+        let (relayout, changed) =
+            apply_slot_visibility_state(runtime, &slot_id, hwnd, raw_work_area, effectively_hidden);
+        if relayout {
+            relayout_needed = true;
+        }
+        if changed {
+            state_changed = true;
         }
     }
 
     (relayout_needed, state_changed)
+}
+
+/// Shared authoritative visibility transition helper used by BOTH
+/// [`step_visibility_transitions`] and [`handle_dock_reconcile`].
+///
+/// Preserves Milestone 1 quarantine and active-transaction invariants: never
+/// overwrites a `Quarantined` slot or removes `occupied_exclusions` while an
+/// HWND is quarantined or has an active unverified move.
+fn apply_slot_visibility_state(
+    runtime: &mut DockRuntime,
+    slot_id: &str,
+    hwnd: isize,
+    raw_work_area: Rect,
+    effectively_hidden: bool,
+) -> (bool, bool) {
+    if runtime.queue.is_quarantined(hwnd) || runtime.queue.active(hwnd).is_some() {
+        return (false, false);
+    }
+    let Some(cur_status) = runtime.slots.get(slot_id).map(|s| s.status) else {
+        return (false, false);
+    };
+    if cur_status == DockSlotStatus::Quarantined {
+        return (false, false);
+    }
+    if effectively_hidden {
+        if cur_status != DockSlotStatus::Minimized {
+            if let Some(slot) = runtime.slots.get_mut(slot_id) {
+                slot.status = DockSlotStatus::Minimized;
+                slot.pending_visibility = None;
+            }
+            runtime
+                .committed_reservations
+                .retain(|r| r.slot_id != slot_id);
+            runtime.occupied_exclusions.remove(slot_id);
+            runtime.mark_native_sync_dirty();
+            runtime.refresh_tiling_deferred(raw_work_area);
+            return (true, true);
+        }
+    } else if cur_status == DockSlotStatus::Minimized {
+        if let Some(slot) = runtime.slots.get_mut(slot_id) {
+            slot.status = DockSlotStatus::Attached;
+            slot.pending_visibility = None;
+        }
+        runtime.mark_native_sync_dirty();
+        return (true, true);
+    }
+    (false, false)
 }
 
 /// Evaluate `DockReconcile` reasons (`lifecycle_overflow`, `geometry_overflow`,
@@ -741,29 +780,25 @@ where
                 continue;
             }
             if let Some(obs) = observe(id.hwnd) {
-                if obs.is_iconic && *status != DockSlotStatus::Minimized {
-                    if let Some(slot) = runtime.slots.get_mut(slot_id) {
-                        slot.status = DockSlotStatus::Minimized;
-                        slot.pending_visibility = None;
-                    }
-                    runtime
-                        .committed_reservations
-                        .retain(|r| r.slot_id != *slot_id);
-                    runtime.occupied_exclusions.remove(slot_id);
-                    runtime.mark_native_sync_dirty();
+                let (relayout, changed) = apply_slot_visibility_state(
+                    runtime,
+                    slot_id,
+                    id.hwnd,
+                    raw_work_area,
+                    obs.is_iconic,
+                );
+                if relayout {
                     relayout_needed = true;
-                    state_changed = true;
-                } else if !obs.is_iconic && *status == DockSlotStatus::Minimized {
-                    if let Some(slot) = runtime.slots.get_mut(slot_id) {
-                        slot.status = DockSlotStatus::Attached;
-                        slot.pending_visibility = None;
-                    }
-                    runtime.mark_native_sync_dirty();
-                    relayout_needed = true;
+                }
+                if changed {
                     state_changed = true;
                 }
             }
-            if *in_movesize && probe_movesize(id.hwnd) == MoveSizeProbe::Inactive {
+            if *in_movesize
+                && *status != DockSlotStatus::Quarantined
+                && !runtime.queue.is_quarantined(id.hwnd)
+                && probe_movesize(id.hwnd) == MoveSizeProbe::Inactive
+            {
                 let rect = observe(id.hwnd)
                     .map(|o| o.visible)
                     .or(*_last_rect)
@@ -885,17 +920,145 @@ where
     }
 }
 
+/// Result of one authoritative validated dock-window attachment attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachAttemptOutcome {
+    /// Window passed fresh identity + coordinated geometry/reservation validation,
+    /// claimed ownership, bound to the slot, and dispatched coordinated relayout moves.
+    Attached(Vec<PendingMove>),
+    /// Native thread was mutating `hwnd`; caller should retry within the bounded budget.
+    BusyRetry,
+    /// Temporary identity query failure; caller may retry within budget without claiming.
+    QueryFailure,
+    /// Terminal rejection (slot disabled/attached/quarantined, identity gone/replaced,
+    /// coordinated validation failed, or claim/relayout failed).
+    Rejected,
+}
+
+/// Single authoritative dock-window attachment path used by initial `WindowShown`,
+/// startup/Apply scans, and [`step_busy_claims`] retries.
+///
+/// Enforces fresh identity verification, coordinated geometry + reservation validation
+/// BEFORE claiming ownership, fresh `OriginalWindowState` capture, atomic bind via
+/// [`bind_slot_window`], and coordinated dispatch via [`plan_and_dispatch_relayout`].
+#[allow(clippy::too_many_arguments)]
+pub fn attach_validated_dock_window<FId, FOrig, FClaim, FRelease, FObs>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    slot_id: &str,
+    identity: WindowIdentity,
+    raw_work_area: Rect,
+    now: Instant,
+    mut verify_identity: FId,
+    mut capture_original: FOrig,
+    mut try_claim: FClaim,
+    mut release_claim: FRelease,
+    mut observe_origin: FObs,
+) -> AttachAttemptOutcome
+where
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    FOrig: FnMut(isize) -> Option<OriginalWindowState>,
+    FClaim: FnMut(&mut DockOwnershipRegistry, isize, &str) -> Result<(), String>,
+    FRelease: FnMut(&mut DockOwnershipRegistry, isize),
+    FObs: FnMut(isize) -> Rect,
+{
+    if runtime.is_shutting_down() || !dock_cfg.enabled {
+        return AttachAttemptOutcome::Rejected;
+    }
+    let Some(slot_cfg) = dock_cfg.slots.iter().find(|s| s.id == slot_id && s.enabled) else {
+        return AttachAttemptOutcome::Rejected;
+    };
+    let hwnd = identity.hwnd;
+    if runtime.queue.is_quarantined(hwnd) {
+        return AttachAttemptOutcome::Rejected;
+    }
+    if runtime
+        .slots
+        .get(slot_id)
+        .is_some_and(|s| s.attached_hwnd().is_some() || s.status == DockSlotStatus::Quarantined)
+    {
+        return AttachAttemptOutcome::Rejected;
+    }
+
+    match verify_identity(&identity) {
+        IdentityVerification::ConfirmedGoneOrReplaced => return AttachAttemptOutcome::Rejected,
+        IdentityVerification::QueryFailure => return AttachAttemptOutcome::QueryFailure,
+        IdentityVerification::Match => {}
+    }
+
+    if let Err(reason) = runtime.validate_candidate_slot_attach(slot_cfg, raw_work_area) {
+        if let Some(slot) = runtime.slots.get_mut(slot_id) {
+            slot.status = DockSlotStatus::Degraded;
+            slot.last_error = Some(reason.clone());
+        }
+        runtime.mark_sse_state_dirty();
+        tracing::warn!(
+            slot_id = %slot_id,
+            hwnd,
+            reason = %reason,
+            "rejected dock attach: coordinated geometry/reservation validation failed"
+        );
+        return AttachAttemptOutcome::Rejected;
+    }
+
+    let orig = capture_original(hwnd).unwrap_or_else(|| {
+        OriginalWindowState::from_visible_rect(raw_work_area, false, false, false)
+    });
+
+    match try_claim(ownership, hwnd, slot_id) {
+        Ok(()) => {}
+        Err(e) if e == "native_mutation_in_progress" => return AttachAttemptOutcome::BusyRetry,
+        Err(e) => {
+            tracing::warn!(slot_id = %slot_id, hwnd, error = %e, "dock tentative claim failed");
+            return AttachAttemptOutcome::Rejected;
+        }
+    }
+
+    let _ = runtime.ensure_slot_and_request(slot_cfg, raw_work_area);
+    if let Err(e) = bind_slot_window(runtime, ownership, slot_id, identity, orig, now) {
+        release_claim(ownership, hwnd);
+        tracing::warn!(
+            slot_id = %slot_id,
+            hwnd,
+            error = %e,
+            "dock bind_slot_window failed; released tentative claim"
+        );
+        return AttachAttemptOutcome::Rejected;
+    }
+
+    let reqs = runtime.last_requests.clone();
+    match plan_and_dispatch_relayout(runtime, raw_work_area, &reqs, &mut observe_origin, now) {
+        Ok(dispatch) => {
+            runtime.mark_sse_state_dirty();
+            AttachAttemptOutcome::Attached(dispatch.dispatched_moves)
+        }
+        Err(e) => {
+            if let Some(slot) = runtime.slots.get_mut(slot_id) {
+                slot.attached_identity = None;
+                slot.status = DockSlotStatus::Degraded;
+                slot.last_error = Some(format!("{e:?}"));
+            }
+            release_claim(ownership, hwnd);
+            runtime.mark_native_sync_dirty();
+            runtime.mark_sse_state_dirty();
+            tracing::warn!(
+                slot_id = %slot_id,
+                hwnd,
+                error = ?e,
+                "coordinated dock attach relayout failed; released tentative claim"
+            );
+            AttachAttemptOutcome::Rejected
+        }
+    }
+}
+
 /// Queue a bounded non-fatal retry when `Inner::claim_dock_tentative` returns
 /// `Err("native_mutation_in_progress")` (§3.1).
-#[allow(clippy::too_many_arguments)]
 pub fn queue_busy_claim_retry(
     runtime: &mut DockRuntime,
     slot_id: String,
     identity: WindowIdentity,
-    original_state: OriginalWindowState,
-    desired_visible: Rect,
-    initial_outer: Rect,
-    expected_topmost: Option<bool>,
     now: Instant,
 ) {
     // Replace any existing busy retry for the same slot or HWND.
@@ -905,10 +1068,6 @@ pub fn queue_busy_claim_retry(
     runtime.busy_claims.push(super::PendingBusyClaim {
         slot_id,
         identity,
-        original_state,
-        desired_visible,
-        initial_outer,
-        expected_topmost,
         attempts: 0,
         next_retry_at: now + BUSY_CLAIM_RETRY_INTERVAL,
         deadline: now + BUSY_CLAIM_DEADLINE,
@@ -916,16 +1075,29 @@ pub fn queue_busy_claim_retry(
     runtime.mark_native_sync_dirty();
 }
 
-/// Retry any due `PendingBusyClaim` entries using the caller-provided synchronous
-/// `try_claim` (which calls `Inner::claim_dock_tentative`) (§3.1).
-pub fn step_busy_claims<FClaim>(
+/// Retry any due `PendingBusyClaim` entries through the shared authoritative
+/// [`attach_validated_dock_window`] path (fresh identity verification, fresh
+/// coordinated geometry/reservation validation, fresh original-state capture,
+/// and coordinated relayout dispatch) (§3.1).
+#[allow(clippy::too_many_arguments)]
+pub fn step_busy_claims<FId, FOrig, FClaim, FRelease, FObs>(
     runtime: &mut DockRuntime,
     ownership: &mut DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    raw_work_area: Rect,
     now: Instant,
+    mut verify_identity: FId,
+    mut capture_original: FOrig,
     mut try_claim: FClaim,
+    mut release_claim: FRelease,
+    mut observe_origin: FObs,
 ) -> Vec<PendingMove>
 where
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    FOrig: FnMut(isize) -> Option<OriginalWindowState>,
     FClaim: FnMut(&mut DockOwnershipRegistry, isize, &str) -> Result<(), String>,
+    FRelease: FnMut(&mut DockOwnershipRegistry, isize),
+    FObs: FnMut(isize) -> Rect,
 {
     if runtime.is_shutting_down() || runtime.busy_claims.is_empty() {
         return Vec::new();
@@ -940,23 +1112,24 @@ where
             continue;
         }
         item.attempts = item.attempts.saturating_add(1);
-        match try_claim(ownership, item.identity.hwnd, &item.slot_id) {
-            Ok(()) => {
-                if let Ok(Some(mv)) = attach_slot(
-                    runtime,
-                    ownership,
-                    &item.slot_id,
-                    item.identity,
-                    item.original_state,
-                    item.desired_visible,
-                    item.initial_outer,
-                    item.expected_topmost,
-                    now,
-                ) {
-                    dispatched.push(mv);
-                }
+        match attach_validated_dock_window(
+            runtime,
+            ownership,
+            dock_cfg,
+            &item.slot_id,
+            item.identity.clone(),
+            raw_work_area,
+            now,
+            &mut verify_identity,
+            &mut capture_original,
+            &mut try_claim,
+            &mut release_claim,
+            &mut observe_origin,
+        ) {
+            AttachAttemptOutcome::Attached(moves) => {
+                dispatched.extend(moves);
             }
-            Err(err) if err == "native_mutation_in_progress" => {
+            AttachAttemptOutcome::BusyRetry | AttachAttemptOutcome::QueryFailure => {
                 if item.attempts < BUSY_CLAIM_MAX_ATTEMPTS && now < item.deadline {
                     item.next_retry_at = (now + BUSY_CLAIM_RETRY_INTERVAL).min(item.deadline);
                     remaining.push(item);
@@ -969,14 +1142,7 @@ where
                     );
                 }
             }
-            Err(err) => {
-                tracing::warn!(
-                    slot_id = %item.slot_id,
-                    hwnd = item.identity.hwnd,
-                    error = %err,
-                    "dock busy-claim retry failed"
-                );
-            }
+            AttachAttemptOutcome::Rejected => {}
         }
     }
 

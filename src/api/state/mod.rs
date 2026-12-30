@@ -1027,12 +1027,23 @@ impl Inner {
             }
         }
 
-        let prev_ids: Vec<String> = self
+        // Collect every previously applied, live-attached, reserved, or excluded slot ID
+        // so an Apply that cancels a prior pending Apply epoch (before its slots settled
+        // into `applied_dock_slots`) still queues removals and detaches them cleanly.
+        let mut prev_ids: std::collections::BTreeSet<String> = self
             .dock_runtime
             .applied_dock_slots
             .keys()
             .cloned()
             .collect();
+        prev_ids.extend(self.dock_runtime.slots.keys().cloned());
+        prev_ids.extend(
+            self.dock_runtime
+                .committed_reservations
+                .iter()
+                .map(|r| r.slot_id.clone()),
+        );
+        prev_ids.extend(self.dock_runtime.occupied_exclusions.keys().cloned());
         for prev_id in prev_ids {
             if !enabled_ids.contains(prev_id.as_str()) {
                 self.dock_runtime.pending_apply_removals.insert(
@@ -1044,7 +1055,10 @@ impl Inner {
                 );
             }
         }
-
+        // Drop any queued busy-claim retries for slots disabled or removed in this Apply epoch.
+        self.dock_runtime
+            .busy_claims
+            .retain(|b| enabled_ids.contains(b.slot_id.as_str()));
         self.dock_runtime.mark_native_sync_dirty();
         epoch
     }

@@ -136,6 +136,12 @@ trait DockWorkerOps {
     ) -> Result<(), String> {
         Ok(())
     }
+    fn capture_original(
+        &self,
+        _hwnd: isize,
+    ) -> Option<crate::platform::win32::OriginalWindowState> {
+        None
+    }
 }
 
 struct ProdDockWorkerOps;
@@ -152,6 +158,12 @@ impl DockWorkerOps for ProdDockWorkerOps {
         id: &crate::platform::win32::WindowIdentity,
     ) -> crate::platform::win32::IdentityVerification {
         crate::platform::win32::verify_window_identity_detailed(id)
+    }
+
+    fn capture_original(&self, hwnd: isize) -> Option<crate::platform::win32::OriginalWindowState> {
+        crate::platform::win32::capture_window_state(windows::Win32::Foundation::HWND(
+            hwnd as *mut _,
+        ))
     }
 
     fn dispatch_move(
@@ -673,10 +685,15 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     }
 
     if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+        let applied_cfg = inner.applied_dock_config();
         let busy_moves = super::dock::events::step_busy_claims(
             &mut inner.dock_runtime,
             &mut inner.dock_ownership,
+            &applied_cfg,
+            raw_area,
             now,
+            |id| ops.verify_identity(id),
+            |h| ops.capture_original(h),
             |ownership, hwnd, slot_id| {
                 let was_dirty = ownership.is_dirty();
                 let prev_protected = ownership.is_dock_protected(hwnd);
@@ -695,6 +712,12 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 }
                 Ok(())
             },
+            |ownership, hwnd| {
+                ownership.release_hwnd(hwnd);
+                notifier.sync_dock_protected(ownership.protected_hwnds());
+                ownership.mark_synced();
+            },
+            |h| ops.observe(h).map(|o| o.visible).unwrap_or(raw_area),
         );
         let mut dispatched_busy = false;
         for mv in busy_moves {
@@ -710,9 +733,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
             dispatched_busy = true;
             state_changed = true;
         }
-        if dispatched_busy && !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down()
-        {
-            replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
+        if dispatched_busy {
             reservations_changed = true;
         }
     }
@@ -752,24 +773,9 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
 
     if !shutdown.is_shutting_down()
         && !inner.dock_runtime.is_shutting_down()
-        && reservations_changed
-        && inner.dock_runtime.in_flight_by_gen.is_empty()
+        && super::commands::reconcile_auto_retile_if_settled(inner, raw_area)
     {
-        let current_effective = inner.effective_work_area();
-        let last_effective = inner
-            .dock_runtime
-            .last_retiled_effective_area
-            .unwrap_or(raw_area);
-        if current_effective != last_effective {
-            inner.dock_runtime.last_retiled_effective_area = Some(current_effective);
-            if inner.applied_dock_config().auto_retile_on_dock_change
-                && inner.layout_enabled
-                && inner.dock_runtime.deferred_tiling_op.is_none()
-            {
-                inner.dock_runtime.deferred_tiling_op =
-                    Some(crate::api::dock::DeferredTilingOp::Retile);
-            }
-        }
+        reservations_changed = true;
     }
 
     if !shutdown.is_shutting_down()
@@ -888,6 +894,7 @@ fn run_worker_loop_with<O: DockWorkerOps>(
     notifier.sync_unsnap_mirror(&inner.unsnap_cache, last_synced_applied_zones.clone());
     inner.unsnap_cache.mark_synced();
     initialize_dock_startup_with(&mut inner, &notifier, &shutdown, Instant::now(), ops);
+    inner.dock_runtime.last_retiled_effective_area = Some(inner.effective_work_area());
     notifier.sync_dock_protected(inner.dock_protected_hwnds());
     inner.dock_ownership.mark_synced();
     inner.dock_runtime.mark_native_sync_dirty();
@@ -958,6 +965,17 @@ fn run_worker_loop_with<O: DockWorkerOps>(
             tracing::debug!("command reply receiver was dropped");
         }
         if succeeded {
+            if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+                let raw_area = inner.raw_work_area();
+                let _ = super::commands::reconcile_auto_retile_if_settled(&mut inner, raw_area);
+                if inner.dock_runtime.deferred_tiling_op.is_some() {
+                    if let Ok(area) = inner.effective_work_area_for_tiling() {
+                        if let Some(op) = inner.dock_runtime.deferred_tiling_op.take() {
+                            ops.run_deferred_tiling(&mut inner, &notifier, op, area);
+                        }
+                    }
+                }
+            }
             let sse_emit = emits_state_change || inner.dock_runtime.take_sse_state_dirty();
             flush_worker_side_effects(
                 &mut inner,
@@ -3995,6 +4013,144 @@ mod tests {
             retile_count.load(Ordering::SeqCst),
             1,
             "auto_retile_on_dock_change must trigger DeferredTilingOp::Retile when effective_work_area changes"
+        );
+    }
+
+    #[test]
+    fn reaudit_p2_work_area_resize_refreshes_percent_slots_and_auto_retiles_without_inflight() {
+        use crate::core::config::{AppConfig, DockConfig, DockSizeUnit, DockSlotConfig};
+        use crate::core::dock::DockSide;
+        use crate::core::engine_core::Rect;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut inner = Inner::new(AppConfig::default());
+        inner.layout_enabled = true;
+        let s1 = DockSlotConfig {
+            id: "s1".into(),
+            side: DockSide::Left,
+            enabled: true,
+            size_unit: DockSizeUnit::Percent,
+            size_value: 20.0,
+            ..DockSlotConfig::default()
+        };
+        let dock_cfg = DockConfig {
+            enabled: true,
+            auto_retile_on_dock_change: true,
+            slots: vec![s1],
+            ..DockConfig::default()
+        };
+        inner.draft.dock = dock_cfg.clone();
+        inner.dock_runtime.applied_dock_global = dock_cfg.clone();
+        inner
+            .dock_runtime
+            .applied_dock_slots
+            .insert("s1".into(), dock_cfg.slots[0].clone());
+
+        let old_raw = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        let new_raw = Rect {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1400,
+        };
+        inner.raw_work_area_override = Some(old_raw);
+        let _ = inner
+            .dock_runtime
+            .ensure_slot_and_request(&dock_cfg.slots[0], old_raw);
+        assert_eq!(inner.dock_runtime.last_requests[0].requested_px, 384);
+        inner.dock_runtime.last_retiled_effective_area = Some(inner.effective_work_area());
+
+        let (sse_tx, _sse_rx) = broadcast::channel(8);
+        let queue = Arc::new(NativeQueue::new());
+        let notifier = NativeNotifier::new(queue.clone(), Arc::new(std::sync::OnceLock::new()));
+        let (sse_stop_tx, _sse_stop_rx) = tokio::sync::watch::channel(false);
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            Arc::new(std::sync::OnceLock::<HwndSend>::new()),
+            sse_stop_tx,
+        );
+
+        // Simulate display/work-area resize with no in-flight dock moves.
+        inner.raw_work_area_override = Some(new_raw);
+        crate::api::commands::reconcile_work_area_change(&mut inner, &shutdown);
+
+        assert_eq!(
+            inner.dock_runtime.last_requests[0].requested_px, 512,
+            "work-area resize must recompute Percent slot requested_px (20% of 2560 = 512)"
+        );
+        assert_eq!(
+            inner.dock_runtime.deferred_tiling_op,
+            Some(crate::api::dock::DeferredTilingOp::Retile),
+            "settled work-area resize must queue DeferredTilingOp::Retile when auto_retile_on_dock_change is enabled"
+        );
+
+        let mut last_zones = Vec::new();
+        let retile_count = Arc::new(AtomicUsize::new(0));
+
+        struct NoopRetileOps {
+            retile_count: Arc<AtomicUsize>,
+        }
+        impl DockWorkerOps for NoopRetileOps {
+            fn observe(&self, _: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+            fn verify_identity(
+                &self,
+                _: &crate::platform::win32::WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _: &crate::core::dock::PendingMove,
+                _: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _: isize,
+                _: Rect,
+                _: Option<bool>,
+                _: crate::core::dock::MoveKind,
+                _: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _: &mut Inner,
+                _: &NativeNotifier,
+                op: crate::api::dock::DeferredTilingOp,
+                _: Rect,
+            ) {
+                if matches!(op, crate::api::dock::DeferredTilingOp::Retile) {
+                    self.retile_count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let mut ops = NoopRetileOps {
+            retile_count: retile_count.clone(),
+        };
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            Instant::now(),
+            &mut ops,
+        );
+        assert_eq!(
+            retile_count.load(Ordering::SeqCst),
+            1,
+            "worker verification tick must execute queued auto-retile even when in_flight_by_gen was empty"
         );
     }
 }
