@@ -752,10 +752,11 @@ fn dock_config_validate_clamps_bounds_dedups_ids_and_caps_slots() {
     }
     cfg.validate();
     assert_eq!(cfg.dock.drag_undock_threshold_px, 200);
-    assert_eq!(cfg.dock.slots.len(), MAX_DOCK_SLOTS);
+    // Migration / load validation must NEVER silently truncate existing user slots.
+    assert_eq!(cfg.dock.slots.len(), 10);
     let ids: std::collections::HashSet<&str> =
         cfg.dock.slots.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(ids.len(), MAX_DOCK_SLOTS, "all slot IDs must be unique");
+    assert_eq!(ids.len(), 10, "all slot IDs must be unique");
     for s in &cfg.dock.slots {
         assert!(!s.id.is_empty());
         assert_eq!(s.min_size_px, 120);
@@ -764,6 +765,10 @@ fn dock_config_validate_clamps_bounds_dedups_ids_and_caps_slots() {
         assert_eq!(s.size_value, 360.0);
         assert!(s.saved_floating_rect.is_none());
     }
+    // Strict validation (invoked on DockApply) still enforces MAX_DOCK_SLOTS.
+    assert!(cfg.dock.validate_strict().is_err());
+    cfg.dock.slots.truncate(MAX_DOCK_SLOTS);
+    assert!(cfg.dock.validate_strict().is_ok());
 }
 
 #[test]

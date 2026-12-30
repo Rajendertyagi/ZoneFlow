@@ -1700,3 +1700,32 @@ fn suspended_pending_verify_preserves_queue_serialization_until_verified() {
     assert_eq!(settled, SuspendedResumeOutcome::AlreadySettled { tx_id: 1 });
     assert!(!q.is_suspended_pending_verify(42));
 }
+
+#[test]
+fn clear_suspended_if_gone_rejects_mismatched_identity_epoch() {
+    let t0 = Instant::now();
+    let r1 = Rect {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 800,
+    };
+    let r2 = Rect {
+        x: 100,
+        y: 0,
+        w: 400,
+        h: 800,
+    };
+    let mut q = PendingMoveQueue::new();
+    let mv = PendingMove::new(1, 55, r1, r2, r2, t0, 3).with_identity_epoch(2);
+    assert!(q.enqueue(mv).is_some());
+    assert!(q.suspend_active_for_verify(55, 1));
+
+    // Stale epoch 1 MUST NOT remove epoch 2's suspended move!
+    assert!(!q.clear_suspended_if_gone(55, 1));
+    assert!(q.is_suspended_pending_verify(55));
+
+    // Matching epoch 2 removes it cleanly.
+    assert!(q.clear_suspended_if_gone(55, 2));
+    assert!(!q.is_suspended_pending_verify(55));
+}

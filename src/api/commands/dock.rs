@@ -352,6 +352,9 @@ pub(super) fn dock_apply(
     ctx: &mut CommandContext<'_>,
 ) -> Result<Value, ApiError> {
     let next_dock = inner.draft.dock.clone();
+    if let Err(e) = next_dock.validate_strict() {
+        return Err(bad_request(e.to_string()));
+    }
     // Explicit Apply clears runtime-only toggle overrides and stages a new Apply epoch.
     inner.dock_runtime.clear_runtime_overrides();
     reconcile_live_docks_for_config(

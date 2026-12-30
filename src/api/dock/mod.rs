@@ -14,8 +14,9 @@ mod tests;
 
 pub use group_tx::{
     ActiveGroupTransaction, GroupTxKey, GroupTxPhase, GroupTxPlanError, GroupTxStepOutcome,
-    PendingApplyAnchor, PendingApplyAnchorRemoval, TopologySettleReason, TopologySettleState,
-    VisibilityFollowState, VisibilityFollowToken, DEFAULT_TOPOLOGY_DEBOUNCE_MS,
+    PendingApplyAnchor, PendingApplyAnchorRemoval, RelativeOccupancyEntry, RollbackWavePlan,
+    TopologySettleReason, TopologySettleState, VisibilityFollowState, VisibilityFollowToken,
+    DEFAULT_TOPOLOGY_DEBOUNCE_MS,
 };
 
 use crate::core::config::{AppAnchorConfig, DockConfig, DockSlotConfig, DockTargetSpec};
@@ -385,9 +386,10 @@ pub struct DockRuntime {
     pub pending_apply_anchor_removals: BTreeMap<String, PendingApplyAnchorRemoval>,
     /// Active bounded dependency-ordered group transactions keyed by `group_id`.
     pub active_group_transactions: HashMap<String, ActiveGroupTransaction>,
-    /// Primary-monitor occupied rects of committed, in-flight, and quarantined relative docks
-    /// (used for bidirectional `ScreenEdge` ↔ `Relative` pre-dispatch occupancy validation).
-    pub relative_occupied_rects: BTreeMap<String, OccupiedRegion>,
+    /// Multi-monitor occupied rects of committed, in-flight, and quarantined relative docks
+    /// (preserves prior committed rects until verified settlement and retains quarantined rects
+    /// across rollback; primary-monitor entries participate in bidirectional `ScreenEdge` gating).
+    pub relative_occupancy: BTreeMap<String, RelativeOccupancyEntry>,
     /// Identity- & transaction-scoped visibility-follow tokens keyed by companion `slot_id`.
     pub visibility_tokens: HashMap<String, VisibilityFollowToken>,
     /// Per-slot `anchor_visibility_gen` manual override guard so ZoneFlow never fights user hides/restores.
@@ -489,6 +491,11 @@ impl DockRuntime {
         entry.side = slot_cfg.side;
         entry.reserve_space = slot_cfg.reserve_space;
 
+        if !slot_cfg.is_screen_edge() {
+            self.last_requests.retain(|r| r.slot_id != slot_cfg.id);
+            return Rect::default();
+        }
+
         let req = Self::build_layout_request(slot_cfg, raw);
         let thickness = req.requested_px;
         if let Some(existing) = self
@@ -576,7 +583,11 @@ impl DockRuntime {
         }
         for (sid, slot_cfg) in effective_slots {
             if self.slots.contains_key(&sid) {
-                let _ = self.ensure_slot_and_request(&slot_cfg, raw);
+                if slot_cfg.is_screen_edge() {
+                    let _ = self.ensure_slot_and_request(&slot_cfg, raw);
+                } else {
+                    self.last_requests.retain(|r| r.slot_id != sid);
+                }
             }
         }
     }
@@ -610,6 +621,9 @@ impl DockRuntime {
         slot_cfg: &DockSlotConfig,
         raw: Rect,
     ) -> Result<Rect, String> {
+        if !slot_cfg.is_screen_edge() {
+            return Err("relative_slot_cannot_use_screen_edge_path".into());
+        }
         if self.occupied_exclusions.contains_key(&slot_cfg.id)
             || self
                 .slots
@@ -982,12 +996,19 @@ impl DockRuntime {
     }
 
     /// Bidirectional `ScreenEdge` ↔ `Relative` pre-dispatch check: returns `Some((screen_rect, rel_rect))`
-    /// if any candidate `ScreenEdge` placement overlaps a primary-monitor relative dock region.
+    /// if any candidate `ScreenEdge` placement overlaps a primary-monitor relative dock region
+    /// (committed, in-flight, or quarantined).
     pub fn screen_edge_conflicts_with_relative(
         &self,
         placements: &[DockSlotPlacement],
     ) -> Option<(Rect, Rect)> {
-        group_tx::find_screen_edge_conflict_with_relative(placements, &self.relative_occupied_rects)
+        group_tx::find_screen_edge_conflict_with_relative(placements, &self.relative_occupancy)
+    }
+
+    /// Return all active relative dock occupied regions across ALL monitors (committed, in-flight,
+    /// and quarantined) for pre-dispatch relative group occupancy validation.
+    pub fn all_relative_occupied_regions(&self) -> Vec<OccupiedRegion> {
+        group_tx::all_relative_occupied_regions(&self.relative_occupancy)
     }
 
     pub fn mark_native_sync_dirty(&mut self) {

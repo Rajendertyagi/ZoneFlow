@@ -1134,6 +1134,15 @@ where
         IdentityVerification::Match => {}
     }
 
+    if !slot_cfg.is_screen_edge() {
+        tracing::debug!(
+            slot_id = %slot_id,
+            hwnd,
+            "skipping legacy ScreenEdge attach path for Relative dock slot"
+        );
+        return AttachAttemptOutcome::Rejected;
+    }
+
     if let Err(reason) = runtime.validate_candidate_slot_attach(&slot_cfg, raw_work_area) {
         if let Some(slot) = runtime.slots.get_mut(slot_id) {
             slot.status = DockSlotStatus::Degraded;

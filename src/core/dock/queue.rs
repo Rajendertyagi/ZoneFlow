@@ -528,6 +528,13 @@ impl PendingMoveQueue {
         self.quarantined.keys().copied().collect()
     }
 
+    pub fn suspended_hwnd_epochs(&self) -> Vec<(isize, u64)> {
+        self.suspended_pending_verify
+            .iter()
+            .map(|(&hwnd, mv)| (hwnd, mv.identity_epoch))
+            .collect()
+    }
+
     pub fn has_any_pending(&self) -> bool {
         !self.active.is_empty()
             || !self.quarantined.is_empty()
@@ -829,10 +836,15 @@ impl PendingMoveQueue {
     }
 
     /// Discard a `SuspendedPendingVerify` move (and matching-epoch queued intent) on `GoneOrReplaced`.
+    /// Never removes a suspended move belonging to a newer `identity_epoch` on a recycled HWND.
     pub fn clear_suspended_if_gone(&mut self, hwnd: isize, destroyed_identity_epoch: u64) -> bool {
-        let mut cleared = false;
+        let matches_epoch = self.suspended_pending_verify.get(&hwnd).is_some_and(|pm| {
+            destroyed_identity_epoch == 0 || pm.identity_epoch == destroyed_identity_epoch
+        });
+        if !matches_epoch {
+            return false;
+        }
         if let Some(pm) = self.suspended_pending_verify.remove(&hwnd) {
-            cleared = true;
             if self.queued.get(&hwnd).is_some_and(|q| {
                 q.tx_id == pm.tx_id
                     || (destroyed_identity_epoch != 0
@@ -840,8 +852,9 @@ impl PendingMoveQueue {
             }) {
                 self.queued.remove(&hwnd);
             }
+            return true;
         }
-        cleared
+        false
     }
 
     pub fn clear_for_tx(&mut self, hwnd: isize, tx_id: u64) -> bool {

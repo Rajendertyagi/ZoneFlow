@@ -634,13 +634,11 @@ impl Default for DockConfig {
 }
 
 impl DockConfig {
-    /// Clamp global settings, cap slots at [`MAX_DOCK_SLOTS`], enforce unique
-    /// non-empty slot/anchor IDs, and validate every entry idempotently on load.
+    /// Clamp global settings, enforce unique non-empty slot/anchor IDs, and validate
+    /// every entry idempotently on load/migration without silently truncating slots
+    /// (capacity cap `MAX_DOCK_SLOTS` is enforced by `validate_strict()` and `DockSlotCreate`).
     pub fn validate(&mut self) {
         self.drag_undock_threshold_px = self.drag_undock_threshold_px.clamp(16, 200);
-        if self.slots.len() > MAX_DOCK_SLOTS {
-            self.slots.truncate(MAX_DOCK_SLOTS);
-        }
         let mut seen = HashSet::with_capacity(self.slots.len());
         let mut next_seq = 1usize;
         for slot in &mut self.slots {
