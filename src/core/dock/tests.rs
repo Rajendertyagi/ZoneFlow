@@ -129,15 +129,27 @@ fn ownership_registry_protects_docked_and_managed_targets() {
             tentative: false,
         }
     );
+    // Typed separation: committing Slot("slot_a") does NOT commit AnchorGroup("slot_a").
     assert_eq!(
         reg.owner(200),
         WindowOwner::ManagedTarget {
-            slot_id: "slot_a".to_string(),
+            anchor_id: "slot_a".to_string(),
+            tentative: true,
+        }
+    );
+    reg.commit_anchor("slot_a");
+    assert_eq!(
+        reg.owner(200),
+        WindowOwner::ManagedTarget {
+            anchor_id: "slot_a".to_string(),
             tentative: false,
         }
     );
 
     reg.release_slot("slot_a");
+    assert!(!reg.is_dock_protected(100));
+    assert!(reg.is_dock_protected(200));
+    reg.release_anchor("slot_a");
     assert!(reg.is_empty());
     assert!(reg.is_dirty());
     assert!(!reg.is_dock_protected(100));
@@ -1452,4 +1464,239 @@ fn combined_work_area_slots_deduplicates_quarantined_and_preserves_cross_gen() {
             h: 1040 - 200,
         }
     );
+}
+
+#[test]
+fn ownership_registry_typed_owner_keys_and_atomic_group_claim() {
+    let mut reg = DockOwnershipRegistry::new();
+    // Companion owned by Slot("s1"), target owned by AnchorGroup("g1").
+    let group_claims = [
+        (100, DockOwnerKey::Slot("s1".into())),
+        (200, DockOwnerKey::AnchorGroup("g1".into())),
+    ];
+    assert!(reg.claim_group_atomic(&group_claims).is_ok());
+    assert_eq!(
+        reg.owner(100).owner_key(),
+        Some(DockOwnerKey::Slot("s1".into()))
+    );
+    assert_eq!(
+        reg.owner(200).owner_key(),
+        Some(DockOwnerKey::AnchorGroup("g1".into()))
+    );
+    assert_eq!(reg.owner(200).anchor_id(), Some("g1"));
+    assert!(reg.is_dock_protected(100));
+    assert!(reg.is_dock_protected(200));
+
+    // Atomic group claim with a conflict on the second participant rolls back
+    // the first participant cleanly and leaves existing owners untouched.
+    let conflicting_group = [
+        (300, DockOwnerKey::Slot("s2".into())),
+        (200, DockOwnerKey::AnchorGroup("g2".into())),
+    ];
+    assert!(reg.claim_group_atomic(&conflicting_group).is_err());
+    assert_eq!(reg.owner(300), WindowOwner::Unmanaged);
+    assert!(!reg.is_dock_protected(300));
+    assert_eq!(reg.owner(200).anchor_id(), Some("g1"));
+
+    // A window cannot be both a docked companion and an anchor target.
+    assert!(reg
+        .claim_tentative_owner(100, DockOwnerKey::AnchorGroup("g1".into()))
+        .is_err());
+
+    reg.commit_owner(&DockOwnerKey::Slot("s1".into()));
+    reg.commit_anchor("g1");
+    assert_eq!(
+        reg.owner(200),
+        WindowOwner::ManagedTarget {
+            anchor_id: "g1".into(),
+            tentative: false,
+        }
+    );
+
+    reg.release_anchor("g1");
+    assert_eq!(reg.owner(200), WindowOwner::Unmanaged);
+    assert_eq!(
+        reg.owner(100).owner_key(),
+        Some(DockOwnerKey::Slot("s1".into()))
+    );
+    reg.release_owner(&DockOwnerKey::Slot("s1".into()));
+    assert!(reg.is_empty());
+}
+
+#[test]
+fn minimize_follow_skips_iconic_sentinel_rect_in_pending_and_quarantine() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 100,
+        y: 100,
+        w: 400,
+        h: 400,
+    };
+    let iconic_sentinel = Rect {
+        x: -32000,
+        y: -32000,
+        w: 160,
+        h: 28,
+    };
+    let mut pm = PendingMove::new(11, 55, origin, origin, origin, t0, 3)
+        .with_kind(MoveKind::MinimizeFollow)
+        .with_expected_state(None, Some(true), None);
+    let interval = Duration::from_millis(30);
+
+    // Still visible (not iconic) -> Wait
+    assert_eq!(
+        pm.evaluate_verify(
+            11,
+            t0 + Duration::from_millis(35),
+            ObservedWindowState::new(origin, false, false, false),
+            interval
+        ),
+        PendingMoveOutcome::Wait
+    );
+
+    // Minimized at iconic sentinel (-32000, -32000): two stable reads -> Verified
+    let iconic_obs = ObservedWindowState::new(iconic_sentinel, false, true, false);
+    assert_eq!(
+        pm.evaluate_verify(11, t0 + Duration::from_millis(70), iconic_obs, interval),
+        PendingMoveOutcome::Wait
+    );
+    assert_eq!(
+        pm.evaluate_verify(11, t0 + Duration::from_millis(105), iconic_obs, interval),
+        PendingMoveOutcome::Verified
+    );
+
+    // Quarantined MinimizeFollow also skips rect_within_tolerance and reconciles on is_iconic == true.
+    let mut q = PendingMoveQueue::new();
+    let pm2 = PendingMove::new(12, 56, origin, origin, origin, t0, 3)
+        .with_kind(MoveKind::MinimizeFollow)
+        .with_expected_state(None, Some(true), None);
+    assert!(q.enqueue(pm2).is_some());
+    assert!(q
+        .finish_active(
+            56,
+            12,
+            MoveCompletion::TimedOut,
+            origin,
+            t0 + Duration::from_millis(700)
+        )
+        .is_none());
+    assert!(q.is_quarantined(56));
+    assert!(q
+        .quarantine(56)
+        .expect("quarantined")
+        .observed_state_matches(iconic_obs));
+    assert!(!q
+        .quarantine(56)
+        .expect("quarantined")
+        .observed_state_matches(ObservedWindowState::new(origin, false, false, false)));
+}
+
+#[test]
+fn cross_monitor_move_uses_extended_60ms_initial_settle_within_600ms_budget() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 100,
+        y: 100,
+        w: 600,
+        h: 400,
+    };
+    let target = Rect {
+        x: 2000,
+        y: 100,
+        w: 600,
+        h: 400,
+    };
+    let mut pm =
+        PendingMove::new(20, 90, origin, target, target, t0, 3).with_cross_monitor(true, t0);
+    assert_eq!(
+        pm.deadline,
+        t0 + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS)
+    );
+    assert_eq!(pm.max_attempts, 3);
+    assert_eq!(
+        pm.next_verify_at,
+        t0 + Duration::from_millis(CROSS_MONITOR_INITIAL_VERIFY_INTERVAL_MS)
+    );
+
+    let interval = Duration::from_millis(30);
+    let target_obs = ObservedWindowState::rect_only(target);
+    // At 40 ms (< 60 ms extended settle beat): must Wait without counting a hit.
+    assert_eq!(
+        pm.evaluate_verify(20, t0 + Duration::from_millis(40), target_obs, interval),
+        PendingMoveOutcome::Wait
+    );
+    assert_eq!(pm.stable_hits, 0);
+    // At 65 ms (>= 60 ms): first hit.
+    assert_eq!(
+        pm.evaluate_verify(20, t0 + Duration::from_millis(65), target_obs, interval),
+        PendingMoveOutcome::Wait
+    );
+    assert_eq!(pm.stable_hits, 1);
+    // At 100 ms: second hit -> Verified.
+    assert_eq!(
+        pm.evaluate_verify(20, t0 + Duration::from_millis(100), target_obs, interval),
+        PendingMoveOutcome::Verified
+    );
+}
+
+#[test]
+fn suspended_pending_verify_preserves_queue_serialization_until_verified() {
+    let t0 = Instant::now();
+    let origin = Rect {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 400,
+    };
+    let r1 = Rect {
+        x: 100,
+        y: 0,
+        w: 400,
+        h: 800,
+    };
+    let r2 = Rect {
+        x: 200,
+        y: 0,
+        w: 400,
+        h: 800,
+    };
+    let mut q = PendingMoveQueue::new();
+    assert!(q
+        .enqueue(PendingMove::new(1, 42, origin, r1, r1, t0, 3))
+        .is_some());
+    assert!(q
+        .enqueue(PendingMove::new(2, 42, origin, r2, r2, t0, 3))
+        .is_none());
+
+    // Deadline expires during suspend/lock -> move to SuspendedPendingVerify, NOT TimedOut.
+    assert!(q.suspend_active_for_verify(42, 1));
+    assert!(q.is_suspended_pending_verify(42));
+    assert!(q.is_in_flight(42));
+    assert!(q.active(42).is_none());
+    // New enqueue while suspended MUST NOT dispatch over the unresolved async move.
+    assert!(q
+        .enqueue(PendingMove::new(3, 42, origin, r2, r2, t0, 3))
+        .is_none());
+
+    // On resume, if prior move has NOT yet settled -> ExtendedObservation (extends observation window
+    // without redispatching tx 3).
+    let t_resume = t0 + Duration::from_secs(5);
+    let ext = q.resume_suspended_move(42, ObservedWindowState::rect_only(origin), t_resume);
+    assert_eq!(
+        ext,
+        SuspendedResumeOutcome::ExtendedObservation { tx_id: 1 }
+    );
+    assert!(!q.is_suspended_pending_verify(42));
+    assert_eq!(q.active(42).map(|m| m.tx_id), Some(1));
+    assert!(q.active(42).unwrap().post_resume_extended);
+
+    // If it suspends again and this time is already settled on resume -> AlreadySettled!
+    assert!(q.suspend_active_for_verify(42, 1));
+    let settled = q.resume_suspended_move(
+        42,
+        ObservedWindowState::rect_only(r1),
+        t_resume + Duration::from_secs(1),
+    );
+    assert_eq!(settled, SuspendedResumeOutcome::AlreadySettled { tx_id: 1 });
+    assert!(!q.is_suspended_pending_verify(42));
 }

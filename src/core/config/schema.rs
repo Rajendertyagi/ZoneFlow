@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 
 /// Current on-disk schema version. Bump when the structure changes incompatibly.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Clamp a per-zone gap (pixels) to the advertised 0..=20 range. The single
 /// authoritative clamp used by migration, validation, and every worker
@@ -493,6 +493,10 @@ pub struct AppConfig {
     /// no-dock behavior.
     #[serde(default)]
     pub dock: super::dock::DockConfig,
+    /// Set when the on-disk config had `schema_version > SCHEMA_VERSION`.
+    /// Never serialized; causes `save_config_to` to refuse destructive overwrites.
+    #[serde(skip)]
+    pub future_schema_readonly: bool,
     /// Panic-free fallback for `active()` when the invariant is temporarily broken.
     /// Never serialized; `validate()` repairs the real map on load.
     #[serde(skip)]
@@ -523,6 +527,7 @@ impl Default for AppConfig {
             custom_apps: Vec::new(),
             settings: Settings::default(),
             dock: super::dock::DockConfig::default(),
+            future_schema_readonly: false,
             fallback: Profile::default(),
         }
     }

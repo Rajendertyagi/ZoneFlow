@@ -909,10 +909,14 @@ pub(crate) fn reconcile_live_docks_for_config(
         return;
     }
     let has_live_or_pending = !inner.dock_runtime.applied_dock_slots.is_empty()
+        || !inner.dock_runtime.applied_dock_anchors.is_empty()
         || !inner.dock_runtime.slots.is_empty()
         || !inner.dock_runtime.pending_apply_slots.is_empty()
         || !inner.dock_runtime.pending_apply_removals.is_empty()
-        || (next_dock.enabled && next_dock.slots.iter().any(|s| s.enabled));
+        || !inner.dock_runtime.pending_apply_anchors.is_empty()
+        || !inner.dock_runtime.pending_apply_anchor_removals.is_empty()
+        || (next_dock.enabled
+            && (next_dock.slots.iter().any(|s| s.enabled) || !next_dock.app_anchors.is_empty()));
     if !has_live_or_pending {
         if stage_epoch {
             inner.dock_runtime.applied_dock_global = next_dock.clone();

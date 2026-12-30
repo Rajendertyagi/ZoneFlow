@@ -668,12 +668,14 @@ fn new_zone_defaults_gap_zero() {
 #[test]
 fn dock_config_defaults_preserve_no_dock_parity() {
     let cfg = default_config();
-    assert_eq!(cfg.schema_version, 3);
+    assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 4);
     assert!(!cfg.dock.enabled);
     assert!(cfg.dock.auto_retile_on_dock_change);
     assert!(cfg.dock.restore_on_exit);
     assert_eq!(cfg.dock.drag_undock_threshold_px, 48);
     assert!(cfg.dock.slots.is_empty());
+    assert!(cfg.dock.app_anchors.is_empty());
 
     let slot = DockSlotConfig::default();
     assert!(slot.enabled);
@@ -807,4 +809,367 @@ fn save_config_to_creates_v2_backup_without_clobber_and_aborts_on_backup_failure
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/* ==================== Stage 2 WP-1: Config v4, Provenance & Strict Validation ==================== */
+
+#[test]
+fn migrate_v3_to_v4_preserves_screen_edge_golden_parity_and_idempotency() {
+    let v3_json = r#"{
+        "schema_version": 3,
+        "profiles": {
+            "Work": {
+                "name": "Work",
+                "hotkey": "",
+                "zones": [{"id": 1, "label": "Code", "exe": "code.exe", "gap": 6, "x": 0.0, "y": 0.0, "w": 100.0, "h": 100.0}]
+            }
+        },
+        "active_profile": "Work",
+        "gap": 8,
+        "dock": {
+            "enabled": true,
+            "auto_retile_on_dock_change": true,
+            "restore_on_exit": true,
+            "drag_undock_threshold_px": 48,
+            "slots": [{
+                "id": "sidebar",
+                "name": "Sidebar",
+                "enabled": true,
+                "side": "right",
+                "size_value": 400.0,
+                "size_unit": "px",
+                "min_size_px": 200,
+                "max_size_px": 800,
+                "gap_px": 4,
+                "reserve_space": true
+            }]
+        }
+    }"#;
+    let parsed: AppConfig = serde_json::from_str(v3_json).unwrap();
+    assert_eq!(parsed.schema_version, 3);
+    assert_eq!(parsed.dock.slots.len(), 1);
+    assert_eq!(parsed.dock.slots[0].placement, DockPlacement::ScreenEdge);
+    assert!(parsed.dock.app_anchors.is_empty());
+
+    let m1 = migrate(parsed);
+    assert_eq!(m1.schema_version, 4);
+    assert_eq!(m1.dock.slots[0].placement, DockPlacement::ScreenEdge);
+    assert_eq!(m1.dock.slots[0].side, crate::core::dock::DockSide::Right);
+    assert_eq!(m1.dock.slots[0].size_value, 400.0);
+    assert_eq!(m1.dock.slots[0].gap_px, 4);
+    assert!(m1.dock.slots[0].reserve_space);
+    assert!(m1.dock.validate_strict().is_ok());
+
+    let m2 = migrate(m1.clone());
+    assert_eq!(m2.schema_version, 4);
+    assert_eq!(m2.dock, m1.dock);
+}
+
+#[test]
+fn backup_provenance_distinguishes_v2_and_v3_and_aborts_on_v3_backup_failure() {
+    let dir = std::env::temp_dir().join(format!("zoneflow_wp1_v4_backup_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. v2 on disk -> writing v4 creates ONLY `.v2.backup` (never mislabeled `.v3.backup`).
+    let v2_path = dir.join("from_v2.json");
+    let v2_text = r#"{"schema_version":2,"profiles":{},"active_profile":"Website","gap":8}"#;
+    std::fs::write(&v2_path, v2_text).unwrap();
+    let v4_cfg = default_config();
+    save_config_to(&v2_path, &v4_cfg).unwrap();
+    assert!(v2_backup_path(&v2_path).is_file());
+    assert!(!v3_backup_path(&v2_path).exists());
+    assert_eq!(
+        std::fs::read_to_string(v2_backup_path(&v2_path)).unwrap(),
+        v2_text
+    );
+
+    // 2. v3 on disk -> writing v4 creates ONLY `.v3.backup` atomically without clobbering.
+    let v3_path = dir.join("from_v3.json");
+    let v3_text = r#"{"schema_version":3,"profiles":{},"active_profile":"Website","gap":8}"#;
+    std::fs::write(&v3_path, v3_text).unwrap();
+    save_config_to(&v3_path, &v4_cfg).unwrap();
+    assert!(v3_backup_path(&v3_path).is_file());
+    assert!(!v2_backup_path(&v3_path).exists());
+    assert_eq!(
+        std::fs::read_to_string(v3_backup_path(&v3_path)).unwrap(),
+        v3_text
+    );
+
+    // Existing `.v3.backup` is never clobbered.
+    std::fs::write(&v3_path, r#"{"schema_version":3,"gap":4}"#).unwrap();
+    save_config_to(&v3_path, &v4_cfg).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(v3_backup_path(&v3_path)).unwrap(),
+        v3_text
+    );
+
+    // 3. `.v3.backup` failure aborts write and leaves original v3 file intact.
+    let blocked_v3 = dir.join("blocked_v3.json");
+    std::fs::write(&blocked_v3, v3_text).unwrap();
+    std::fs::create_dir_all(v3_backup_path(&blocked_v3)).unwrap();
+    assert!(save_config_to(&blocked_v3, &v4_cfg).is_err());
+    assert_eq!(std::fs::read_to_string(&blocked_v3).unwrap(), v3_text);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn future_schema_loads_readonly_and_refuses_destructive_overwrites() {
+    let dir = std::env::temp_dir().join(format!("zoneflow_wp1_future_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Case A: future schema with extra unknown fields that still deserializes.
+    let v5_path = dir.join("future_v5.json");
+    let v5_text = r#"{"schema_version":5,"future_feature":{"flag":true},"profiles":{},"active_profile":"Website","gap":8}"#;
+    std::fs::write(&v5_path, v5_text).unwrap();
+
+    let loaded = load_config_from(&v5_path);
+    assert!(loaded.future_schema_readonly);
+    assert_eq!(loaded.schema_version, 5);
+    assert!(save_config_to(&v5_path, &loaded).is_err());
+    // Even writing a fresh v4 default_config over the v5 file is refused.
+    assert!(save_config_to(&v5_path, &default_config()).is_err());
+    assert_eq!(std::fs::read_to_string(&v5_path).unwrap(), v5_text);
+
+    // Case B: future schema with an unknown enum variant that fails AppConfig deserialization
+    // must NOT be renamed to `.json.bad` and must stay untouched on disk.
+    let v6_path = dir.join("future_v6_variant.json");
+    let v6_text = r#"{"schema_version":6,"dock":{"slots":[{"id":"s1","placement":{"mode":"holographic_3d"}}]},"profiles":{}}"#;
+    std::fs::write(&v6_path, v6_text).unwrap();
+
+    let loaded_v6 = load_config_from(&v6_path);
+    assert!(loaded_v6.future_schema_readonly);
+    assert_eq!(loaded_v6.schema_version, 6);
+    assert!(
+        v6_path.is_file(),
+        "future schema file must never be renamed to .json.bad"
+    );
+    assert!(!v6_path.with_extension("json.bad").exists());
+    assert!(save_config_to(&v6_path, &loaded_v6).is_err());
+    assert_eq!(std::fs::read_to_string(&v6_path).unwrap(), v6_text);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v4_roundtrip_and_strict_validation_rules() {
+    let mut cfg = default_config();
+    cfg.dock.enabled = true;
+    cfg.dock.app_anchors.push(AppAnchorConfig {
+        id: "editor".into(),
+        name: "Editor".into(),
+        matcher: DockAnchorTargetSpec {
+            exe_path: r"C:\Apps\editor.exe".into(),
+            title_contains: Some("ZoneFlow".into()),
+            class_name: None,
+        },
+        mode: AppAnchorMode::MakeRoom,
+        split_precedence: MakeRoomSplitPrecedence::LeftRightFirst,
+        min_target_width_px: 500,
+        min_target_height_px: 360,
+    });
+    cfg.dock.app_anchors.push(AppAnchorConfig {
+        id: "browser".into(),
+        name: "Browser".into(),
+        matcher: DockAnchorTargetSpec {
+            exe_path: r"C:\Apps\browser.exe".into(),
+            ..DockAnchorTargetSpec::default()
+        },
+        mode: AppAnchorMode::Observe,
+        ..AppAnchorConfig::default()
+    });
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "chat".into(),
+        name: "Chat".into(),
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "editor".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: crate::core::dock::DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(420),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(8),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 240,
+            min_height_px: 200,
+            hide_with_target: true,
+            on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "overlay".into(),
+        name: "Overlay".into(),
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "browser".into(),
+            },
+            geometry: RelativeGeometry::Free {
+                anchor_point: PointFraction { x: 1.0, y: 0.0 },
+                self_point: PointFraction { x: 1.0, y: 0.0 },
+                offset_x: DockOffset::Px(-16),
+                offset_y: DockOffset::Px(16),
+                width: DockLength::Px(2200), // > Stage 1 1600px clamp — must NOT be clamped!
+                height: DockLength::Percent(75.0), // > Stage 1 60% clamp — must NOT be clamped!
+                allow_overlap: true,
+            },
+            destination: RelativeDestination::AnyWorkArea,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::KeepDocked,
+        },
+        ..DockSlotConfig::default()
+    });
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "mon_dash".into(),
+        name: "Monitor Dashboard".into(),
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor {
+                selector: MonitorSelector::Fixed {
+                    display_name: r"\\.\DISPLAY2".into(),
+                },
+            },
+            geometry: RelativeGeometry::Edge {
+                side: crate::core::dock::DockSide::Bottom,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Percent(30.0),
+                span: EdgeSpan::Length(DockLength::Percent(60.0)),
+                alignment: EdgeAlignment::Start,
+                along_offset: DockOffset::Px(12),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    cfg.validate();
+    assert!(cfg.dock.validate_strict().is_ok());
+
+    let json = serde_json::to_string_pretty(&cfg).unwrap();
+    let roundtrip: AppConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip.dock, cfg.dock);
+    assert!(roundtrip.dock.validate_strict().is_ok());
+
+    // Reject Monitor + Outside
+    let mut bad = cfg.dock.clone();
+    if let DockPlacement::Relative {
+        geometry: RelativeGeometry::Edge { relation, .. },
+        ..
+    } = &mut bad.slots[2].placement
+    {
+        *relation = EdgeRelation::Outside;
+    }
+    assert!(bad.validate_strict().is_err());
+
+    // Reject Monitor + hide_with_target
+    let mut bad = cfg.dock.clone();
+    if let DockPlacement::Relative {
+        hide_with_target, ..
+    } = &mut bad.slots[2].placement
+    {
+        *hide_with_target = true;
+    }
+    assert!(bad.validate_strict().is_err());
+
+    // Reject MakeRoom + Outside
+    let mut bad = cfg.dock.clone();
+    if let DockPlacement::Relative {
+        geometry: RelativeGeometry::Edge { relation, .. },
+        ..
+    } = &mut bad.slots[0].placement
+    {
+        *relation = EdgeRelation::Outside;
+    }
+    assert!(bad.validate_strict().is_err());
+
+    // Reject MakeRoom + EdgeSpan::Length
+    let mut bad = cfg.dock.clone();
+    if let DockPlacement::Relative {
+        geometry: RelativeGeometry::Edge { span, .. },
+        ..
+    } = &mut bad.slots[0].placement
+    {
+        *span = EdgeSpan::Length(DockLength::Percent(50.0));
+    }
+    assert!(bad.validate_strict().is_err());
+
+    // Reject MakeRoom + Free
+    let mut bad = cfg.dock.clone();
+    if let DockPlacement::Relative { geometry, .. } = &mut bad.slots[0].placement {
+        *geometry = RelativeGeometry::Free {
+            anchor_point: PointFraction { x: 0.0, y: 0.0 },
+            self_point: PointFraction { x: 0.0, y: 0.0 },
+            offset_x: DockOffset::Px(0),
+            offset_y: DockOffset::Px(0),
+            width: DockLength::Px(300),
+            height: DockLength::Px(300),
+            allow_overlap: false,
+        };
+    }
+    assert!(bad.validate_strict().is_err());
+
+    // Reject MakeRoom + non-AnchorMonitor destination
+    let mut bad = cfg.dock.clone();
+    if let DockPlacement::Relative { destination, .. } = &mut bad.slots[0].placement {
+        *destination = RelativeDestination::AnyWorkArea;
+    }
+    assert!(bad.validate_strict().is_err());
+
+    // Reject Observe + EdgeRelation::Inside
+    let mut bad = cfg.dock.clone();
+    if let DockPlacement::Relative { geometry, .. } = &mut bad.slots[1].placement {
+        *geometry = RelativeGeometry::Edge {
+            side: crate::core::dock::DockSide::Left,
+            relation: EdgeRelation::Inside,
+            thickness: DockLength::Px(300),
+            span: EdgeSpan::Stretch,
+            alignment: EdgeAlignment::Center,
+            along_offset: DockOffset::Px(0),
+            gap: DockLength::Px(0),
+        };
+    }
+    assert!(bad.validate_strict().is_err());
+
+    // Reject dangling anchor_id
+    let mut bad = cfg.dock.clone();
+    if let DockPlacement::Relative { anchor, .. } = &mut bad.slots[0].placement {
+        *anchor = DockAnchorRef::App {
+            anchor_id: "missing".into(),
+        };
+    }
+    assert!(bad.validate_strict().is_err());
+
+    // Reject NaN / Inf / zero / negative dimensions
+    let mut bad = cfg.dock.clone();
+    if let DockPlacement::Relative {
+        geometry: RelativeGeometry::Free { width, .. },
+        ..
+    } = &mut bad.slots[1].placement
+    {
+        *width = DockLength::Percent(f32::NAN);
+    }
+    assert!(bad.validate_strict().is_err());
+
+    let mut bad = cfg.dock.clone();
+    if let DockPlacement::Relative {
+        geometry: RelativeGeometry::Free { height, .. },
+        ..
+    } = &mut bad.slots[1].placement
+    {
+        *height = DockLength::Px(0);
+    }
+    assert!(bad.validate_strict().is_err());
 }

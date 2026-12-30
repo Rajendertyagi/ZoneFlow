@@ -11,6 +11,11 @@ pub const DEFAULT_MOVE_MAX_ATTEMPTS: u8 = 3;
 pub const DEFAULT_MOVE_DEADLINE_MS: u64 = 600;
 /// Default settle interval (ms) between non-blocking DWM frame read-backs.
 pub const DEFAULT_VERIFY_INTERVAL_MS: u64 = 30;
+/// Conservative extended initial settle interval (ms) when a move crosses monitors
+/// (`origin_monitor != target_monitor`) so Per-Monitor-DPI-aware apps finish
+/// processing `WM_DPICHANGED` and asymmetric DWM borders without premature clamping.
+/// Strictly bounded within `DEFAULT_MOVE_DEADLINE_MS` (`600 ms`) and `DEFAULT_MOVE_MAX_ATTEMPTS` (`3`).
+pub const CROSS_MONITOR_INITIAL_VERIFY_INTERVAL_MS: u64 = 60;
 
 /// Lifecycle / transaction phase for one dock slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,11 +129,26 @@ pub enum MoveKind {
     AttachOrRelayout,
     DetachRestore,
     RollbackRestore,
+    /// Visibility-only minimize follow (`ShowWindowAsync(SW_SHOWMINNOACTIVE)`):
+    /// verifies `observed.is_iconic == true` and skips `rect_within_tolerance`
+    /// (minimized windows report iconic sentinel coordinates `-32000, -32000`).
+    MinimizeFollow,
+    /// Restore follow (`ShowWindowAsync(SW_SHOWNOACTIVATE)` + verified geometry
+    /// reconciliation to `desired_visible` with `observed.is_iconic == false`).
+    RestoreFollow,
 }
 
 impl MoveKind {
     pub const fn is_restore(self) -> bool {
         matches!(self, Self::DetachRestore | Self::RollbackRestore)
+    }
+
+    pub const fn is_visibility_only(self) -> bool {
+        matches!(self, Self::MinimizeFollow)
+    }
+
+    pub const fn is_visibility_follow(self) -> bool {
+        matches!(self, Self::MinimizeFollow | Self::RestoreFollow)
     }
 }
 
@@ -157,6 +177,12 @@ pub struct PendingMove {
     /// `layout_generation` bumps while older transactions never promote newer configs.
     pub apply_epoch: u64,
     pub kind: MoveKind,
+    /// True when the move crosses monitors (`origin_monitor != target_monitor`),
+    /// arming the conservative 60 ms initial settle beat.
+    pub cross_monitor: bool,
+    /// True once a `SuspendedPendingVerify` move has already been granted its
+    /// single bounded post-resume observation window (prevents infinite re-extension).
+    pub post_resume_extended: bool,
     pub phase: MoveAttemptPhase,
 }
 
@@ -187,6 +213,8 @@ impl PendingMove {
             identity_epoch: 0,
             apply_epoch: 0,
             kind: MoveKind::AttachOrRelayout,
+            cross_monitor: false,
+            post_resume_extended: false,
             phase: MoveAttemptPhase::PendingApply { origin_visible },
         }
     }
@@ -225,6 +253,18 @@ impl PendingMove {
         self
     }
 
+    /// Mark whether this move crosses monitors (`origin_monitor != target_monitor`).
+    /// When true, extends the initial settle beat from `30 ms` to `60 ms` while
+    /// preserving the hard `600 ms` deadline and `3`-attempt ceiling.
+    pub fn with_cross_monitor(mut self, cross_monitor: bool, now: Instant) -> Self {
+        self.cross_monitor = cross_monitor;
+        if cross_monitor {
+            self.next_verify_at =
+                now + Duration::from_millis(CROSS_MONITOR_INITIAL_VERIFY_INTERVAL_MS);
+        }
+        self
+    }
+
     /// Whether `observed` satisfies all expected show-state and topmost invariants.
     pub fn observed_state_matches(&self, observed: ObservedWindowState) -> bool {
         self.expected_zoomed
@@ -241,7 +281,12 @@ impl PendingMove {
     pub fn rebase_for_dispatch(&mut self, origin_visible: Rect, now: Instant) {
         self.attempt = 1;
         self.stable_hits = 0;
-        self.next_verify_at = now + Duration::from_millis(DEFAULT_VERIFY_INTERVAL_MS);
+        let initial_ms = if self.cross_monitor {
+            CROSS_MONITOR_INITIAL_VERIFY_INTERVAL_MS
+        } else {
+            DEFAULT_VERIFY_INTERVAL_MS
+        };
+        self.next_verify_at = now + Duration::from_millis(initial_ms);
         self.deadline = now + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS);
         self.phase = MoveAttemptPhase::PendingApply { origin_visible };
     }
@@ -273,6 +318,20 @@ impl PendingMove {
         }
         if !self.observed_state_matches(observed) {
             self.stable_hits = 0;
+            self.next_verify_at = now + verify_interval;
+            return PendingMoveOutcome::Wait;
+        }
+        if self.kind.is_visibility_only() {
+            // MinimizeFollow verifies `observed.is_iconic == true` and skips
+            // `rect_within_tolerance` because minimized windows report `-32000, -32000`.
+            if observed.is_iconic {
+                self.stable_hits = self.stable_hits.saturating_add(1);
+                if self.stable_hits >= 2 {
+                    return PendingMoveOutcome::Verified;
+                }
+            } else {
+                self.stable_hits = 0;
+            }
             self.next_verify_at = now + verify_interval;
             return PendingMoveOutcome::Wait;
         }
@@ -355,9 +414,15 @@ pub struct QuarantinedMove {
 
 impl QuarantinedMove {
     /// Whether `observed` satisfies the full expected post-move state
-    /// (visible frame within ±1 px + show-state + z-order topmost).
+    /// (visible frame within ±1 px unless visibility-only `MinimizeFollow` +
+    /// show-state + z-order topmost).
     pub fn observed_state_matches(&self, observed: ObservedWindowState) -> bool {
-        rect_within_tolerance(observed.visible, self.desired_visible, 1)
+        let rect_or_iconic_ok = if self.kind.is_visibility_only() {
+            observed.is_iconic
+        } else {
+            rect_within_tolerance(observed.visible, self.desired_visible, 1)
+        };
+        rect_or_iconic_ok
             && self
                 .expected_zoomed
                 .is_none_or(|expected| observed.is_zoomed == expected)
@@ -370,6 +435,22 @@ impl QuarantinedMove {
     }
 }
 
+/// Outcome of resuming a `SuspendedPendingVerify` move after sleep/lock/topology recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuspendedResumeOutcome {
+    /// No suspended move existed for this HWND.
+    NotSuspended,
+    /// The prior in-flight async OS request had already settled cleanly; the
+    /// queue slot is now clear (or promoted to any queued follow-up).
+    AlreadySettled { tx_id: u64 },
+    /// The prior async OS request has not settled yet; extended one bounded
+    /// observation window without redispatching a duplicate move over it.
+    ExtendedObservation { tx_id: u64 },
+    /// Already extended once and still unsettled; transitioned to `QuarantinedMove`
+    /// while preserving ownership and per-HWND serialization.
+    Quarantined { tx_id: u64 },
+}
+
 /// Serializes async window placements per HWND so a new move request never
 /// overlaps an in-flight or unconfirmed OS placement for the same window.
 #[derive(Clone, Debug, Default)]
@@ -377,6 +458,10 @@ pub struct PendingMoveQueue {
     active: HashMap<isize, PendingMove>,
     queued: HashMap<isize, PendingMove>,
     quarantined: HashMap<isize, QuarantinedMove>,
+    /// Unresolved async moves whose deadline elapsed while `system_suspended || session_locked`.
+    /// Preserves per-HWND serialization so a new move is NEVER redispatched over an
+    /// unresolved asynchronous `SetWindowPos` / `ShowWindowAsync` operation.
+    suspended_pending_verify: HashMap<isize, PendingMove>,
 }
 
 impl PendingMoveQueue {
@@ -386,7 +471,10 @@ impl PendingMoveQueue {
 
     pub fn enqueue(&mut self, pm: PendingMove) -> Option<&PendingMove> {
         let hwnd = pm.hwnd;
-        if self.quarantined.contains_key(&hwnd) || self.active.contains_key(&hwnd) {
+        if self.quarantined.contains_key(&hwnd)
+            || self.active.contains_key(&hwnd)
+            || self.suspended_pending_verify.contains_key(&hwnd)
+        {
             self.queued.insert(hwnd, pm);
             return None;
         }
@@ -407,7 +495,21 @@ impl PendingMoveQueue {
     }
 
     pub fn is_in_flight(&self, hwnd: isize) -> bool {
-        self.active.contains_key(&hwnd) || self.quarantined.contains_key(&hwnd)
+        self.active.contains_key(&hwnd)
+            || self.quarantined.contains_key(&hwnd)
+            || self.suspended_pending_verify.contains_key(&hwnd)
+    }
+
+    pub fn is_suspended_pending_verify(&self, hwnd: isize) -> bool {
+        self.suspended_pending_verify.contains_key(&hwnd)
+    }
+
+    pub fn suspended_pending_verify(&self, hwnd: isize) -> Option<&PendingMove> {
+        self.suspended_pending_verify.get(&hwnd)
+    }
+
+    pub fn suspended_hwnds(&self) -> Vec<isize> {
+        self.suspended_pending_verify.keys().copied().collect()
     }
 
     pub fn is_quarantined(&self, hwnd: isize) -> bool {
@@ -427,7 +529,10 @@ impl PendingMoveQueue {
     }
 
     pub fn has_any_pending(&self) -> bool {
-        !self.active.is_empty() || !self.quarantined.is_empty() || !self.queued.is_empty()
+        !self.active.is_empty()
+            || !self.quarantined.is_empty()
+            || !self.queued.is_empty()
+            || !self.suspended_pending_verify.is_empty()
     }
 
     /// Whether `hwnd` currently has an active or queued move belonging to `generation`.
@@ -455,6 +560,10 @@ impl PendingMoveQueue {
                 .quarantined
                 .get(&hwnd)
                 .is_some_and(|q| q.identity_epoch == identity_epoch)
+            || self
+                .suspended_pending_verify
+                .get(&hwnd)
+                .is_some_and(|m| m.identity_epoch == identity_epoch)
     }
 
     /// Earliest next verification tick or deadline across all active moves.
@@ -620,13 +729,119 @@ impl PendingMoveQueue {
         current_visible: Rect,
         now: Instant,
     ) -> Option<&PendingMove> {
-        if self.active.contains_key(&hwnd) || self.quarantined.contains_key(&hwnd) {
+        if self.active.contains_key(&hwnd)
+            || self.quarantined.contains_key(&hwnd)
+            || self.suspended_pending_verify.contains_key(&hwnd)
+        {
             return None;
         }
         let mut next = self.queued.remove(&hwnd)?;
         next.rebase_for_dispatch(current_visible, now);
         self.active.insert(hwnd, next);
         self.active.get(&hwnd)
+    }
+
+    /// Move an active `PendingMove` whose deadline elapsed while `system_suspended || session_locked`
+    /// into `SuspendedPendingVerify`, preserving per-HWND queue serialization without
+    /// treating it as a hung-app timeout or releasing ownership.
+    pub fn suspend_active_for_verify(&mut self, hwnd: isize, tx_id: u64) -> bool {
+        if !self.active.get(&hwnd).is_some_and(|m| m.tx_id == tx_id) {
+            return false;
+        }
+        if let Some(pm) = self.active.remove(&hwnd) {
+            self.suspended_pending_verify.insert(hwnd, pm);
+            return true;
+        }
+        false
+    }
+
+    /// Re-verify a `SuspendedPendingVerify` move after resume + topology settle.
+    ///
+    /// Never redispatches a new move over an unresolved async OS request:
+    /// - If `observed` already matches the prior target state, closes the prior move
+    ///   and returns `AlreadySettled` so current-generation reconciliation can proceed.
+    /// - If not yet settled and not yet extended, grants ONE bounded post-resume
+    ///   observation window (with `attempt = max_attempts` so it observes/quarantines
+    ///   rather than issuing a duplicate write).
+    /// - If already extended once and still unsettled, transitions to `QuarantinedMove`.
+    pub fn resume_suspended_move(
+        &mut self,
+        hwnd: isize,
+        observed: ObservedWindowState,
+        now: Instant,
+    ) -> SuspendedResumeOutcome {
+        let Some(mut pm) = self.suspended_pending_verify.remove(&hwnd) else {
+            return SuspendedResumeOutcome::NotSuspended;
+        };
+        let tx_id = pm.tx_id;
+        let state_ok = pm.observed_state_matches(observed)
+            && if pm.kind.is_visibility_only() {
+                observed.is_iconic
+            } else {
+                rect_within_tolerance(observed.visible, pm.desired_visible, 1)
+            };
+        if state_ok {
+            return SuspendedResumeOutcome::AlreadySettled { tx_id };
+        }
+        if !pm.post_resume_extended {
+            pm.post_resume_extended = true;
+            pm.attempt = pm.max_attempts;
+            pm.stable_hits = 0;
+            pm.next_verify_at = now + Duration::from_millis(DEFAULT_VERIFY_INTERVAL_MS);
+            pm.deadline = now + Duration::from_millis(DEFAULT_MOVE_DEADLINE_MS);
+            self.active.insert(hwnd, pm);
+            return SuspendedResumeOutcome::ExtendedObservation { tx_id };
+        }
+        self.quarantined.insert(
+            hwnd,
+            QuarantinedMove {
+                tx_id: pm.tx_id,
+                desired_visible: pm.desired_visible,
+                expected_zoomed: pm.expected_zoomed,
+                expected_iconic: pm.expected_iconic,
+                expected_topmost: pm.expected_topmost,
+                identity_epoch: pm.identity_epoch,
+                kind: pm.kind,
+                degraded: true,
+            },
+        );
+        SuspendedResumeOutcome::Quarantined { tx_id }
+    }
+
+    /// Transition a `SuspendedPendingVerify` move into `QuarantinedMove` on `QueryFailure` at resume.
+    pub fn quarantine_suspended(&mut self, hwnd: isize) -> Option<u64> {
+        let pm = self.suspended_pending_verify.remove(&hwnd)?;
+        let tx_id = pm.tx_id;
+        self.quarantined.insert(
+            hwnd,
+            QuarantinedMove {
+                tx_id,
+                desired_visible: pm.desired_visible,
+                expected_zoomed: pm.expected_zoomed,
+                expected_iconic: pm.expected_iconic,
+                expected_topmost: pm.expected_topmost,
+                identity_epoch: pm.identity_epoch,
+                kind: pm.kind,
+                degraded: true,
+            },
+        );
+        Some(tx_id)
+    }
+
+    /// Discard a `SuspendedPendingVerify` move (and matching-epoch queued intent) on `GoneOrReplaced`.
+    pub fn clear_suspended_if_gone(&mut self, hwnd: isize, destroyed_identity_epoch: u64) -> bool {
+        let mut cleared = false;
+        if let Some(pm) = self.suspended_pending_verify.remove(&hwnd) {
+            cleared = true;
+            if self.queued.get(&hwnd).is_some_and(|q| {
+                q.tx_id == pm.tx_id
+                    || (destroyed_identity_epoch != 0
+                        && q.identity_epoch == destroyed_identity_epoch)
+            }) {
+                self.queued.remove(&hwnd);
+            }
+        }
+        cleared
     }
 
     pub fn clear_for_tx(&mut self, hwnd: isize, tx_id: u64) -> bool {
@@ -645,6 +860,14 @@ impl PendingMoveQueue {
             .is_some_and(|q| q.tx_id == tx_id)
         {
             self.quarantined.remove(&hwnd);
+            cleared = true;
+        }
+        if self
+            .suspended_pending_verify
+            .get(&hwnd)
+            .is_some_and(|m| m.tx_id == tx_id)
+        {
+            self.suspended_pending_verify.remove(&hwnd);
             cleared = true;
         }
         cleared

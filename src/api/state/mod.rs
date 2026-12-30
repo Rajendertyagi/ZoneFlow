@@ -171,6 +171,11 @@ impl Inner {
                 .applied_dock_slots
                 .insert(slot.id.clone(), slot.clone());
         }
+        for anchor in &cfg.dock.app_anchors {
+            dock_runtime
+                .applied_dock_anchors
+                .insert(anchor.id.clone(), anchor.clone());
+        }
         dock_runtime.mark_native_sync_dirty();
         Self {
             draft: cfg,
@@ -331,6 +336,46 @@ impl Inner {
         notifier: &crate::platform::native::NativeNotifier,
     ) {
         self.dock_ownership.release_slot(slot_id);
+        if self.dock_ownership.is_dirty() {
+            notifier.sync_dock_protected(self.dock_ownership.protected_hwnds());
+            self.dock_ownership.mark_synced();
+        }
+    }
+
+    /// Tentatively claim `hwnd` for a typed [`crate::core::dock::DockOwnerKey`]
+    /// (`Slot` or `AnchorGroup`) and publish the updated protection set synchronously.
+    pub fn claim_dock_owner_tentative(
+        &mut self,
+        hwnd: isize,
+        owner: crate::core::dock::DockOwnerKey,
+        notifier: &crate::platform::native::NativeNotifier,
+    ) -> Result<(), String> {
+        let was_dirty = self.dock_ownership.is_dirty();
+        let prev_protected = self.dock_ownership.is_dock_protected(hwnd);
+        self.dock_ownership.claim_tentative_owner(hwnd, owner)?;
+        if !notifier.try_claim_dock_protected(hwnd) {
+            if !prev_protected {
+                self.dock_ownership.release_hwnd(hwnd);
+                if !was_dirty {
+                    self.dock_ownership.mark_synced();
+                }
+            }
+            return Err("native_mutation_in_progress".to_string());
+        }
+        if !was_dirty {
+            self.dock_ownership.mark_synced();
+        }
+        Ok(())
+    }
+
+    /// Release all ownership entries for a typed [`crate::core::dock::DockOwnerKey`]
+    /// and publish the updated protection set synchronously.
+    pub fn release_dock_owner(
+        &mut self,
+        owner: &crate::core::dock::DockOwnerKey,
+        notifier: &crate::platform::native::NativeNotifier,
+    ) {
+        self.dock_ownership.release_owner(owner);
         if self.dock_ownership.is_dirty() {
             notifier.sync_dock_protected(self.dock_ownership.protected_hwnds());
             self.dock_ownership.mark_synced();
@@ -1125,7 +1170,48 @@ impl Inner {
         self.dock_runtime.applied_dock_global = next_dock.clone();
         self.dock_runtime.pending_apply_slots.clear();
         self.dock_runtime.pending_apply_removals.clear();
+        self.dock_runtime.pending_apply_anchors.clear();
+        self.dock_runtime.pending_apply_anchor_removals.clear();
         self.dock_runtime.ready_apply_txs.clear();
+
+        let enabled_anchor_ids: std::collections::HashSet<&str> = if next_dock.enabled {
+            next_dock
+                .app_anchors
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        if next_dock.enabled {
+            for anchor in &next_dock.app_anchors {
+                self.dock_runtime.pending_apply_anchors.insert(
+                    anchor.id.clone(),
+                    super::dock::PendingApplyAnchor {
+                        apply_epoch: epoch,
+                        originating_tx_id: 0,
+                        config: anchor.clone(),
+                    },
+                );
+            }
+        }
+        let prev_anchor_ids: std::collections::BTreeSet<String> = self
+            .dock_runtime
+            .applied_dock_anchors
+            .keys()
+            .cloned()
+            .collect();
+        for prev_aid in prev_anchor_ids {
+            if !enabled_anchor_ids.contains(prev_aid.as_str()) {
+                self.dock_runtime.pending_apply_anchor_removals.insert(
+                    prev_aid,
+                    super::dock::PendingApplyAnchorRemoval {
+                        apply_epoch: epoch,
+                        originating_tx_id: 0,
+                    },
+                );
+            }
+        }
 
         let enabled_ids: std::collections::HashSet<&str> = if next_dock.enabled {
             next_dock
@@ -1222,6 +1308,25 @@ impl Inner {
             }
         }
         cfg.slots = slots;
+
+        let mut anchors = Vec::with_capacity(self.dock_runtime.applied_dock_anchors.len());
+        let mut seen_anchors = std::collections::HashSet::new();
+        for global_anchor in &self.dock_runtime.applied_dock_global.app_anchors {
+            if let Some(settled) = self
+                .dock_runtime
+                .applied_dock_anchors
+                .get(&global_anchor.id)
+            {
+                anchors.push(settled.clone());
+                seen_anchors.insert(global_anchor.id.as_str());
+            }
+        }
+        for (id, settled) in &self.dock_runtime.applied_dock_anchors {
+            if !seen_anchors.contains(id.as_str()) {
+                anchors.push(settled.clone());
+            }
+        }
+        cfg.app_anchors = anchors;
         cfg
     }
 
@@ -1274,6 +1379,24 @@ impl Inner {
                     *existing = entry.config.clone();
                 } else {
                     cfg.slots.push(entry.config.clone());
+                }
+            }
+            if !self.dock_runtime.pending_apply_anchor_removals.is_empty() {
+                cfg.app_anchors.retain(|a| {
+                    !self
+                        .dock_runtime
+                        .pending_apply_anchor_removals
+                        .contains_key(&a.id)
+                });
+            }
+            for (aid, entry) in &self.dock_runtime.pending_apply_anchors {
+                if entry.apply_epoch != cur_epoch {
+                    continue;
+                }
+                if let Some(existing) = cfg.app_anchors.iter_mut().find(|a| a.id == *aid) {
+                    *existing = entry.config.clone();
+                } else {
+                    cfg.app_anchors.push(entry.config.clone());
                 }
             }
         }

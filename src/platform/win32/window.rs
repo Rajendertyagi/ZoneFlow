@@ -1,5 +1,9 @@
 //! Win32 window queries, work-area metrics, elevation checks, and focus helpers.
 
+#[path = "monitors.rs"]
+pub mod monitors;
+pub use monitors::*;
+
 use crate::core::engine_core::{border_offsets, Rect};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;

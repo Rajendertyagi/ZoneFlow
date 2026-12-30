@@ -85,9 +85,12 @@ where
 
     let active_exclusions = runtime.active_exclusions_vec();
     let solution = solve_dock_layout(raw_work_area, &attached_requests, &active_exclusions)?;
+    if let Some((first, second)) = runtime.screen_edge_conflicts_with_relative(&solution.placements)
+    {
+        return Err(DockReservationError::OverlappingDocks { first, second });
+    }
     let generation = runtime.bump_layout_generation();
     runtime.last_requests = requests.to_vec();
-
     // Preserve any unresolved in-flight reservations from earlier generations;
     // record this generation's planned reservations under its own generation key.
     if !solution.reservations.is_empty() {

@@ -682,6 +682,7 @@ fn make_fixture_slot(
             launch_mode: LaunchMode::Attach,
             ..DockTargetSpec::default()
         },
+        ..DockSlotConfig::default()
     }
 }
 
@@ -736,6 +737,7 @@ fn e2e_multi_dock_attach_reserve_and_clean_shutdown_restore() {
                 "ZoneFlowE2ERightCls",
             ),
         ],
+        ..DockConfig::default()
     };
 
     let worker = E2EWorker::spawn(cfg, temp.config_path());

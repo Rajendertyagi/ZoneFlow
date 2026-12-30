@@ -1,5 +1,6 @@
 use super::migrate::migrate;
-use super::schema::{default_config, refresh_loaded_settings, AppConfig};
+use super::schema::{default_config, refresh_loaded_settings, AppConfig, SCHEMA_VERSION};
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -62,17 +63,46 @@ pub(super) fn load_config_from(path: &Path) -> AppConfig {
             return default_config();
         }
     };
-    let cfg: AppConfig = match serde_json::from_str(&text) {
+    let raw_schema_version = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("schema_version").and_then(|n| n.as_u64()));
+    let is_future_schema = raw_schema_version.is_some_and(|v| v > u64::from(SCHEMA_VERSION));
+
+    let mut cfg: AppConfig = match serde_json::from_str(&text) {
         Ok(c) => c,
-        Err(_) => {
+        Err(e) => {
+            if is_future_schema {
+                let ver = raw_schema_version.unwrap_or(u64::from(SCHEMA_VERSION) + 1);
+                tracing::warn!(
+                    error = %e,
+                    on_disk_schema_version = ver,
+                    supported_schema_version = SCHEMA_VERSION,
+                    "Config uses a newer schema version that cannot be fully deserialized; keeping file untouched in read-only mode"
+                );
+                let mut fallback = default_config();
+                fallback.schema_version = ver.min(u64::from(u32::MAX)) as u32;
+                fallback.future_schema_readonly = true;
+                return fallback;
+            }
             // Preserve the unreadable file for recovery instead of silently wiping it.
             let bad = path.with_extension("json.bad");
-            if let Err(e) = fs::rename(path, &bad) {
-                tracing::warn!(error = %e, "Failed to preserve unreadable config for recovery");
+            if let Err(rename_err) = fs::rename(path, &bad) {
+                tracing::warn!(error = %rename_err, "Failed to preserve unreadable config for recovery");
             }
             return default_config();
         }
     };
+    if is_future_schema {
+        let ver = raw_schema_version.unwrap_or(u64::from(SCHEMA_VERSION) + 1);
+        tracing::warn!(
+            on_disk_schema_version = ver,
+            supported_schema_version = SCHEMA_VERSION,
+            "Loaded config from a newer schema version in read-only mode; writes will be refused to preserve unknown fields"
+        );
+        cfg.future_schema_readonly = true;
+        cfg.validate();
+        return cfg;
+    }
     migrate(cfg)
 }
 
@@ -94,12 +124,53 @@ pub(crate) fn v2_backup_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Before the first v3 write over an existing on-disk `schema_version < 3`
-/// file, atomically create `<path>.v2.backup` (`.tmp` -> rename) without
-/// overwriting an existing backup file. Aborts with `Err` if backup creation
-/// fails so the v3 write never proceeds without a safety net.
-fn ensure_v2_backup_before_v3_write(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
-    if cfg.schema_version < 3 || !path.exists() {
+/// Path of the one-time pre-v4 backup created before the first v4 write over
+/// an on-disk `schema_version == 3` config file.
+pub(crate) fn v3_backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".v3.backup");
+    PathBuf::from(os)
+}
+
+fn write_atomic_backup_once(backup: &Path, existing_bytes: &[u8]) -> std::io::Result<()> {
+    if backup.is_file() {
+        return Ok(());
+    }
+    if backup.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("backup path is not a regular file: {}", backup.display()),
+        ));
+    }
+    let mut tmp_os = backup.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let backup_tmp = PathBuf::from(tmp_os);
+    fs::write(&backup_tmp, existing_bytes)?;
+    if let Err(e) = fs::rename(&backup_tmp, backup) {
+        let _ = fs::remove_file(&backup_tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Enforce future-schema write protection and exact backup provenance before
+/// writing `cfg` over an existing file:
+/// - On-disk `schema_version > SCHEMA_VERSION`: refuse destructive overwrite.
+/// - On-disk `schema_version < 3`: create `<path>.v2.backup` only (never `.v3.backup`).
+/// - On-disk `schema_version == 3`: create `<path>.v3.backup` only.
+///
+/// Aborts with `Err` if backup creation fails so the write never proceeds without a safety net.
+fn guard_and_backup_before_write(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+    if cfg.future_schema_readonly || cfg.schema_version > SCHEMA_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to overwrite future-schema config (schema_version={}, supported={})",
+                cfg.schema_version, SCHEMA_VERSION
+            ),
+        ));
+    }
+    if !path.exists() {
         return Ok(());
     }
     let existing_bytes = fs::read(path)?;
@@ -107,32 +178,25 @@ fn ensure_v2_backup_before_v3_write(path: &Path, cfg: &AppConfig) -> std::io::Re
         .ok()
         .and_then(|v| v.get("schema_version").and_then(|n| n.as_u64()))
         .unwrap_or(0);
-    if existing_version >= 3 {
-        return Ok(());
-    }
-    let backup = v2_backup_path(path);
-    if backup.is_file() {
-        return Ok(());
-    }
-    if backup.exists() {
+    if existing_version > u64::from(SCHEMA_VERSION) {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("v2 backup path is not a regular file: {}", backup.display()),
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to overwrite on-disk future-schema config (on_disk_schema_version={}, supported={})",
+                existing_version, SCHEMA_VERSION
+            ),
         ));
     }
-    let mut tmp_os = backup.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let backup_tmp = PathBuf::from(tmp_os);
-    fs::write(&backup_tmp, &existing_bytes)?;
-    if let Err(e) = fs::rename(&backup_tmp, &backup) {
-        let _ = fs::remove_file(&backup_tmp);
-        return Err(e);
+    if cfg.schema_version >= 3 && existing_version < 3 {
+        write_atomic_backup_once(&v2_backup_path(path), &existing_bytes)?;
+    } else if cfg.schema_version >= 4 && existing_version == 3 {
+        write_atomic_backup_once(&v3_backup_path(path), &existing_bytes)?;
     }
     Ok(())
 }
 
 pub(crate) fn save_config_to(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
-    ensure_v2_backup_before_v3_write(path, cfg)?;
+    guard_and_backup_before_write(path, cfg)?;
     let text = serde_json::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let tmp = path.with_extension("json.tmp");

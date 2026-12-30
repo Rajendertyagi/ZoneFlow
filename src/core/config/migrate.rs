@@ -1,4 +1,4 @@
-use super::schema::{clamp_gap, AppConfig, SCHEMA_VERSION};
+use super::schema::{clamp_gap, AppConfig};
 
 /// Migrate older schemas forward. v0 had no `schema_version`/`settings`; serde's
 /// `#[serde(default)]` already filled those. The v2 step (single idempotent
@@ -34,7 +34,13 @@ pub(super) fn migrate(mut cfg: AppConfig) -> AppConfig {
     if cfg.schema_version < 3 {
         // v3 adds `AppConfig::dock` with `#[serde(default)]` (`enabled: false`,
         // zero slots), preserving exact no-dock behavior on upgrade.
-        cfg.schema_version = SCHEMA_VERSION;
+        cfg.schema_version = 3;
+    }
+    if cfg.schema_version < 4 {
+        // v4 adds `DockConfig::app_anchors` (default empty) and
+        // `DockSlotConfig::placement` (default `DockPlacement::ScreenEdge`),
+        // preserving exact Stage 1 screen-edge behavior on upgrade.
+        cfg.schema_version = 4;
     }
     cfg.validate();
     cfg

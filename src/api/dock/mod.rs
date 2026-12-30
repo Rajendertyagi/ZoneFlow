@@ -5,17 +5,24 @@
 
 pub mod coordinator;
 pub mod events;
+pub mod group_tx;
 pub mod relayout;
 pub mod shutdown;
 
 #[cfg(test)]
 mod tests;
 
-use crate::core::config::{DockConfig, DockSlotConfig, DockTargetSpec};
+pub use group_tx::{
+    ActiveGroupTransaction, GroupTxKey, GroupTxPhase, GroupTxPlanError, GroupTxStepOutcome,
+    PendingApplyAnchor, PendingApplyAnchorRemoval, TopologySettleReason, TopologySettleState,
+    VisibilityFollowState, VisibilityFollowToken, DEFAULT_TOPOLOGY_DEBOUNCE_MS,
+};
+
+use crate::core::config::{AppAnchorConfig, DockConfig, DockSlotConfig, DockTargetSpec};
 use crate::core::dock::{
     combined_work_area_slots, validate_dock_reservation_set, DockLayoutRequest,
-    DockReservationError, DockSide, DockSlotPlacement, PendingMoveQueue, QuarantinedExclusion,
-    SlotDockReservation,
+    DockReservationError, DockSide, DockSlotPlacement, OccupiedRegion, PendingMoveQueue,
+    QuarantinedExclusion, SlotDockReservation,
 };
 use crate::core::engine_core::Rect;
 use crate::platform::native::DockProducerAcks;
@@ -370,6 +377,33 @@ pub struct DockRuntime {
     /// Runtime-only per-slot enable overrides set by `DockToggleSlot` (tray/hotkey/GUI).
     /// Isolated from Draft, Saved, and Applied; cleared on explicit Apply or Reload.
     pub runtime_slot_enabled_overrides: HashMap<String, bool>,
+    /// Authoritative committed per-anchor configs promoted only on verified settlement (WP-3).
+    pub applied_dock_anchors: BTreeMap<String, AppAnchorConfig>,
+    /// Pending Apply anchor configs awaiting transaction settlement (`(apply_epoch, tx_id)`).
+    pub pending_apply_anchors: BTreeMap<String, PendingApplyAnchor>,
+    /// Pending Apply anchor removals awaiting detach/restore settlement (`(apply_epoch, tx_id)`).
+    pub pending_apply_anchor_removals: BTreeMap<String, PendingApplyAnchorRemoval>,
+    /// Active bounded dependency-ordered group transactions keyed by `group_id`.
+    pub active_group_transactions: HashMap<String, ActiveGroupTransaction>,
+    /// Primary-monitor occupied rects of committed, in-flight, and quarantined relative docks
+    /// (used for bidirectional `ScreenEdge` ↔ `Relative` pre-dispatch occupancy validation).
+    pub relative_occupied_rects: BTreeMap<String, OccupiedRegion>,
+    /// Identity- & transaction-scoped visibility-follow tokens keyed by companion `slot_id`.
+    pub visibility_tokens: HashMap<String, VisibilityFollowToken>,
+    /// Per-slot `anchor_visibility_gen` manual override guard so ZoneFlow never fights user hides/restores.
+    pub manual_visibility_overrides: HashMap<String, u64>,
+    /// Monotonic visibility generation per anchor/slot for manual override scoping.
+    pub anchor_visibility_gens: HashMap<String, u64>,
+    /// Independent power-suspend state (`PBT_APMSUSPEND` / `PBT_APMRESUME*`).
+    pub system_suspended: bool,
+    /// Independent session-lock state (`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK`).
+    pub session_locked: bool,
+    /// One-shot bounded topology settle debounce (`300 ms`); `None` when idle/disarmed.
+    pub topology_settling: Option<TopologySettleState>,
+    /// Monotonic topology generation incremented when `topology_settling` fires.
+    pub topology_gen: u64,
+    /// Non-fatal diagnostic flag set if `WTSRegisterSessionNotification` fails.
+    pub wts_session_notification_degraded: bool,
 }
 
 impl DockRuntime {
@@ -635,7 +669,10 @@ impl DockRuntime {
         self.busy_claims.clear();
         self.pending_apply_slots.clear();
         self.pending_apply_removals.clear();
+        self.pending_apply_anchors.clear();
+        self.pending_apply_anchor_removals.clear();
         self.ready_apply_txs.clear();
+        self.topology_settling = None;
         for slot in self.slots.values_mut() {
             slot.clear_movesize_tracking();
             slot.pending_visibility = None;
@@ -750,6 +787,207 @@ impl DockRuntime {
         if matches_removal {
             self.pending_apply_removals.remove(slot_id);
         }
+    }
+
+    /// Update `originating_tx_id` for a pending Apply anchor or removal ONLY when it belongs
+    /// to the same `apply_epoch`.
+    pub fn update_pending_apply_anchor_tx_for_epoch(
+        &mut self,
+        anchor_id: &str,
+        apply_epoch: u64,
+        new_tx_id: u64,
+    ) {
+        if apply_epoch == 0 {
+            return;
+        }
+        if let Some(entry) = self.pending_apply_anchors.get_mut(anchor_id) {
+            if entry.apply_epoch == apply_epoch {
+                entry.originating_tx_id = new_tx_id;
+            }
+        }
+        if let Some(entry) = self.pending_apply_anchor_removals.get_mut(anchor_id) {
+            if entry.apply_epoch == apply_epoch {
+                entry.originating_tx_id = new_tx_id;
+            }
+        }
+    }
+
+    /// Promote a pending Apply anchor into `applied_dock_anchors` ONLY if both
+    /// `apply_epoch` (matching current `self.apply_epoch`) and `originating_tx_id` match verbatim.
+    pub fn settle_pending_apply_anchor(
+        &mut self,
+        anchor_id: &str,
+        apply_epoch: u64,
+        tx_id: u64,
+    ) -> bool {
+        if apply_epoch == 0 || apply_epoch != self.apply_epoch {
+            return false;
+        }
+        let matches = self
+            .pending_apply_anchors
+            .get(anchor_id)
+            .is_some_and(|e| e.apply_epoch == apply_epoch && e.originating_tx_id == tx_id);
+        if !matches {
+            return false;
+        }
+        if let Some(entry) = self.pending_apply_anchors.remove(anchor_id) {
+            self.applied_dock_anchors
+                .insert(anchor_id.to_string(), entry.config);
+            return true;
+        }
+        false
+    }
+
+    /// Remove a pending Apply anchor from `applied_dock_anchors` ONLY if both
+    /// `apply_epoch` (matching current `self.apply_epoch`) and `originating_tx_id` match verbatim.
+    pub fn settle_pending_apply_anchor_removal(
+        &mut self,
+        anchor_id: &str,
+        apply_epoch: u64,
+        tx_id: u64,
+    ) -> bool {
+        if apply_epoch == 0 || apply_epoch != self.apply_epoch {
+            return false;
+        }
+        let matches = self
+            .pending_apply_anchor_removals
+            .get(anchor_id)
+            .is_some_and(|e| e.apply_epoch == apply_epoch && e.originating_tx_id == tx_id);
+        if !matches {
+            return false;
+        }
+        self.pending_apply_anchor_removals.remove(anchor_id);
+        self.applied_dock_anchors.remove(anchor_id);
+        true
+    }
+
+    /// Clear a failed/quarantined pending Apply anchor entry for `(anchor_id, apply_epoch, tx_id)`
+    /// while retaining any prior `applied_dock_anchors` entry unchanged.
+    pub fn fail_pending_apply_anchor(&mut self, anchor_id: &str, apply_epoch: u64, tx_id: u64) {
+        if apply_epoch == 0 {
+            return;
+        }
+        let matches_anchor = self
+            .pending_apply_anchors
+            .get(anchor_id)
+            .is_some_and(|e| e.apply_epoch == apply_epoch && e.originating_tx_id == tx_id);
+        if matches_anchor {
+            self.pending_apply_anchors.remove(anchor_id);
+        }
+        let matches_removal = self
+            .pending_apply_anchor_removals
+            .get(anchor_id)
+            .is_some_and(|e| e.apply_epoch == apply_epoch && e.originating_tx_id == tx_id);
+        if matches_removal {
+            self.pending_apply_anchor_removals.remove(anchor_id);
+        }
+    }
+
+    /// True while dock/reconcile dispatches must be paused (independent suspend, session lock,
+    /// or bounded one-shot topology settle debounce).
+    pub fn is_dispatch_paused(&self) -> bool {
+        self.system_suspended || self.session_locked || self.topology_settling.is_some()
+    }
+
+    /// Handle `PBT_APMSUSPEND`: pauses dispatch without dropping ownership or committed state.
+    pub fn on_power_suspend(&mut self) {
+        self.system_suspended = true;
+    }
+
+    /// Handle `PBT_APMRESUMEAUTOMATIC`: clears `system_suspended` ONLY (NEVER clears
+    /// `session_locked`), and arms the one-shot `300 ms` topology settle debounce.
+    pub fn on_power_resume_automatic(&mut self, now: Instant) {
+        self.system_suspended = false;
+        self.topology_settling = Some(TopologySettleState::arm(
+            now,
+            TopologySettleReason::PowerResumeAutomatic,
+        ));
+    }
+
+    /// Handle `PBT_APMRESUMESUSPEND`: clears `system_suspended` and arms topology debounce.
+    pub fn on_power_resume_suspend(&mut self, now: Instant) {
+        self.system_suspended = false;
+        self.topology_settling = Some(TopologySettleState::arm(
+            now,
+            TopologySettleReason::PowerResumeSuspend,
+        ));
+    }
+
+    /// Handle `WTS_SESSION_LOCK`: sets `session_locked = true` independently of suspend.
+    pub fn on_session_lock(&mut self) {
+        self.session_locked = true;
+    }
+
+    /// Handle `WTS_SESSION_UNLOCK`: clears `session_locked` and arms topology debounce.
+    pub fn on_session_unlock(&mut self, now: Instant) {
+        self.session_locked = false;
+        self.topology_settling = Some(TopologySettleState::arm(
+            now,
+            TopologySettleReason::SessionUnlock,
+        ));
+    }
+
+    /// Arm/reset the bounded one-shot `300 ms` topology settle debounce.
+    pub fn on_topology_event(&mut self, reason: TopologySettleReason, now: Instant) {
+        self.topology_settling = Some(TopologySettleState::arm(now, reason));
+    }
+
+    /// Record non-fatal `WTSRegisterSessionNotification` registration failure without
+    /// wedging `session_locked` or falling back to periodic polling.
+    pub fn on_wts_registration_failed(&mut self) {
+        self.wts_session_notification_degraded = true;
+        self.session_locked = false;
+    }
+
+    /// Poll the one-shot topology settle timer. Fires ONLY once `!system_suspended && !session_locked`
+    /// and `now >= settle_at`, disarming `topology_settling` (zero idle wakeups) and returning
+    /// the newly incremented `topology_gen`.
+    pub fn poll_topology_settle(&mut self, now: Instant) -> Option<u64> {
+        if self.system_suspended || self.session_locked {
+            return None;
+        }
+        let state = self.topology_settling?;
+        if now < state.settle_at {
+            return None;
+        }
+        self.topology_settling = None;
+        self.topology_gen = self.topology_gen.saturating_add(1).max(1);
+        Some(self.topology_gen)
+    }
+
+    /// Transition any active moves whose deadline elapsed during `system_suspended || session_locked`
+    /// into `SuspendedPendingVerify` instead of treating them as hung-app timeouts or dropping ownership.
+    pub fn suspend_expired_moves_during_pause(&mut self, now: Instant) -> Vec<(isize, u64)> {
+        if !self.system_suspended && !self.session_locked {
+            return Vec::new();
+        }
+        let expired: Vec<(isize, u64)> = self
+            .queue
+            .active_hwnds()
+            .into_iter()
+            .filter_map(|hwnd| {
+                self.queue
+                    .active(hwnd)
+                    .filter(|m| now >= m.deadline)
+                    .map(|m| (hwnd, m.tx_id))
+            })
+            .collect();
+        let mut transitioned = Vec::new();
+        for (hwnd, tx_id) in expired {
+            if self.queue.suspend_active_for_verify(hwnd, tx_id) {
+                transitioned.push((hwnd, tx_id));
+            }
+        }
+        transitioned
+    }
+
+    /// Bidirectional `ScreenEdge` ↔ `Relative` pre-dispatch check: returns `Some((screen_rect, rel_rect))`
+    /// if any candidate `ScreenEdge` placement overlaps a primary-monitor relative dock region.
+    pub fn screen_edge_conflicts_with_relative(
+        &self,
+        placements: &[DockSlotPlacement],
+    ) -> Option<(Rect, Rect)> {
+        group_tx::find_screen_edge_conflict_with_relative(placements, &self.relative_occupied_rects)
     }
 
     pub fn mark_native_sync_dirty(&mut self) {
@@ -1107,6 +1345,11 @@ impl DockRuntime {
         }
         for busy in &self.busy_claims {
             consider(Some(busy.next_retry_at.min(busy.deadline)));
+        }
+        if !self.system_suspended && !self.session_locked {
+            if let Some(ts) = self.topology_settling {
+                consider(Some(ts.settle_at));
+            }
         }
         earliest
     }

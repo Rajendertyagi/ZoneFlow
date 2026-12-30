@@ -6,9 +6,11 @@
 mod geometry;
 mod ownership;
 mod queue;
+mod relative;
 #[cfg(test)]
 mod tests;
 
 pub use geometry::*;
 pub use ownership::*;
 pub use queue::*;
+pub use relative::*;
