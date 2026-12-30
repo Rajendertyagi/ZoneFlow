@@ -346,49 +346,9 @@ fn auto_snap_window_elevation_blocked_reports_false() {
     );
 }
 
-/// Create a fixed-style test window WITHOUT WS_SIZEBOX (F7 move-only).
+/// Create a fixed-style silent test window WITHOUT WS_SIZEBOX (F7 move-only).
 fn create_fixed_test_window(x: i32, y: i32, w: i32, h: i32) -> windows::Win32::Foundation::HWND {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, RegisterClassW, ShowWindow, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WNDCLASSW, WS_OVERLAPPED,
-    };
-    static CLASS_ONCE: std::sync::Once = std::sync::Once::new();
-    CLASS_ONCE.call_once(|| unsafe {
-        let hinstance =
-            windows::Win32::System::LibraryLoader::GetModuleHandleW(None).expect("module handle");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(worker_test_wndproc),
-            hInstance: hinstance.into(),
-            lpszClassName: windows::core::w!("ZoneFlow.WorkerTestFixed.7f3a9b7c"),
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
-    });
-    // SAFETY: class registered above; all args by value; handle checked.
-    // WS_OVERLAPPED has no WS_SIZEBOX/WS_THICKFRAME bits.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            windows::core::w!("ZoneFlow.WorkerTestFixed.7f3a9b7c"),
-            windows::core::w!("ZoneFlow Fixed Test Window"),
-            WINDOW_STYLE(WS_OVERLAPPED.0),
-            x,
-            y,
-            w,
-            h,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-    .expect("fixed test window creation failed");
-    // SAFETY: `hwnd` is the window just created on this thread.
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
-    pump_worker_test_messages();
-    hwnd
+    crate::platform::win32::tests::create_silent_fixed_test_window(x, y, w, h)
 }
 
 #[test]

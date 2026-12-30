@@ -754,12 +754,106 @@ unsafe extern "system" fn test_window_wndproc(
     unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-/// Create a small visible top-level window for restore tests. The class
-/// is registered once per process (tolerating re-registration).
-fn create_test_window(x: i32, y: i32, w: i32, h: i32) -> HWND {
+/// Hidden, never-shown per-thread owner window so owned test top-level windows
+/// stay off the Windows taskbar and Alt+Tab switcher WITHOUT setting
+/// `WS_EX_TOOLWINDOW` (which ZoneFlow's own `is_real_window_min_inner` rejects).
+fn hidden_test_owner() -> HWND {
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, RegisterClassW, ShowWindow, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_POPUP,
+    };
+    thread_local! {
+        static OWNER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+    static OWNER_CLASS_ONCE: std::sync::Once = std::sync::Once::new();
+    OWNER_CLASS_ONCE.call_once(|| unsafe {
+        let hinstance =
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(None).expect("module handle");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(test_window_wndproc),
+            hInstance: hinstance.into(),
+            lpszClassName: windows::core::w!("ZoneFlow.TestOwner.7f3a9b7c"),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+    let existing = OWNER.with(|cell| cell.get());
+    if existing != 0 {
+        let h = HWND(existing as *mut _);
+        // SAFETY: `IsWindow` takes an HWND by value and validates it.
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)).as_bool() } {
+            return h;
+        }
+    }
+    // SAFETY: class registered above; window is never shown (`WS_POPUP`, no `WS_VISIBLE`).
+    let owner = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_NOACTIVATE.0),
+            windows::core::w!("ZoneFlow.TestOwner.7f3a9b7c"),
+            windows::core::w!("ZoneFlow Test Owner"),
+            WINDOW_STYLE(WS_POPUP.0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("hidden test owner creation failed");
+    OWNER.with(|cell| cell.set(owner.0 as isize));
+    owner
+}
+
+/// RAII guard for the few tests that must activate a test window to exercise
+/// `GetForegroundWindow()` paths: restores the user's prior foreground window
+/// on drop so tests don't leave focus stranded.
+struct ForegroundRestoreGuard {
+    prev: HWND,
+}
+
+impl ForegroundRestoreGuard {
+    fn capture() -> Self {
+        // SAFETY: `GetForegroundWindow` takes no arguments and reads no caller memory.
+        let prev = unsafe { GetForegroundWindow() };
+        Self { prev }
+    }
+}
+
+impl Drop for ForegroundRestoreGuard {
+    fn drop(&mut self) {
+        if !self.prev.0.is_null() {
+            // SAFETY: `IsWindow` validates `self.prev` before attempting to restore focus.
+            unsafe {
+                if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(self.prev)).as_bool() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.prev);
+                }
+            }
+        }
+    }
+}
+
+/// Create a real Win32 top-level window for tests that is 100% transparent and
+/// click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT` with `LWA_ALPHA = 0`),
+/// kept off the taskbar/Alt+Tab via a hidden owner window, and shown with
+/// `SW_SHOWNOACTIVATE`. Keeps `IsWindowVisible == true`, `DWMWA_CLOAKED == 0`,
+/// and exact `DWMWA_EXTENDED_FRAME_BOUNDS` so real DWM/Win32 tests stay faithful
+/// without flashing on screen or disturbing the user.
+pub(crate) fn create_silent_test_window_with_style(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+    activatable: bool,
+) -> HWND {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, RegisterClassW, SetLayeredWindowAttributes, ShowWindow, LWA_ALPHA,
+        SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TRANSPARENT,
     };
     static CLASS_ONCE: std::sync::Once = std::sync::Once::new();
     CLASS_ONCE.call_once(|| unsafe {
@@ -773,30 +867,61 @@ fn create_test_window(x: i32, y: i32, w: i32, h: i32) -> HWND {
         };
         let _ = RegisterClassW(&wc);
     });
-    // SAFETY: class registered above; all args by value; handle checked.
+    let owner = hidden_test_owner();
+    let mut ex = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    if !activatable {
+        ex |= WS_EX_NOACTIVATE;
+    }
+    // SAFETY: class registered above; `owner` is a hidden top-level window on this thread.
     let hwnd = unsafe {
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WINDOW_EX_STYLE(ex.0),
             windows::core::w!("ZoneFlow.TestWindow.7f3a9b7c"),
             windows::core::w!("ZoneFlow Test Window"),
-            WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0),
+            style,
             x,
             y,
             w,
             h,
-            None,
+            Some(owner),
             None,
             None,
             None,
         )
     }
     .expect("test window creation failed");
-    // SAFETY: `hwnd` is the window just created on this thread.
+    // SAFETY: `hwnd` has `WS_EX_LAYERED`; setting alpha=0 before showing ensures zero visual flash.
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     pump_test_messages();
     hwnd
+}
+
+pub(crate) fn create_silent_test_window(x: i32, y: i32, w: i32, h: i32) -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{WINDOW_STYLE, WS_OVERLAPPEDWINDOW};
+    create_silent_test_window_with_style(x, y, w, h, WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0), false)
+}
+
+pub(crate) fn create_silent_fixed_test_window(x: i32, y: i32, w: i32, h: i32) -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{WINDOW_STYLE, WS_OVERLAPPED};
+    create_silent_test_window_with_style(x, y, w, h, WINDOW_STYLE(WS_OVERLAPPED.0), false)
+}
+
+pub(crate) fn destroy_silent_test_window(hwnd: HWND) {
+    destroy_test_window(hwnd);
+}
+
+fn create_activatable_test_window(x: i32, y: i32, w: i32, h: i32) -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{WINDOW_STYLE, WS_OVERLAPPEDWINDOW};
+    create_silent_test_window_with_style(x, y, w, h, WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0), true)
+}
+
+/// Create a small visible (but fully transparent, non-activating) top-level
+/// window for Win32/DWM tests.
+fn create_test_window(x: i32, y: i32, w: i32, h: i32) -> HWND {
+    create_silent_test_window(x, y, w, h)
 }
 
 fn pump_test_messages() {
@@ -861,7 +986,8 @@ fn restore_active_snapped_window_unsnaps_to_cached_size() {
     let _guard = REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let hwnd = create_test_window(200, 200, 420, 320);
+    let _fg_guard = ForegroundRestoreGuard::capture();
+    let hwnd = create_activatable_test_window(200, 200, 420, 320);
     let original = test_window_rect(hwnd);
     let cfg = restore_test_cfg();
     let area = work_area();
@@ -932,7 +1058,8 @@ fn restore_active_maximized_window_snaps_to_zone_not_unsnap() {
     let _guard = REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let hwnd = create_test_window(200, 200, 420, 320);
+    let _fg_guard = ForegroundRestoreGuard::capture();
+    let hwnd = create_activatable_test_window(200, 200, 420, 320);
     let original = test_window_rect(hwnd);
     let cfg = restore_test_cfg();
     let area = work_area();
@@ -992,7 +1119,8 @@ fn restore_active_without_cache_keeps_existing_zone_behaviour() {
     let _guard = REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let hwnd = create_test_window(200, 200, 420, 320);
+    let _fg_guard = ForegroundRestoreGuard::capture();
+    let hwnd = create_activatable_test_window(200, 200, 420, 320);
     let cfg = restore_test_cfg();
     let area = work_area();
     let zone_rect = compute_zones(cfg.active(), area)[0].1;
@@ -1020,7 +1148,8 @@ fn restore_active_setting_off_never_consults_cache() {
     let _guard = REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let hwnd = create_test_window(200, 200, 420, 320);
+    let _fg_guard = ForegroundRestoreGuard::capture();
+    let hwnd = create_activatable_test_window(200, 200, 420, 320);
     let original = test_window_rect(hwnd);
     let mut cfg = restore_test_cfg();
     cfg.settings.restore_unsnap_size = false;
@@ -1423,7 +1552,8 @@ fn maximize_active_and_restore_active_skip_dock_protected_windows() {
     let _guard = REAL_WINDOW_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let hwnd = create_test_window(200, 200, 420, 320);
+    let _fg_guard = ForegroundRestoreGuard::capture();
+    let hwnd = create_activatable_test_window(200, 200, 420, 320);
     let original = test_window_rect(hwnd);
     let cfg = restore_test_cfg();
     let area = work_area();

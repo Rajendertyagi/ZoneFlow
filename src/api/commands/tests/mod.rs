@@ -373,65 +373,12 @@ fn unique_last_zones_dir(stem: &str) -> std::path::PathBuf {
     dir
 }
 
-unsafe extern "system" fn worker_test_wndproc(
-    hwnd: windows::Win32::Foundation::HWND,
-    msg: u32,
-    wp: windows::Win32::Foundation::WPARAM,
-    lp: windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT {
-    // SAFETY: all arguments are the ones Windows passed to this callback.
-    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp) }
-}
-
 fn create_worker_test_window(x: i32, y: i32, w: i32, h: i32) -> windows::Win32::Foundation::HWND {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, RegisterClassW, ShowWindow, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WNDCLASSW, WS_OVERLAPPEDWINDOW,
-    };
-    static CLASS_ONCE: std::sync::Once = std::sync::Once::new();
-    CLASS_ONCE.call_once(|| unsafe {
-        let hinstance =
-            windows::Win32::System::LibraryLoader::GetModuleHandleW(None).expect("module handle");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(worker_test_wndproc),
-            hInstance: hinstance.into(),
-            lpszClassName: windows::core::w!("ZoneFlow.WorkerTestWindow.7f3a9b7c"),
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
-    });
-    // SAFETY: class registered above; all args by value; handle checked.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            windows::core::w!("ZoneFlow.WorkerTestWindow.7f3a9b7c"),
-            windows::core::w!("ZoneFlow Worker Test Window"),
-            WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0),
-            x,
-            y,
-            w,
-            h,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-    .expect("worker test window creation failed");
-    // SAFETY: `hwnd` is the window just created on this thread.
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
-    pump_worker_test_messages();
-    hwnd
+    crate::platform::win32::tests::create_silent_test_window(x, y, w, h)
 }
 
 fn destroy_worker_test_window(hwnd: windows::Win32::Foundation::HWND) {
-    // SAFETY: `hwnd` was created by this test on this thread.
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-    }
-    pump_worker_test_messages();
+    crate::platform::win32::tests::destroy_silent_test_window(hwnd);
 }
 
 fn pump_worker_test_messages() {

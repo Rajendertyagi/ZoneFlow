@@ -5,7 +5,7 @@ mod input;
 mod matching;
 mod mover;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod window;
 
 // Pure geometry lives in `engine_core`. Re-exporting keeps the exact `engine::*`
