@@ -1280,7 +1280,9 @@ fn complete_restore_settlement(
                 } else {
                     slot.status = match kind {
                         MoveKind::DetachRestore => DockSlotStatus::Disabled,
-                        MoveKind::RollbackRestore => DockSlotStatus::Degraded,
+                        MoveKind::RollbackRestore | MoveKind::GroupRollback => {
+                            DockSlotStatus::Degraded
+                        }
                         MoveKind::AttachOrRelayout
                         | MoveKind::MinimizeFollow
                         | MoveKind::RestoreFollow => DockSlotStatus::Disabled,

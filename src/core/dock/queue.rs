@@ -129,6 +129,10 @@ pub enum MoveKind {
     AttachOrRelayout,
     DetachRestore,
     RollbackRestore,
+    /// Compensating rollback for a Stage 2 relative / MakeRoom group transaction:
+    /// restores the participant to its verified pre-transaction rectangle (`desired_visible`)
+    /// rather than its original pre-dock floating state.
+    GroupRollback,
     /// Visibility-only minimize follow (`ShowWindowAsync(SW_SHOWMINNOACTIVE)`):
     /// verifies `observed.is_iconic == true` and skips `rect_within_tolerance`
     /// (minimized windows report iconic sentinel coordinates `-32000, -32000`).
@@ -141,6 +145,10 @@ pub enum MoveKind {
 impl MoveKind {
     pub const fn is_restore(self) -> bool {
         matches!(self, Self::DetachRestore | Self::RollbackRestore)
+    }
+
+    pub const fn is_group_rollback(self) -> bool {
+        matches!(self, Self::GroupRollback)
     }
 
     pub const fn is_visibility_only(self) -> bool {
@@ -855,6 +863,13 @@ impl PendingMoveQueue {
             return true;
         }
         false
+    }
+
+    /// Earliest deadline among currently active moves (used during system suspend /
+    /// session lock so the worker wakes at most once per active move deadline to
+    /// transition it to `SuspendedPendingVerify`, and never spins once all are suspended).
+    pub fn next_active_deadline(&self) -> Option<Instant> {
+        self.active.values().map(|m| m.deadline).min()
     }
 
     pub fn clear_for_tx(&mut self, hwnd: isize, tx_id: u64) -> bool {

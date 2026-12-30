@@ -344,6 +344,138 @@ fn dispatch_dock_move_prod(inner: &Inner, mv: &crate::core::dock::PendingMove) {
     let _ = crate::platform::win32::place_window_once(h, mv.last_outer, mv.expected_topmost, true);
 }
 
+/// Enforce strict v4 dock configuration validation across every Apply entry point.
+pub(super) fn validate_dock_for_apply(
+    dock: &crate::core::config::DockConfig,
+) -> Result<(), ApiError> {
+    dock.validate_strict()
+        .map_err(|e| bad_request(e.to_string()))
+}
+
+fn match_window_target(
+    exe_path: &str,
+    title_contains: Option<&str>,
+    class_name: Option<&str>,
+    cand: &crate::core::engine_core::CandidateWindow,
+) -> bool {
+    if exe_path.trim().is_empty() {
+        return false;
+    }
+    let exe_norm = settings::normalize_path_key(&cand.process_path);
+    let exe_base = exe_norm.rsplit(['\\', '/']).next().unwrap_or("");
+    if exe_base.is_empty() {
+        return false;
+    }
+    let target = settings::normalize_path_key(exe_path);
+    if target != exe_norm && target != exe_base {
+        return false;
+    }
+    if let Some(title_filter) = title_contains {
+        let needle = title_filter.trim();
+        if !needle.is_empty() && !cand.title.to_lowercase().contains(&needle.to_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(class_filter) = class_name {
+        let expected = class_filter.trim();
+        if !expected.is_empty() && !cand.class.eq_ignore_ascii_case(expected) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_unambiguous_relative_window(
+    windows: &[crate::core::engine_core::CandidateWindow],
+    exe_path: &str,
+    title_contains: Option<&str>,
+    class_name: Option<&str>,
+    identity_epoch: u64,
+) -> Option<crate::api::dock::group_tx::ResolvedRelativeWindow> {
+    let mut matched = windows
+        .iter()
+        .filter(|c| match_window_target(exe_path, title_contains, class_name, c));
+    let first = matched.next()?;
+    if matched.next().is_some() {
+        return None;
+    }
+    let h = windows::Win32::Foundation::HWND(first.hwnd as *mut _);
+    let identity = crate::platform::win32::capture_window_identity(h)?;
+    let observed = crate::platform::win32::observe_window_state(h)?;
+    let origin_monitor =
+        crate::platform::win32::monitors::monitor_display_name_for_hwnd(first.hwnd);
+    Some(crate::api::dock::group_tx::ResolvedRelativeWindow {
+        identity,
+        identity_epoch,
+        current_rect: observed.visible,
+        origin_monitor,
+    })
+}
+
+fn reconcile_relative_groups_prod(
+    inner: &mut Inner,
+    shutdown: &ShutdownHandle,
+    next_dock: &crate::core::config::DockConfig,
+    apply_epoch: u64,
+    now: Instant,
+) {
+    if shutdown.is_shutting_down()
+        || inner.dock_runtime.is_shutting_down()
+        || inner.dock_runtime.is_dispatch_paused()
+        || !next_dock.enabled
+    {
+        return;
+    }
+    let has_relative = next_dock
+        .slots
+        .iter()
+        .any(|s| s.enabled && !s.is_screen_edge());
+    if !has_relative {
+        return;
+    }
+    let monitors = crate::platform::win32::monitors::enumerate_monitors();
+    if monitors.is_empty() {
+        return;
+    }
+    let min_px = inner.draft.settings.min_window_px.max(1);
+    let windows = crate::platform::win32::enumerate_real_windows(min_px);
+    let primary_effective = inner.effective_work_area_for_tiling().ok();
+    let moves = crate::api::dock::group_tx::reconcile_relative_groups_for_config(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        next_dock,
+        apply_epoch,
+        &monitors,
+        primary_effective,
+        |anchor_cfg| {
+            resolve_unambiguous_relative_window(
+                &windows,
+                &anchor_cfg.matcher.exe_path,
+                anchor_cfg.matcher.title_contains.as_deref(),
+                anchor_cfg.matcher.class_name.as_deref(),
+                apply_epoch.max(1),
+            )
+        },
+        |slot_cfg| {
+            resolve_unambiguous_relative_window(
+                &windows,
+                &slot_cfg.target.exe_path,
+                slot_cfg.target.title_contains.as_deref(),
+                slot_cfg.target.class_name.as_deref(),
+                apply_epoch.max(1),
+            )
+        },
+        crate::platform::win32::verify_window_identity_detailed,
+        now,
+    );
+    for mv in moves {
+        if shutdown.is_shutting_down() {
+            break;
+        }
+        dispatch_dock_move_prod(inner, &mv);
+    }
+}
+
 fn trigger_dock_relayout_prod(inner: &mut Inner, shutdown: &ShutdownHandle) {
     if shutdown.is_shutting_down()
         || inner.dock_runtime.is_shutting_down()
@@ -1239,6 +1371,9 @@ pub(crate) fn reconcile_live_docks_for_config(
         if has_attached {
             trigger_dock_relayout_prod(inner, shutdown);
         }
+
+        // 5b. Reconcile Stage 2 relative / Make-Room dock groups through ActiveGroupTransaction.
+        reconcile_relative_groups_prod(inner, shutdown, next_dock, epoch, now);
 
         // 6. Settle modified Minimized attached slots that were intentionally skipped
         //    by relayout (`!is_relayout_eligible()`): their updated DockLayoutRequest

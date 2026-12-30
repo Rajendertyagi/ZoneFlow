@@ -825,7 +825,9 @@ impl Inner {
         // can be reconciled (removed slots detached, modified slots relayouted)
         // without allowing any pre-reload transaction to promote (§7.2).
         let reloaded_dock = self.draft.dock.clone();
-        self.begin_dock_apply_epoch(&reloaded_dock);
+        if reloaded_dock.validate_strict().is_ok() {
+            self.begin_dock_apply_epoch(&reloaded_dock);
+        }
     }
 
     /// Authoritative zone geometry + short labels for the selected profile.

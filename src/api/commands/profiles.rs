@@ -388,6 +388,7 @@ pub(super) fn profile_apply(
     // (Task 4.3-C); per-zone failures already surface via
     // last_apply + bridge toast (Task 4.1).
     let next_dock = inner.draft.dock.clone();
+    super::validate_dock_for_apply(&next_dock)?;
     reconcile_live_docks_for_config(
         inner,
         &ctx.notifier,
@@ -428,6 +429,7 @@ pub(super) fn apply(
         return Ok(inactive_result(inner));
     }
     let next_dock = inner.draft.dock.clone();
+    super::validate_dock_for_apply(&next_dock)?;
     reconcile_live_docks_for_config(
         inner,
         &ctx.notifier,
@@ -456,6 +458,7 @@ pub(super) fn launch_arrange(
         return Ok(inactive_result(inner));
     }
     let next_dock = inner.draft.dock.clone();
+    super::validate_dock_for_apply(&next_dock)?;
     reconcile_live_docks_for_config(
         inner,
         &ctx.notifier,

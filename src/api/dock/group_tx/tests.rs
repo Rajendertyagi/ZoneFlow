@@ -11,12 +11,22 @@ use crate::core::dock::{
     MoveCompletion, MoveKind, ObservedWindowState, OccupiedRegion, PendingMove,
 };
 use crate::core::engine_core::Rect;
-use crate::platform::win32::WindowIdentity;
+use crate::platform::win32::{IdentityVerification, WindowIdentity};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
     Rect { x, y, w, h }
+}
+
+fn ident(hwnd: isize) -> WindowIdentity {
+    WindowIdentity {
+        hwnd,
+        pid: hwnd as u32,
+        process_creation_time: 100,
+        exe_path_normalized: format!("app_{hwnd}.exe"),
+        class_name: "TestWindow".into(),
+    }
 }
 
 fn make_anchor(id: &str, exe: &str, mode: AppAnchorMode) -> AppAnchorConfig {
@@ -130,6 +140,7 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
             allow_overlap: false,
         },
         hwnd: 101,
+        identity: ident(101),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 500, 500),
         pre_tx_accepted_envelope: None,
@@ -147,6 +158,7 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
             anchor_id: "anchor".into(),
         },
         hwnd: 201,
+        identity: ident(201),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 1000, 800),
         pre_tx_accepted_envelope: Some(rect(0, 0, 1000, 800)),
@@ -162,6 +174,7 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
             allow_overlap: false,
         },
         hwnd: 202,
+        identity: ident(202),
         identity_epoch: 1,
         pre_tx_rect: rect(1100, 0, 300, 800),
         pre_tx_accepted_envelope: None,
@@ -180,6 +193,7 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
             allow_overlap: false,
         },
         hwnd: 301,
+        identity: ident(301),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 400, 400),
         pre_tx_accepted_envelope: None,
@@ -195,6 +209,7 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
             allow_overlap: false,
         },
         hwnd: 302,
+        identity: ident(302),
         identity_epoch: 1,
         pre_tx_rect: rect(400, 0, 400, 400),
         pre_tx_accepted_envelope: None,
@@ -219,6 +234,7 @@ fn group_tx_dependency_waves_permitted_overlaps_and_cycle_rejection() {
         &[],
         None,
         None,
+        |_| IdentityVerification::Match,
         Instant::now(),
     )
     .expect_err("swap cycle must be rejected at pre-flight");
@@ -259,6 +275,7 @@ fn bidirectional_screen_edge_and_relative_occupancy_blocks_before_dispatch() {
             allow_overlap: false,
         },
         hwnd: 401,
+        identity: ident(401),
         identity_epoch: 1,
         pre_tx_rect: rect(500, 100, 300, 400),
         pre_tx_accepted_envelope: None,
@@ -281,6 +298,7 @@ fn bidirectional_screen_edge_and_relative_occupancy_blocks_before_dispatch() {
         &[],
         None,
         None,
+        |_| IdentityVerification::Match,
         now,
     )
     .expect_err("relative overlapping screen edge must fail pre-flight");
@@ -352,6 +370,7 @@ fn multi_monitor_occupancy_preserves_committed_while_inflight_and_promotes_on_co
             allow_overlap: false,
         },
         hwnd: 777,
+        identity: ident(777),
         identity_epoch: 1,
         pre_tx_rect: old_rect,
         pre_tx_accepted_envelope: None,
@@ -375,6 +394,7 @@ fn multi_monitor_occupancy_preserves_committed_while_inflight_and_promotes_on_co
         &[],
         None,
         None,
+        |_| IdentityVerification::Match,
         now,
     )
     .expect("start secondary monitor tx");
@@ -392,7 +412,17 @@ fn multi_monitor_occupancy_preserves_committed_while_inflight_and_promotes_on_co
     let _ = rt
         .queue
         .finish_active(777, w0[0].tx_id, MoveCompletion::Settled, new_rect, now);
-    let out = tx.record_settled(&mut rt, &mut own, 777, w0[0].tx_id, now);
+    let out = tx.record_settled(
+        &mut rt,
+        &mut own,
+        777,
+        w0[0].tx_id,
+        new_rect,
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(new_rect),
+        now,
+    );
     assert!(matches!(out, GroupTxStepOutcome::Committed { .. }));
     let entry_after = rt.relative_occupancy.get("sec_comp").expect("entry exists");
     assert_eq!(entry_after.committed_rect, Some(new_rect));
@@ -422,6 +452,7 @@ fn group_tx_enforces_generations_and_promotes_pending_anchor_on_commit() {
             anchor_id: "a1".into(),
         },
         hwnd: 810,
+        identity: ident(810),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 1000, 800),
         pre_tx_accepted_envelope: Some(rect(0, 0, 1000, 800)),
@@ -446,6 +477,7 @@ fn group_tx_enforces_generations_and_promotes_pending_anchor_on_commit() {
         &[],
         None,
         None,
+        |_| IdentityVerification::Match,
         now,
     )
     .expect_err("stale topology_gen must be rejected");
@@ -467,6 +499,7 @@ fn group_tx_enforces_generations_and_promotes_pending_anchor_on_commit() {
         &[],
         None,
         None,
+        |_| IdentityVerification::Match,
         now,
     )
     .expect("start current-epoch group tx");
@@ -483,6 +516,10 @@ fn group_tx_enforces_generations_and_promotes_pending_anchor_on_commit() {
         &mut inner.dock_ownership,
         810,
         w0[0].tx_id,
+        rect(0, 0, 700, 800),
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(rect(0, 0, 700, 800)),
         now,
     );
     assert!(matches!(outcome, GroupTxStepOutcome::Committed { .. }));
@@ -503,6 +540,7 @@ fn group_tx_aborts_cleanly_when_topology_or_apply_epoch_advances_mid_flight() {
             allow_overlap: false,
         },
         hwnd: 820,
+        identity: ident(820),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 300, 400),
         pre_tx_accepted_envelope: None,
@@ -526,6 +564,7 @@ fn group_tx_aborts_cleanly_when_topology_or_apply_epoch_advances_mid_flight() {
         &[],
         None,
         None,
+        |_| IdentityVerification::Match,
         now,
     )
     .expect("start tx");
@@ -539,7 +578,17 @@ fn group_tx_aborts_cleanly_when_topology_or_apply_epoch_advances_mid_flight() {
         rect(400, 0, 300, 400),
         now,
     );
-    let outcome = tx.record_settled(&mut rt, &mut own, 820, w0[0].tx_id, now);
+    let outcome = tx.record_settled(
+        &mut rt,
+        &mut own,
+        820,
+        w0[0].tx_id,
+        rect(400, 0, 300, 400),
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(rect(400, 0, 300, 400)),
+        now,
+    );
     assert!(matches!(
         outcome,
         GroupTxStepOutcome::AbortedStaleGeneration { .. }
@@ -561,6 +610,7 @@ fn group_tx_multi_wave_partial_failure_rolls_back_all_mutated_in_dependency_orde
             anchor_id: "anchor".into(),
         },
         hwnd: 601,
+        identity: ident(601),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 1000, 800),
         pre_tx_accepted_envelope: Some(rect(0, 0, 1000, 800)),
@@ -576,6 +626,7 @@ fn group_tx_multi_wave_partial_failure_rolls_back_all_mutated_in_dependency_orde
             allow_overlap: false,
         },
         hwnd: 602,
+        identity: ident(602),
         identity_epoch: 1,
         pre_tx_rect: rect(1100, 0, 300, 800),
         pre_tx_accepted_envelope: None,
@@ -599,6 +650,7 @@ fn group_tx_multi_wave_partial_failure_rolls_back_all_mutated_in_dependency_orde
         &[],
         Some(rect(0, 0, 1000, 800)),
         Some(rect(0, 0, 1000, 800)),
+        |_| IdentityVerification::Match,
         t0,
     )
     .expect("start 2-wave tx");
@@ -617,6 +669,10 @@ fn group_tx_multi_wave_partial_failure_rolls_back_all_mutated_in_dependency_orde
         &mut own,
         601,
         w0_moves[0].tx_id,
+        rect(0, 0, 700, 800),
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(rect(0, 0, 700, 800)),
         t0 + Duration::from_millis(50),
     );
     let w1_tx_id = match step1 {
@@ -647,6 +703,7 @@ fn group_tx_multi_wave_partial_failure_rolls_back_all_mutated_in_dependency_orde
         &HashSet::new(),
         &HashSet::new(),
         &observed,
+        |_| IdentityVerification::Match,
         t0 + Duration::from_millis(120),
     );
     let rb0_tx = match rb_step {
@@ -659,7 +716,7 @@ fn group_tx_multi_wave_partial_failure_rolls_back_all_mutated_in_dependency_orde
             assert_eq!(cycle_blocked_count, 0);
             assert_eq!(moves.len(), 1);
             assert_eq!(moves[0].hwnd, 602);
-            assert_eq!(moves[0].kind, MoveKind::RollbackRestore);
+            assert_eq!(moves[0].kind, MoveKind::GroupRollback);
             assert_eq!(moves[0].desired_visible, rect(1100, 0, 300, 800));
             moves[0].tx_id
         }
@@ -678,6 +735,10 @@ fn group_tx_multi_wave_partial_failure_rolls_back_all_mutated_in_dependency_orde
         &mut own,
         602,
         rb0_tx,
+        rect(1100, 0, 300, 800),
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(rect(1100, 0, 300, 800)),
         t0 + Duration::from_millis(180),
     );
     let rb1_tx = match rb1_step {
@@ -707,6 +768,10 @@ fn group_tx_multi_wave_partial_failure_rolls_back_all_mutated_in_dependency_orde
         &mut own,
         601,
         rb1_tx,
+        rect(0, 0, 1000, 800),
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(rect(0, 0, 1000, 800)),
         t0 + Duration::from_millis(240),
     );
     assert!(matches!(done, GroupTxStepOutcome::RolledBack { .. }));
@@ -728,6 +793,7 @@ fn rollback_cycle_quarantines_blocked_participants_instead_of_dispatching_overla
             allow_overlap: false,
         },
         hwnd: 951,
+        identity: ident(951),
         identity_epoch: 1,
         pre_tx_rect: rect(0, 0, 300, 300),
         pre_tx_accepted_envelope: None,
@@ -743,6 +809,7 @@ fn rollback_cycle_quarantines_blocked_participants_instead_of_dispatching_overla
             allow_overlap: false,
         },
         hwnd: 952,
+        identity: ident(952),
         identity_epoch: 1,
         pre_tx_rect: rect(300, 0, 300, 300),
         pre_tx_accepted_envelope: None,
@@ -766,6 +833,7 @@ fn rollback_cycle_quarantines_blocked_participants_instead_of_dispatching_overla
         &[],
         None,
         None,
+        |_| IdentityVerification::Match,
         t0,
     )
     .expect("start wave 0");
@@ -783,7 +851,8 @@ fn rollback_cycle_quarantines_blocked_participants_instead_of_dispatching_overla
         t0,
     );
 
-    let out = tx.record_failed(
+    // While sibling 951 is still in-flight in Wave 0, failure must drain before starting rollback!
+    let draining = tx.record_failed(
         &mut rt,
         &mut own,
         952,
@@ -791,6 +860,32 @@ fn rollback_cycle_quarantines_blocked_participants_instead_of_dispatching_overla
         &HashSet::new(),
         &HashSet::new(),
         &observed,
+        |_| IdentityVerification::Match,
+        t0,
+    );
+    assert!(matches!(
+        draining,
+        GroupTxStepOutcome::DrainingForRollback { .. }
+    ));
+    assert_eq!(tx.phase, GroupTxPhase::DrainingForRollback);
+
+    // Once sibling 951 finishes, rollback waves are planned and detect the 2-window cycle.
+    let _ = rt.queue.finish_active(
+        951,
+        w0[0].tx_id,
+        MoveCompletion::Settled,
+        rect(300, 0, 300, 300),
+        t0,
+    );
+    let out = tx.record_settled(
+        &mut rt,
+        &mut own,
+        951,
+        w0[0].tx_id,
+        rect(300, 0, 300, 300),
+        false,
+        |_| IdentityVerification::Match,
+        |h| observed.get(&h).copied(),
         t0,
     );
     // Neither cyclic window is blindly dispatched into an obstructed rect; both stay quarantined
@@ -1119,6 +1214,7 @@ fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims
                 anchor_id: "ide".into(),
             },
             hwnd: 901,
+            identity: ident(901),
             identity_epoch: 1,
             pre_tx_rect: pre_target,
             pre_tx_accepted_envelope: Some(pre_target),
@@ -1134,6 +1230,7 @@ fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims
                 allow_overlap: false,
             },
             hwnd: 902,
+            identity: ident(902),
             identity_epoch: 1,
             pre_tx_rect: pre_comp,
             pre_tx_accepted_envelope: None,
@@ -1158,6 +1255,7 @@ fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims
         &[],
         Some(pre_target),
         Some(pre_target),
+        |_| IdentityVerification::Match,
         now,
     )
     .unwrap();
@@ -1167,7 +1265,17 @@ fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims
     let _ = rt
         .queue
         .finish_active(901, w0[0].tx_id, MoveCompletion::Settled, new_target, now);
-    let step = tx.record_settled(&mut rt, &mut own, 901, w0[0].tx_id, now);
+    let step = tx.record_settled(
+        &mut rt,
+        &mut own,
+        901,
+        w0[0].tx_id,
+        new_target,
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(new_target),
+        now,
+    );
     let GroupTxStepOutcome::DispatchedNextWave { moves: w1, .. } = step else {
         panic!("expected Wave 1 dispatch, got {step:?}");
     };
@@ -1194,6 +1302,7 @@ fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims
         &HashSet::new(),
         &HashSet::new(),
         &observed,
+        |_| IdentityVerification::Match,
         now,
     );
     let GroupTxStepOutcome::RollbackDispatched { moves: rb0, .. } = rb else {
@@ -1211,7 +1320,17 @@ fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims
     let _ = rt
         .queue
         .finish_active(902, rb0[0].tx_id, MoveCompletion::Settled, pre_comp, now);
-    let rb1_step = tx.record_settled(&mut rt, &mut own, 902, rb0[0].tx_id, now);
+    let rb1_step = tx.record_settled(
+        &mut rt,
+        &mut own,
+        902,
+        rb0[0].tx_id,
+        pre_comp,
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(pre_comp),
+        now,
+    );
     let GroupTxStepOutcome::RollbackDispatched { moves: rb1, .. } = rb1_step else {
         panic!("expected second rollback wave, got {rb1_step:?}");
     };
@@ -1225,7 +1344,17 @@ fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims
     let _ = rt
         .queue
         .finish_active(901, rb1[0].tx_id, MoveCompletion::Settled, pre_target, now);
-    let done = tx.record_settled(&mut rt, &mut own, 901, rb1[0].tx_id, now);
+    let done = tx.record_settled(
+        &mut rt,
+        &mut own,
+        901,
+        rb1[0].tx_id,
+        pre_target,
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(pre_target),
+        now,
+    );
     assert!(matches!(done, GroupTxStepOutcome::RolledBack { .. }));
     assert_eq!(tx.phase, GroupTxPhase::RolledBack);
 
@@ -1262,6 +1391,7 @@ fn rollback_move_failure_preserves_quarantined_occupancy_and_drains_remaining_wa
                     anchor_id: "ide".into(),
                 },
                 hwnd: 911,
+                identity: ident(911),
                 identity_epoch: 1,
                 pre_tx_rect: pre_target,
                 pre_tx_accepted_envelope: Some(pre_target),
@@ -1277,6 +1407,7 @@ fn rollback_move_failure_preserves_quarantined_occupancy_and_drains_remaining_wa
                     allow_overlap: false,
                 },
                 hwnd: 912,
+                identity: ident(912),
                 identity_epoch: 1,
                 pre_tx_rect: pre_comp,
                 pre_tx_accepted_envelope: None,
@@ -1290,6 +1421,7 @@ fn rollback_move_failure_preserves_quarantined_occupancy_and_drains_remaining_wa
         &[],
         None,
         None,
+        |_| IdentityVerification::Match,
         now,
     )
     .unwrap();
@@ -1297,9 +1429,17 @@ fn rollback_move_failure_preserves_quarantined_occupancy_and_drains_remaining_wa
     let _ = rt
         .queue
         .finish_active(911, w0[0].tx_id, MoveCompletion::Settled, new_target, now);
-    let GroupTxStepOutcome::DispatchedNextWave { moves: w1, .. } =
-        tx.record_settled(&mut rt, &mut own, 911, w0[0].tx_id, now)
-    else {
+    let GroupTxStepOutcome::DispatchedNextWave { moves: w1, .. } = tx.record_settled(
+        &mut rt,
+        &mut own,
+        911,
+        w0[0].tx_id,
+        new_target,
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(new_target),
+        now,
+    ) else {
         panic!("expected Wave 1");
     };
     let _ = rt.queue.finish_active(
@@ -1321,6 +1461,7 @@ fn rollback_move_failure_preserves_quarantined_occupancy_and_drains_remaining_wa
         &HashSet::new(),
         &HashSet::new(),
         &observed,
+        |_| IdentityVerification::Match,
         now,
     ) else {
         panic!("expected Rollback Wave 0");
@@ -1345,6 +1486,7 @@ fn rollback_move_failure_preserves_quarantined_occupancy_and_drains_remaining_wa
         &HashSet::new(),
         &quarantined,
         &observed,
+        |_| IdentityVerification::Match,
         now,
     );
     let GroupTxStepOutcome::RollbackDispatched { moves: rb1, .. } = rb1_step else {
@@ -1354,7 +1496,17 @@ fn rollback_move_failure_preserves_quarantined_occupancy_and_drains_remaining_wa
     let _ = rt
         .queue
         .finish_active(911, rb1[0].tx_id, MoveCompletion::Settled, pre_target, now);
-    let done = tx.record_settled(&mut rt, &mut own, 911, rb1[0].tx_id, now);
+    let done = tx.record_settled(
+        &mut rt,
+        &mut own,
+        911,
+        rb1[0].tx_id,
+        pre_target,
+        false,
+        |_| IdentityVerification::Match,
+        |_| Some(pre_target),
+        now,
+    );
     assert!(matches!(done, GroupTxStepOutcome::RolledBack { .. }));
     assert_eq!(tx.phase, GroupTxPhase::Failed);
 
@@ -1368,4 +1520,295 @@ fn rollback_move_failure_preserves_quarantined_occupancy_and_drains_remaining_wa
         .expect("quarantined comp_left occupancy must be preserved");
     assert_eq!(q_entry.quarantined_rect, Some(rect(20, 0, 300, 900)));
     assert_eq!(q_entry.inflight_target_rect, None);
+}
+
+#[test]
+fn group_tx_fail_closed_identity_verification_at_start_and_wave_transition() {
+    let now = Instant::now();
+    let mut rt = DockRuntime::new();
+    let mut own = DockOwnershipRegistry::new();
+
+    let target = GroupParticipantSpec {
+        id: "anchor".into(),
+        role: GroupParticipantRole::MakeRoomTarget {
+            anchor_id: "anchor".into(),
+        },
+        hwnd: 961,
+        identity: ident(961),
+        identity_epoch: 1,
+        pre_tx_rect: rect(0, 0, 1000, 800),
+        pre_tx_accepted_envelope: Some(rect(0, 0, 1000, 800)),
+        target_rect: rect(0, 0, 700, 800),
+        expected_topmost: None,
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+    let comp = GroupParticipantSpec {
+        id: "comp".into(),
+        role: GroupParticipantRole::Companion {
+            slot_id: "comp".into(),
+            allow_overlap: false,
+        },
+        hwnd: 962,
+        identity: ident(962),
+        identity_epoch: 1,
+        pre_tx_rect: rect(1100, 0, 300, 800),
+        pre_tx_accepted_envelope: None,
+        target_rect: rect(700, 0, 300, 800),
+        expected_topmost: None,
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+
+    // 1. Identity mismatch at start -> fail-closed with zero claims or enqueued moves!
+    let err = ActiveGroupTransaction::start(
+        &mut rt,
+        &mut own,
+        GroupTxKey {
+            group_id: "g_id".into(),
+            topology_gen: 0,
+            layout_generation: 1,
+            apply_epoch: 0,
+        },
+        vec![target.clone(), comp.clone()],
+        &[],
+        &[],
+        Some(rect(0, 0, 1000, 800)),
+        Some(rect(0, 0, 1000, 800)),
+        |id| {
+            if id.hwnd == 962 {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            } else {
+                IdentityVerification::Match
+            }
+        },
+        now,
+    )
+    .expect_err("identity mismatch must fail closed at start");
+    assert_eq!(
+        err,
+        GroupTxPlanError::IdentityVerificationFailed {
+            participant_id: "comp".into(),
+        }
+    );
+    assert!(own.is_empty());
+    assert!(!rt.queue.has_any_pending());
+    assert!(rt.relative_occupancy.is_empty());
+
+    // 2. Start succeeds when both match; Wave 0 settles, then 962 fails identity right before Wave 1!
+    let (mut tx, w0) = ActiveGroupTransaction::start(
+        &mut rt,
+        &mut own,
+        GroupTxKey {
+            group_id: "g_id".into(),
+            topology_gen: 0,
+            layout_generation: 1,
+            apply_epoch: 0,
+        },
+        vec![target, comp],
+        &[],
+        &[],
+        Some(rect(0, 0, 1000, 800)),
+        Some(rect(0, 0, 1000, 800)),
+        |_| IdentityVerification::Match,
+        now,
+    )
+    .expect("start succeeds when verified");
+    assert!(rt.transaction_identities.contains_key(&(961, 1)));
+
+    let _ = rt.queue.finish_active(
+        961,
+        w0[0].tx_id,
+        MoveCompletion::Settled,
+        rect(0, 0, 700, 800),
+        now,
+    );
+    let step = tx.record_settled(
+        &mut rt,
+        &mut own,
+        961,
+        w0[0].tx_id,
+        rect(0, 0, 700, 800),
+        false,
+        |id| {
+            if id.hwnd == 962 {
+                IdentityVerification::QueryFailure
+            } else {
+                IdentityVerification::Match
+            }
+        },
+        |h| {
+            if h == 961 {
+                Some(rect(0, 0, 700, 800))
+            } else {
+                None
+            }
+        },
+        now,
+    );
+    // Wave 1 (962) must NOT be dispatched; instead 961 rolls back via MoveKind::GroupRollback!
+    match step {
+        GroupTxStepOutcome::RollbackDispatched { moves, .. } => {
+            assert_eq!(moves.len(), 1);
+            assert_eq!(moves[0].hwnd, 961);
+            assert_eq!(moves[0].kind, MoveKind::GroupRollback);
+            assert_eq!(moves[0].desired_visible, rect(0, 0, 1000, 800));
+        }
+        other => panic!("expected RollbackDispatched on Wave 1 identity failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn group_tx_drains_outstanding_siblings_before_starting_rollback() {
+    let t0 = Instant::now();
+    let mut rt = DockRuntime::new();
+    let mut own = DockOwnershipRegistry::new();
+
+    // Two independent siblings in Wave 0 (disjoint targets).
+    let sib_a = GroupParticipantSpec {
+        id: "sib_a".into(),
+        role: GroupParticipantRole::Companion {
+            slot_id: "sib_a".into(),
+            allow_overlap: false,
+        },
+        hwnd: 971,
+        identity: ident(971),
+        identity_epoch: 1,
+        pre_tx_rect: rect(0, 0, 300, 300),
+        pre_tx_accepted_envelope: None,
+        target_rect: rect(600, 0, 300, 300),
+        expected_topmost: None,
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+    let sib_b = GroupParticipantSpec {
+        id: "sib_b".into(),
+        role: GroupParticipantRole::Companion {
+            slot_id: "sib_b".into(),
+            allow_overlap: false,
+        },
+        hwnd: 972,
+        identity: ident(972),
+        identity_epoch: 1,
+        pre_tx_rect: rect(300, 0, 300, 300),
+        pre_tx_accepted_envelope: None,
+        target_rect: rect(900, 0, 300, 300),
+        expected_topmost: None,
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+
+    let (mut tx, w0) = ActiveGroupTransaction::start(
+        &mut rt,
+        &mut own,
+        GroupTxKey {
+            group_id: "g_drain".into(),
+            topology_gen: 0,
+            layout_generation: 1,
+            apply_epoch: 0,
+        },
+        vec![sib_a, sib_b],
+        &[],
+        &[],
+        None,
+        None,
+        |_| IdentityVerification::Match,
+        t0,
+    )
+    .expect("start 2-sibling wave 0");
+    assert_eq!(w0.len(), 2);
+
+    // Sibling A (971) fails while Sibling B (972) is still in-flight!
+    let _ = rt.queue.finish_active(
+        971,
+        w0[0].tx_id,
+        MoveCompletion::Settled,
+        rect(50, 0, 300, 300),
+        t0,
+    );
+    let mut observed = HashMap::new();
+    observed.insert(971, rect(50, 0, 300, 300));
+    observed.insert(972, rect(900, 0, 300, 300));
+    let out1 = tx.record_failed(
+        &mut rt,
+        &mut own,
+        971,
+        w0[0].tx_id,
+        &HashSet::new(),
+        &HashSet::new(),
+        &observed,
+        |_| IdentityVerification::Match,
+        t0,
+    );
+    assert!(matches!(
+        out1,
+        GroupTxStepOutcome::DrainingForRollback {
+            remaining_in_wave: 1
+        }
+    ));
+    assert_eq!(tx.phase, GroupTxPhase::DrainingForRollback);
+    // Zero rollback moves dispatched yet — only 972's original Wave 0 move is still active!
+    assert_eq!(rt.queue.active(971), None);
+    assert_eq!(rt.queue.active(972).map(|m| m.tx_id), Some(w0[1].tx_id));
+
+    // Once sibling B (972) finishes, rollback dispatches safely for both!
+    let _ = rt.queue.finish_active(
+        972,
+        w0[1].tx_id,
+        MoveCompletion::Settled,
+        rect(900, 0, 300, 300),
+        t0,
+    );
+    let out2 = tx.record_settled(
+        &mut rt,
+        &mut own,
+        972,
+        w0[1].tx_id,
+        rect(900, 0, 300, 300),
+        false,
+        |_| IdentityVerification::Match,
+        |h| observed.get(&h).copied(),
+        t0,
+    );
+    match out2 {
+        GroupTxStepOutcome::RollbackDispatched { moves, .. } => {
+            assert!(!moves.is_empty());
+            assert!(moves.iter().all(|m| m.kind == MoveKind::GroupRollback));
+        }
+        other => panic!("expected RollbackDispatched after sibling drain, got {other:?}"),
+    }
+}
+
+#[test]
+fn next_verify_at_does_not_spin_while_suspended_locked_or_topology_settling() {
+    let t0 = Instant::now();
+    let mut rt = DockRuntime::new();
+
+    // Plant expired slot timers that would normally cause immediate wakeups.
+    let mut slot = ManagedSlotRuntime::new("s1", DockSide::Left, true);
+    slot.in_user_movesize = true;
+    slot.next_movesize_probe_at = Some(t0 - Duration::from_secs(10));
+    slot.startup_match_deadline = Some(t0 - Duration::from_secs(10));
+    rt.slots.insert("s1".into(), slot);
+
+    // Unpaused: expired timer surfaces immediately.
+    assert!(rt.next_verify_at().is_some());
+
+    // 1. Suspended with no active moves: MUST return None (zero CPU spin).
+    rt.on_power_suspend();
+    assert_eq!(rt.next_verify_at(), None);
+    rt.system_suspended = false;
+
+    // 2. Session locked with no active moves: MUST return None (zero CPU spin).
+    rt.on_session_lock();
+    assert_eq!(rt.next_verify_at(), None);
+    rt.on_session_unlock(t0);
+
+    // 3. Topology settling (armed by on_session_unlock): MUST return Some(settle_at),
+    //    NOT the earlier expired slot timers!
+    let expected_settle = rt
+        .topology_settling
+        .expect("on_session_unlock arms topology_settling")
+        .settle_at;
+    assert_eq!(rt.next_verify_at(), Some(expected_settle));
 }

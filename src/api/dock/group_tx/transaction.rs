@@ -5,9 +5,11 @@
 use super::occupancy::{validate_relative_against_shared_occupancy, RelativeOccupancyEntry};
 use crate::api::dock::DockRuntime;
 use crate::core::dock::{
-    rects_overlap, DockOwnerKey, DockOwnershipRegistry, MoveKind, OccupiedRegion, PendingMove,
+    rect_within_tolerance, rects_overlap, DockOwnerKey, DockOwnershipRegistry, MoveKind,
+    OccupiedRegion, PendingMove,
 };
 use crate::core::engine_core::Rect;
+use crate::platform::win32::{IdentityVerification, WindowIdentity};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -58,6 +60,7 @@ pub struct GroupParticipantSpec {
     pub id: String,
     pub role: GroupParticipantRole,
     pub hwnd: isize,
+    pub identity: WindowIdentity,
     pub identity_epoch: u64,
     pub pre_tx_rect: Rect,
     pub pre_tx_accepted_envelope: Option<Rect>,
@@ -73,6 +76,7 @@ pub struct MutatedParticipant {
     pub id: String,
     pub role: GroupParticipantRole,
     pub hwnd: isize,
+    pub identity: WindowIdentity,
     pub identity_epoch: u64,
     pub pre_tx_rect: Rect,
     pub pre_tx_accepted_envelope: Option<Rect>,
@@ -84,8 +88,15 @@ pub struct MutatedParticipant {
 /// Phase of an [`ActiveGroupTransaction`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupTxPhase {
-    DispatchingWave { wave_index: usize },
-    RollingBack { rollback_wave_index: usize },
+    DispatchingWave {
+        wave_index: usize,
+    },
+    /// A failure occurred while sibling moves in the same wave are still in-flight;
+    /// wait for all remaining sibling moves to settle/fail before dispatching any rollback.
+    DrainingForRollback,
+    RollingBack {
+        rollback_wave_index: usize,
+    },
     Committed,
     RolledBack,
     Failed,
@@ -97,6 +108,9 @@ pub enum GroupTxPlanError {
     DispatchPaused,
     EmptyGroup,
     StaleGeneration,
+    IdentityVerificationFailed {
+        participant_id: String,
+    },
     CycleConflict {
         involved_ids: Vec<String>,
     },
@@ -137,6 +151,9 @@ pub enum GroupTxStepOutcome {
     /// Topology generation or Apply epoch advanced while this transaction was in-flight;
     /// aborted cleanly without promoting pending config or overwriting committed occupancy.
     AbortedStaleGeneration { key: GroupTxKey },
+    /// Partial failure occurred while sibling moves in the current wave are still
+    /// in-flight; waiting for them to settle/fail before building and dispatching rollback.
+    DrainingForRollback { remaining_in_wave: usize },
     /// Partial failure in a wave triggered dependency-ordered compensating rollback.
     RollbackDispatched {
         rollback_wave_index: usize,
@@ -352,17 +369,20 @@ pub struct ActiveGroupTransaction {
     /// Quarantined or cycle-blocked HWNDs whose ownership and occupancy must remain protected
     /// across rollback cleanup.
     pub rollback_quarantined_hwnds: HashSet<isize>,
+    /// HWNDs confirmed GoneOrReplaced while draining or failing so rollback excludes them.
+    pub rollback_gone_hwnds: HashSet<isize>,
     /// Number of participants blocked by an externally-induced rollback cycle.
     pub rollback_cycle_blocked_count: usize,
-    /// Whether any `RollbackRestore` move failed or was cycle-blocked during `RollingBack`.
+    /// Whether any `GroupRollback` move failed or was cycle-blocked during `RollingBack`.
     pub rollback_had_failure: bool,
 }
 
 impl ActiveGroupTransaction {
-    /// Pre-flight validate, compute dependency waves, atomically acquire tentative ownership
+    /// Pre-flight validate (including full 5-field `WindowIdentity` verification for every
+    /// participant), compute dependency waves, atomically acquire tentative ownership
     /// claims, and dispatch Wave 0 through `PendingMoveQueue`.
     #[allow(clippy::too_many_arguments)]
-    pub fn start(
+    pub fn start<FId>(
         runtime: &mut DockRuntime,
         ownership: &mut DockOwnershipRegistry,
         key: GroupTxKey,
@@ -371,8 +391,12 @@ impl ActiveGroupTransaction {
         other_relative_occupied: &[OccupiedRegion],
         prior_accepted_envelope: Option<Rect>,
         proposed_accepted_envelope: Option<Rect>,
+        mut verify_identity: FId,
         now: Instant,
-    ) -> Result<(Self, Vec<PendingMove>), GroupTxPlanError> {
+    ) -> Result<(Self, Vec<PendingMove>), GroupTxPlanError>
+    where
+        FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    {
         if runtime.is_dispatch_paused() {
             return Err(GroupTxPlanError::DispatchPaused);
         }
@@ -385,18 +409,28 @@ impl ActiveGroupTransaction {
             return Err(GroupTxPlanError::StaleGeneration);
         }
 
-        // 1. Bidirectional pre-dispatch occupancy validation across all monitors.
+        // 1. Fail-closed full 5-field WindowIdentity verification for every participant
+        //    BEFORE acquiring ownership claims or dispatching any move.
+        for p in &participants {
+            if verify_identity(&p.identity) != IdentityVerification::Match {
+                return Err(GroupTxPlanError::IdentityVerificationFailed {
+                    participant_id: p.id.clone(),
+                });
+            }
+        }
+
+        // 2. Bidirectional pre-dispatch occupancy validation across all monitors.
         validate_relative_against_shared_occupancy(
             &participants,
             screen_edge_occupied,
             other_relative_occupied,
         )?;
 
-        // 2. Build bounded dependency waves; reject impossible cycles before any claim/move.
+        // 3. Build bounded dependency waves; reject impossible cycles before any claim/move.
         let waves = build_dependency_waves(&participants)
             .map_err(|involved_ids| GroupTxPlanError::CycleConflict { involved_ids })?;
 
-        // 3. Atomically acquire tentative ownership claims for all participants,
+        // 4. Atomically acquire tentative ownership claims for all participants,
         //    recording which HWNDs were newly claimed so rollback releases only tentative
         //    claims acquired by this transaction (preserving prior committed claims).
         let newly_claimed_hwnds: Vec<isize> = participants
@@ -428,10 +462,11 @@ impl ActiveGroupTransaction {
             newly_claimed_hwnds,
             rollback_observed_rects: HashMap::new(),
             rollback_quarantined_hwnds: HashSet::new(),
+            rollback_gone_hwnds: HashSet::new(),
             rollback_cycle_blocked_count: 0,
             rollback_had_failure: false,
         };
-        let dispatched = tx.dispatch_wave(runtime, 0, now);
+        let dispatched = tx.dispatch_wave_unchecked(runtime, 0, now);
         Ok((tx, dispatched))
     }
 
@@ -443,7 +478,7 @@ impl ActiveGroupTransaction {
     /// True when this transaction owns an active move for `(hwnd, tx_id)`.
     pub fn tracks_move(&self, hwnd: isize, tx_id: u64) -> bool {
         match self.phase {
-            GroupTxPhase::DispatchingWave { .. } => self
+            GroupTxPhase::DispatchingWave { .. } | GroupTxPhase::DrainingForRollback => self
                 .pending_in_wave
                 .get(&hwnd)
                 .is_some_and(|&(_, expected)| expected == tx_id),
@@ -455,10 +490,10 @@ impl ActiveGroupTransaction {
         }
     }
 
-    /// Return the active `tx_id` tracked for `hwnd` in the current wave or rollback wave, if any.
+    /// Return the active `tx_id` tracked for `hwnd` in the current wave, drain, or rollback wave.
     pub fn active_tx_id_for_hwnd(&self, hwnd: isize) -> Option<u64> {
         match self.phase {
-            GroupTxPhase::DispatchingWave { .. } => {
+            GroupTxPhase::DispatchingWave { .. } | GroupTxPhase::DrainingForRollback => {
                 self.pending_in_wave.get(&hwnd).map(|&(_, tx_id)| tx_id)
             }
             GroupTxPhase::RollingBack { .. } => self
@@ -477,7 +512,8 @@ impl ActiveGroupTransaction {
         )
     }
 
-    fn dispatch_wave(
+    /// Enqueue all moves in `wave_index` after identity verification has succeeded.
+    fn dispatch_wave_unchecked(
         &mut self,
         runtime: &mut DockRuntime,
         wave_index: usize,
@@ -507,6 +543,13 @@ impl ActiveGroupTransaction {
             .with_identity_epoch(p.identity_epoch)
             .with_apply_epoch(self.key.apply_epoch)
             .with_cross_monitor(p.cross_monitor, now);
+
+            // Register full 5-field WindowIdentity so step_verifications and resume
+            // reconciliation always verify this participant's identity on every tick.
+            runtime.transaction_identities.insert(
+                (p.hwnd, p.identity_epoch),
+                (p.id.clone(), p.identity.clone()),
+            );
 
             self.pending_in_wave.insert(p.hwnd, (idx, tx_id));
             self.participant_tx_ids.insert(p.id.clone(), tx_id);
@@ -539,6 +582,7 @@ impl ActiveGroupTransaction {
                     id: p.id.clone(),
                     role: p.role.clone(),
                     hwnd: p.hwnd,
+                    identity: p.identity.clone(),
                     identity_epoch: p.identity_epoch,
                     pre_tx_rect: p.pre_tx_rect,
                     pre_tx_accepted_envelope: p.pre_tx_accepted_envelope,
@@ -573,24 +617,104 @@ impl ActiveGroupTransaction {
         dispatched
     }
 
+    /// Verify every participant's full 5-field identity before dispatching `wave_index`.
+    /// Returns `Ok(moves)` if all match, or `Err(failed_id)` (recording gone/quarantined
+    /// state without dispatching any move in `wave_index`) if any participant fails.
+    fn try_dispatch_verified_wave<FId>(
+        &mut self,
+        runtime: &mut DockRuntime,
+        ownership: &mut DockOwnershipRegistry,
+        wave_index: usize,
+        verify_identity: &mut FId,
+        now: Instant,
+    ) -> Result<Vec<PendingMove>, String>
+    where
+        FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    {
+        let Some(indices) = self.waves.get(wave_index).cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut first_failed: Option<String> = None;
+        for idx in &indices {
+            let p = &self.participants[*idx];
+            match verify_identity(&p.identity) {
+                IdentityVerification::Match => {}
+                IdentityVerification::ConfirmedGoneOrReplaced => {
+                    self.rollback_gone_hwnds.insert(p.hwnd);
+                    ownership.release_hwnd(p.hwnd);
+                    if first_failed.is_none() {
+                        first_failed = Some(p.id.clone());
+                    }
+                }
+                IdentityVerification::QueryFailure => {
+                    self.rollback_quarantined_hwnds.insert(p.hwnd);
+                    if first_failed.is_none() {
+                        first_failed = Some(p.id.clone());
+                    }
+                }
+            }
+        }
+        if let Some(failed_id) = first_failed {
+            return Err(failed_id);
+        }
+        Ok(self.dispatch_wave_unchecked(runtime, wave_index, now))
+    }
+
     /// Record verified settlement of one participant move `(hwnd, tx_id)`.
-    pub fn record_settled(
+    ///
+    /// Rejects clamped or out-of-tolerance geometry so unverified rects never advance
+    /// the group barrier or commit occupancy/config.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_settled<FId, FObs>(
         &mut self,
         runtime: &mut DockRuntime,
         ownership: &mut DockOwnershipRegistry,
         hwnd: isize,
         tx_id: u64,
+        landed: Rect,
+        clamped: bool,
+        mut verify_identity: FId,
+        mut observe_rect: FObs,
         now: Instant,
-    ) -> GroupTxStepOutcome {
+    ) -> GroupTxStepOutcome
+    where
+        FId: FnMut(&WindowIdentity) -> IdentityVerification,
+        FObs: FnMut(isize) -> Option<Rect>,
+    {
         match self.phase {
             GroupTxPhase::DispatchingWave { wave_index } => {
-                let Some(&(_idx, expected_tx)) = self.pending_in_wave.get(&hwnd) else {
+                let Some(&(idx, expected_tx)) = self.pending_in_wave.get(&hwnd) else {
                     return GroupTxStepOutcome::StaleOrInactive;
                 };
                 if expected_tx != tx_id {
                     return GroupTxStepOutcome::StaleOrInactive;
                 }
+
+                // Never advance the group barrier or commit unverified/clamped geometry!
+                let expected_target = self.participants[idx].target_rect;
+                if clamped || !rect_within_tolerance(landed, expected_target, 1) {
+                    let mut observed = HashMap::new();
+                    for m in &self.mutated_participants {
+                        if let Some(r) = observe_rect(m.hwnd) {
+                            observed.insert(m.hwnd, r);
+                        }
+                    }
+                    observed.insert(hwnd, landed);
+                    return self.record_failed(
+                        runtime,
+                        ownership,
+                        hwnd,
+                        tx_id,
+                        &HashSet::new(),
+                        &HashSet::new(),
+                        &observed,
+                        verify_identity,
+                        now,
+                    );
+                }
+
                 self.pending_in_wave.remove(&hwnd);
+                self.rollback_observed_rects.insert(hwnd, landed);
 
                 if !self.is_generation_current(runtime) {
                     self.abort_stale_generation(runtime, ownership);
@@ -606,10 +730,26 @@ impl ActiveGroupTransaction {
                 }
                 let next_wave = wave_index + 1;
                 if next_wave < self.waves.len() {
-                    let moves = self.dispatch_wave(runtime, next_wave, now);
-                    GroupTxStepOutcome::DispatchedNextWave {
-                        wave_index: next_wave,
-                        moves,
+                    match self.try_dispatch_verified_wave(
+                        runtime,
+                        ownership,
+                        next_wave,
+                        &mut verify_identity,
+                        now,
+                    ) {
+                        Ok(moves) => GroupTxStepOutcome::DispatchedNextWave {
+                            wave_index: next_wave,
+                            moves,
+                        },
+                        Err(failed_id) => {
+                            self.failed_participant_id = Some(failed_id);
+                            for m in &self.mutated_participants {
+                                if let Some(r) = observe_rect(m.hwnd) {
+                                    self.rollback_observed_rects.insert(m.hwnd, r);
+                                }
+                            }
+                            self.begin_rollback_waves(runtime, ownership, verify_identity, now)
+                        }
                     }
                 } else {
                     // All waves settled cleanly under current topology/Apply generations:
@@ -660,44 +800,56 @@ impl ActiveGroupTransaction {
                     }
                 }
             }
+            GroupTxPhase::DrainingForRollback => {
+                let Some(&(_, expected_tx)) = self.pending_in_wave.get(&hwnd) else {
+                    return GroupTxStepOutcome::StaleOrInactive;
+                };
+                if expected_tx != tx_id {
+                    return GroupTxStepOutcome::StaleOrInactive;
+                }
+                self.pending_in_wave.remove(&hwnd);
+                self.rollback_observed_rects.insert(hwnd, landed);
+                if !self.pending_in_wave.is_empty() {
+                    return GroupTxStepOutcome::DrainingForRollback {
+                        remaining_in_wave: self.pending_in_wave.len(),
+                    };
+                }
+                for m in &self.mutated_participants {
+                    if let Some(r) = observe_rect(m.hwnd) {
+                        self.rollback_observed_rects.insert(m.hwnd, r);
+                    }
+                }
+                self.begin_rollback_waves(runtime, ownership, verify_identity, now)
+            }
             GroupTxPhase::RollingBack {
                 rollback_wave_index,
             } => {
-                let Some(&(_, expected_tx)) = self.pending_rollback_in_wave.get(&hwnd) else {
+                let Some(&(m_idx, expected_tx)) = self.pending_rollback_in_wave.get(&hwnd) else {
                     return GroupTxStepOutcome::StaleOrInactive;
                 };
                 if expected_tx != tx_id {
                     return GroupTxStepOutcome::StaleOrInactive;
                 }
                 self.pending_rollback_in_wave.remove(&hwnd);
+                if let Some(m) = self.mutated_participants.get(m_idx) {
+                    if clamped || !rect_within_tolerance(landed, m.pre_tx_rect, 1) {
+                        self.rollback_had_failure = true;
+                        self.rollback_quarantined_hwnds.insert(hwnd);
+                        self.rollback_observed_rects.insert(hwnd, landed);
+                    }
+                }
                 if !self.pending_rollback_in_wave.is_empty() {
                     return GroupTxStepOutcome::InProgress {
                         remaining_in_wave: self.pending_rollback_in_wave.len(),
                     };
                 }
-                let next_rb = rollback_wave_index + 1;
-                if next_rb < self.rollback_waves.len() {
-                    let moves = self.dispatch_rollback_wave(runtime, next_rb, now);
-                    GroupTxStepOutcome::RollbackDispatched {
-                        rollback_wave_index: next_rb,
-                        cycle_blocked_count: self.rollback_cycle_blocked_count,
-                        moves,
-                    }
-                } else {
-                    self.finalize_rollback_cleanup(runtime, ownership);
-                    self.phase = if self.rollback_had_failure {
-                        GroupTxPhase::Failed
-                    } else {
-                        GroupTxPhase::RolledBack
-                    };
-                    GroupTxStepOutcome::RolledBack {
-                        key: self.key.clone(),
-                        failed_participant_id: self
-                            .failed_participant_id
-                            .clone()
-                            .unwrap_or_default(),
-                    }
-                }
+                self.advance_rollback_waves(
+                    runtime,
+                    ownership,
+                    rollback_wave_index + 1,
+                    &mut verify_identity,
+                    now,
+                )
             }
             GroupTxPhase::Committed | GroupTxPhase::RolledBack | GroupTxPhase::Failed => {
                 GroupTxStepOutcome::StaleOrInactive
@@ -717,12 +869,15 @@ impl ActiveGroupTransaction {
 
     /// Record failure of one participant in ANY wave (Wave 0, intermediate, or final wave).
     ///
-    /// Immediately cancels all undispatched subsequent waves, filters out `GoneOrReplaced`
-    /// and unresolved quarantined HWNDs, builds a dependency-ordered compensating rollback
-    /// plan over `mutated_participants`, quarantines any externally cycle-blocked participants
-    /// without dispatching unsafe overlapping moves, and dispatches Wave 0 of `RollbackRestore`.
+    /// Cancels all undispatched subsequent waves. If sibling moves in the current wave are
+    /// still in-flight, transitions to `DrainingForRollback` until every sibling settles or
+    /// fails so rollback moves never race or overlap unresolved sibling moves. Once drained,
+    /// builds dependency-ordered compensating rollback waves over `mutated_participants`,
+    /// verifies full 5-field identity before dispatch, quarantines any externally cycle-blocked
+    /// participants, and dispatches `MoveKind::GroupRollback` to each participant's verified
+    /// `pre_tx_rect`.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_failed(
+    pub fn record_failed<FId>(
         &mut self,
         runtime: &mut DockRuntime,
         ownership: &mut DockOwnershipRegistry,
@@ -731,8 +886,12 @@ impl ActiveGroupTransaction {
         gone_or_replaced_hwnds: &HashSet<isize>,
         quarantined_hwnds: &HashSet<isize>,
         observed_rects: &HashMap<isize, Rect>,
+        mut verify_identity: FId,
         now: Instant,
-    ) -> GroupTxStepOutcome {
+    ) -> GroupTxStepOutcome
+    where
+        FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    {
         match self.phase {
             GroupTxPhase::DispatchingWave { .. } => {
                 let Some(&(idx, expected_tx)) = self.pending_in_wave.get(&failed_hwnd) else {
@@ -743,8 +902,12 @@ impl ActiveGroupTransaction {
                 }
                 self.pending_in_wave.remove(&failed_hwnd);
                 let failed_id = self.participants[idx].id.clone();
-                self.failed_participant_id = Some(failed_id.clone());
-                self.rollback_observed_rects = observed_rects.clone();
+                self.failed_participant_id = Some(failed_id);
+                for (&h, &r) in observed_rects {
+                    self.rollback_observed_rects.insert(h, r);
+                }
+                self.rollback_gone_hwnds
+                    .extend(gone_or_replaced_hwnds.iter().copied());
                 self.rollback_quarantined_hwnds
                     .extend(quarantined_hwnds.iter().copied());
 
@@ -754,55 +917,43 @@ impl ActiveGroupTransaction {
                     ownership.release_hwnd(gone_hwnd);
                 }
 
-                // Filter mutated participants eligible for compensating RollbackRestore:
-                // exclude GoneOrReplaced and unresolved quarantined HWNDs.
-                self.mutated_participants.retain(|m| {
-                    !gone_or_replaced_hwnds.contains(&m.hwnd)
-                        && !quarantined_hwnds.contains(&m.hwnd)
-                });
-
-                if self.mutated_participants.is_empty() {
-                    self.finalize_rollback_cleanup(runtime, ownership);
-                    self.phase = if self.rollback_quarantined_hwnds.is_empty() {
-                        GroupTxPhase::RolledBack
-                    } else {
-                        GroupTxPhase::Failed
-                    };
-                    return GroupTxStepOutcome::RolledBack {
-                        key: self.key.clone(),
-                        failed_participant_id: failed_id,
+                // Wait for any remaining in-flight sibling moves in this wave to settle/fail
+                // BEFORE computing and dispatching rollback waves.
+                if !self.pending_in_wave.is_empty() {
+                    self.phase = GroupTxPhase::DrainingForRollback;
+                    return GroupTxStepOutcome::DrainingForRollback {
+                        remaining_in_wave: self.pending_in_wave.len(),
                     };
                 }
 
-                let plan = build_rollback_waves(&self.mutated_participants, observed_rects);
-                self.rollback_waves = plan.waves;
-                self.rollback_cycle_blocked_count = plan.cycle_blocked.len();
-
-                // Never blindly dispatch cycle-blocked moves into obstructed rects:
-                // quarantine them and preserve their observed occupancy + ownership.
-                if !plan.cycle_blocked.is_empty() {
-                    self.rollback_had_failure = true;
-                    for &blocked_idx in &plan.cycle_blocked {
-                        let m = &self.mutated_participants[blocked_idx];
-                        self.rollback_quarantined_hwnds.insert(m.hwnd);
-                    }
+                self.begin_rollback_waves(runtime, ownership, verify_identity, now)
+            }
+            GroupTxPhase::DrainingForRollback => {
+                let Some(&(_, expected_tx)) = self.pending_in_wave.get(&failed_hwnd) else {
+                    return GroupTxStepOutcome::StaleOrInactive;
+                };
+                if expected_tx != tx_id {
+                    return GroupTxStepOutcome::StaleOrInactive;
+                }
+                self.pending_in_wave.remove(&failed_hwnd);
+                for (&h, &r) in observed_rects {
+                    self.rollback_observed_rects.insert(h, r);
+                }
+                self.rollback_gone_hwnds
+                    .extend(gone_or_replaced_hwnds.iter().copied());
+                self.rollback_quarantined_hwnds
+                    .extend(quarantined_hwnds.iter().copied());
+                for &gone_hwnd in gone_or_replaced_hwnds {
+                    ownership.release_hwnd(gone_hwnd);
                 }
 
-                if self.rollback_waves.is_empty() {
-                    self.finalize_rollback_cleanup(runtime, ownership);
-                    self.phase = GroupTxPhase::Failed;
-                    return GroupTxStepOutcome::RolledBack {
-                        key: self.key.clone(),
-                        failed_participant_id: failed_id,
+                if !self.pending_in_wave.is_empty() {
+                    return GroupTxStepOutcome::DrainingForRollback {
+                        remaining_in_wave: self.pending_in_wave.len(),
                     };
                 }
 
-                let moves = self.dispatch_rollback_wave(runtime, 0, now);
-                GroupTxStepOutcome::RollbackDispatched {
-                    rollback_wave_index: 0,
-                    cycle_blocked_count: self.rollback_cycle_blocked_count,
-                    moves,
-                }
+                self.begin_rollback_waves(runtime, ownership, verify_identity, now)
             }
             GroupTxPhase::RollingBack {
                 rollback_wave_index,
@@ -816,6 +967,8 @@ impl ActiveGroupTransaction {
                 }
                 self.pending_rollback_in_wave.remove(&failed_hwnd);
                 self.rollback_had_failure = true;
+                self.rollback_gone_hwnds
+                    .extend(gone_or_replaced_hwnds.iter().copied());
                 self.rollback_quarantined_hwnds
                     .extend(quarantined_hwnds.iter().copied());
                 for (&h, &r) in observed_rects {
@@ -829,29 +982,111 @@ impl ActiveGroupTransaction {
                         remaining_in_wave: self.pending_rollback_in_wave.len(),
                     };
                 }
-                let next_rb = rollback_wave_index + 1;
-                if next_rb < self.rollback_waves.len() {
-                    let moves = self.dispatch_rollback_wave(runtime, next_rb, now);
-                    GroupTxStepOutcome::RollbackDispatched {
-                        rollback_wave_index: next_rb,
-                        cycle_blocked_count: self.rollback_cycle_blocked_count,
-                        moves,
-                    }
-                } else {
-                    self.finalize_rollback_cleanup(runtime, ownership);
-                    self.phase = GroupTxPhase::Failed;
-                    GroupTxStepOutcome::RolledBack {
-                        key: self.key.clone(),
-                        failed_participant_id: self
-                            .failed_participant_id
-                            .clone()
-                            .unwrap_or_default(),
-                    }
-                }
+                self.advance_rollback_waves(
+                    runtime,
+                    ownership,
+                    rollback_wave_index + 1,
+                    &mut verify_identity,
+                    now,
+                )
             }
             GroupTxPhase::Committed | GroupTxPhase::RolledBack | GroupTxPhase::Failed => {
                 GroupTxStepOutcome::StaleOrInactive
             }
+        }
+    }
+
+    fn begin_rollback_waves<FId>(
+        &mut self,
+        runtime: &mut DockRuntime,
+        ownership: &mut DockOwnershipRegistry,
+        mut verify_identity: FId,
+        now: Instant,
+    ) -> GroupTxStepOutcome
+    where
+        FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    {
+        let failed_id = self.failed_participant_id.clone().unwrap_or_default();
+
+        // Filter mutated participants eligible for compensating GroupRollback:
+        // exclude GoneOrReplaced and unresolved quarantined HWNDs.
+        let gone_ref = &self.rollback_gone_hwnds;
+        let quar_ref = &self.rollback_quarantined_hwnds;
+        self.mutated_participants
+            .retain(|m| !gone_ref.contains(&m.hwnd) && !quar_ref.contains(&m.hwnd));
+
+        if self.mutated_participants.is_empty() {
+            self.finalize_rollback_cleanup(runtime, ownership);
+            self.phase = if self.rollback_quarantined_hwnds.is_empty() && !self.rollback_had_failure
+            {
+                GroupTxPhase::RolledBack
+            } else {
+                GroupTxPhase::Failed
+            };
+            return GroupTxStepOutcome::RolledBack {
+                key: self.key.clone(),
+                failed_participant_id: failed_id,
+            };
+        }
+
+        let plan = build_rollback_waves(&self.mutated_participants, &self.rollback_observed_rects);
+        self.rollback_waves = plan.waves;
+        self.rollback_cycle_blocked_count = plan.cycle_blocked.len();
+
+        // Never blindly dispatch cycle-blocked moves into obstructed rects:
+        // quarantine them and preserve their observed occupancy + ownership.
+        if !plan.cycle_blocked.is_empty() {
+            self.rollback_had_failure = true;
+            for &blocked_idx in &plan.cycle_blocked {
+                let m = &self.mutated_participants[blocked_idx];
+                self.rollback_quarantined_hwnds.insert(m.hwnd);
+            }
+        }
+
+        if self.rollback_waves.is_empty() {
+            self.finalize_rollback_cleanup(runtime, ownership);
+            self.phase = GroupTxPhase::Failed;
+            return GroupTxStepOutcome::RolledBack {
+                key: self.key.clone(),
+                failed_participant_id: failed_id,
+            };
+        }
+
+        self.advance_rollback_waves(runtime, ownership, 0, &mut verify_identity, now)
+    }
+
+    fn advance_rollback_waves<FId>(
+        &mut self,
+        runtime: &mut DockRuntime,
+        ownership: &mut DockOwnershipRegistry,
+        mut next_rb: usize,
+        verify_identity: &mut FId,
+        now: Instant,
+    ) -> GroupTxStepOutcome
+    where
+        FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    {
+        while next_rb < self.rollback_waves.len() {
+            let moves =
+                self.dispatch_rollback_wave(runtime, ownership, next_rb, verify_identity, now);
+            if !moves.is_empty() {
+                return GroupTxStepOutcome::RollbackDispatched {
+                    rollback_wave_index: next_rb,
+                    cycle_blocked_count: self.rollback_cycle_blocked_count,
+                    moves,
+                };
+            }
+            next_rb += 1;
+        }
+        self.finalize_rollback_cleanup(runtime, ownership);
+        self.phase = if self.rollback_had_failure || !self.rollback_quarantined_hwnds.is_empty() {
+            GroupTxPhase::Failed
+        } else {
+            GroupTxPhase::RolledBack
+        };
+        GroupTxStepOutcome::RolledBack {
+            key: self.key.clone(),
+            failed_participant_id: self.failed_participant_id.clone().unwrap_or_default(),
         }
     }
 
@@ -919,12 +1154,17 @@ impl ActiveGroupTransaction {
         }
     }
 
-    fn dispatch_rollback_wave(
+    fn dispatch_rollback_wave<FId>(
         &mut self,
         runtime: &mut DockRuntime,
+        ownership: &mut DockOwnershipRegistry,
         rb_wave_index: usize,
+        verify_identity: &mut FId,
         now: Instant,
-    ) -> Vec<PendingMove> {
+    ) -> Vec<PendingMove>
+    where
+        FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    {
         self.phase = GroupTxPhase::RollingBack {
             rollback_wave_index: rb_wave_index,
         };
@@ -936,6 +1176,20 @@ impl ActiveGroupTransaction {
 
         for idx in indices {
             let m = &self.mutated_participants[idx];
+            match verify_identity(&m.identity) {
+                IdentityVerification::Match => {}
+                IdentityVerification::ConfirmedGoneOrReplaced => {
+                    self.rollback_gone_hwnds.insert(m.hwnd);
+                    ownership.release_hwnd(m.hwnd);
+                    continue;
+                }
+                IdentityVerification::QueryFailure => {
+                    self.rollback_had_failure = true;
+                    self.rollback_quarantined_hwnds.insert(m.hwnd);
+                    continue;
+                }
+            }
+
             let rb_tx_id = runtime.next_tx_id();
             let origin_visible = self
                 .rollback_observed_rects
@@ -951,11 +1205,16 @@ impl ActiveGroupTransaction {
                 now,
                 crate::core::dock::DEFAULT_MOVE_MAX_ATTEMPTS,
             )
-            .with_kind(MoveKind::RollbackRestore)
+            .with_kind(MoveKind::GroupRollback)
             .with_expected_state(Some(false), Some(false), m.expected_topmost)
             .with_layout_generation(self.key.layout_generation)
             .with_identity_epoch(m.identity_epoch)
             .with_cross_monitor(m.cross_monitor, now);
+
+            runtime.transaction_identities.insert(
+                (m.hwnd, m.identity_epoch),
+                (m.id.clone(), m.identity.clone()),
+            );
 
             self.pending_rollback_in_wave
                 .insert(m.hwnd, (idx, rb_tx_id));
@@ -974,15 +1233,25 @@ impl ActiveGroupTransaction {
 
 /// Advance any active group transaction tracking `(hwnd, tx_id)` on verified move settlement.
 ///
-/// Removes terminal transactions from `runtime.active_group_transactions` and returns any
-/// next-wave or rollback-wave [`PendingMove`]s that the worker must dispatch immediately.
-pub fn advance_active_group_tx_on_settled(
+/// Enforces `!clamped` and target-rect tolerance, verifies full 5-field identity before
+/// dispatching any next wave or rollback wave, removes terminal transactions from
+/// `runtime.active_group_transactions`, and returns any moves the worker must dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn advance_active_group_tx_on_settled<FId, FObs>(
     runtime: &mut DockRuntime,
     ownership: &mut DockOwnershipRegistry,
     hwnd: isize,
     tx_id: u64,
+    landed: Rect,
+    clamped: bool,
+    verify_identity: FId,
+    observe_rect: FObs,
     now: Instant,
-) -> (bool, Vec<PendingMove>) {
+) -> (bool, Vec<PendingMove>)
+where
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    FObs: FnMut(isize) -> Option<Rect>,
+{
     let target_group = runtime
         .active_group_transactions
         .iter()
@@ -994,7 +1263,17 @@ pub fn advance_active_group_tx_on_settled(
     let Some(mut tx) = runtime.active_group_transactions.remove(&group_id) else {
         return (false, Vec::new());
     };
-    let outcome = tx.record_settled(runtime, ownership, hwnd, tx_id, now);
+    let outcome = tx.record_settled(
+        runtime,
+        ownership,
+        hwnd,
+        tx_id,
+        landed,
+        clamped,
+        verify_identity,
+        observe_rect,
+        now,
+    );
     let moves = match outcome {
         GroupTxStepOutcome::DispatchedNextWave { moves, .. }
         | GroupTxStepOutcome::RollbackDispatched { moves, .. } => moves,
@@ -1008,18 +1287,20 @@ pub fn advance_active_group_tx_on_settled(
 
 /// Advance any active group transaction tracking `(failed_hwnd, tx_id)` on quarantine/cancellation.
 #[allow(clippy::too_many_arguments)]
-pub fn advance_active_group_tx_on_failed<F>(
+pub fn advance_active_group_tx_on_failed<FId, FObs>(
     runtime: &mut DockRuntime,
     ownership: &mut DockOwnershipRegistry,
     failed_hwnd: isize,
     tx_id: u64,
     is_gone: bool,
     is_quarantined: bool,
-    mut observe_rect: F,
+    verify_identity: FId,
+    mut observe_rect: FObs,
     now: Instant,
 ) -> (bool, Vec<PendingMove>)
 where
-    F: FnMut(isize) -> Option<Rect>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    FObs: FnMut(isize) -> Option<Rect>,
 {
     let target_group = runtime
         .active_group_transactions
@@ -1059,6 +1340,7 @@ where
         &gone_set,
         &quarantined_set,
         &observed,
+        verify_identity,
         now,
     );
     let moves = match outcome {
@@ -1072,15 +1354,17 @@ where
 }
 
 /// Handle `IdentityGone` for any active group transaction currently awaiting `hwnd`.
-pub fn handle_active_group_tx_on_identity_gone<F>(
+pub fn handle_active_group_tx_on_identity_gone<FId, FObs>(
     runtime: &mut DockRuntime,
     ownership: &mut DockOwnershipRegistry,
     hwnd: isize,
-    observe_rect: F,
+    verify_identity: FId,
+    observe_rect: FObs,
     now: Instant,
 ) -> (bool, Vec<PendingMove>)
 where
-    F: FnMut(isize) -> Option<Rect>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    FObs: FnMut(isize) -> Option<Rect>,
 {
     let tx_id = runtime
         .active_group_transactions
@@ -1096,6 +1380,7 @@ where
         tx_id,
         true,
         false,
+        verify_identity,
         observe_rect,
         now,
     )

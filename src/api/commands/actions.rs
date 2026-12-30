@@ -61,6 +61,7 @@ pub(super) fn handle_action(
                 return Ok(inactive_result(inner));
             }
             let next_dock = inner.draft.dock.clone();
+            super::validate_dock_for_apply(&next_dock)?;
             reconcile_live_docks_for_config(
                 inner,
                 &ctx.notifier,
@@ -109,15 +110,22 @@ pub(super) fn handle_action(
             inner.reload_from_disk();
             inner.dock_runtime.clear_runtime_overrides();
             let reloaded_dock = inner.draft.dock.clone();
-            reconcile_live_docks_for_config(
-                inner,
-                &ctx.notifier,
-                &ctx.shutdown,
-                &reloaded_dock,
-                true,
-                std::time::Instant::now(),
-                true,
-            );
+            if let Err(e) = reloaded_dock.validate_strict() {
+                inner.log(
+                    "error",
+                    format!("Reloaded dock configuration failed strict validation: {e}"),
+                );
+            } else {
+                reconcile_live_docks_for_config(
+                    inner,
+                    &ctx.notifier,
+                    &ctx.shutdown,
+                    &reloaded_dock,
+                    true,
+                    std::time::Instant::now(),
+                    true,
+                );
+            }
             // every full-state refresh the native side caches (§3.3 step 4).
             sync_native_after_draft_restore(inner, &ctx.notifier);
             inner.log("info", "Reloaded config from disk");
@@ -265,6 +273,7 @@ pub(super) fn handle_action(
                 return ok();
             }
             let next_dock = inner.draft.dock.clone();
+            super::validate_dock_for_apply(&next_dock)?;
             reconcile_live_docks_for_config(
                 inner,
                 &ctx.notifier,

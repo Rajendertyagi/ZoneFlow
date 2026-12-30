@@ -29,14 +29,21 @@ pub use visibility::{
     VisibilityFollowAction, VisibilityFollowState, VisibilityFollowToken,
 };
 
-use crate::core::config::{AppAnchorConfig, DockLength, MakeRoomSplitPrecedence, RelativeGeometry};
+use crate::api::dock::DockRuntime;
+use crate::core::config::{
+    AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockConfig, DockLength, DockPlacement,
+    DockSlotConfig, MakeRoomSplitPrecedence, RelativeGeometry,
+};
 use crate::core::dock::{
-    invert_make_room_thickness, solve_make_room_group, DockOwnershipRegistry,
-    MakeRoomCompanionInput, MakeRoomGroupInput, MakeRoomGroupSolution, ObservedWindowState,
-    PendingMoveQueue, RelativeInvertError, RelativeSolveEnv, RelativeSolveError,
+    invert_make_room_thickness, solve_make_room_group, solve_relative_slot, DockOwnershipRegistry,
+    DockSide, MakeRoomCompanionInput, MakeRoomGroupInput, MakeRoomGroupSolution, MonitorInfo,
+    ObservedWindowState, OccupiedRegion, PendingMove, PendingMoveQueue, RelativeInvertError,
+    RelativeSlotInput, RelativeSolveEnv, RelativeSolveError, ResolvedAnchorKind,
     SuspendedResumeOutcome,
 };
 use crate::core::engine_core::Rect;
+use crate::platform::win32::{IdentityVerification, WindowIdentity};
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Bounded one-shot topology debounce duration (`300 ms`).
@@ -234,4 +241,447 @@ pub fn plan_coupled_make_room_resize(
     .map_err(CoupledResizeError::Solve)?;
 
     Ok((learned_thickness, solution))
+}
+
+/// Live window metadata resolved for a relative anchor or companion slot prior to group dispatch.
+#[derive(Clone, Debug)]
+pub struct ResolvedRelativeWindow {
+    pub identity: WindowIdentity,
+    pub identity_epoch: u64,
+    pub current_rect: Rect,
+    pub origin_monitor: Option<String>,
+}
+
+/// Production relative / Make-Room group reconciliation for Apply / Reload / Toggle paths.
+///
+/// Groups enabled `DockPlacement::Relative` slots by anchor, solves target rectangles using
+/// the pure WP-2 solvers (`solve_make_room_group` / `solve_relative_slot`), verifies full
+/// 5-field `WindowIdentity` via `ActiveGroupTransaction::start`, records each started
+/// transaction in `runtime.active_group_transactions`, and returns all Wave 0 `PendingMove`s
+/// for immediate async dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_relative_groups_for_config<FResAnchor, FResSlot, FId>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    next_dock: &DockConfig,
+    apply_epoch: u64,
+    monitors: &[MonitorInfo],
+    primary_effective_work_area: Option<Rect>,
+    mut resolve_anchor_window: FResAnchor,
+    mut resolve_slot_window: FResSlot,
+    mut verify_identity: FId,
+    now: Instant,
+) -> Vec<PendingMove>
+where
+    FResAnchor: FnMut(&AppAnchorConfig) -> Option<ResolvedRelativeWindow>,
+    FResSlot: FnMut(&DockSlotConfig) -> Option<ResolvedRelativeWindow>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
+    if !next_dock.enabled || runtime.is_dispatch_paused() || monitors.is_empty() {
+        return Vec::new();
+    }
+
+    let primary_raw_work_area = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .map(|m| m.work_area)
+        .or(primary_effective_work_area);
+    let edge_strip_rect = |side: DockSide, extent_px: i32| -> Option<Rect> {
+        let wa = primary_raw_work_area?;
+        let ext = extent_px.max(0);
+        if ext == 0 {
+            return None;
+        }
+        Some(match side {
+            DockSide::Left => Rect {
+                x: wa.x,
+                y: wa.y,
+                w: ext,
+                h: wa.h,
+            },
+            DockSide::Right => Rect {
+                x: wa.x.saturating_add(wa.w).saturating_sub(ext),
+                y: wa.y,
+                w: ext,
+                h: wa.h,
+            },
+            DockSide::Top => Rect {
+                x: wa.x,
+                y: wa.y,
+                w: wa.w,
+                h: ext,
+            },
+            DockSide::Bottom => Rect {
+                x: wa.x,
+                y: wa.y.saturating_add(wa.h).saturating_sub(ext),
+                w: wa.w,
+                h: ext,
+            },
+        })
+    };
+
+    let screen_edge_occupied: Vec<OccupiedRegion> = runtime
+        .committed_reservations
+        .iter()
+        .filter_map(|r| {
+            let rect = runtime
+                .slots
+                .get(&r.slot_id)
+                .and_then(|s| s.last_landed_rect)
+                .or_else(|| edge_strip_rect(r.side, r.extent_px))?;
+            Some(OccupiedRegion {
+                owner_id: r.slot_id.clone(),
+                rect,
+                allow_overlap: false,
+            })
+        })
+        .chain(runtime.occupied_exclusions.iter().filter_map(|(sid, ex)| {
+            let rect = edge_strip_rect(ex.side, ex.extent_px)?;
+            Some(OccupiedRegion {
+                owner_id: sid.clone(),
+                rect,
+                allow_overlap: false,
+            })
+        }))
+        .collect();
+
+    let mut app_groups: BTreeMap<String, Vec<&DockSlotConfig>> = BTreeMap::new();
+    let mut monitor_slots: Vec<&DockSlotConfig> = Vec::new();
+
+    for slot in &next_dock.slots {
+        if !slot.enabled {
+            continue;
+        }
+        if let DockPlacement::Relative { anchor, .. } = &slot.placement {
+            match anchor {
+                DockAnchorRef::App { anchor_id } => {
+                    app_groups.entry(anchor_id.clone()).or_default().push(slot);
+                }
+                DockAnchorRef::Monitor { .. } => {
+                    monitor_slots.push(slot);
+                }
+            }
+        }
+    }
+
+    let mut dispatched_moves = Vec::new();
+    let is_primary_mon = |name: &str| {
+        monitors
+            .iter()
+            .any(|m| m.display_name == name && m.is_primary)
+    };
+
+    // 1. App-anchored groups (MakeRoom and Observe).
+    for (anchor_id, group_slots) in app_groups {
+        if runtime.active_group_transactions.contains_key(&anchor_id) {
+            continue;
+        }
+        let Some(anchor_cfg) = next_dock.app_anchors.iter().find(|a| a.id == anchor_id) else {
+            continue;
+        };
+        let Some(anchor_win) = resolve_anchor_window(anchor_cfg) else {
+            continue;
+        };
+
+        let mut resolved_companions: Vec<(&DockSlotConfig, ResolvedRelativeWindow)> = Vec::new();
+        for slot_cfg in group_slots {
+            if let Some(win) = resolve_slot_window(slot_cfg) {
+                resolved_companions.push((slot_cfg, win));
+            }
+        }
+        if resolved_companions.is_empty() {
+            continue;
+        }
+
+        let group_member_ids: HashSet<&str> = std::iter::once(anchor_id.as_str())
+            .chain(resolved_companions.iter().map(|(s, _)| s.id.as_str()))
+            .collect();
+        let other_relative_occupied: Vec<OccupiedRegion> =
+            all_relative_occupied_regions(&runtime.relative_occupancy)
+                .into_iter()
+                .filter(|r| !group_member_ids.contains(r.owner_id.as_str()))
+                .collect();
+
+        let mut all_occupied = screen_edge_occupied.clone();
+        all_occupied.extend(other_relative_occupied.iter().cloned());
+        let env = RelativeSolveEnv {
+            monitors: monitors.to_vec(),
+            primary_effective_work_area,
+            occupied_regions: all_occupied,
+        };
+
+        let mut participants: Vec<GroupParticipantSpec> = Vec::new();
+        let (prior_env, proposed_env) = match anchor_cfg.mode {
+            AppAnchorMode::MakeRoom => {
+                let comp_inputs: Vec<MakeRoomCompanionInput> = resolved_companions
+                    .iter()
+                    .filter_map(|(s, _)| match &s.placement {
+                        DockPlacement::Relative {
+                            geometry,
+                            destination,
+                            min_width_px,
+                            min_height_px,
+                            ..
+                        } => Some(MakeRoomCompanionInput {
+                            slot_id: s.id.clone(),
+                            geometry: *geometry,
+                            destination: destination.clone(),
+                            min_width_px: *min_width_px,
+                            min_height_px: *min_height_px,
+                        }),
+                        DockPlacement::ScreenEdge => None,
+                    })
+                    .collect();
+                let Ok(sol) = solve_make_room_group(
+                    &MakeRoomGroupInput {
+                        anchor_id: anchor_id.clone(),
+                        accepted_envelope: anchor_win.current_rect,
+                        split_precedence: anchor_cfg.split_precedence,
+                        min_target_width_px: anchor_cfg.min_target_width_px,
+                        min_target_height_px: anchor_cfg.min_target_height_px,
+                        companions: comp_inputs,
+                    },
+                    &env,
+                ) else {
+                    continue;
+                };
+                let target_on_primary = is_primary_mon(&sol.monitor_display_name);
+                let target_cross = anchor_win
+                    .origin_monitor
+                    .as_deref()
+                    .is_some_and(|m| m != sol.monitor_display_name);
+                participants.push(GroupParticipantSpec {
+                    id: anchor_id.clone(),
+                    role: GroupParticipantRole::MakeRoomTarget {
+                        anchor_id: anchor_id.clone(),
+                    },
+                    hwnd: anchor_win.identity.hwnd,
+                    identity: anchor_win.identity.clone(),
+                    identity_epoch: anchor_win.identity_epoch,
+                    pre_tx_rect: anchor_win.current_rect,
+                    pre_tx_accepted_envelope: Some(anchor_win.current_rect),
+                    target_rect: sol.target_interior,
+                    expected_topmost: None,
+                    cross_monitor: target_cross,
+                    on_primary_monitor: target_on_primary,
+                });
+                for comp_sol in &sol.companions {
+                    if let Some((slot_cfg, win)) = resolved_companions
+                        .iter()
+                        .find(|(s, _)| s.id == comp_sol.slot_id)
+                    {
+                        let comp_cross = win
+                            .origin_monitor
+                            .as_deref()
+                            .is_some_and(|m| m != comp_sol.monitor_display_name);
+                        participants.push(GroupParticipantSpec {
+                            id: slot_cfg.id.clone(),
+                            role: GroupParticipantRole::Companion {
+                                slot_id: slot_cfg.id.clone(),
+                                allow_overlap: comp_sol.allow_overlap,
+                            },
+                            hwnd: win.identity.hwnd,
+                            identity: win.identity.clone(),
+                            identity_epoch: win.identity_epoch,
+                            pre_tx_rect: win.current_rect,
+                            pre_tx_accepted_envelope: None,
+                            target_rect: comp_sol.rect,
+                            expected_topmost: if slot_cfg.always_on_top {
+                                Some(true)
+                            } else {
+                                None
+                            },
+                            cross_monitor: comp_cross,
+                            on_primary_monitor: is_primary_mon(&comp_sol.monitor_display_name),
+                        });
+                    }
+                }
+                (Some(anchor_win.current_rect), Some(anchor_win.current_rect))
+            }
+            AppAnchorMode::Observe => {
+                let mut group_env = env;
+                for (slot_cfg, win) in &resolved_companions {
+                    let DockPlacement::Relative {
+                        geometry,
+                        destination,
+                        min_width_px,
+                        min_height_px,
+                        ..
+                    } = &slot_cfg.placement
+                    else {
+                        continue;
+                    };
+                    let Ok(sol) = solve_relative_slot(
+                        &RelativeSlotInput {
+                            slot_id: slot_cfg.id.clone(),
+                            anchor: ResolvedAnchorKind::AppObserve {
+                                anchor_id: anchor_id.clone(),
+                                anchor_rect: anchor_win.current_rect,
+                            },
+                            geometry: *geometry,
+                            destination: destination.clone(),
+                            min_width_px: *min_width_px,
+                            min_height_px: *min_height_px,
+                        },
+                        &group_env,
+                    ) else {
+                        continue;
+                    };
+                    let comp_cross = win
+                        .origin_monitor
+                        .as_deref()
+                        .is_some_and(|m| m != sol.monitor_display_name);
+                    group_env.occupied_regions.push(OccupiedRegion {
+                        owner_id: slot_cfg.id.clone(),
+                        rect: sol.rect,
+                        allow_overlap: sol.allow_overlap,
+                    });
+                    participants.push(GroupParticipantSpec {
+                        id: slot_cfg.id.clone(),
+                        role: GroupParticipantRole::Companion {
+                            slot_id: slot_cfg.id.clone(),
+                            allow_overlap: sol.allow_overlap,
+                        },
+                        hwnd: win.identity.hwnd,
+                        identity: win.identity.clone(),
+                        identity_epoch: win.identity_epoch,
+                        pre_tx_rect: win.current_rect,
+                        pre_tx_accepted_envelope: None,
+                        target_rect: sol.rect,
+                        expected_topmost: if slot_cfg.always_on_top {
+                            Some(true)
+                        } else {
+                            None
+                        },
+                        cross_monitor: comp_cross,
+                        on_primary_monitor: is_primary_mon(&sol.monitor_display_name),
+                    });
+                }
+                (None, None)
+            }
+        };
+
+        if participants.is_empty() {
+            continue;
+        }
+
+        let key = GroupTxKey {
+            group_id: anchor_id.clone(),
+            topology_gen: runtime.topology_gen,
+            layout_generation: 0,
+            apply_epoch,
+        };
+        if let Ok((tx, moves)) = ActiveGroupTransaction::start(
+            runtime,
+            ownership,
+            key,
+            participants,
+            &screen_edge_occupied,
+            &other_relative_occupied,
+            prior_env,
+            proposed_env,
+            &mut verify_identity,
+            now,
+        ) {
+            runtime.active_group_transactions.insert(anchor_id, tx);
+            dispatched_moves.extend(moves);
+        }
+    }
+
+    // 2. Monitor-anchored relative slots.
+    for slot_cfg in monitor_slots {
+        let group_id = format!("monitor_slot:{}", slot_cfg.id);
+        if runtime.active_group_transactions.contains_key(&group_id) {
+            continue;
+        }
+        let DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor { selector },
+            geometry,
+            destination,
+            min_width_px,
+            min_height_px,
+            ..
+        } = &slot_cfg.placement
+        else {
+            continue;
+        };
+        let Some(win) = resolve_slot_window(slot_cfg) else {
+            continue;
+        };
+        let other_relative_occupied: Vec<OccupiedRegion> =
+            all_relative_occupied_regions(&runtime.relative_occupancy)
+                .into_iter()
+                .filter(|r| r.owner_id != slot_cfg.id)
+                .collect();
+        let mut all_occupied = screen_edge_occupied.clone();
+        all_occupied.extend(other_relative_occupied.iter().cloned());
+        let env = RelativeSolveEnv {
+            monitors: monitors.to_vec(),
+            primary_effective_work_area,
+            occupied_regions: all_occupied,
+        };
+        let Ok(sol) = solve_relative_slot(
+            &RelativeSlotInput {
+                slot_id: slot_cfg.id.clone(),
+                anchor: ResolvedAnchorKind::Monitor {
+                    selector: selector.clone(),
+                    on_attach_display_name: win.origin_monitor.clone(),
+                },
+                geometry: *geometry,
+                destination: destination.clone(),
+                min_width_px: *min_width_px,
+                min_height_px: *min_height_px,
+            },
+            &env,
+        ) else {
+            continue;
+        };
+        let cross_monitor = win
+            .origin_monitor
+            .as_deref()
+            .is_some_and(|m| m != sol.monitor_display_name);
+        let participant = GroupParticipantSpec {
+            id: slot_cfg.id.clone(),
+            role: GroupParticipantRole::Companion {
+                slot_id: slot_cfg.id.clone(),
+                allow_overlap: sol.allow_overlap,
+            },
+            hwnd: win.identity.hwnd,
+            identity: win.identity.clone(),
+            identity_epoch: win.identity_epoch,
+            pre_tx_rect: win.current_rect,
+            pre_tx_accepted_envelope: None,
+            target_rect: sol.rect,
+            expected_topmost: if slot_cfg.always_on_top {
+                Some(true)
+            } else {
+                None
+            },
+            cross_monitor,
+            on_primary_monitor: is_primary_mon(&sol.monitor_display_name),
+        };
+        let key = GroupTxKey {
+            group_id: group_id.clone(),
+            topology_gen: runtime.topology_gen,
+            layout_generation: 0,
+            apply_epoch,
+        };
+        if let Ok((tx, moves)) = ActiveGroupTransaction::start(
+            runtime,
+            ownership,
+            key,
+            vec![participant],
+            &screen_edge_occupied,
+            &other_relative_occupied,
+            None,
+            None,
+            &mut verify_identity,
+            now,
+        ) {
+            runtime.active_group_transactions.insert(group_id, tx);
+            dispatched_moves.extend(moves);
+        }
+    }
+
+    dispatched_moves
 }

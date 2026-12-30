@@ -1343,6 +1343,19 @@ impl DockRuntime {
     /// Returns `None` when no dock timers are pending, preserving zero-wakeup
     /// idle parity when docks are unused or settled.
     pub fn next_verify_at(&self) -> Option<Instant> {
+        // While system_suspended or session_locked, the worker pause gate returns
+        // early after suspending expired active moves. Only wake for unexpired
+        // active move deadlines; once all active moves are in SuspendedPendingVerify,
+        // return None for zero-wakeup idle parity.
+        if self.system_suspended || self.session_locked {
+            return self.queue.next_active_deadline();
+        }
+        // While topology_settling debounce is armed, the worker returns early until
+        // settle_at; wake strictly at settle_at instead of spinning on earlier timers.
+        if let Some(ts) = self.topology_settling {
+            return Some(ts.settle_at);
+        }
+
         let mut earliest = self.queue.next_verify_at();
         let mut consider = |candidate: Option<Instant>| {
             if let Some(c) = candidate {
@@ -1366,11 +1379,6 @@ impl DockRuntime {
         }
         for busy in &self.busy_claims {
             consider(Some(busy.next_retry_at.min(busy.deadline)));
-        }
-        if !self.system_suspended && !self.session_locked {
-            if let Some(ts) = self.topology_settling {
-                consider(Some(ts.settle_at));
-            }
         }
         earliest
     }
