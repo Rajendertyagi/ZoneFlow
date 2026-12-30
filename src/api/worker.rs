@@ -682,9 +682,13 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
         let monitors = ops.refresh_monitors();
         if !monitors.is_empty() {
             topology_monitors = Some(monitors);
+            relative_reconcile_needed = true;
+        } else {
+            tracing::warn!(
+                "topology settle refreshed an empty monitor snapshot; skipping relative reconciliation this tick"
+            );
         }
         state_changed = true;
-        relative_reconcile_needed = true;
     }
     if inner.dock_runtime.is_dispatch_paused() {
         return;

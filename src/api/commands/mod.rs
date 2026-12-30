@@ -333,7 +333,7 @@ pub fn handle(
             slot_id,
             expected_draft_rev,
             identity,
-        } => dock::dock_capture_current_position(slot_id, expected_draft_rev, identity, inner),
+        } => dock::dock_capture_current_position(slot_id, expected_draft_rev, identity, inner, ctx),
     }
 }
 

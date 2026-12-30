@@ -1214,6 +1214,7 @@ pub(super) fn dock_capture_current_position(
     expected_draft_rev: Option<u64>,
     identity_dto: WindowIdentityDto,
     inner: &mut Inner,
+    ctx: &CommandContext<'_>,
 ) -> Result<Value, ApiError> {
     if let Some(expected) = expected_draft_rev {
         if expected != inner.draft_rev() {
@@ -1267,9 +1268,9 @@ pub(super) fn dock_capture_current_position(
     let Some(observed_state) = crate::platform::win32::observe_window_state(h) else {
         return Err(bad_request("could not observe target window geometry"));
     };
-    if observed_state.is_iconic || !observed_state.is_visible {
+    if observed_state.is_iconic || !observed_state.is_visible || observed_state.is_zoomed {
         return Err(bad_request(
-            "cannot capture position of a minimized or hidden window",
+            "cannot capture position of a minimized, hidden, or maximized window",
         ));
     }
 
@@ -1278,6 +1279,13 @@ pub(super) fn dock_capture_current_position(
     let monitors = crate::platform::win32::monitors::enumerate_monitors();
     if monitors.is_empty() {
         return Err(ApiError::Internal("no monitors enumerated".into()));
+    }
+    // Safe-failure gate: refuse multi-monitor relative capture if either
+    // `zoneflow-worker` or `zoneflow-native` failed Per-Monitor V2 verification.
+    if monitors.len() > 1 && !inner.effective_dpi_status(&ctx.notifier).is_verified() {
+        return Err(bad_request(
+            "cannot capture multi-monitor relative position: Per-Monitor V2 DPI awareness is unverified",
+        ));
     }
     let occupied_regions = inner.dock_runtime.all_relative_occupied_regions();
     let env = crate::core::dock::RelativeSolveEnv {
