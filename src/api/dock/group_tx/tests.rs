@@ -3528,3 +3528,69 @@ fn m3a_reaudit_p1_min_size_expand_rejects_observe_anchor_and_live_screen_edge() 
         );
     }
 }
+
+#[test]
+fn m3a_full_audit_ambiguous_anchor_stays_pending_apply_until_resolved() {
+    use crate::api::dock::PendingApplyAnchor;
+    use crate::core::config::{AppAnchorConfig, AppAnchorMode, DockAnchorTargetSpec, DockConfig};
+
+    let t0 = Instant::now();
+    let raw = rect(0, 0, 1920, 1080);
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: raw,
+        work_area: raw,
+        is_primary: true,
+    }];
+    let anchor_cfg = AppAnchorConfig {
+        id: "amb_anchor".into(),
+        name: "Ambiguous Anchor".into(),
+        mode: AppAnchorMode::MakeRoom,
+        matcher: DockAnchorTargetSpec {
+            exe_path: "editor.exe".into(),
+            ..DockAnchorTargetSpec::default()
+        },
+        ..AppAnchorConfig::default()
+    };
+    let dock_cfg = DockConfig {
+        enabled: true,
+        app_anchors: vec![anchor_cfg.clone()],
+        ..DockConfig::default()
+    };
+
+    let mut rt = DockRuntime::default();
+    let mut own = DockOwnershipRegistry::new();
+    rt.apply_epoch = 4;
+    rt.pending_apply_anchors.insert(
+        "amb_anchor".into(),
+        PendingApplyAnchor {
+            apply_epoch: 4,
+            originating_tx_id: 0,
+            config: anchor_cfg,
+        },
+    );
+    rt.anchor_ambiguous_candidates
+        .insert("amb_anchor".into(), vec![ident(9301), ident(9302)]);
+
+    let _ = reconcile_relative_groups_for_config(
+        &mut rt,
+        &mut own,
+        &dock_cfg,
+        4,
+        &monitors,
+        Some(raw),
+        |_| None,
+        |_| None,
+        |_| IdentityVerification::Match,
+        t0,
+    );
+
+    assert!(
+        rt.pending_apply_anchors.contains_key("amb_anchor"),
+        "ambiguous App Anchor must NOT be prematurely promoted out of pending_apply_anchors"
+    );
+    assert!(
+        !rt.applied_dock_anchors.contains_key("amb_anchor"),
+        "ambiguous App Anchor must NOT be promoted into applied_dock_anchors without verification"
+    );
+}

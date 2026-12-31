@@ -1865,7 +1865,12 @@ fn initialize_dock_startup_with<O: DockWorkerOps>(
                     .active_group_transactions
                     .values()
                     .any(|tx| tx.participants.iter().any(|p| p.id == slot_cfg.id));
-            if bound_or_active {
+            let suppressed_or_quarantined =
+                inner.dock_runtime.slots.get(&slot_cfg.id).is_some_and(|s| {
+                    s.auto_reattach_suppressed
+                        || s.status == super::dock::DockSlotStatus::Quarantined
+                });
+            if bound_or_active || suppressed_or_quarantined {
                 continue;
             }
             // Verify zero matching windows exist before launching so blocked/ambiguous/
@@ -10816,6 +10821,149 @@ mod tests {
         assert!(
             ops.launched_slots.is_empty(),
             "startup must NOT launch a duplicate app when a matching window already exists but docking is blocked"
+        );
+    }
+
+    #[test]
+    fn m3a_full_audit_suppressed_relative_slot_not_launched_at_startup() {
+        use crate::core::config::{
+            DockAnchorRef, DockLength, DockPlacement, DockSlotConfig, DockTargetSpec,
+            EdgeAlignment, EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination,
+            RelativeGeometry,
+        };
+        use crate::core::dock::DockSide;
+        use crate::core::engine_core::Rect;
+        use std::sync::OnceLock;
+
+        struct SuppressedRelOps {
+            launched_slots: Vec<String>,
+        }
+
+        impl DockWorkerOps for SuppressedRelOps {
+            fn observe(&self, _hwnd: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+            fn verify_identity(
+                &self,
+                _id: &crate::platform::win32::WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &crate::core::dock::PendingMove,
+                _original_state: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: Rect,
+                _expected_topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _original_state: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
+            fn scan_startup_slot(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                _slot_id: &str,
+                _now: Instant,
+            ) -> super::super::commands::DockScanSlotOutcome {
+                // Suppressed slots are skipped by `is_slot_match_eligible`, yielding NoMatch.
+                super::super::commands::DockScanSlotOutcome::NoMatch
+            }
+            fn launch_dock_slot(&mut self, slot: &DockSlotConfig) -> Result<(), String> {
+                self.launched_slots.push(slot.id.clone());
+                Ok(())
+            }
+            fn reconcile_relative_groups(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                _now: Instant,
+            ) {
+            }
+        }
+
+        let mut cfg = default_config();
+        cfg.dock.enabled = true;
+        let slot_cfg = DockSlotConfig {
+            id: "rel-suppressed".into(),
+            enabled: true,
+            auto_launch_on_startup: true,
+            auto_reattach: false,
+            target: DockTargetSpec {
+                exe_path: "suppressed.exe".into(),
+                ..DockTargetSpec::default()
+            },
+            placement: DockPlacement::Relative {
+                anchor: DockAnchorRef::Monitor {
+                    selector: MonitorSelector::Primary,
+                },
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Right,
+                    relation: EdgeRelation::Inside,
+                    thickness: DockLength::Px(260),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Start,
+                    along_offset: Default::default(),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::default(),
+                on_anchor_maximize: Default::default(),
+                hide_with_target: Default::default(),
+                min_width_px: 100,
+                min_height_px: 100,
+            },
+            ..DockSlotConfig::default()
+        };
+        cfg.dock.slots.push(slot_cfg.clone());
+        let mut inner = Inner::new(cfg.clone());
+        inner.dock_runtime.applied_dock_global.enabled = true;
+        inner
+            .dock_runtime
+            .applied_dock_slots
+            .insert(slot_cfg.id.clone(), slot_cfg.clone());
+        let _ = inner
+            .dock_runtime
+            .ensure_slot_and_request(&slot_cfg, inner.raw_work_area());
+        inner
+            .dock_runtime
+            .slots
+            .get_mut("rel-suppressed")
+            .unwrap()
+            .auto_reattach_suppressed = true;
+
+        let mut ops = SuppressedRelOps {
+            launched_slots: Vec::new(),
+        };
+        let queue = Arc::new(NativeQueue::new());
+        let hwnd_lock = Arc::new(OnceLock::new());
+        let notifier = NativeNotifier::new(queue.clone(), hwnd_lock.clone());
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            hwnd_lock,
+            tokio::sync::watch::Sender::new(false),
+        );
+
+        initialize_dock_startup_with(&mut inner, &notifier, &shutdown, Instant::now(), &mut ops);
+
+        assert!(
+            ops.launched_slots.is_empty(),
+            "suppressed/released Relative slot must NEVER be auto-launched"
         );
     }
 }

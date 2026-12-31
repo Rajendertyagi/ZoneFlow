@@ -588,26 +588,39 @@ pub(super) fn dock_retry_slot(
                 .values()
                 .any(|tx| tx.participants.iter().any(|p| p.id == slot_id));
         if !bound_or_active && slot_cfg.auto_launch_on_startup {
-            match crate::platform::win32::launch_dock_target(&slot_cfg.target) {
-                Ok(()) => {
-                    if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
-                        rt.startup_match_deadline =
-                            Some(now + crate::api::dock::STARTUP_MATCH_DEADLINE);
+            let scan_outcome = scan_existing_windows_for_dock_detailed(
+                inner,
+                &ctx.notifier,
+                &ctx.shutdown,
+                &match_cfg,
+                Some(&slot_id),
+                now,
+                true,
+            )
+            .remove(&slot_id)
+            .unwrap_or(DockScanSlotOutcome::NoMatch);
+            if scan_outcome == DockScanSlotOutcome::NoMatch {
+                match crate::platform::win32::launch_dock_target(&slot_cfg.target) {
+                    Ok(()) => {
+                        if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
+                            rt.startup_match_deadline =
+                                Some(now + crate::api::dock::STARTUP_MATCH_DEADLINE);
+                        }
+                        super::reconcile_relative_groups_prod(
+                            inner,
+                            &ctx.notifier,
+                            &ctx.shutdown,
+                            &match_cfg,
+                            apply_epoch,
+                            now,
+                        );
                     }
-                    super::reconcile_relative_groups_prod(
-                        inner,
-                        &ctx.notifier,
-                        &ctx.shutdown,
-                        &match_cfg,
-                        apply_epoch,
-                        now,
-                    );
-                }
-                Err(e) => {
-                    if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
-                        rt.last_error = Some(e.clone());
+                    Err(e) => {
+                        if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
+                            rt.last_error = Some(e.clone());
+                        }
+                        return Err(bad_request(format!("launch failed: {e}")));
                     }
-                    return Err(bad_request(format!("launch failed: {e}")));
                 }
             }
         }

@@ -1937,8 +1937,14 @@ pub(crate) fn reconcile_live_docks_for_config(
                 }
                 let mut launch_failed = false;
                 let mut post_launch_outcome = DockScanSlotOutcome::NoMatch;
+                let suppressed_or_quarantined =
+                    inner.dock_runtime.slots.get(&slot_cfg.id).is_some_and(|s| {
+                        s.auto_reattach_suppressed
+                            || s.status == crate::api::dock::DockSlotStatus::Quarantined
+                    });
                 if allow_launch
                     && slot_cfg.auto_launch_on_startup
+                    && !suppressed_or_quarantined
                     && scan_outcome == DockScanSlotOutcome::NoMatch
                 {
                     match crate::platform::win32::launch_dock_target(&slot_cfg.target) {
@@ -2040,7 +2046,12 @@ pub(crate) fn reconcile_live_docks_for_config(
                         .active_group_transactions
                         .values()
                         .any(|tx| tx.participants.iter().any(|p| p.id == slot_cfg.id));
-                if bound_or_active {
+                let suppressed_or_quarantined =
+                    inner.dock_runtime.slots.get(&slot_cfg.id).is_some_and(|s| {
+                        s.auto_reattach_suppressed
+                            || s.status == crate::api::dock::DockSlotStatus::Quarantined
+                    });
+                if bound_or_active || suppressed_or_quarantined {
                     continue;
                 }
                 let scan_outcome = scan_existing_windows_for_dock_detailed(

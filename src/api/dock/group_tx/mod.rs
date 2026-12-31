@@ -937,6 +937,9 @@ where
                 || failed_anchor_ids.contains(&anchor_cfg.id)
                 || deferred_anchor_ids.contains(&anchor_cfg.id)
                 || runtime
+                    .anchor_ambiguous_candidates
+                    .contains_key(&anchor_cfg.id)
+                || runtime
                     .relative_bindings
                     .get(&anchor_cfg.id)
                     .is_some_and(|b| runtime.is_hwnd_restoring(b.hwnd))
