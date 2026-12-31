@@ -107,6 +107,9 @@ impl PickerState {
         } else if win.matches_slot_target {
             meta_parts.push("Matches target".to_string());
         }
+        if win.matches_anchor_target {
+            meta_parts.push("Matches anchor".to_string());
+        }
         let title = if win.title.trim().is_empty() {
             format!("(Untitled · {exe_base})")
         } else {

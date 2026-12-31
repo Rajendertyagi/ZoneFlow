@@ -877,40 +877,22 @@ impl PickerState {
                                 );
                             }
                             PickerTarget::DockAnchorLiveWindow(anchor_id) => {
-                                let (win, current_anchor, draft_rev) = {
-                                    let p = this_assign.read(cx);
-                                    let snap = p.app_store.read(cx).snapshot.clone();
-                                    let rev = snap.as_ref().map(|s| s.draft_rev);
-                                    let anchor = snap.as_ref().and_then(|s| {
-                                        s.draft
-                                            .dock
-                                            .app_anchors
-                                            .iter()
-                                            .find(|a| a.id == *anchor_id)
-                                            .cloned()
-                                    });
-                                    (p.selected_window.clone(), anchor, rev)
-                                };
-                                let (Some(win), Some(mut anchor)) = (win, current_anchor) else {
+                                let win = this_assign.read(cx).selected_window.clone();
+                                let Some(win) = win else {
                                     return;
                                 };
-                                anchor.matcher.exe_path = win.exe_path;
-                                anchor.matcher.class_name =
-                                    (!win.identity.class_name.trim().is_empty())
-                                        .then_some(win.identity.class_name);
-                                anchor.matcher.title_contains = None;
                                 let close_target = this_assign.clone();
                                 crate::gui::commands::run_command_capture(
                                     cx,
-                                    CommandPayload::DockAnchorUpdate {
-                                        anchor: Box::new(anchor),
-                                        expected_draft_rev: draft_rev,
+                                    CommandPayload::DockAttachAnchor {
+                                        anchor_id: anchor_id.clone(),
+                                        identity: win.identity,
                                     },
                                     move |app, res| {
                                         if let Err(e) = res {
                                             crate::gui::commands::push_error(
                                                 app,
-                                                &format!("anchor live window update failed: {e}"),
+                                                &format!("anchor live window attach failed: {e}"),
                                             );
                                         } else {
                                             close_target.update(app, |p, cx| p.close(cx));

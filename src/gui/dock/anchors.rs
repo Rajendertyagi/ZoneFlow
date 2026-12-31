@@ -10,11 +10,11 @@ use crate::core::config::{
 };
 use crate::core::contracts::dto::{DockAnchorRuntimeDto, DockAnchorStatusDto};
 
-/// Create a new default `AppAnchorConfig` with a unique draft ID.
+/// Create a new default `AppAnchorConfig`, delegating unique ID allocation to the backend.
 pub(crate) fn dispatch_create_default_anchor(existing_count: usize, cx: &mut App) {
     let idx = existing_count + 1;
     let anchor = AppAnchorConfig {
-        id: format!("anchor-{idx}"),
+        id: String::new(),
         name: format!("App Anchor {idx}"),
         mode: AppAnchorMode::Observe,
         ..AppAnchorConfig::default()
@@ -42,6 +42,56 @@ pub(crate) fn dispatch_anchor_update(anchor: AppAnchorConfig, draft_rev: u64, cx
         |app, res| {
             if let Err(e) = res {
                 push_error(app, &format!("Update anchor failed: {e}"));
+            }
+        },
+    );
+}
+
+fn dispatch_attach_anchor(anchor_id: String, identity: WindowIdentityDto, cx: &mut App) {
+    run_command_capture(
+        cx,
+        CommandPayload::DockAttachAnchor {
+            anchor_id,
+            identity,
+        },
+        |app, res| {
+            if let Err(e) = res {
+                push_error(app, &format!("Attach anchor failed: {e}"));
+            }
+        },
+    );
+}
+
+/// Sequentially normalize referencing slots with mandatory `expected_draft_rev`
+/// on every mutation, stopping immediately if any revision check fails.
+fn dispatch_normalize_slots_sequenced(
+    mut queue: std::collections::VecDeque<(String, DockPlacement)>,
+    expected_rev: u64,
+    cx: &mut App,
+) {
+    let Some((slot_id, placement)) = queue.pop_front() else {
+        return;
+    };
+    run_command_capture(
+        cx,
+        CommandPayload::DockSlotPatch {
+            id: slot_id,
+            expected_draft_rev: Some(expected_rev),
+            patch: Box::new(DockSlotPatchDto {
+                placement: Some(placement),
+                ..DockSlotPatchDto::default()
+            }),
+        },
+        move |app, res| match res {
+            Ok(val) => {
+                let next_rev = val
+                    .get("draft_rev")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(expected_rev + 1);
+                dispatch_normalize_slots_sequenced(queue, next_rev, app);
+            }
+            Err(e) => {
+                push_error(app, &format!("Normalize referencing slot failed: {e}"));
             }
         },
     );
@@ -323,29 +373,6 @@ fn render_anchor_card(
             let this_confirm = this.clone();
             let del_id = anchor_id.clone();
             let target_id_opt = chosen_id.clone();
-            let slots_to_norm: Vec<(String, DockPlacement)> = chosen_anchor
-                .map(|target_a| {
-                    referencing_slots
-                        .iter()
-                        .filter(|s| {
-                            !placement::placement_compatible_with_anchor_mode(
-                                &s.placement,
-                                target_a.mode,
-                            )
-                        })
-                        .map(|s| {
-                            (
-                                s.id.clone(),
-                                placement::normalize_placement_for_anchor_mode(
-                                    &s.placement,
-                                    &target_a.id,
-                                    target_a.mode,
-                                ),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
 
             let mut chooser = div()
                 .v_flex()
@@ -361,7 +388,7 @@ fn render_anchor_card(
             if incompatible_count > 0 {
                 chooser = chooser.child(
                     Label::new(format!(
-                        "{incompatible_count} slot(s) will be normalized to match the target anchor's mode."
+                        "{incompatible_count} slot(s) will need normalization on the target anchor after reassignment."
                     ))
                     .text_color(cx.theme().warning),
                 );
@@ -381,7 +408,6 @@ fn render_anchor_card(
                                     return;
                                 };
                                 let this_done = this_confirm.clone();
-                                let norms = slots_to_norm.clone();
                                 run_command_capture(
                                     cx,
                                     CommandPayload::DockAnchorDelete {
@@ -395,17 +421,6 @@ fn render_anchor_card(
                                                 s.pending_anchor_delete = None;
                                                 cx.notify();
                                             });
-                                            for (sid, norm_p) in norms {
-                                                dispatch_slot_patch(
-                                                    sid,
-                                                    None,
-                                                    DockSlotPatchDto {
-                                                        placement: Some(norm_p),
-                                                        ..DockSlotPatchDto::default()
-                                                    },
-                                                    app,
-                                                );
-                                            }
                                         }
                                         Err(e) => {
                                             push_error(app, &format!("Delete anchor failed: {e}"));
@@ -430,6 +445,102 @@ fn render_anchor_card(
         }
     }
 
+    // Inline Ambiguous candidate picker for anchor disambiguation
+    if let Some(r) = rt {
+        if r.status == DockAnchorStatusDto::Ambiguous && !r.ambiguous_candidates.is_empty() {
+            let mut cand_buttons: Vec<AnyElement> = Vec::new();
+            for (ci, cand) in r.ambiguous_candidates.iter().enumerate() {
+                let aid = anchor_id.clone();
+                let ident = cand.identity.clone();
+                let label = if cand.title.trim().is_empty() {
+                    format!("HWND 0x{:X} ({})", cand.identity.hwnd, cand.exe_path)
+                } else {
+                    format!("{} (0x{:X})", cand.title, cand.identity.hwnd)
+                };
+                cand_buttons.push(
+                    Button::new(format!("dock-anchor-ambig-{anchor_id}-{ci}"))
+                        .label(label)
+                        .small()
+                        .disabled(cand.is_elevated)
+                        .on_click(move |_, _, cx| {
+                            dispatch_attach_anchor(aid.clone(), ident.clone(), cx);
+                        })
+                        .into_any_element(),
+                );
+            }
+            rows.push(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().warning)
+                    .child(
+                        Label::new("Multiple matching windows — select one to bind anchor:")
+                            .font_semibold(),
+                    )
+                    .child(div().h_flex().flex_wrap().gap_2().children(cand_buttons))
+                    .into_any_element(),
+            );
+        }
+    }
+
+    // Explicit incompatibility warning + manual normalize action for referencing slots
+    let current_incompat: Vec<(String, DockPlacement)> = referencing_slots
+        .iter()
+        .filter(|s| !placement::placement_compatible_with_anchor_mode(&s.placement, anchor.mode))
+        .map(|s| {
+            (
+                s.id.clone(),
+                placement::normalize_placement_for_anchor_mode(
+                    &s.placement,
+                    &anchor.id,
+                    anchor.mode,
+                ),
+            )
+        })
+        .collect();
+    if !current_incompat.is_empty() {
+        let count = current_incompat.len();
+        let mode_label = match anchor.mode {
+            AppAnchorMode::Observe => "Observe",
+            AppAnchorMode::MakeRoom => "Make-Room",
+        };
+        let to_normalize = current_incompat;
+        rows.push(
+            div()
+                .h_flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().warning)
+                .child(
+                    Label::new(format!(
+                        "{count} referencing slot(s) have placement incompatible with {mode_label} mode."
+                    ))
+                    .text_color(cx.theme().warning),
+                )
+                .child(
+                    Button::new(format!("dock-anchor-normalize-{anchor_id}"))
+                        .label("Normalize referencing slots")
+                        .small()
+                        .on_click(move |_, _, cx| {
+                            dispatch_normalize_slots_sequenced(
+                                std::collections::VecDeque::from(to_normalize.clone()),
+                                draft_rev,
+                                cx,
+                            );
+                        }),
+                )
+                .into_any_element(),
+        );
+    }
+
     // Target picker buttons + Mode toggle
     {
         let aid_t = anchor_id.clone();
@@ -439,6 +550,8 @@ fn render_anchor_card(
         let p_w = picker.clone();
         let e_w = editor_store.clone();
 
+        let is_obs = anchor.mode == AppAnchorMode::Observe;
+        let is_mr = anchor.mode == AppAnchorMode::MakeRoom;
         let anchor_obs = {
             let mut a = anchor.clone();
             a.mode = AppAnchorMode::Observe;
@@ -449,45 +562,6 @@ fn render_anchor_card(
             a.mode = AppAnchorMode::MakeRoom;
             a
         };
-
-        let obs_incompat: Vec<(String, DockPlacement)> = referencing_slots
-            .iter()
-            .filter(|s| {
-                !placement::placement_compatible_with_anchor_mode(
-                    &s.placement,
-                    AppAnchorMode::Observe,
-                )
-            })
-            .map(|s| {
-                (
-                    s.id.clone(),
-                    placement::normalize_placement_for_anchor_mode(
-                        &s.placement,
-                        &anchor.id,
-                        AppAnchorMode::Observe,
-                    ),
-                )
-            })
-            .collect();
-        let mr_incompat: Vec<(String, DockPlacement)> = referencing_slots
-            .iter()
-            .filter(|s| {
-                !placement::placement_compatible_with_anchor_mode(
-                    &s.placement,
-                    AppAnchorMode::MakeRoom,
-                )
-            })
-            .map(|s| {
-                (
-                    s.id.clone(),
-                    placement::normalize_placement_for_anchor_mode(
-                        &s.placement,
-                        &anchor.id,
-                        AppAnchorMode::MakeRoom,
-                    ),
-                )
-            })
-            .collect();
 
         rows.push(
             div()
@@ -526,78 +600,29 @@ fn render_anchor_card(
                     Button::new(format!("dock-anchor-mode-obs-{anchor_id}"))
                         .label("Observe")
                         .small()
-                        .selected(anchor.mode == AppAnchorMode::Observe)
+                        .selected(is_obs)
                         .on_click(move |_, _, cx| {
-                            if anchor_obs.mode != AppAnchorMode::Observe {
-                                return;
+                            if !is_obs {
+                                dispatch_anchor_update(anchor_obs.clone(), draft_rev, cx);
                             }
-                            let norms = obs_incompat.clone();
-                            run_command_capture(
-                                cx,
-                                CommandPayload::DockAnchorUpdate {
-                                    anchor: Box::new(anchor_obs.clone()),
-                                    expected_draft_rev: Some(draft_rev),
-                                },
-                                move |app, res| match res {
-                                    Ok(_) => {
-                                        for (sid, norm_p) in norms {
-                                            dispatch_slot_patch(
-                                                sid,
-                                                None,
-                                                DockSlotPatchDto {
-                                                    placement: Some(norm_p),
-                                                    ..DockSlotPatchDto::default()
-                                                },
-                                                app,
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        push_error(app, &format!("Update anchor failed: {e}"));
-                                    }
-                                },
-                            );
                         }),
                 )
                 .child(
                     Button::new(format!("dock-anchor-mode-mr-{anchor_id}"))
                         .label("Make-Room")
                         .small()
-                        .selected(anchor.mode == AppAnchorMode::MakeRoom)
+                        .selected(is_mr)
                         .on_click(move |_, _, cx| {
-                            let norms = mr_incompat.clone();
-                            run_command_capture(
-                                cx,
-                                CommandPayload::DockAnchorUpdate {
-                                    anchor: Box::new(anchor_mr.clone()),
-                                    expected_draft_rev: Some(draft_rev),
-                                },
-                                move |app, res| match res {
-                                    Ok(_) => {
-                                        for (sid, norm_p) in norms {
-                                            dispatch_slot_patch(
-                                                sid,
-                                                None,
-                                                DockSlotPatchDto {
-                                                    placement: Some(norm_p),
-                                                    ..DockSlotPatchDto::default()
-                                                },
-                                                app,
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        push_error(app, &format!("Update anchor failed: {e}"));
-                                    }
-                                },
-                            );
+                            if !is_mr {
+                                dispatch_anchor_update(anchor_mr.clone(), draft_rev, cx);
+                            }
                         }),
                 )
                 .into_any_element(),
         );
     }
 
-    // Make-Room specific controls
+    // Make-Room specific controls (split precedence + editable min target W × H)
     if anchor.mode == AppAnchorMode::MakeRoom {
         let a_tb = {
             let mut a = anchor.clone();
@@ -609,44 +634,65 @@ fn render_anchor_card(
             a.split_precedence = MakeRoomSplitPrecedence::LeftRightFirst;
             a
         };
-        rows.push(
-            div()
-                .h_flex()
-                .flex_wrap()
-                .items_center()
-                .gap_3()
-                .child(Label::new("Split:"))
+        let mut mr_row = div()
+            .h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Label::new("Split:"))
+            .child(
+                Button::new(format!("dock-anchor-split-tb-{anchor_id}"))
+                    .label("Top/Bottom First")
+                    .small()
+                    .selected(anchor.split_precedence == MakeRoomSplitPrecedence::TopBottomFirst)
+                    .on_click(move |_, _, cx| {
+                        dispatch_anchor_update(a_tb.clone(), draft_rev, cx);
+                    }),
+            )
+            .child(
+                Button::new(format!("dock-anchor-split-lr-{anchor_id}"))
+                    .label("Left/Right First")
+                    .small()
+                    .selected(anchor.split_precedence == MakeRoomSplitPrecedence::LeftRightFirst)
+                    .on_click(move |_, _, cx| {
+                        dispatch_anchor_update(a_lr.clone(), draft_rev, cx);
+                    }),
+            );
+        if let Some(inputs) = state.anchor_inputs.get(&anchor.id) {
+            let base_anchor = anchor.clone();
+            let min_w_in = inputs.min_target_width_px.clone();
+            let min_h_in = inputs.min_target_height_px.clone();
+            mr_row = mr_row
+                .child(Label::new("Min target:"))
                 .child(
-                    Button::new(format!("dock-anchor-split-tb-{anchor_id}"))
-                        .label("Top/Bottom First")
+                    div()
+                        .w(px(72.0))
+                        .child(Input::new(&inputs.min_target_width_px)),
+                )
+                .child(Label::new("×"))
+                .child(
+                    div()
+                        .w(px(72.0))
+                        .child(Input::new(&inputs.min_target_height_px)),
+                )
+                .child(Label::new("px").text_color(cx.theme().muted_foreground))
+                .child(
+                    Button::new(format!("dock-anchor-min-size-{anchor_id}"))
+                        .label("Apply")
                         .small()
-                        .selected(
-                            anchor.split_precedence == MakeRoomSplitPrecedence::TopBottomFirst,
-                        )
                         .on_click(move |_, _, cx| {
-                            dispatch_anchor_update(a_tb.clone(), draft_rev, cx);
+                            let mut a = base_anchor.clone();
+                            if let Ok(w) = min_w_in.read(cx).value().trim().parse::<i32>() {
+                                a.min_target_width_px = w;
+                            }
+                            if let Ok(h) = min_h_in.read(cx).value().trim().parse::<i32>() {
+                                a.min_target_height_px = h;
+                            }
+                            dispatch_anchor_update(a, draft_rev, cx);
                         }),
-                )
-                .child(
-                    Button::new(format!("dock-anchor-split-lr-{anchor_id}"))
-                        .label("Left/Right First")
-                        .small()
-                        .selected(
-                            anchor.split_precedence == MakeRoomSplitPrecedence::LeftRightFirst,
-                        )
-                        .on_click(move |_, _, cx| {
-                            dispatch_anchor_update(a_lr.clone(), draft_rev, cx);
-                        }),
-                )
-                .child(
-                    Label::new(format!(
-                        "Min target: {}×{} px",
-                        anchor.min_target_width_px, anchor.min_target_height_px
-                    ))
-                    .text_color(cx.theme().muted_foreground),
-                )
-                .into_any_element(),
-        );
+                );
+        }
+        rows.push(mr_row.into_any_element());
     }
 
     // Buffered text fields (signature-gated) + Update Anchor button
@@ -656,6 +702,8 @@ fn render_anchor_card(
         let exe_in = inputs.exe_path.clone();
         let title_in = inputs.title_contains.clone();
         let cls_in = inputs.class_name.clone();
+        let min_w_in = inputs.min_target_width_px.clone();
+        let min_h_in = inputs.min_target_height_px.clone();
         rows.push(
             div()
                 .h_flex()
@@ -681,6 +729,12 @@ fn render_anchor_card(
                             a.matcher.title_contains = (!title.is_empty()).then_some(title);
                             let cls = cls_in.read(cx).value().trim().to_string();
                             a.matcher.class_name = (!cls.is_empty()).then_some(cls);
+                            if let Ok(w) = min_w_in.read(cx).value().trim().parse::<i32>() {
+                                a.min_target_width_px = w;
+                            }
+                            if let Ok(h) = min_h_in.read(cx).value().trim().parse::<i32>() {
+                                a.min_target_height_px = h;
+                            }
                             dispatch_anchor_update(a, draft_rev, cx);
                         }),
                 )

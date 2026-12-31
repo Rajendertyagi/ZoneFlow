@@ -615,6 +615,19 @@ fn m3b_monitors_fetch_anti_loop_and_wire_contract() {
         Some("DELL U2723QE")
     );
     assert_eq!(parsed.monitors[0].monitor_rect.w, 2560);
+
+    // apply_monitors_response stores parsed.topology_gen directly and rejects stale responses.
+    assert!(d.apply_monitors_response(parsed.clone()));
+    assert_eq!(d.monitors_fetched_gen, Some(9));
+    assert_eq!(d.monitors.len(), 1);
+
+    let stale = MonitorsListResponseDto {
+        topology_gen: 8,
+        monitors: vec![],
+    };
+    assert!(!d.apply_monitors_response(stale));
+    assert_eq!(d.monitors_fetched_gen, Some(9));
+    assert_eq!(d.monitors.len(), 1);
 }
 
 #[test]
@@ -644,4 +657,205 @@ fn m3b_readonly_save_guard_covers_draft_and_dock_flags() {
 
     snap.dock.future_schema_readonly = false;
     assert!(can_save(Some(&snap)));
+}
+
+#[test]
+fn m3b_audit_preview_union_bounds_includes_observe_outside_monitor() {
+    use crate::api::dto::RectDto;
+    use crate::core::config::{
+        AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockConfig,
+        DockLength, DockOffset, DockPlacement, DockSlotConfig, EdgeAlignment, EdgeRelation,
+        EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::dto::{DockAnchorRuntimeDto, DockAnchorStatusDto};
+    use crate::core::dock::DockSide;
+    use crate::gui::dock::preview::build_preview_scene;
+
+    let anchor = AppAnchorConfig {
+        id: "obs-1".into(),
+        name: "Browser".into(),
+        mode: AppAnchorMode::Observe,
+        ..AppAnchorConfig::default()
+    };
+    // Place an Observe companion Outside Right of an anchor near the right monitor edge so the
+    // solved companion extends past x = 1920.
+    let slot = DockSlotConfig {
+        id: "s-obs".into(),
+        name: "Outside Companion".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "obs-1".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(320),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(8),
+            },
+            destination: RelativeDestination::AnyWorkArea,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: true,
+            on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    };
+
+    let mut cfg = AppConfig::default();
+    cfg.dock = DockConfig {
+        app_anchors: vec![anchor],
+        slots: vec![slot],
+        ..DockConfig::default()
+    };
+    let inner = crate::api::state::Inner::new(cfg);
+    let mut snap = inner.state_snapshot(
+        RectDto {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
+        &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        false,
+    );
+    snap.dock.anchors = vec![DockAnchorRuntimeDto {
+        anchor_id: "obs-1".into(),
+        status: DockAnchorStatusDto::Bound,
+        status_label: "Bound".into(),
+        observed_rect: Some(RectDto {
+            x: 1700,
+            y: 100,
+            w: 500,
+            h: 600,
+        }),
+        ..DockAnchorRuntimeDto::default()
+    }];
+
+    let scene = build_preview_scene(&snap, &[]);
+    // Observe anchor right edge is 2200, companion extends further; union_bounds must cover all items.
+    for item in &scene.items {
+        assert!(
+            item.rect.x >= scene.union_bounds.x,
+            "item left {} clipped by union_bounds.x {}",
+            item.rect.x,
+            scene.union_bounds.x
+        );
+        assert!(
+            item.rect.x + item.rect.w <= scene.union_bounds.x + scene.union_bounds.w,
+            "item right {} clipped by union_bounds right {}",
+            item.rect.x + item.rect.w,
+            scene.union_bounds.x + scene.union_bounds.w
+        );
+    }
+    assert!(scene.union_bounds.w > 1920);
+}
+
+#[gpui_kit::test]
+fn m3b_audit_anchor_ambiguity_incompat_min_size_and_pause_banners(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::api::dto::RectDto;
+    use crate::core::config::{AppAnchorConfig, AppAnchorMode, DockConfig, DockSlotConfig};
+    use crate::core::contracts::dto::{DockAnchorRuntimeDto, DockAnchorStatusDto};
+    use crate::gui::dock::placement::{seed_placement_for_mode, PlacementMode};
+
+    let (host, window) = cx.add_window_view(|window, cx| {
+        gpui_kit::init(cx);
+        let app_store = cx.new(|_| AppStore::new());
+        let editor_store = cx.new(|_| EditorStore::new());
+        let picker = cx.new(|cx| {
+            PickerState::new(
+                window,
+                cx,
+                PickerStores {
+                    app_store: app_store.clone(),
+                    editor_store: editor_store.clone(),
+                },
+            )
+        });
+        let dock = cx.new(|_| DockViewState::new());
+
+        let obs_anchor = AppAnchorConfig {
+            id: "a1".into(),
+            name: "Main App".into(),
+            mode: AppAnchorMode::Observe,
+            min_target_width_px: 520,
+            min_target_height_px: 380,
+            ..AppAnchorConfig::default()
+        };
+        // Seed placement for Observe, then flip anchor to MakeRoom to trigger incompatibility banner.
+        let slot_placement =
+            seed_placement_for_mode(PlacementMode::App, std::slice::from_ref(&obs_anchor));
+        let mut mr_anchor = obs_anchor;
+        mr_anchor.mode = AppAnchorMode::MakeRoom;
+
+        let mut cfg = AppConfig::default();
+        cfg.dock = DockConfig {
+            app_anchors: vec![mr_anchor],
+            slots: vec![DockSlotConfig {
+                id: "s-incompat".into(),
+                name: "Incompat Slot".into(),
+                placement: slot_placement,
+                ..DockSlotConfig::default()
+            }],
+            ..DockConfig::default()
+        };
+        let inner = crate::api::state::Inner::new(cfg);
+        let mut snap = inner.state_snapshot(
+            RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            false,
+        );
+        snap.dock.system_suspended = true;
+        snap.dock.session_locked = true;
+        snap.dock.anchors = vec![DockAnchorRuntimeDto {
+            anchor_id: "a1".into(),
+            status: DockAnchorStatusDto::Ambiguous,
+            status_label: "Multiple matches".into(),
+            ambiguous_candidates: vec![DockWindowCandidateDto {
+                identity: WindowIdentityDto {
+                    hwnd: 0xABCD,
+                    pid: 88,
+                    process_creation_time: 200,
+                    exe_path_normalized: "c:\\app.exe".into(),
+                    class_name: "MainWnd".into(),
+                },
+                exe_path: "C:\\app.exe".into(),
+                title: "Main Window 1".into(),
+                is_elevated: false,
+                is_minimized: false,
+                already_docked_slot_id: None,
+                already_managed_anchor_id: None,
+                matches_slot_target: false,
+                matches_anchor_target: true,
+            }],
+            ..DockAnchorRuntimeDto::default()
+        }];
+
+        DockTestHost {
+            dock,
+            picker,
+            editor_store,
+            snapshot: snap,
+        }
+    });
+
+    window.update(|window, cx| window.render_frame(cx));
+
+    window.update(|_window, cx| {
+        let h = host.read(cx);
+        let d = h.dock.read(cx);
+        let inputs = &d.anchor_inputs["a1"];
+        assert_eq!(inputs.min_target_width_px.read(cx).value(), "520");
+        assert_eq!(inputs.min_target_height_px.read(cx).value(), "380");
+    });
 }

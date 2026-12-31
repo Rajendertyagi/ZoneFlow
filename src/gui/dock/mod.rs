@@ -91,6 +91,8 @@ pub(crate) struct AnchorInputs {
     pub(crate) exe_path: Entity<InputState>,
     pub(crate) title_contains: Entity<InputState>,
     pub(crate) class_name: Entity<InputState>,
+    pub(crate) min_target_width_px: Entity<InputState>,
+    pub(crate) min_target_height_px: Entity<InputState>,
     pub(crate) signature: String,
 }
 
@@ -137,6 +139,21 @@ impl DockViewState {
             && self.monitors_failed_gen != Some(topology_gen)
     }
 
+    /// Apply a `MonitorsList` response, rejecting stale responses whose
+    /// `topology_gen` is older than what is already cached.
+    pub(crate) fn apply_monitors_response(&mut self, parsed: MonitorsListResponseDto) -> bool {
+        if self
+            .monitors_fetched_gen
+            .is_some_and(|cur| parsed.topology_gen < cur)
+        {
+            return false;
+        }
+        self.monitors = parsed.monitors;
+        self.monitors_fetched_gen = Some(parsed.topology_gen);
+        self.monitors_failed_gen = None;
+        true
+    }
+
     pub fn maybe_fetch_monitors(&mut self, topology_gen: u64, cx: &mut Context<Self>) {
         if !self.should_fetch_monitors(topology_gen) {
             return;
@@ -163,9 +180,7 @@ impl DockViewState {
                 match res {
                     Some(Ok(val)) => match serde_json::from_value::<MonitorsListResponseDto>(val) {
                         Ok(parsed) => {
-                            this.monitors = parsed.monitors;
-                            this.monitors_fetched_gen = Some(parsed.topology_gen.max(topology_gen));
-                            this.monitors_failed_gen = None;
+                            this.apply_monitors_response(parsed);
                         }
                         Err(_) => {
                             this.monitors_failed_gen = Some(topology_gen);
@@ -310,6 +325,8 @@ impl DockViewState {
                     let exe = anchor.matcher.exe_path.clone();
                     let title = anchor.matcher.title_contains.clone().unwrap_or_default();
                     let cls = anchor.matcher.class_name.clone().unwrap_or_default();
+                    let min_w = anchor.min_target_width_px.to_string();
+                    let min_h = anchor.min_target_height_px.to_string();
                     existing
                         .name
                         .update(cx, |i, cx| i.set_value(name, window, cx));
@@ -322,6 +339,12 @@ impl DockViewState {
                     existing
                         .class_name
                         .update(cx, |i, cx| i.set_value(cls, window, cx));
+                    existing
+                        .min_target_width_px
+                        .update(cx, |i, cx| i.set_value(min_w, window, cx));
+                    existing
+                        .min_target_height_px
+                        .update(cx, |i, cx| i.set_value(min_h, window, cx));
                 }
             } else {
                 let name = make_slot_input(window, cx, "Anchor name", &anchor.name);
@@ -343,6 +366,18 @@ impl DockViewState {
                     "Class name",
                     anchor.matcher.class_name.as_deref().unwrap_or(""),
                 );
+                let min_target_width_px = make_slot_input(
+                    window,
+                    cx,
+                    "Min W px",
+                    &anchor.min_target_width_px.to_string(),
+                );
+                let min_target_height_px = make_slot_input(
+                    window,
+                    cx,
+                    "Min H px",
+                    &anchor.min_target_height_px.to_string(),
+                );
                 self.anchor_inputs.insert(
                     anchor.id.clone(),
                     AnchorInputs {
@@ -350,6 +385,8 @@ impl DockViewState {
                         exe_path,
                         title_contains,
                         class_name,
+                        min_target_width_px,
+                        min_target_height_px,
                         signature: sig,
                     },
                 );
@@ -403,10 +440,24 @@ impl DockViewState {
                 cx,
             ));
         }
-        if dock_rt.topology_settling {
+        if dock_rt.topology_settling || dock_rt.system_suspended || dock_rt.session_locked {
+            let mut reasons: Vec<&str> = Vec::new();
+            if dock_rt.system_suspended {
+                reasons.push("system suspended");
+            }
+            if dock_rt.session_locked {
+                reasons.push("session locked");
+            }
+            if dock_rt.topology_settling {
+                reasons.push("display topology settling");
+            }
+            let msg = format!(
+                "Dock updates paused ({}) — docks will resume automatically.",
+                reasons.join(", ")
+            );
             content.push(diagnostic_banner(
                 "dock-banner-topo",
-                "Display topology changed — settling monitor layout before re-applying docks…",
+                &msg,
                 cx.theme().border,
                 cx,
             ));
@@ -831,11 +882,13 @@ fn slot_text_signature(slot: &DockSlotConfig) -> String {
 
 fn anchor_text_signature(anchor: &AppAnchorConfig) -> String {
     format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         anchor.name,
         anchor.matcher.exe_path,
         anchor.matcher.title_contains.as_deref().unwrap_or(""),
         anchor.matcher.class_name.as_deref().unwrap_or(""),
+        anchor.min_target_width_px,
+        anchor.min_target_height_px,
     )
 }
 

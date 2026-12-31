@@ -17,8 +17,7 @@ use windows::Win32::Devices::Display::{
     QDC_VIRTUAL_MODE_AWARE,
 };
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_SUPPORTED,
-    ERROR_SUCCESS, HWND, LPARAM, RECT, WIN32_ERROR,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, RECT, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
@@ -195,12 +194,8 @@ pub fn query_monitor_friendly_names() -> BTreeMap<String, String> {
         let size_err =
             unsafe { GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes) };
         if size_err != ERROR_SUCCESS {
-            if matches!(
-                size_err,
-                ERROR_ACCESS_DENIED | ERROR_NOT_SUPPORTED | ERROR_GEN_FAILURE
-            ) {
-                return BTreeMap::new();
-            }
+            // Non-fatal fallback (e.g., ERROR_ACCESS_DENIED on RDP/locked desktop,
+            // ERROR_NOT_SUPPORTED on non-WDDM, or ERROR_GEN_FAILURE).
             return BTreeMap::new();
         }
         if num_paths == 0 {

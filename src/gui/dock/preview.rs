@@ -115,24 +115,6 @@ pub(crate) fn build_preview_scene(
             .collect()
     };
 
-    // Union bounding box across all monitors (handles negative coordinates cleanly).
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
-    for m in &monitors {
-        min_x = min_x.min(m.monitor_rect.x);
-        min_y = min_y.min(m.monitor_rect.y);
-        max_x = max_x.max(m.monitor_rect.x.saturating_add(m.monitor_rect.w));
-        max_y = max_y.max(m.monitor_rect.y.saturating_add(m.monitor_rect.h));
-    }
-    let union_bounds = Rect {
-        x: min_x,
-        y: min_y,
-        w: (max_x - min_x).max(1),
-        h: (max_y - min_y).max(1),
-    };
-
     let primary_wa = monitors
         .iter()
         .find(|m| m.is_primary)
@@ -397,6 +379,31 @@ pub(crate) fn build_preview_scene(
             Err(e) => errors.push(format!("Slot '{}': {e}", slot.name)),
         }
     }
+
+    // Union bounding box across monitors, anchors, and solved rects (handles negative
+    // coordinates and Observe companions extending outside monitor bounds without clipping).
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for m in &monitors {
+        min_x = min_x.min(m.monitor_rect.x);
+        min_y = min_y.min(m.monitor_rect.y);
+        max_x = max_x.max(m.monitor_rect.x.saturating_add(m.monitor_rect.w));
+        max_y = max_y.max(m.monitor_rect.y.saturating_add(m.monitor_rect.h));
+    }
+    for item in &items {
+        min_x = min_x.min(item.rect.x);
+        min_y = min_y.min(item.rect.y);
+        max_x = max_x.max(item.rect.x.saturating_add(item.rect.w));
+        max_y = max_y.max(item.rect.y.saturating_add(item.rect.h));
+    }
+    let union_bounds = Rect {
+        x: min_x,
+        y: min_y,
+        w: (max_x - min_x).max(1),
+        h: (max_y - min_y).max(1),
+    };
 
     PreviewScene {
         monitors: monitor_labels,
