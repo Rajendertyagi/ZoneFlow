@@ -404,7 +404,13 @@ impl DockWorkerOps for ProdDockWorkerOps {
         now: Instant,
     ) {
         let next_dock = inner.matching_dock_config();
-        let epoch = inner.dock_runtime.apply_epoch;
+        let has_pending_apply = !inner.dock_runtime.pending_apply_slots.is_empty()
+            || !inner.dock_runtime.pending_apply_anchors.is_empty();
+        let epoch = if has_pending_apply {
+            inner.dock_runtime.apply_epoch
+        } else {
+            0
+        };
         super::commands::reconcile_relative_groups_prod(
             inner, notifier, shutdown, &next_dock, epoch, now,
         );
@@ -427,7 +433,13 @@ impl DockWorkerOps for ProdDockWorkerOps {
         now: Instant,
     ) {
         let next_dock = inner.matching_dock_config();
-        let epoch = inner.dock_runtime.apply_epoch;
+        let has_pending_apply = !inner.dock_runtime.pending_apply_slots.is_empty()
+            || !inner.dock_runtime.pending_apply_anchors.is_empty();
+        let epoch = if has_pending_apply {
+            inner.dock_runtime.apply_epoch
+        } else {
+            0
+        };
         super::commands::reconcile_relative_groups_prod_with_monitors(
             inner, notifier, shutdown, &next_dock, epoch, monitors, now,
         );
@@ -1759,12 +1771,13 @@ fn initialize_dock_startup_with<O: DockWorkerOps>(
     inner.dock_runtime.set_startup_scan_active(true);
     publish_dock_native_sync_if_needed(inner, notifier);
 
+    // 1. ScreenEdge startup scan & launch (preserves exact Stage 1 semantics).
     for slot_cfg in &applied_cfg.slots {
         if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
             inner.dock_runtime.begin_shutdown();
             break;
         }
-        if !slot_cfg.enabled {
+        if !slot_cfg.enabled || !slot_cfg.is_screen_edge() {
             continue;
         }
         if !slot_cfg.auto_attach_on_startup && !slot_cfg.auto_launch_on_startup {
@@ -1803,6 +1816,68 @@ fn initialize_dock_startup_with<O: DockWorkerOps>(
             }
         }
     }
+
+    // 2. Relative startup attach & launch parity: reconcile eligible Relative slots first
+    //    (while `startup_scan_active == true`), then launch any still-unbound non-ambiguous
+    //    `auto_launch_on_startup` Relative companions and re-reconcile immediately.
+    let has_startup_relative = applied_cfg.slots.iter().any(|s| {
+        s.enabled && !s.is_screen_edge() && (s.auto_attach_on_startup || s.auto_launch_on_startup)
+    });
+    if has_startup_relative
+        && !shutdown.is_shutting_down()
+        && !inner.dock_runtime.is_shutting_down()
+    {
+        ops.reconcile_relative_groups(inner, notifier, shutdown, now);
+        let mut launched_any_relative = false;
+        for slot_cfg in &applied_cfg.slots {
+            if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+                inner.dock_runtime.begin_shutdown();
+                break;
+            }
+            if !slot_cfg.enabled || slot_cfg.is_screen_edge() || !slot_cfg.auto_launch_on_startup {
+                continue;
+            }
+            let bound_or_active = inner
+                .dock_runtime
+                .relative_bindings
+                .contains_key(&slot_cfg.id)
+                || inner
+                    .dock_runtime
+                    .active_group_transactions
+                    .values()
+                    .any(|tx| tx.participants.iter().any(|p| p.id == slot_cfg.id));
+            let is_ambiguous = inner
+                .dock_runtime
+                .slots
+                .get(&slot_cfg.id)
+                .is_some_and(|rt| rt.status == super::dock::DockSlotStatus::Ambiguous);
+            if !bound_or_active && !is_ambiguous {
+                match ops.launch_dock_slot(slot_cfg) {
+                    Ok(()) => {
+                        if let Some(slot) = inner.dock_runtime.slots.get_mut(&slot_cfg.id) {
+                            slot.startup_match_deadline =
+                                Some(now + super::dock::STARTUP_MATCH_DEADLINE);
+                            slot.last_error = None;
+                        }
+                        launched_any_relative = true;
+                    }
+                    Err(e) => {
+                        if let Some(slot) = inner.dock_runtime.slots.get_mut(&slot_cfg.id) {
+                            slot.last_error = Some(e.clone());
+                        }
+                        tracing::warn!(slot_id = %slot_cfg.id, error = %e, "startup relative dock target launch failed");
+                    }
+                }
+            }
+        }
+        if launched_any_relative
+            && !shutdown.is_shutting_down()
+            && !inner.dock_runtime.is_shutting_down()
+        {
+            ops.reconcile_relative_groups(inner, notifier, shutdown, now);
+        }
+    }
+
     inner.dock_runtime.set_startup_scan_active(false);
     inner.dock_runtime.mark_native_sync_dirty();
     inner.dock_runtime.mark_sse_state_dirty();
@@ -10149,5 +10224,257 @@ mod tests {
                 "failed Relative group must not promote Apply"
             );
         }
+    }
+
+    #[test]
+    fn m3a_ind_audit_p1_relative_startup_and_reattach_policy_parity() {
+        use crate::api::dock::group_tx::{
+            reconcile_relative_groups_for_config, PreTxWindowState, ResolvedRelativeWindow,
+        };
+        use crate::core::config::{
+            DockAnchorRef, DockLength, DockPlacement, DockSlotConfig, EdgeAlignment, EdgeRelation,
+            EdgeSpan, MonitorSelector, RelativeDestination, RelativeGeometry,
+        };
+        use crate::core::dock::{DockSide, MonitorInfo};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{IdentityVerification, WindowIdentity};
+        use std::collections::HashSet;
+        use std::sync::OnceLock;
+
+        struct RelStartupOps {
+            monitors: Vec<MonitorInfo>,
+            raw: Rect,
+            reconcile_calls: usize,
+            launched_slots: Vec<String>,
+            running_slots: HashSet<String>,
+        }
+
+        impl DockWorkerOps for RelStartupOps {
+            fn observe(&self, _hwnd: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+
+            fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+                IdentityVerification::Match
+            }
+
+            fn dispatch_move(
+                &mut self,
+                _mv: &crate::core::dock::PendingMove,
+                _original_state: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: Rect,
+                _expected_topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _original_state: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
+
+            fn scan_startup_slot(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                slot_id: &str,
+                _now: Instant,
+            ) -> super::super::commands::DockScanSlotOutcome {
+                panic!(
+                    "ScreenEdge scan_startup_slot must not be called for Relative slot '{slot_id}'"
+                );
+            }
+
+            fn launch_dock_slot(&mut self, slot: &DockSlotConfig) -> Result<(), String> {
+                self.launched_slots.push(slot.id.clone());
+                self.running_slots.insert(slot.id.clone());
+                Ok(())
+            }
+
+            fn reconcile_relative_groups(
+                &mut self,
+                inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                now: Instant,
+            ) {
+                self.reconcile_calls += 1;
+                let cfg = inner.applied_dock_config();
+                let running = self.running_slots.clone();
+                let _ = reconcile_relative_groups_for_config(
+                    &mut inner.dock_runtime,
+                    &mut inner.dock_ownership,
+                    &cfg,
+                    0,
+                    &self.monitors,
+                    Some(self.raw),
+                    |_| None,
+                    |slot| {
+                        if !running.contains(&slot.id) {
+                            return None;
+                        }
+                        let hwnd = match slot.id.as_str() {
+                            "rel-attach" => 9801,
+                            "rel-launch" => 9802,
+                            "rel-manual" => 9803,
+                            _ => return None,
+                        };
+                        Some(ResolvedRelativeWindow {
+                            identity: WindowIdentity {
+                                hwnd,
+                                pid: hwnd as u32,
+                                process_creation_time: 100,
+                                exe_path_normalized: format!(r"c:\apps\{}.exe", slot.id),
+                                class_name: "RelWnd".into(),
+                            },
+                            identity_epoch: 0,
+                            current_rect: Rect {
+                                x: 100,
+                                y: 100,
+                                w: 300,
+                                h: 400,
+                            },
+                            pre_tx_state: PreTxWindowState::default(),
+                            original_state: None,
+                            origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                        })
+                    },
+                    |_| IdentityVerification::Match,
+                    now,
+                );
+            }
+        }
+
+        let make_rel =
+            |id: &str, side: DockSide, auto_attach: bool, auto_launch: bool| DockSlotConfig {
+                id: id.into(),
+                enabled: true,
+                auto_attach_on_startup: auto_attach,
+                auto_launch_on_startup: auto_launch,
+                auto_reattach: false,
+                placement: DockPlacement::Relative {
+                    anchor: DockAnchorRef::Monitor {
+                        selector: MonitorSelector::Primary,
+                    },
+                    geometry: RelativeGeometry::Edge {
+                        side,
+                        relation: EdgeRelation::Inside,
+                        thickness: DockLength::Px(260),
+                        span: EdgeSpan::Stretch,
+                        alignment: EdgeAlignment::Start,
+                        along_offset: Default::default(),
+                        gap: DockLength::Px(0),
+                    },
+                    destination: RelativeDestination::default(),
+                    on_anchor_maximize: Default::default(),
+                    hide_with_target: Default::default(),
+                    min_width_px: 100,
+                    min_height_px: 100,
+                },
+                ..DockSlotConfig::default()
+            };
+
+        let mut cfg = default_config();
+        cfg.dock.enabled = true;
+        cfg.dock
+            .slots
+            .push(make_rel("rel-attach", DockSide::Left, true, false));
+        cfg.dock
+            .slots
+            .push(make_rel("rel-launch", DockSide::Right, false, true));
+        cfg.dock
+            .slots
+            .push(make_rel("rel-manual", DockSide::Top, false, false));
+
+        let mut inner = Inner::new(cfg.clone());
+        inner.dock_runtime.applied_dock_global.enabled = true;
+        for s in &cfg.dock.slots {
+            inner
+                .dock_runtime
+                .applied_dock_slots
+                .insert(s.id.clone(), s.clone());
+        }
+
+        let raw = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        let monitors = vec![MonitorInfo {
+            display_name: r"\\.\DISPLAY1".into(),
+            monitor_rect: raw,
+            work_area: raw,
+            is_primary: true,
+        }];
+        let mut running = HashSet::new();
+        running.insert("rel-attach".into());
+        running.insert("rel-manual".into());
+        let mut ops = RelStartupOps {
+            monitors,
+            raw,
+            reconcile_calls: 0,
+            launched_slots: Vec::new(),
+            running_slots: running,
+        };
+        let queue = Arc::new(NativeQueue::new());
+        let hwnd_lock = Arc::new(OnceLock::new());
+        let notifier = NativeNotifier::new(queue.clone(), hwnd_lock.clone());
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            hwnd_lock,
+            tokio::sync::watch::Sender::new(false),
+        );
+        let t0 = Instant::now();
+
+        initialize_dock_startup_with(&mut inner, &notifier, &shutdown, t0, &mut ops);
+
+        assert_eq!(
+            ops.launched_slots,
+            vec!["rel-launch".to_string()],
+            "only unbound auto_launch_on_startup Relative slot should be launched"
+        );
+        assert!(
+            ops.reconcile_calls >= 2,
+            "startup should reconcile Relative slots before and immediately after launch"
+        );
+        assert!(
+            inner
+                .dock_runtime
+                .slots
+                .get("rel-launch")
+                .and_then(|s| s.startup_match_deadline)
+                .is_some(),
+            "launched Relative slot must have startup_match_deadline armed"
+        );
+        assert!(
+            inner
+                .dock_runtime
+                .active_group_transactions
+                .values()
+                .any(|tx| tx.participants.iter().any(|p| p.id == "rel-attach")),
+            "auto_attach_on_startup Relative slot must start group tx during startup scan"
+        );
+        assert!(
+            !inner
+                .dock_runtime
+                .active_group_transactions
+                .values()
+                .any(|tx| tx.participants.iter().any(|p| p.id == "rel-manual")),
+            "Relative slot with startup flags=false and auto_reattach=false must NOT attach at startup"
+        );
     }
 }

@@ -2039,6 +2039,7 @@ fn make_room_persists_accepted_envelope_and_never_reshrinks_on_reapply() {
             min_width_px: 120,
             min_height_px: 120,
         },
+        auto_reattach: true,
         ..DockSlotConfig::default()
     });
 

@@ -526,7 +526,7 @@ where
     }
 }
 
-fn build_prod_resolved_relative_window(
+pub(super) fn build_prod_resolved_relative_window(
     cand: &crate::core::engine_core::CandidateWindow,
 ) -> Option<crate::api::dock::group_tx::ResolvedRelativeWindow> {
     let h = windows::Win32::Foundation::HWND(cand.hwnd as *mut _);
@@ -554,41 +554,11 @@ fn build_prod_resolved_relative_window(
     })
 }
 
-fn build_prod_ambiguous_candidate(
+pub(super) fn build_prod_ambiguous_candidate(
     cand: &crate::core::engine_core::CandidateWindow,
 ) -> Option<crate::platform::win32::WindowIdentity> {
     let h = windows::Win32::Foundation::HWND(cand.hwnd as *mut _);
     crate::platform::win32::capture_window_identity(h)
-}
-
-pub(super) fn resolve_retained_relative_window(
-    windows: &[crate::core::engine_core::CandidateWindow],
-    retained_id: &crate::platform::win32::WindowIdentity,
-    exe_path: &str,
-    title_contains: Option<&str>,
-    class_name: Option<&str>,
-) -> Option<crate::api::dock::group_tx::ResolvedRelativeWindow> {
-    let cand = windows.iter().find(|c| c.hwnd == retained_id.hwnd)?;
-    if !match_window_target(exe_path, title_contains, class_name, cand) {
-        return None;
-    }
-    build_prod_resolved_relative_window(cand)
-}
-
-pub(super) fn resolve_unambiguous_relative_window(
-    windows: &[crate::core::engine_core::CandidateWindow],
-    exe_path: &str,
-    title_contains: Option<&str>,
-    class_name: Option<&str>,
-) -> Option<crate::api::dock::group_tx::ResolvedRelativeWindow> {
-    let mut matched = windows
-        .iter()
-        .filter(|c| match_window_target(exe_path, title_contains, class_name, c));
-    let first = matched.next()?;
-    if matched.next().is_some() {
-        return None;
-    }
-    build_prod_resolved_relative_window(first)
 }
 
 pub(crate) fn reconcile_relative_groups_prod(

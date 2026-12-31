@@ -401,9 +401,12 @@ pub struct ActiveGroupTransaction {
     pub proposed_relative_geometry_saves: HashMap<String, crate::core::config::RelativeGeometry>,
     /// Per-participant monitor work-area bounds for `allow_min_size_expand` companions.
     /// When a companion settles clamped due to its own minimum window size, it is accepted
-    /// only if it stays within bounds and does not overlap any non-overlap-permitted sibling
-    /// or committed relative occupancy.
+    /// only if it stays within bounds and does not overlap any non-overlap-permitted sibling,
+    /// committed relative occupancy, or ScreenEdge reservation.
     pub allow_min_size_expand_bounds: HashMap<String, Rect>,
+    /// Stage 1 ScreenEdge reservations/exclusions active when the group transaction started,
+    /// checked during `allow_min_size_expand` acceptance so expansion never invades ScreenEdge strips.
+    pub screen_edge_occupied_regions: Vec<crate::core::dock::OccupiedRegion>,
 }
 
 impl ActiveGroupTransaction {
@@ -563,6 +566,7 @@ impl ActiveGroupTransaction {
             stale_generation_aborted: false,
             proposed_relative_geometry_saves: HashMap::new(),
             allow_min_size_expand_bounds: HashMap::new(),
+            screen_edge_occupied_regions: Vec::new(),
         };
         let dispatched = tx.dispatch_wave_unchecked(runtime, 0, now);
         Ok((tx, dispatched))
@@ -578,9 +582,15 @@ impl ActiveGroupTransaction {
         self
     }
 
-    /// Bind per-participant monitor work-area bounds for `allow_min_size_expand` companions.
-    pub fn with_allow_min_size_expand(mut self, bounds: HashMap<String, Rect>) -> Self {
+    /// Bind per-participant monitor work-area bounds and ScreenEdge reservations for
+    /// `allow_min_size_expand` companions.
+    pub fn with_allow_min_size_expand(
+        mut self,
+        bounds: HashMap<String, Rect>,
+        screen_edge_occupied: Vec<crate::core::dock::OccupiedRegion>,
+    ) -> Self {
         self.allow_min_size_expand_bounds = bounds;
+        self.screen_edge_occupied_regions = screen_edge_occupied;
         self
     }
 
@@ -850,15 +860,17 @@ impl ActiveGroupTransaction {
                                         .unwrap_or(other.target_rect);
                                     rects_overlap(landed, other_rect)
                                 });
-                        let overlaps_other_occ = if self.participants[idx].role.allows_overlap() {
-                            false
-                        } else {
+                        let self_allows = self.participants[idx].role.allows_overlap();
+                        let overlaps_other_occ =
                             runtime.all_relative_occupied_regions().iter().any(|r| {
                                 r.owner_id != self.participants[idx].id
-                                    && !r.allow_overlap
+                                    && !self.participants.iter().any(|p| p.id == r.owner_id)
+                                    && !(self_allows && r.allow_overlap)
                                     && rects_overlap(landed, r.rect)
-                            })
-                        };
+                            }) || self
+                                .screen_edge_occupied_regions
+                                .iter()
+                                .any(|r| rects_overlap(landed, r.rect));
                         within_bounds && !overlaps_sibling && !overlaps_other_occ
                     } else {
                         false

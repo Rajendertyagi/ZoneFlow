@@ -10866,6 +10866,7 @@ fn m2_reaudit_p1_relative_drag_and_makeroom_envelope_commit_only_on_group_verifi
             hide_with_target: false,
             on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
         },
+        auto_reattach: true,
         ..DockSlotConfig::default()
     });
 
@@ -11536,6 +11537,7 @@ fn m2_reaudit2_p1_learned_geometry_bound_to_exact_group_transaction() {
             hide_with_target: false,
             on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
         },
+        auto_reattach: true,
         ..DockSlotConfig::default()
     });
 
@@ -13551,7 +13553,7 @@ fn m3a_allow_min_size_expand_bounded_and_non_overlapping_acceptance() {
     .expect("start tx_ok");
     let mut bounds = HashMap::new();
     bounds.insert("s1".into(), work_area);
-    let mut tx_ok = tx_ok.with_allow_min_size_expand(bounds.clone());
+    let mut tx_ok = tx_ok.with_allow_min_size_expand(bounds.clone(), Vec::new());
     let mv_s1 = moves_ok.iter().find(|m| m.hwnd == 0x6101).unwrap();
     let expanded = Rect {
         x: 1560,
@@ -13607,7 +13609,7 @@ fn m3a_allow_min_size_expand_bounded_and_non_overlapping_acceptance() {
         now,
     )
     .expect("start tx_oob");
-    let mut tx_oob = tx_oob.with_allow_min_size_expand(bounds);
+    let mut tx_oob = tx_oob.with_allow_min_size_expand(bounds, Vec::new());
     let mv_s1_oob = moves_oob.iter().find(|m| m.hwnd == 0x6101).unwrap();
     let oob_rect = Rect {
         x: 1620,
@@ -13837,5 +13839,795 @@ fn m3a_audit_relative_retry_rejects_quarantined_binding() {
     assert!(
         err.to_string().contains("quarantined"),
         "expected quarantine error, got: {err}"
+    );
+}
+
+#[test]
+fn m3a_ind_audit_p1_released_companion_never_reattaches_after_apply() {
+    use crate::api::dock::group_tx::{
+        reconcile_relative_groups_for_config, PreTxWindowState, ResolvedRelativeWindow,
+    };
+    use crate::core::config::{
+        DockAnchorRef, DockConfig, DockLength, DockPlacement, DockSlotConfig, EdgeAlignment,
+        EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::MonitorInfo;
+
+    let mut rt = DockRuntime::default();
+    let mut own = DockOwnershipRegistry::new();
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: RAW_1080P,
+        work_area: RAW_1080P,
+        is_primary: true,
+    }];
+    let slot = DockSlotConfig {
+        id: "rel-released".into(),
+        enabled: true,
+        auto_reattach: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor {
+                selector: MonitorSelector::Primary,
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(320),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: Default::default(),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::default(),
+            on_anchor_maximize: Default::default(),
+            hide_with_target: Default::default(),
+            min_width_px: 120,
+            min_height_px: 120,
+        },
+        ..DockSlotConfig::default()
+    };
+    let mut cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    cfg.slots.push(slot.clone());
+
+    // Simulate a user-released / dragged-away companion with auto_reattach_suppressed = true.
+    let mut slot_rt = ManagedSlotRuntime::new(slot.id.clone(), slot.side, slot.reserve_space);
+    slot_rt.auto_reattach_suppressed = true;
+    rt.slots.insert(slot.id.clone(), slot_rt);
+    rt.apply_epoch = 3;
+
+    let t0 = Instant::now();
+    let moves = reconcile_relative_groups_for_config(
+        &mut rt,
+        &mut own,
+        &cfg,
+        3,
+        &monitors,
+        Some(RAW_1080P),
+        |_| None,
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9401, 5401),
+                identity_epoch: 0,
+                current_rect: Rect {
+                    x: 100,
+                    y: 100,
+                    w: 400,
+                    h: 500,
+                },
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| IdentityVerification::Match,
+        t0,
+    );
+    assert!(
+        moves.is_empty(),
+        "released/dragged-away companion must not auto-reattach even with non-zero apply_epoch"
+    );
+    assert!(!rt.relative_bindings.contains_key("rel-released"));
+}
+
+#[test]
+fn m3a_ind_audit_p1_releasing_last_makeroom_companion_restores_anchor() {
+    use crate::api::dock::group_tx::{
+        reconcile_relative_groups_for_config, GroupTxStepOutcome, PreTxWindowState,
+        ResolvedRelativeWindow,
+    };
+    use crate::core::config::{
+        AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockConfig, DockLength, DockPlacement,
+        DockSlotConfig, EdgeAlignment, EdgeRelation, EdgeSpan, MakeRoomSplitPrecedence,
+        RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::{MonitorInfo, MoveCompletion};
+
+    let mut rt = DockRuntime::default();
+    let mut own = DockOwnershipRegistry::new();
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: RAW_1080P,
+        work_area: RAW_1080P,
+        is_primary: true,
+    }];
+    let mut cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    cfg.app_anchors.push(AppAnchorConfig {
+        id: "ide".into(),
+        mode: AppAnchorMode::MakeRoom,
+        split_precedence: MakeRoomSplitPrecedence::TopBottomFirst,
+        min_target_width_px: 400,
+        min_target_height_px: 300,
+        ..Default::default()
+    });
+    let comp_slot = DockSlotConfig {
+        id: "term".into(),
+        enabled: true,
+        auto_reattach: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "ide".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: Default::default(),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            on_anchor_maximize: Default::default(),
+            hide_with_target: false,
+            min_width_px: 120,
+            min_height_px: 120,
+        },
+        ..DockSlotConfig::default()
+    };
+    cfg.slots.push(comp_slot.clone());
+
+    let outer_envelope = Rect {
+        x: 100,
+        y: 100,
+        w: 1000,
+        h: 800,
+    };
+    let shrunk_anchor = Rect {
+        x: 100,
+        y: 100,
+        w: 700,
+        h: 800,
+    };
+    let t0 = Instant::now();
+
+    // 1. Bind and commit MakeRoom group (Wave 0 anchor shrink -> Wave 1 companion).
+    let w0 = reconcile_relative_groups_for_config(
+        &mut rt,
+        &mut own,
+        &cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9501, 5501),
+                identity_epoch: 0,
+                current_rect: outer_envelope,
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: Some(OriginalWindowState::from_visible_rect(
+                    outer_envelope,
+                    false,
+                    false,
+                    false,
+                )),
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9502, 5502),
+                identity_epoch: 0,
+                current_rect: Rect {
+                    x: 1200,
+                    y: 100,
+                    w: 300,
+                    h: 800,
+                },
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| IdentityVerification::Match,
+        t0,
+    );
+    assert_eq!(w0.len(), 1);
+    assert_eq!(w0[0].hwnd, 9501);
+    let _ = rt.queue.finish_active(
+        9501,
+        w0[0].tx_id,
+        MoveCompletion::Settled,
+        shrunk_anchor,
+        t0,
+    );
+    let mut tx = rt
+        .active_group_transactions
+        .remove("ide")
+        .expect("active tx");
+    let w1 = match tx.record_settled(
+        &mut rt,
+        &mut own,
+        9501,
+        w0[0].tx_id,
+        shrunk_anchor,
+        false,
+        |_| IdentityVerification::Match,
+        |_| None,
+        t0,
+    ) {
+        GroupTxStepOutcome::DispatchedNextWave { moves, .. } => moves,
+        other => panic!("expected DispatchedNextWave, got {other:?}"),
+    };
+    assert_eq!(w1.len(), 1);
+    let comp_target = w1[0].desired_visible;
+    let _ = rt
+        .queue
+        .finish_active(9502, w1[0].tx_id, MoveCompletion::Settled, comp_target, t0);
+    let outcome = tx.record_settled(
+        &mut rt,
+        &mut own,
+        9502,
+        w1[0].tx_id,
+        comp_target,
+        false,
+        |_| IdentityVerification::Match,
+        |_| None,
+        t0,
+    );
+    assert!(matches!(outcome, GroupTxStepOutcome::Committed { .. }));
+    assert!(rt.relative_bindings.contains_key("ide"));
+    assert_eq!(
+        rt.make_room_accepted_envelopes.get("ide").copied(),
+        Some(outer_envelope)
+    );
+
+    // 2. Release/suppress the last companion and reconcile: anchor must be restored to outer_envelope.
+    rt.relative_bindings.remove("term");
+    let mut comp_rt =
+        ManagedSlotRuntime::new(comp_slot.id, comp_slot.side, comp_slot.reserve_space);
+    comp_rt.auto_reattach_suppressed = true;
+    rt.slots.insert("term".into(), comp_rt);
+
+    let restore_moves = reconcile_relative_groups_for_config(
+        &mut rt,
+        &mut own,
+        &cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9501, 5501),
+                identity_epoch: 1,
+                current_rect: shrunk_anchor,
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| None,
+        |_| IdentityVerification::Match,
+        t0 + Duration::from_secs(1),
+    );
+    assert_eq!(
+        restore_moves.len(),
+        1,
+        "releasing the last MakeRoom companion must dispatch a restore move for the anchor"
+    );
+    assert_eq!(restore_moves[0].hwnd, 9501);
+    assert_eq!(restore_moves[0].desired_visible, outer_envelope);
+    assert!(restore_moves[0].kind.is_restore());
+    assert!(rt.queue.active(9501).is_some_and(|m| m.kind.is_restore()));
+}
+
+#[test]
+fn m3a_ind_audit_p1_min_size_expand_rejects_screen_edge_and_asymmetric_overlap() {
+    use crate::api::dock::group_tx::{
+        ActiveGroupTransaction, GroupParticipantRole, GroupParticipantSpec, GroupTxKey,
+        GroupTxStepOutcome, PreTxWindowState, RelativeOccupancyEntry,
+    };
+    use crate::core::dock::{MoveCompletion, OccupiedRegion};
+
+    let now = Instant::now();
+    let work_area = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    let target_rect = Rect {
+        x: 1300,
+        y: 0,
+        w: 300,
+        h: 1040,
+    };
+    let expanded_rect = Rect {
+        x: 1300,
+        y: 0,
+        w: 360,
+        h: 1040,
+    };
+    let make_spec = |id: &str, hwnd: isize, allow_overlap: bool| GroupParticipantSpec {
+        id: id.into(),
+        role: GroupParticipantRole::Companion {
+            slot_id: id.into(),
+            allow_overlap,
+        },
+        hwnd,
+        identity: test_identity(hwnd, hwnd as u32),
+        identity_epoch: 1,
+        pre_tx_rect: Rect {
+            x: 100,
+            y: 100,
+            w: 300,
+            h: 600,
+        },
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
+        pre_tx_accepted_envelope: None,
+        target_rect,
+        expected_topmost: None,
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+    let mut bounds = HashMap::new();
+    bounds.insert("s1".into(), work_area);
+
+    // Case A: Clamped expansion invades a ScreenEdge reservation at x=1600..1920 -> rejected.
+    let screen_edge_occ = vec![OccupiedRegion {
+        owner_id: "edge-right".into(),
+        rect: Rect {
+            x: 1600,
+            y: 0,
+            w: 320,
+            h: 1040,
+        },
+        allow_overlap: false,
+    }];
+    let mut rt_a = DockRuntime::default();
+    let mut own_a = DockOwnershipRegistry::new();
+    let (tx_a, moves_a) = ActiveGroupTransaction::start(
+        &mut rt_a,
+        &mut own_a,
+        GroupTxKey {
+            group_id: "grp-se".into(),
+            layout_generation: 0,
+            topology_gen: 0,
+            apply_epoch: 0,
+        },
+        vec![make_spec("s1", 0x6201, true)],
+        &screen_edge_occ,
+        &[],
+        None,
+        None,
+        |_| IdentityVerification::Match,
+        now,
+    )
+    .expect("start tx_a");
+    let mut tx_a = tx_a.with_allow_min_size_expand(bounds.clone(), screen_edge_occ);
+    let mv_a = &moves_a[0];
+    let _ = rt_a.queue.finish_active(
+        mv_a.hwnd,
+        mv_a.tx_id,
+        MoveCompletion::Settled,
+        expanded_rect,
+        now,
+    );
+    let out_a = tx_a.record_settled(
+        &mut rt_a,
+        &mut own_a,
+        mv_a.hwnd,
+        mv_a.tx_id,
+        expanded_rect,
+        true,
+        |_| IdentityVerification::Match,
+        |_| None,
+        now,
+    );
+    assert!(
+        !matches!(out_a, GroupTxStepOutcome::Committed { .. }),
+        "min-size expand overlapping ScreenEdge reservation must be rejected, got {out_a:?}"
+    );
+
+    // Case B: Asymmetric overlap (self allows overlap, committed relative neighbor forbids it) -> rejected.
+    let mut rt_b = DockRuntime::default();
+    let mut own_b = DockOwnershipRegistry::new();
+    rt_b.relative_occupancy.insert(
+        "other-slot".into(),
+        RelativeOccupancyEntry::committed(
+            "other-slot",
+            Rect {
+                x: 1620,
+                y: 0,
+                w: 300,
+                h: 1040,
+            },
+            false,
+            true,
+        ),
+    );
+    let (tx_b, moves_b) = ActiveGroupTransaction::start(
+        &mut rt_b,
+        &mut own_b,
+        GroupTxKey {
+            group_id: "grp-asym".into(),
+            layout_generation: 0,
+            topology_gen: 0,
+            apply_epoch: 0,
+        },
+        vec![make_spec("s1", 0x6202, true)],
+        &[],
+        &[],
+        None,
+        None,
+        |_| IdentityVerification::Match,
+        now,
+    )
+    .expect("start tx_b");
+    let mut tx_b = tx_b.with_allow_min_size_expand(bounds.clone(), Vec::new());
+    let mv_b = &moves_b[0];
+    let _ = rt_b.queue.finish_active(
+        mv_b.hwnd,
+        mv_b.tx_id,
+        MoveCompletion::Settled,
+        expanded_rect,
+        now,
+    );
+    let out_b = tx_b.record_settled(
+        &mut rt_b,
+        &mut own_b,
+        mv_b.hwnd,
+        mv_b.tx_id,
+        expanded_rect,
+        true,
+        |_| IdentityVerification::Match,
+        |_| None,
+        now,
+    );
+    assert!(
+        !matches!(out_b, GroupTxStepOutcome::Committed { .. }),
+        "min-size expand violating mutual overlap (other allow_overlap=false) must be rejected, got {out_b:?}"
+    );
+
+    // Case C: Mutual overlap (both self and committed neighbor allow_overlap=true) -> accepted.
+    let mut rt_c = DockRuntime::default();
+    let mut own_c = DockOwnershipRegistry::new();
+    rt_c.relative_occupancy.insert(
+        "other-slot".into(),
+        RelativeOccupancyEntry::committed(
+            "other-slot",
+            Rect {
+                x: 1620,
+                y: 0,
+                w: 300,
+                h: 1040,
+            },
+            true,
+            true,
+        ),
+    );
+    let (tx_c, moves_c) = ActiveGroupTransaction::start(
+        &mut rt_c,
+        &mut own_c,
+        GroupTxKey {
+            group_id: "grp-mutual".into(),
+            layout_generation: 0,
+            topology_gen: 0,
+            apply_epoch: 0,
+        },
+        vec![make_spec("s1", 0x6203, true)],
+        &[],
+        &[],
+        None,
+        None,
+        |_| IdentityVerification::Match,
+        now,
+    )
+    .expect("start tx_c");
+    let mut tx_c = tx_c.with_allow_min_size_expand(bounds, Vec::new());
+    let mv_c = &moves_c[0];
+    let _ = rt_c.queue.finish_active(
+        mv_c.hwnd,
+        mv_c.tx_id,
+        MoveCompletion::Settled,
+        expanded_rect,
+        now,
+    );
+    let out_c = tx_c.record_settled(
+        &mut rt_c,
+        &mut own_c,
+        mv_c.hwnd,
+        mv_c.tx_id,
+        expanded_rect,
+        true,
+        |_| IdentityVerification::Match,
+        |_| None,
+        now,
+    );
+    assert!(
+        matches!(out_c, GroupTxStepOutcome::Committed { .. }),
+        "mutual allow_overlap=true without ScreenEdge invasion should commit, got {out_c:?}"
+    );
+}
+
+#[test]
+fn m3a_ind_audit_p1_makeroom_capture_verifies_roundtrip_rect() {
+    use crate::core::config::{
+        DockLength, EdgeAlignment, EdgeRelation, EdgeSpan, MakeRoomSplitPrecedence,
+        RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::{
+        invert_make_room_thickness, rect_within_tolerance, solve_make_room_group,
+        MakeRoomCompanionInput, MakeRoomGroupInput, MonitorInfo, RelativeSolveEnv,
+    };
+
+    let envelope = Rect {
+        x: 100,
+        y: 100,
+        w: 1000,
+        h: 800,
+    };
+    let env = RelativeSolveEnv {
+        monitors: vec![MonitorInfo {
+            display_name: r"\\.\DISPLAY1".into(),
+            monitor_rect: RAW_1080P,
+            work_area: RAW_1080P,
+            is_primary: true,
+        }],
+        primary_effective_work_area: Some(RAW_1080P),
+        occupied_regions: Vec::new(),
+    };
+
+    // 1. Exact right-edge strip (300px wide, full 800px height at x=800) roundtrips within 1px.
+    let valid_observed = Rect {
+        x: 800,
+        y: 100,
+        w: 300,
+        h: 800,
+    };
+    let thick_ok = invert_make_room_thickness(
+        valid_observed,
+        envelope,
+        DockSide::Right,
+        DockLength::Px(250),
+    )
+    .expect("valid width");
+    let sol_ok = solve_make_room_group(
+        &MakeRoomGroupInput {
+            anchor_id: "ide".into(),
+            accepted_envelope: envelope,
+            split_precedence: MakeRoomSplitPrecedence::TopBottomFirst,
+            min_target_width_px: 400,
+            min_target_height_px: 300,
+            companions: vec![MakeRoomCompanionInput {
+                slot_id: "term".into(),
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Right,
+                    relation: EdgeRelation::Inside,
+                    thickness: thick_ok,
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Start,
+                    along_offset: Default::default(),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 120,
+                min_height_px: 120,
+            }],
+        },
+        &env,
+    )
+    .expect("valid solve");
+    assert!(rect_within_tolerance(
+        sol_ok.companions[0].rect,
+        valid_observed,
+        1
+    ));
+
+    // 2. Displaced/floating rect with the same 300px width (wrong x, y, h) passes thickness
+    //    inversion alone, but MUST fail the solved-rect roundtrip check!
+    let displaced_observed = Rect {
+        x: 250,
+        y: 200,
+        w: 300,
+        h: 400,
+    };
+    let thick_disp = invert_make_room_thickness(
+        displaced_observed,
+        envelope,
+        DockSide::Right,
+        DockLength::Px(250),
+    )
+    .expect("thickness alone succeeds");
+    assert_eq!(thick_disp, DockLength::Px(300));
+    assert!(
+        !rect_within_tolerance(sol_ok.companions[0].rect, displaced_observed, 1),
+        "displaced window must fail MakeRoom solved-rect roundtrip"
+    );
+}
+
+#[test]
+fn m3a_ind_audit_p1_manual_attach_propagates_pending_apply_epoch() {
+    use crate::api::dock::group_tx::{
+        reconcile_relative_groups_for_config, GroupTxStepOutcome, PreTxWindowState,
+        ResolvedRelativeWindow,
+    };
+    use crate::api::dock::PendingApplySlot;
+    use crate::core::config::{
+        DockAnchorRef, DockConfig, DockLength, DockPlacement, DockSlotConfig, EdgeAlignment,
+        EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::{MonitorInfo, MoveCompletion};
+
+    let mut rt = DockRuntime::default();
+    let mut own = DockOwnershipRegistry::new();
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: RAW_1080P,
+        work_area: RAW_1080P,
+        is_primary: true,
+    }];
+    let slot = DockSlotConfig {
+        id: "rel-epoch".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor {
+                selector: MonitorSelector::Primary,
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: Default::default(),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::default(),
+            on_anchor_maximize: Default::default(),
+            hide_with_target: Default::default(),
+            min_width_px: 120,
+            min_height_px: 120,
+        },
+        ..DockSlotConfig::default()
+    };
+    let mut cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    cfg.slots.push(slot.clone());
+
+    let epoch = 4;
+    rt.apply_epoch = epoch;
+    rt.pending_apply_slots.insert(
+        "rel-epoch".into(),
+        PendingApplySlot {
+            apply_epoch: epoch,
+            originating_tx_id: 0,
+            config: slot.clone(),
+        },
+    );
+
+    let t0 = Instant::now();
+    let moves = reconcile_relative_groups_for_config(
+        &mut rt,
+        &mut own,
+        &cfg,
+        epoch,
+        &monitors,
+        Some(RAW_1080P),
+        |_| None,
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9601, 5601),
+                identity_epoch: 0,
+                current_rect: Rect {
+                    x: 100,
+                    y: 100,
+                    w: 300,
+                    h: 500,
+                },
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            })
+        },
+        |_| IdentityVerification::Match,
+        t0,
+    );
+    assert_eq!(moves.len(), 1);
+    let tx_key = rt
+        .active_group_transactions
+        .values()
+        .next()
+        .expect("active group tx")
+        .key
+        .clone();
+    assert_eq!(
+        tx_key.apply_epoch, epoch,
+        "group transaction started during pending Apply must carry the pending apply_epoch"
+    );
+    let target = moves[0].desired_visible;
+    let _ = rt
+        .queue
+        .finish_active(9601, moves[0].tx_id, MoveCompletion::Settled, target, t0);
+    let mut tx = rt
+        .active_group_transactions
+        .remove(&tx_key.group_id)
+        .unwrap();
+    let out = tx.record_settled(
+        &mut rt,
+        &mut own,
+        9601,
+        moves[0].tx_id,
+        target,
+        true,
+        |_| IdentityVerification::Match,
+        |_| None,
+        t0,
+    );
+    assert!(matches!(out, GroupTxStepOutcome::Committed { .. }));
+    assert!(
+        rt.applied_dock_slots.contains_key("rel-epoch"),
+        "verified settlement with propagated apply_epoch must promote applied_dock_slots"
+    );
+}
+
+#[test]
+fn m3a_ind_audit_p2_capture_anchor_retains_manual_identity_on_query_failure() {
+    use crate::api::commands::{
+        resolve_relative_window_with_manual_retention, RelativeWindowResolution,
+    };
+    use crate::core::engine_core::CandidateWindow;
+
+    let manual_id = test_identity(9701, 5701);
+    let other_win = CandidateWindow {
+        hwnd: 9702,
+        pid: 5702,
+        process_path: r"C:\Apps\ide.exe".into(),
+        class: "IdeWnd".into(),
+        title: "Workspace B".into(),
+        rect: Rect {
+            x: 0,
+            y: 0,
+            w: 1200,
+            h: 800,
+        },
+    };
+    let mut retained = Some(manual_id.clone());
+    let res = resolve_relative_window_with_manual_retention(
+        &[other_win],
+        &mut retained,
+        r"C:\Apps\ide.exe",
+        None,
+        None,
+        |_| IdentityVerification::QueryFailure,
+        |_| panic!("must not build fallback window on temporary QueryFailure"),
+        |w| Some(test_identity(w.hwnd, w.pid)),
+    );
+    assert!(
+        matches!(res, RelativeWindowResolution::NotReady),
+        "temporary QueryFailure on manual anchor must return NotReady, never fall back to another window"
+    );
+    assert_eq!(
+        retained,
+        Some(manual_id),
+        "temporary QueryFailure must retain the manually selected anchor identity"
     );
 }

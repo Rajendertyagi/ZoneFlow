@@ -413,28 +413,47 @@ where
     let mut app_groups: BTreeMap<String, Vec<&DockSlotConfig>> = BTreeMap::new();
     let mut monitor_slots: Vec<&DockSlotConfig> = Vec::new();
 
+    // Seed every currently-bound MakeRoom anchor so releasing, dragging away, or
+    // disabling its last companion still restores the anchor back to its full envelope.
+    for anchor_cfg in &next_dock.app_anchors {
+        if anchor_cfg.mode == AppAnchorMode::MakeRoom
+            && runtime.relative_bindings.contains_key(&anchor_cfg.id)
+        {
+            app_groups.entry(anchor_cfg.id.clone()).or_default();
+        }
+    }
+
     for slot in &next_dock.slots {
         if !slot.enabled {
             continue;
         }
-        if apply_epoch == 0 {
-            let slot_rt = runtime.slots.get(&slot.id);
-            if slot_rt.is_some_and(|rt| rt.auto_reattach_suppressed) {
+        let slot_rt = runtime.slots.get(&slot.id);
+        let currently_bound = runtime.relative_bindings.contains_key(&slot.id);
+        if !currently_bound {
+            if slot_rt.is_some_and(|rt| {
+                rt.auto_reattach_suppressed
+                    || rt.status == crate::api::dock::DockSlotStatus::Quarantined
+            }) {
                 continue;
             }
-            let currently_bound = runtime.relative_bindings.contains_key(&slot.id);
             let has_manual = runtime
                 .manual_relative_companion_identities
                 .contains_key(&slot.id);
             let in_startup_window = slot_rt
                 .and_then(|rt| rt.startup_match_deadline)
                 .is_some_and(|deadline| now < deadline);
-            if !currently_bound
-                && slot_rt.is_some()
-                && !slot.auto_reattach
-                && !has_manual
-                && !in_startup_window
-            {
+            let is_pending_apply = apply_epoch > 0
+                && runtime
+                    .pending_apply_slots
+                    .get(&slot.id)
+                    .is_some_and(|e| e.apply_epoch == apply_epoch);
+            let eligible = has_manual
+                || in_startup_window
+                || slot.auto_reattach
+                || (runtime.startup_scan_active
+                    && (slot.auto_attach_on_startup || slot.auto_launch_on_startup))
+                || is_pending_apply;
+            if !eligible {
                 continue;
             }
         }
@@ -529,6 +548,31 @@ where
             continue;
         }
         if resolved_companions.is_empty() {
+            if anchor_cfg.mode == AppAnchorMode::MakeRoom
+                && runtime.relative_bindings.contains_key(&anchor_id)
+                && !runtime
+                    .active_relative_movesize_hwnds
+                    .contains_key(&anchor_win.identity.hwnd)
+            {
+                let restore_envelope = runtime
+                    .make_room_accepted_envelopes
+                    .get(&anchor_id)
+                    .copied();
+                if let Some(mv) =
+                    crate::api::dock::coordinator::detach_relative_binding_with_restore_rect(
+                        runtime,
+                        ownership,
+                        &anchor_id,
+                        anchor_win.current_rect,
+                        restore_envelope,
+                        0,
+                        &mut verify_identity,
+                        now,
+                    )
+                {
+                    dispatched_moves.push(mv);
+                }
+            }
             continue;
         }
         // Suspend automatic relative relayout while the user is actively dragging/resizing
@@ -606,10 +650,13 @@ where
         let mut tx_expand_bounds: std::collections::HashMap<String, Rect> =
             std::collections::HashMap::new();
         let monitor_work_area = |name: &str| {
-            monitors
-                .iter()
-                .find(|m| m.display_name == name)
-                .map(|m| m.work_area)
+            monitors.iter().find(|m| m.display_name == name).map(|m| {
+                if m.is_primary {
+                    primary_effective_work_area.unwrap_or(m.work_area)
+                } else {
+                    m.work_area
+                }
+            })
         };
         let (prior_env, proposed_env) = match anchor_cfg.mode {
             AppAnchorMode::MakeRoom => {
@@ -923,7 +970,7 @@ where
                 runtime.active_group_transactions.insert(
                     anchor_id,
                     tx.with_proposed_relative_geometry_saves(tx_proposed_geometries)
-                        .with_allow_min_size_expand(tx_expand_bounds),
+                        .with_allow_min_size_expand(tx_expand_bounds, screen_edge_occupied.clone()),
                 );
                 dispatched_moves.extend(moves);
             }
@@ -1074,7 +1121,13 @@ where
             if let Some(wa) = monitors
                 .iter()
                 .find(|m| m.display_name == sol.monitor_display_name)
-                .map(|m| m.work_area)
+                .map(|m| {
+                    if m.is_primary {
+                        primary_effective_work_area.unwrap_or(m.work_area)
+                    } else {
+                        m.work_area
+                    }
+                })
             {
                 mon_expand_bounds.insert(slot_cfg.id.clone(), wa);
             }
@@ -1124,7 +1177,7 @@ where
             runtime.active_group_transactions.insert(
                 group_id,
                 tx.with_proposed_relative_geometry_saves(monitor_tx_geoms)
-                    .with_allow_min_size_expand(mon_expand_bounds),
+                    .with_allow_min_size_expand(mon_expand_bounds, screen_edge_occupied.clone()),
             );
             dispatched_moves.extend(moves);
         }

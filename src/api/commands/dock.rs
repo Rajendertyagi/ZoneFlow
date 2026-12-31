@@ -561,14 +561,35 @@ pub(super) fn dock_retry_slot(
         if inner.dock_runtime.relative_bindings.contains_key(&slot_id) {
             return ok();
         }
+        let prev_deadline = inner
+            .dock_runtime
+            .slots
+            .get(&slot_id)
+            .and_then(|rt| rt.startup_match_deadline);
+        if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
+            rt.startup_match_deadline = Some(now + crate::api::dock::STARTUP_MATCH_DEADLINE);
+        }
+        let apply_epoch = if inner
+            .dock_runtime
+            .pending_apply_slots
+            .contains_key(&slot_id)
+            || !inner.dock_runtime.pending_apply_anchors.is_empty()
+        {
+            inner.dock_runtime.apply_epoch
+        } else {
+            0
+        };
         super::reconcile_relative_groups_prod(
             inner,
             &ctx.notifier,
             &ctx.shutdown,
             &match_cfg,
-            0,
+            apply_epoch,
             now,
         );
+        if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
+            rt.startup_match_deadline = prev_deadline;
+        }
         let bound_or_active = inner.dock_runtime.relative_bindings.contains_key(&slot_id)
             || inner
                 .dock_runtime
@@ -587,7 +608,7 @@ pub(super) fn dock_retry_slot(
                         &ctx.notifier,
                         &ctx.shutdown,
                         &match_cfg,
-                        0,
+                        apply_epoch,
                         now,
                     );
                 }
@@ -1018,7 +1039,13 @@ pub(super) fn dock_attach_window(
         rt.ambiguous_slot_config = None;
         rt.pending_manual_attach = None;
         rt.last_error = None;
-        let apply_epoch = if staged_from_ambiguity {
+        let apply_epoch = if staged_from_ambiguity
+            || inner
+                .dock_runtime
+                .pending_apply_slots
+                .contains_key(&slot_id)
+            || !inner.dock_runtime.pending_apply_anchors.is_empty()
+        {
             inner.dock_runtime.apply_epoch
         } else {
             0
@@ -1352,7 +1379,24 @@ pub(super) fn dock_attach_anchor(
     inner.dock_runtime.anchor_last_errors.remove(&anchor_id);
 
     let now = Instant::now();
-    super::reconcile_relative_groups_prod(inner, &ctx.notifier, &ctx.shutdown, &match_cfg, 0, now);
+    let apply_epoch = if inner
+        .dock_runtime
+        .pending_apply_anchors
+        .contains_key(&anchor_id)
+        || !inner.dock_runtime.pending_apply_slots.is_empty()
+    {
+        inner.dock_runtime.apply_epoch
+    } else {
+        0
+    };
+    super::reconcile_relative_groups_prod(
+        inner,
+        &ctx.notifier,
+        &ctx.shutdown,
+        &match_cfg,
+        apply_epoch,
+        now,
+    );
     inner.dock_runtime.mark_native_sync_dirty();
     inner.dock_runtime.mark_sse_state_dirty();
     ctx.notifier.rebuild_menu(inner.tray_menu_state());
@@ -1758,33 +1802,30 @@ pub(super) fn dock_capture_current_position(
             };
             let min_px = inner.draft.settings.min_window_px.max(1);
             let windows = crate::platform::win32::enumerate_real_windows(min_px);
-            let anchor_win = inner
+            let mut retained = inner
                 .dock_runtime
                 .manual_anchor_identities
                 .get(anchor_id)
-                .filter(|(_, id)| {
-                    verify_window_identity_detailed(id) == IdentityVerification::Match
-                })
-                .and_then(|(_, id)| {
-                    super::resolve_retained_relative_window(
-                        &windows,
-                        id,
-                        &anchor_cfg.matcher.exe_path,
-                        anchor_cfg.matcher.title_contains.as_deref(),
-                        anchor_cfg.matcher.class_name.as_deref(),
-                    )
-                })
-                .or_else(|| {
-                    super::resolve_unambiguous_relative_window(
-                        &windows,
-                        &anchor_cfg.matcher.exe_path,
-                        anchor_cfg.matcher.title_contains.as_deref(),
-                        anchor_cfg.matcher.class_name.as_deref(),
-                    )
-                });
-            let Some(anchor_win) = anchor_win else {
+                .map(|(_, id)| id.clone());
+            let anchor_res = super::resolve_relative_window_with_manual_retention(
+                &windows,
+                &mut retained,
+                &anchor_cfg.matcher.exe_path,
+                anchor_cfg.matcher.title_contains.as_deref(),
+                anchor_cfg.matcher.class_name.as_deref(),
+                verify_window_identity_detailed,
+                super::build_prod_resolved_relative_window,
+                super::build_prod_ambiguous_candidate,
+            );
+            if retained.is_none() {
+                inner
+                    .dock_runtime
+                    .manual_anchor_identities
+                    .remove(anchor_id);
+            }
+            let super::RelativeWindowResolution::Resolved(anchor_win) = anchor_res else {
                 return Err(bad_request(format!(
-                    "app anchor '{anchor_id}' window is missing or ambiguous"
+                    "app anchor '{anchor_id}' window is missing, unverified, or ambiguous"
                 )));
             };
             match anchor_cfg.mode {
@@ -1857,7 +1898,7 @@ pub(super) fn dock_capture_current_position(
                             _ => None,
                         })
                         .collect();
-                    crate::core::dock::solve_make_room_group(
+                    let sol = crate::core::dock::solve_make_room_group(
                         &crate::core::dock::MakeRoomGroupInput {
                             anchor_id: anchor_id.clone(),
                             accepted_envelope,
@@ -1873,6 +1914,18 @@ pub(super) fn dock_capture_current_position(
                             "MakeRoom capture rejected (violates anchor/sibling minimum sizes): {e}"
                         ))
                     })?;
+                    let roundtrip_ok = sol
+                        .companions
+                        .iter()
+                        .find(|c| c.slot_id == slot_id)
+                        .is_some_and(|c| {
+                            crate::core::dock::rect_within_tolerance(c.rect, observed_rect, 1)
+                        });
+                    if !roundtrip_ok {
+                        return Err(bad_request(
+                            "position not representable: captured window rectangle does not match MakeRoom strip geometry",
+                        ));
+                    }
                     candidate_geom
                 }
                 crate::core::config::AppAnchorMode::Observe => {
