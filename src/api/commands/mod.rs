@@ -493,7 +493,15 @@ pub(crate) fn reconcile_relative_groups_prod(
     if !has_relative_or_anchors {
         return;
     }
-    let monitors = crate::platform::win32::monitors::enumerate_monitors();
+    let monitors = if !inner.dock_runtime.cached_monitors.is_empty() {
+        inner.dock_runtime.cached_monitors.clone()
+    } else {
+        let fresh = crate::platform::win32::monitors::enumerate_monitors();
+        if !fresh.is_empty() {
+            inner.dock_runtime.cached_monitors = fresh.clone();
+        }
+        fresh
+    };
     reconcile_relative_groups_prod_with_monitors(
         inner,
         notifier,
@@ -559,6 +567,30 @@ pub(crate) fn reconcile_relative_groups_prod_with_monitors(
             )
         },
         |slot_cfg| {
+            if let crate::core::config::DockPlacement::Relative {
+                anchor: crate::core::config::DockAnchorRef::App { anchor_id },
+                on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+                ..
+            } = &slot_cfg.placement
+            {
+                if let Some(anchor_cfg) = next_dock.app_anchors.iter().find(|a| a.id == *anchor_id)
+                {
+                    if let Some(anchor_win) = resolve_unambiguous_relative_window(
+                        &windows,
+                        &anchor_cfg.matcher.exe_path,
+                        anchor_cfg.matcher.title_contains.as_deref(),
+                        anchor_cfg.matcher.class_name.as_deref(),
+                    ) {
+                        let is_zoomed = crate::platform::win32::observe_window_state(
+                            windows::Win32::Foundation::HWND(anchor_win.identity.hwnd as *mut _),
+                        )
+                        .is_some_and(|o| o.is_zoomed);
+                        if is_zoomed {
+                            return None;
+                        }
+                    }
+                }
+            }
             resolve_unambiguous_relative_window(
                 &windows,
                 &slot_cfg.target.exe_path,
@@ -1750,6 +1782,19 @@ fn handle_dock_lifecycle_cmd(
     if changed {
         inner.dock_runtime.mark_sse_state_dirty();
     }
+    // Dispatch any newly enqueued visibility-follow moves (`MinimizeFollow` / `RestoreFollow`)
+    // produced by anchor minimize/restore events (`hide_with_target`).
+    let pending_vis_moves: Vec<crate::core::dock::PendingMove> = inner
+        .dock_runtime
+        .queue
+        .active_hwnds()
+        .into_iter()
+        .filter_map(|h| inner.dock_runtime.queue.active(h).cloned())
+        .filter(|m| m.kind.is_visibility_follow() && m.attempt == 0)
+        .collect();
+    for mv in pending_vis_moves {
+        dispatch_dock_move_prod(inner, &mv);
+    }
     if dock::drain_ready_pending_manual_dock_attaches(inner, &ctx.notifier, &ctx.shutdown, now) {
         inner.dock_runtime.mark_sse_state_dirty();
     }
@@ -1782,6 +1827,200 @@ fn handle_dock_lifecycle_cmd(
             }
             crate::api::dock::events::UserMoveSizeOutcome::SnapBack { .. } => {
                 relayout_needed = true;
+            }
+        }
+    }
+
+    // Route relative drag-end learning & coupled MakeRoom resizing through the
+    // existing pure inverse geometry helpers and persistence path.
+    for ev in events {
+        if let crate::core::contracts::commands::DockLifecycleEvent::MoveSizeEnd {
+            hwnd,
+            binding_epoch,
+        } = *ev
+        {
+            let matched = inner
+                .dock_runtime
+                .relative_bindings
+                .iter()
+                .find(|(_, b)| {
+                    b.hwnd == hwnd && (binding_epoch == 0 || b.identity_epoch == binding_epoch)
+                })
+                .and_then(|(k, b)| match &b.owner_key {
+                    crate::core::dock::DockOwnerKey::Slot(sid) => Some((k.clone(), sid.clone())),
+                    crate::core::dock::DockOwnerKey::AnchorGroup(_) => None,
+                });
+            if let Some((_k, slot_id)) = matched {
+                let slot_cfg = dock_cfg.slots.iter().find(|s| s.id == slot_id).cloned();
+                if let Some(slot_cfg) = slot_cfg {
+                    if slot_cfg.learn_size_on_drag {
+                        if let crate::core::config::DockPlacement::Relative {
+                            ref anchor,
+                            geometry,
+                            ref destination,
+                            min_width_px,
+                            min_height_px,
+                            ..
+                        } = slot_cfg.placement
+                        {
+                            let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+                            if let Some(obs) = crate::platform::win32::observe_window_state(h) {
+                                if !obs.is_iconic && obs.is_visible && !obs.is_zoomed {
+                                    let inverted = match anchor {
+                                        crate::core::config::DockAnchorRef::App { anchor_id } => {
+                                            let mode = dock_cfg
+                                                .app_anchors
+                                                .iter()
+                                                .find(|a| a.id == *anchor_id)
+                                                .map(|a| a.mode);
+                                            if mode
+                                                == Some(
+                                                    crate::core::config::AppAnchorMode::MakeRoom,
+                                                )
+                                            {
+                                                if let (
+                                                    crate::core::config::RelativeGeometry::Edge {
+                                                        side,
+                                                        relation:
+                                                            crate::core::config::EdgeRelation::Inside,
+                                                        thickness,
+                                                        span: crate::core::config::EdgeSpan::Stretch,
+                                                        alignment,
+                                                        along_offset,
+                                                        gap,
+                                                    },
+                                                    Some(&accepted_env),
+                                                ) = (
+                                                    geometry,
+                                                    inner
+                                                        .dock_runtime
+                                                        .make_room_accepted_envelopes
+                                                        .get(anchor_id),
+                                                ) {
+                                                    crate::core::dock::invert_make_room_thickness(
+                                                        obs.visible,
+                                                        accepted_env,
+                                                        side,
+                                                        thickness,
+                                                    )
+                                                    .ok()
+                                                    .map(|new_thickness| {
+                                                        crate::core::config::RelativeGeometry::Edge {
+                                                            side,
+                                                            relation: crate::core::config::EdgeRelation::Inside,
+                                                            thickness: new_thickness,
+                                                            span: crate::core::config::EdgeSpan::Stretch,
+                                                            alignment,
+                                                            along_offset,
+                                                            gap,
+                                                        }
+                                                    })
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                let anchor_rect = inner
+                                                    .dock_runtime
+                                                    .relative_bindings
+                                                    .get(anchor_id)
+                                                    .and_then(|ab| {
+                                                        crate::platform::win32::observe_window_state(
+                                                            windows::Win32::Foundation::HWND(
+                                                                ab.hwnd as *mut _,
+                                                            ),
+                                                        )
+                                                        .map(|o| o.visible)
+                                                    });
+                                                anchor_rect.and_then(|rect| {
+                                                    let monitors = if !inner
+                                                        .dock_runtime
+                                                        .cached_monitors
+                                                        .is_empty()
+                                                    {
+                                                        inner.dock_runtime.cached_monitors.clone()
+                                                    } else {
+                                                        crate::platform::win32::monitors::enumerate_monitors()
+                                                    };
+                                                    let env = crate::core::dock::RelativeSolveEnv {
+                                                        monitors,
+                                                        primary_effective_work_area: Some(
+                                                            inner.effective_work_area(),
+                                                        ),
+                                                        occupied_regions: inner
+                                                            .dock_runtime
+                                                            .all_relative_occupied_regions(),
+                                                    };
+                                                    crate::core::dock::invert_relative_geometry(
+                                                        &slot_id,
+                                                        obs.visible,
+                                                        geometry,
+                                                        &crate::core::dock::ResolvedAnchorKind::AppObserve {
+                                                            anchor_id: anchor_id.clone(),
+                                                            anchor_rect: rect,
+                                                        },
+                                                        destination,
+                                                        min_width_px,
+                                                        min_height_px,
+                                                        &env,
+                                                    )
+                                                    .ok()
+                                                })
+                                            }
+                                        }
+                                        crate::core::config::DockAnchorRef::Monitor {
+                                            selector,
+                                        } => {
+                                            let monitors = if !inner
+                                                .dock_runtime
+                                                .cached_monitors
+                                                .is_empty()
+                                            {
+                                                inner.dock_runtime.cached_monitors.clone()
+                                            } else {
+                                                crate::platform::win32::monitors::enumerate_monitors(
+                                                )
+                                            };
+                                            let on_attach =
+                                                crate::platform::win32::monitors::monitor_display_name_for_hwnd(hwnd);
+                                            let env = crate::core::dock::RelativeSolveEnv {
+                                                monitors,
+                                                primary_effective_work_area: Some(
+                                                    inner.effective_work_area(),
+                                                ),
+                                                occupied_regions: inner
+                                                    .dock_runtime
+                                                    .all_relative_occupied_regions(),
+                                            };
+                                            crate::core::dock::invert_relative_geometry(
+                                                &slot_id,
+                                                obs.visible,
+                                                geometry,
+                                                &crate::core::dock::ResolvedAnchorKind::Monitor {
+                                                    selector: selector.clone(),
+                                                    on_attach_display_name: on_attach,
+                                                },
+                                                destination,
+                                                min_width_px,
+                                                min_height_px,
+                                                &env,
+                                            )
+                                            .ok()
+                                        }
+                                    };
+                                    if let Some(new_geom) = inverted {
+                                        if let Err(e) =
+                                            inner.save_relative_geometry_only(&slot_id, new_geom)
+                                        {
+                                            tracing::warn!(slot_id = %slot_id, error = %e, "relative drag geometry save failed");
+                                        }
+                                        inner.dock_runtime.mark_sse_state_dirty();
+                                    }
+                                    relayout_needed = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1840,16 +2079,33 @@ fn handle_dock_lifecycle_cmd(
                     shown_cand,
                     &existing,
                 ) {
-                    let _ = claim_and_attach_dock_window(
-                        inner,
-                        &ctx.notifier,
-                        &ctx.shutdown,
-                        &match_cfg,
-                        &slot_id,
-                        hwnd,
-                        raw,
-                        now,
-                    );
+                    let is_relative = match_cfg
+                        .slots
+                        .iter()
+                        .find(|s| s.id == slot_id)
+                        .is_some_and(|s| !s.is_screen_edge());
+                    if is_relative {
+                        let apply_epoch = inner.dock_runtime.apply_epoch;
+                        reconcile_relative_groups_prod(
+                            inner,
+                            &ctx.notifier,
+                            &ctx.shutdown,
+                            &match_cfg,
+                            apply_epoch,
+                            now,
+                        );
+                    } else {
+                        let _ = claim_and_attach_dock_window(
+                            inner,
+                            &ctx.notifier,
+                            &ctx.shutdown,
+                            &match_cfg,
+                            &slot_id,
+                            hwnd,
+                            raw,
+                            now,
+                        );
+                    }
                 }
             }
             crate::api::dock::events::WindowShownDecision::CompetingSlots { .. } => {

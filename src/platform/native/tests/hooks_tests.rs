@@ -381,7 +381,43 @@ fn dock_producer_enforces_4_fixed_global_credits_and_never_releases_on_state_gen
         emitted.push(p);
         true
     });
-    assert_eq!(emitted.len(), 4);
+    // Lifecycle-before-geometry gating holds geometry until lifecycle_ack_gen catches up.
+    assert_eq!(emitted.len(), 3);
+    assert!(emitted
+        .iter()
+        .any(|p| matches!(p, CommandPayload::DockLifecycleBatch { gen: 1, .. })));
+    assert!(emitted
+        .iter()
+        .any(|p| matches!(p, CommandPayload::DockWorkAreaChanged { gen: 1 })));
+    assert!(emitted
+        .iter()
+        .any(|p| matches!(p, CommandPayload::DockReconcile { gen: 1, .. })));
+    assert_eq!(producer.in_flight_credits(), 3);
+
+    // Ack lifecycle gen 1 so geometry is released into the 4th credit.
+    snap.acks.lifecycle_ack_gen = 1;
+    producer.apply_sync(&snap);
+    let mut geom_emitted = Vec::new();
+    producer.flush(|p| {
+        geom_emitted.push(p);
+        true
+    });
+    assert_eq!(geom_emitted.len(), 1);
+    assert!(matches!(
+        geom_emitted[0],
+        CommandPayload::DockGeometryBatch { gen: 1, .. }
+    ));
+    // Re-record lifecycle so all 4 global credits are saturated for the churn check below.
+    producer.record_lifecycle(DockLifecycleEvent::MoveSizeStart {
+        hwnd: 101,
+        binding_epoch: 1,
+    });
+    let mut life2 = Vec::new();
+    producer.flush(|p| {
+        life2.push(p);
+        true
+    });
+    assert_eq!(life2.len(), 1);
     assert_eq!(producer.in_flight_credits(), 4);
 
     // Churn state_gen and tracked HWNDs repeatedly without advancing acks:
@@ -418,26 +454,24 @@ fn dock_producer_enforces_4_fixed_global_credits_and_never_releases_on_state_gen
     );
     assert_eq!(producer.in_flight_credits(), 4);
 
-    // Advancing only geometry_ack_gen unlocks strictly the geometry credit.
+    // Advancing geometry_ack_gen unlocks the geometry credit, but pending lifecycle still gates it.
     snap.acks.geometry_ack_gen = 1;
     producer.apply_sync(&snap);
     assert_eq!(producer.in_flight_credits(), 3);
-    let mut unlocked = Vec::new();
+    let mut gated = Vec::new();
     producer.flush(|p| {
-        unlocked.push(p);
+        gated.push(p);
         true
     });
-    assert_eq!(unlocked.len(), 1);
-    assert!(matches!(
-        unlocked[0],
-        CommandPayload::DockGeometryBatch { gen: 2, .. }
-    ));
-    assert_eq!(producer.in_flight_credits(), 4);
+    assert!(
+        gated.is_empty(),
+        "geometry must remain gated while lifecycle events are pending"
+    );
 
-    // Advancing all remaining acks unlocks lifecycle, work_area, and reconcile.
+    // Advancing all remaining acks unlocks lifecycle, work_area, and reconcile first.
     snap.acks = DockProducerAcks {
-        geometry_ack_gen: 2,
-        lifecycle_ack_gen: 1,
+        geometry_ack_gen: 1,
+        lifecycle_ack_gen: 2,
         work_area_ack_gen: 1,
         reconcile_ack_gen: 1,
     };
@@ -451,13 +485,27 @@ fn dock_producer_enforces_4_fixed_global_credits_and_never_releases_on_state_gen
     assert_eq!(next.len(), 3);
     assert!(next
         .iter()
-        .any(|p| matches!(p, CommandPayload::DockLifecycleBatch { gen: 2, .. })));
+        .any(|p| matches!(p, CommandPayload::DockLifecycleBatch { gen: 3, .. })));
     assert!(next
         .iter()
         .any(|p| matches!(p, CommandPayload::DockWorkAreaChanged { gen: 2 })));
     assert!(next
         .iter()
         .any(|p| matches!(p, CommandPayload::DockReconcile { gen: 2, .. })));
+
+    // Once lifecycle_ack_gen catches up to 3, geometry dispatches.
+    snap.acks.lifecycle_ack_gen = 3;
+    producer.apply_sync(&snap);
+    let mut after_life = Vec::new();
+    producer.flush(|p| {
+        after_life.push(p);
+        true
+    });
+    assert_eq!(after_life.len(), 1);
+    assert!(matches!(
+        after_life[0],
+        CommandPayload::DockGeometryBatch { gen: 2, .. }
+    ));
 }
 
 #[test]
@@ -507,14 +555,13 @@ fn dock_producer_caps_overflow_and_latches_dock_reconcile() {
         true
     });
 
-    let geom = emitted
-        .iter()
-        .find_map(|p| match p {
-            CommandPayload::DockGeometryBatch { updates, .. } => Some(updates.len()),
-            _ => None,
-        })
-        .expect("geometry batch emitted");
-    assert_eq!(geom, 64, "geometry batch must be capped at 64");
+    // Geometry is gated behind pending lifecycle batches.
+    assert!(
+        !emitted
+            .iter()
+            .any(|p| matches!(p, CommandPayload::DockGeometryBatch { .. })),
+        "geometry must wait until lifecycle batches drain and are acked"
+    );
 
     let life = emitted
         .iter()
@@ -533,6 +580,64 @@ fn dock_producer_caps_overflow_and_latches_dock_reconcile() {
             }
         ),
         "overflow eviction must prefer evicting non-Destroyed events before Destroyed"
+    );
+
+    // Drain and ack remaining lifecycle batches until geometry is released.
+    let mut geom_len = None;
+    let mut acks = DockProducerAcks::default();
+    for p in &emitted {
+        if let CommandPayload::DockLifecycleBatch { gen, .. } = p {
+            acks.lifecycle_ack_gen = *gen;
+        }
+        if let CommandPayload::DockReconcile { gen, .. } = p {
+            acks.reconcile_ack_gen = *gen;
+        }
+    }
+    let tracked_drain: HashMap<isize, (u64, crate::core::contracts::commands::TrackedRole)> = (1
+        ..=80)
+        .map(|h| {
+            (
+                h as isize,
+                (1, crate::core::contracts::commands::TrackedRole::Companion),
+            )
+        })
+        .collect();
+    for _ in 0..16 {
+        producer.apply_sync(&DockNativeSyncSnapshot {
+            tracked_hwnds: tracked_drain.clone(),
+            hooks_needed: true,
+            watching_show: false,
+            state_gen: 1,
+            acks,
+            show_hook_installed_gen: 0,
+        });
+        let mut batch = Vec::new();
+        producer.flush(|p| {
+            batch.push(p);
+            true
+        });
+        for p in &batch {
+            match p {
+                CommandPayload::DockLifecycleBatch { gen, .. } => {
+                    acks.lifecycle_ack_gen = *gen;
+                }
+                CommandPayload::DockGeometryBatch { updates, .. } => {
+                    geom_len = Some(updates.len());
+                }
+                CommandPayload::DockReconcile { gen, .. } => {
+                    acks.reconcile_ack_gen = *gen;
+                }
+                _ => {}
+            }
+        }
+        if geom_len.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        geom_len.expect("geometry batch emitted after lifecycle drain"),
+        64,
+        "geometry batch must be capped at 64"
     );
 
     let reconcile = emitted
@@ -773,8 +878,32 @@ fn m2a_power_session_events_survive_overflow_and_pause_geometry_within_4_credits
     });
     producer.record_lifecycle(DockLifecycleEvent::SessionUnlock);
     assert!(!producer.is_paused());
-    // Stale geometry recorded while paused was discarded; fresh post-unlock geometry dispatches.
+    // Stale geometry recorded while paused was discarded; fresh post-unlock geometry waits for SessionUnlock ack.
     producer.record_geometry(1);
+    let mut unlock_batch = Vec::new();
+    producer.flush(|p| {
+        unlock_batch.push(p);
+        true
+    });
+    assert!(
+        !unlock_batch
+            .iter()
+            .any(|p| matches!(p, CommandPayload::DockGeometryBatch { .. })),
+        "geometry must not overtake the pending SessionUnlock lifecycle batch"
+    );
+    for p in &unlock_batch {
+        if let CommandPayload::DockLifecycleBatch { gen, .. } = p {
+            acks.lifecycle_ack_gen = *gen;
+        }
+    }
+    producer.apply_sync(&DockNativeSyncSnapshot {
+        tracked_hwnds: HashMap::from([(1, (1, TrackedRole::Companion))]),
+        hooks_needed: true,
+        watching_show: false,
+        state_gen: 1,
+        acks,
+        show_hook_installed_gen: 0,
+    });
     let mut after_unlock = Vec::new();
     producer.flush(|p| {
         after_unlock.push(p);
@@ -784,7 +913,7 @@ fn m2a_power_session_events_survive_overflow_and_pause_geometry_within_4_credits
         after_unlock
             .iter()
             .any(|p| matches!(p, CommandPayload::DockGeometryBatch { .. })),
-        "fresh geometry must resume once both suspend and session lock are cleared"
+        "fresh geometry must resume once SessionUnlock is acked"
     );
 }
 

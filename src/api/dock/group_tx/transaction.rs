@@ -926,8 +926,11 @@ impl ActiveGroupTransaction {
                                 .insert(anchor_id.clone(), env_rect);
                         }
                     }
-                    if self.key.apply_epoch > 0 {
-                        if let Some(ref anchor_id) = self.observe_anchor_id {
+                    if let Some(ref anchor_id) = self.observe_anchor_id {
+                        if let Some(binding) = runtime.pending_observe_bindings.remove(anchor_id) {
+                            runtime.relative_bindings.insert(anchor_id.clone(), binding);
+                        }
+                        if self.key.apply_epoch > 0 {
                             let _ = runtime.settle_pending_apply_anchor(
                                 anchor_id,
                                 self.key.apply_epoch,
@@ -1304,8 +1307,9 @@ impl ActiveGroupTransaction {
             }
         }
 
-        if self.key.apply_epoch > 0 {
-            if let Some(ref anchor_id) = self.observe_anchor_id {
+        if let Some(ref anchor_id) = self.observe_anchor_id {
+            runtime.pending_observe_bindings.remove(anchor_id);
+            if self.key.apply_epoch > 0 {
                 runtime.fail_pending_apply_anchor(
                     anchor_id,
                     self.key.apply_epoch,

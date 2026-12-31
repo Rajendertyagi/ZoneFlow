@@ -690,6 +690,15 @@ where
         }
 
         let observe_anchor_id = if anchor_cfg.mode == AppAnchorMode::Observe {
+            runtime.pending_observe_bindings.insert(
+                anchor_id.clone(),
+                crate::api::dock::RelativeBinding {
+                    owner_key: crate::core::dock::DockOwnerKey::AnchorGroup(anchor_id.clone()),
+                    hwnd: anchor_win.identity.hwnd,
+                    identity_epoch: anchor_win.identity_epoch,
+                    identity: anchor_win.identity.clone(),
+                },
+            );
             Some(anchor_id.clone())
         } else {
             None
@@ -719,6 +728,7 @@ where
                 dispatched_moves.extend(moves);
             }
             Err(_) => {
+                runtime.pending_observe_bindings.remove(&anchor_id);
                 failed_anchor_ids.insert(anchor_id.clone());
                 if apply_epoch > 0 {
                     runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);

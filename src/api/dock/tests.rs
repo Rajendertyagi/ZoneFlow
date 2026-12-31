@@ -9237,8 +9237,19 @@ fn m2b_shutdown_restores_zoneflow_minimized_even_when_restore_on_exit_false() {
         fn sleep(&mut self, dur: Duration) {
             self.now += dur;
         }
-        fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
-            None
+        fn observe(&self, hwnd: isize) -> Option<ObservedWindowState> {
+            let is_iconic = !self.restored_minimized.contains(&hwnd);
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 400,
+                    h: 300,
+                },
+                false,
+                is_iconic,
+                false,
+            ))
         }
         fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
             IdentityVerification::Match
@@ -9882,5 +9893,275 @@ fn m2_reaudit_work_area_changed_paused_arms_topology_settle_without_dispatch() {
     assert!(
         !inner.dock_runtime.queue.has_any_pending(),
         "must not enqueue any moves while session_locked"
+    );
+}
+
+#[test]
+fn m2_audit_shutdown_timeout_retains_visibility_token_and_increments_timed_out() {
+    use super::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+    use crate::api::dock::group_tx::visibility::{VisibilityFollowState, VisibilityFollowToken};
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    runtime.applied_dock_global.restore_on_exit = false;
+
+    let e1 = runtime.next_identity_epoch();
+    let mut s_zf = ManagedSlotRuntime::new("s_zf", DockSide::Right, true);
+    s_zf.status = DockSlotStatus::Minimized;
+    s_zf.identity_epoch = e1;
+    s_zf.attached_identity = Some(test_identity(7101, 3101));
+    runtime.slots.insert("s_zf".into(), s_zf);
+    ownership.claim_tentative(7101, "s_zf", false).unwrap();
+    runtime.visibility_tokens.insert(
+        "s_zf".into(),
+        VisibilityFollowToken {
+            hwnd: 7101,
+            identity_epoch: e1,
+            anchor_id: "anchor-1".into(),
+            anchor_visibility_gen: 1,
+            follow_tx_id: 1,
+            state: VisibilityFollowState::MinimizedByZoneFlow,
+        },
+    );
+
+    struct StuckIconicOps {
+        now: Instant,
+        restored_minimized: Vec<isize>,
+    }
+    impl ShutdownRestoreOps for StuckIconicOps {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, dur: Duration) {
+            self.now += dur;
+        }
+        fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 400,
+                    h: 300,
+                },
+                false,
+                true,
+                false,
+            ))
+        }
+        fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+            IdentityVerification::Match
+        }
+        fn dispatch_restore(
+            &mut self,
+            _hwnd: isize,
+            _original: Option<&OriginalWindowState>,
+            _target: Rect,
+        ) {
+        }
+        fn dispatch_restore_minimized(&mut self, hwnd: isize) {
+            self.restored_minimized.push(hwnd);
+        }
+    }
+
+    let mut ops = StuckIconicOps {
+        now: t0,
+        restored_minimized: Vec::new(),
+    };
+    let summary = run_shutdown_dock_release_with(&mut runtime, &mut ownership, RAW_1080P, &mut ops);
+    assert_eq!(ops.restored_minimized, vec![7101]);
+    assert!(
+        summary.timed_out >= 1,
+        "unsettled minimize restore must increment summary.timed_out"
+    );
+    assert!(
+        runtime.visibility_tokens.contains_key("s_zf"),
+        "visibility token must be retained when shutdown restore does not settle"
+    );
+}
+
+#[test]
+fn m2_audit_observe_anchor_skipped_on_restore_on_exit_true() {
+    use super::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    runtime.applied_dock_global.restore_on_exit = true;
+
+    let e_obs = runtime.next_identity_epoch();
+    // Observe anchor is registered in relative_bindings WITHOUT claiming ownership.
+    runtime.relative_bindings.insert(
+        "obs-1".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::AnchorGroup("obs-1".into()),
+            hwnd: 8201,
+            identity_epoch: e_obs,
+            identity: test_identity(8201, 4201),
+        },
+    );
+
+    struct RecordingOps {
+        now: Instant,
+        restored_rects: Vec<isize>,
+    }
+    impl ShutdownRestoreOps for RecordingOps {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, dur: Duration) {
+            self.now += dur;
+        }
+        fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+            None
+        }
+        fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+            IdentityVerification::Match
+        }
+        fn dispatch_restore(
+            &mut self,
+            hwnd: isize,
+            _original: Option<&OriginalWindowState>,
+            _target: Rect,
+        ) {
+            self.restored_rects.push(hwnd);
+        }
+        fn dispatch_restore_minimized(&mut self, _hwnd: isize) {}
+    }
+
+    let mut ops = RecordingOps {
+        now: t0,
+        restored_rects: Vec::new(),
+    };
+    let _summary =
+        run_shutdown_dock_release_with(&mut runtime, &mut ownership, RAW_1080P, &mut ops);
+    assert!(
+        ops.restored_rects.is_empty(),
+        "unowned Observe anchor must NEVER be moved during shutdown restore"
+    );
+    assert!(
+        !runtime.relative_bindings.contains_key("obs-1"),
+        "Observe anchor binding should be removed cleanly on shutdown"
+    );
+}
+
+#[test]
+fn m2_audit_anchor_minimize_start_and_end_drive_visibility_follow_lifecycle() {
+    use super::events::handle_dock_lifecycle_batch;
+    use crate::core::config::{
+        DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::DockLifecycleEvent;
+    use std::time::Instant;
+
+    let now = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+
+    let e_anc = runtime.next_identity_epoch();
+    let e_comp = runtime.next_identity_epoch();
+    runtime.relative_bindings.insert(
+        "anc-1".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::AnchorGroup("anc-1".into()),
+            hwnd: 9101,
+            identity_epoch: e_anc,
+            identity: test_identity(9101, 5101),
+        },
+    );
+    runtime.relative_bindings.insert(
+        "comp-1".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::Slot("comp-1".into()),
+            hwnd: 9102,
+            identity_epoch: e_comp,
+            identity: test_identity(9102, 5102),
+        },
+    );
+
+    let mut dock_cfg = DockConfig::default();
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "comp-1".into(),
+        name: "Companion".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anc-1".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: true,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let observe_open = |_hwnd: isize| {
+        Some(ObservedWindowState::new(
+            Rect {
+                x: 100,
+                y: 100,
+                w: 300,
+                h: 400,
+            },
+            false,
+            false,
+            false,
+        ))
+    };
+
+    let _out1 = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeStart {
+            hwnd: 9101,
+            binding_epoch: e_anc,
+        }],
+        now,
+        observe_open,
+        |_| IdentityVerification::Match,
+    );
+    assert_eq!(
+        runtime.anchor_visibility_gens.get("anc-1").copied(),
+        Some(1),
+        "anchor MinimizeStart must bump anchor_visibility_gens"
+    );
+    assert!(
+        runtime.visibility_tokens.contains_key("comp-1"),
+        "anchor MinimizeStart must plan visibility follow token for hide_with_target companion"
+    );
+
+    let _out2 = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeEnd {
+            hwnd: 9101,
+            binding_epoch: e_anc,
+        }],
+        now,
+        observe_open,
+        |_| IdentityVerification::Match,
+    );
+    assert_eq!(
+        runtime.anchor_visibility_gens.get("anc-1").copied(),
+        Some(2),
+        "anchor MinimizeEnd must bump anchor_visibility_gens"
     );
 }

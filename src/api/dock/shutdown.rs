@@ -153,7 +153,35 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
             .is_some_and(|id| ops.verify_identity(id) == IdentityVerification::Match);
         if verified {
             ops.dispatch_restore_minimized(tok.hwnd);
-            runtime.visibility_tokens.remove(&slot_id);
+            let win_deadline = total_deadline.min(ops.now() + SHUTDOWN_PER_WINDOW_BUDGET);
+            let mut settled = false;
+            loop {
+                if let Some(obs) = ops.observe(tok.hwnd) {
+                    if !obs.is_iconic {
+                        settled = true;
+                        break;
+                    }
+                } else if identity.as_ref().is_some_and(|id| {
+                    ops.verify_identity(id) == IdentityVerification::ConfirmedGoneOrReplaced
+                }) {
+                    settled = true;
+                    break;
+                }
+                if ops.now() >= win_deadline {
+                    break;
+                }
+                ops.sleep(SHUTDOWN_POLL_STEP);
+            }
+            if settled {
+                runtime.visibility_tokens.remove(&slot_id);
+            } else {
+                tracing::warn!(
+                    slot_id = %slot_id,
+                    hwnd = tok.hwnd,
+                    "shutdown visibility restore timed out before verifying non-iconic state"
+                );
+                summary.timed_out += 1;
+            }
         }
     }
 
@@ -305,10 +333,19 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                     .or_insert_with(|| (s.slot_id.clone(), id, s.identity_epoch, false));
             }
         }
+        let mut unowned_observe_keys = Vec::new();
         for (key, b) in &runtime.relative_bindings {
+            if b.owner_key.is_anchor_group() && !ownership.is_dock_protected(b.hwnd) {
+                // Observe anchors are tracked for WinEvent notifications only — never owned or moved.
+                unowned_observe_keys.push(key.clone());
+                continue;
+            }
             target_map
                 .entry(b.hwnd)
                 .or_insert_with(|| (key.clone(), b.identity.clone(), b.identity_epoch, false));
+        }
+        for key in unowned_observe_keys {
+            runtime.relative_bindings.remove(&key);
         }
     }
 

@@ -191,7 +191,38 @@ pub(super) fn record_power_or_session_event(ev: DockLifecycleEvent) {
                 return;
             }
             if q.len() >= 64 {
-                q.pop_front();
+                // Coalesce within the same power/session domain rather than blindly
+                // dropping the oldest transition (so an opposite state never vanishes).
+                let is_power = matches!(
+                    ev,
+                    DockLifecycleEvent::PowerSuspend
+                        | DockLifecycleEvent::PowerResumeAutomatic
+                        | DockLifecycleEvent::PowerResumeSuspend
+                );
+                let is_session = matches!(
+                    ev,
+                    DockLifecycleEvent::SessionLock
+                        | DockLifecycleEvent::SessionUnlock
+                        | DockLifecycleEvent::WtsRegistrationDegraded
+                );
+                if let Some(pos) = q.iter().position(|e| {
+                    (is_power
+                        && matches!(
+                            e,
+                            DockLifecycleEvent::PowerSuspend
+                                | DockLifecycleEvent::PowerResumeAutomatic
+                                | DockLifecycleEvent::PowerResumeSuspend
+                        ))
+                        || (is_session
+                            && matches!(
+                                e,
+                                DockLifecycleEvent::SessionLock
+                                    | DockLifecycleEvent::SessionUnlock
+                                    | DockLifecycleEvent::WtsRegistrationDegraded
+                            ))
+                }) {
+                    q.remove(pos);
+                }
             }
             q.push_back(ev);
         }
@@ -511,8 +542,34 @@ impl DockEventProducer {
                 .position(|e| !e.is_power_or_session())
             {
                 self.pending_lifecycle.remove(pos)
+            } else if !event.is_power_or_session() {
+                // Queue is saturated with power/session events: drop the incoming
+                // non-power/session event instead of evicting a power/session transition.
+                self.pending_reconcile.lifecycle_overflow = true;
+                return Some(event);
             } else {
-                self.pending_lifecycle.pop_front()
+                // Coalesce an older redundant power/session event of the same domain
+                // so power and session state transitions are never silently lost.
+                let is_power = matches!(
+                    event,
+                    DockLifecycleEvent::PowerSuspend
+                        | DockLifecycleEvent::PowerResumeAutomatic
+                        | DockLifecycleEvent::PowerResumeSuspend
+                );
+                if let Some(pos) = self.pending_lifecycle.iter().position(|e| {
+                    is_power
+                        == matches!(
+                            e,
+                            DockLifecycleEvent::PowerSuspend
+                                | DockLifecycleEvent::PowerResumeAutomatic
+                                | DockLifecycleEvent::PowerResumeSuspend
+                        )
+                }) {
+                    self.pending_lifecycle.remove(pos)
+                } else {
+                    self.pending_reconcile.lifecycle_overflow = true;
+                    return Some(event);
+                }
             };
             self.pending_reconcile.lifecycle_overflow = true;
             ev
@@ -543,8 +600,11 @@ impl DockEventProducer {
             }
         }
 
-        // 2. DockGeometryBatch (1 global credit; suppressed while paused)
+        // 2. DockGeometryBatch (1 global credit; suppressed while paused OR while
+        //    any lifecycle events remain pending so geometry can never overtake them).
         if !self.is_paused()
+            && self.pending_lifecycle.is_empty()
+            && self.lifecycle_sent_gen == self.lifecycle_ack_gen
             && self.geometry_sent_gen == self.geometry_ack_gen
             && !self.pending_geometry.is_empty()
         {

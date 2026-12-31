@@ -464,18 +464,66 @@ where
                             }
                         }
                         TrackedTargetRef::RelativeBinding { owner_key, .. } => {
-                            if let crate::core::dock::DockOwnerKey::Slot(ref sid) = owner_key {
-                                if let Some(obs) = observe(hwnd) {
-                                    let _ = super::group_tx::visibility::on_companion_visibility_winevent(
-                                        runtime,
-                                        sid,
-                                        hwnd,
-                                        binding_epoch,
-                                        obs,
-                                        obs.visible,
-                                        None,
-                                        now,
-                                    );
+                            match owner_key {
+                                crate::core::dock::DockOwnerKey::Slot(ref sid) => {
+                                    if let Some(obs) = observe(hwnd) {
+                                        let _ = super::group_tx::visibility::on_companion_visibility_winevent(
+                                            runtime,
+                                            sid,
+                                            hwnd,
+                                            binding_epoch,
+                                            obs,
+                                            obs.visible,
+                                            None,
+                                            now,
+                                        );
+                                    }
+                                }
+                                crate::core::dock::DockOwnerKey::AnchorGroup(ref anchor_id) => {
+                                    let next_gen = {
+                                        let entry = runtime
+                                            .anchor_visibility_gens
+                                            .entry(anchor_id.clone())
+                                            .or_insert(0);
+                                        *entry = entry.saturating_add(1);
+                                        *entry
+                                    };
+                                    let comp_slots: Vec<String> = dock_cfg
+                                        .slots
+                                        .iter()
+                                        .filter(|s| {
+                                            s.enabled
+                                                && matches!(
+                                                    &s.placement,
+                                                    crate::core::config::DockPlacement::Relative {
+                                                        anchor: crate::core::config::DockAnchorRef::App { anchor_id: a },
+                                                        hide_with_target: true,
+                                                        ..
+                                                    } if a == anchor_id
+                                                )
+                                        })
+                                        .map(|s| s.id.clone())
+                                        .collect();
+                                    for comp_sid in comp_slots {
+                                        if let Some(comp_binding) =
+                                            runtime.relative_bindings.get(&comp_sid).cloned()
+                                        {
+                                            if let Some(obs) = observe(comp_binding.hwnd) {
+                                                let _ = super::group_tx::visibility::plan_minimize_follow(
+                                                    runtime,
+                                                    &comp_sid,
+                                                    anchor_id,
+                                                    next_gen,
+                                                    comp_binding.hwnd,
+                                                    comp_binding.identity_epoch,
+                                                    obs.visible,
+                                                    obs.is_iconic,
+                                                    obs.is_visible,
+                                                    now,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             relayout_needed = true;
@@ -501,18 +549,71 @@ where
                             }
                         }
                         TrackedTargetRef::RelativeBinding { owner_key, .. } => {
-                            if let crate::core::dock::DockOwnerKey::Slot(ref sid) = owner_key {
-                                if let Some(obs) = observe(hwnd) {
-                                    let _ = super::group_tx::visibility::on_companion_visibility_winevent(
-                                        runtime,
-                                        sid,
-                                        hwnd,
-                                        binding_epoch,
-                                        obs,
-                                        obs.visible,
-                                        None,
-                                        now,
-                                    );
+                            match owner_key {
+                                crate::core::dock::DockOwnerKey::Slot(ref sid) => {
+                                    if let Some(obs) = observe(hwnd) {
+                                        let _ = super::group_tx::visibility::on_companion_visibility_winevent(
+                                            runtime,
+                                            sid,
+                                            hwnd,
+                                            binding_epoch,
+                                            obs,
+                                            obs.visible,
+                                            None,
+                                            now,
+                                        );
+                                    }
+                                }
+                                crate::core::dock::DockOwnerKey::AnchorGroup(ref anchor_id) => {
+                                    let next_gen = {
+                                        let entry = runtime
+                                            .anchor_visibility_gens
+                                            .entry(anchor_id.clone())
+                                            .or_insert(0);
+                                        *entry = entry.saturating_add(1);
+                                        *entry
+                                    };
+                                    let comp_slots: Vec<String> = dock_cfg
+                                        .slots
+                                        .iter()
+                                        .filter(|s| {
+                                            s.enabled
+                                                && matches!(
+                                                    &s.placement,
+                                                    crate::core::config::DockPlacement::Relative {
+                                                        anchor: crate::core::config::DockAnchorRef::App { anchor_id: a },
+                                                        hide_with_target: true,
+                                                        ..
+                                                    } if a == anchor_id
+                                                )
+                                        })
+                                        .map(|s| s.id.clone())
+                                        .collect();
+                                    for comp_sid in comp_slots {
+                                        if let Some(comp_binding) =
+                                            runtime.relative_bindings.get(&comp_sid).cloned()
+                                        {
+                                            if let Some(obs) = observe(comp_binding.hwnd) {
+                                                let desired = runtime
+                                                    .relative_occupancy
+                                                    .get(&comp_sid)
+                                                    .and_then(|o| o.committed_rect)
+                                                    .unwrap_or(obs.visible);
+                                                let _ = super::group_tx::visibility::on_anchor_visible_return(
+                                                    runtime,
+                                                    &comp_sid,
+                                                    next_gen,
+                                                    comp_binding.hwnd,
+                                                    comp_binding.identity_epoch,
+                                                    obs.visible,
+                                                    desired,
+                                                    obs.is_iconic,
+                                                    None,
+                                                    now,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             relayout_needed = true;

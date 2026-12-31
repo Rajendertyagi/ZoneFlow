@@ -412,6 +412,13 @@ pub struct DockRuntime {
     /// `ConfirmedGoneOrReplaced` so re-Apply preserves `OriginalWindowState` and removals
     /// restore before releasing ownership.
     pub relative_bindings: BTreeMap<String, RelativeBinding>,
+    /// Staged `Observe` anchor bindings awaiting transaction commit (`GroupTxPhase::Committed`)
+    /// so `take_pending_native_sync` registers them as `TrackedRole::AnchorObserve` without
+    /// ever claiming them in `DockOwnershipRegistry`.
+    pub pending_observe_bindings: HashMap<String, RelativeBinding>,
+    /// Cached monitor topology snapshot refreshed on topology settle / first miss so
+    /// geometry and lifecycle reconciliations do not call `EnumDisplayMonitors` repeatedly.
+    pub cached_monitors: Vec<crate::core::dock::MonitorInfo>,
     /// Identity- & transaction-scoped visibility-follow tokens keyed by companion `slot_id`.
     pub visibility_tokens: HashMap<String, VisibilityFollowToken>,
     /// Per-slot `anchor_visibility_gen` manual override guard so ZoneFlow never fights user hides/restores.

@@ -688,6 +688,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     if inner.dock_runtime.poll_topology_settle(now).is_some() {
         let monitors = ops.refresh_monitors();
         if !monitors.is_empty() {
+            inner.dock_runtime.cached_monitors = monitors.clone();
             topology_monitors = Some(monitors);
             relative_reconcile_needed = true;
         } else {
