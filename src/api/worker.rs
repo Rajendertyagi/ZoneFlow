@@ -142,7 +142,6 @@ trait DockWorkerOps {
     ) -> Option<crate::platform::win32::OriginalWindowState> {
         None
     }
-    fn clear_window_topmost(&mut self, _hwnd: isize) {}
     #[allow(clippy::too_many_arguments)]
     fn attach_pending_manual_window(
         &mut self,
@@ -204,18 +203,16 @@ impl DockWorkerOps for ProdDockWorkerOps {
         ))
     }
 
-    fn clear_window_topmost(&mut self, hwnd: isize) {
-        let _ = crate::platform::win32::clear_window_topmost_async(
-            windows::Win32::Foundation::HWND(hwnd as *mut _),
-        );
-    }
-
     fn dispatch_move(
         &mut self,
         mv: &crate::core::dock::PendingMove,
         original_state: Option<&crate::platform::win32::OriginalWindowState>,
     ) {
         let h = windows::Win32::Foundation::HWND(mv.hwnd as *mut _);
+        if mv.kind == crate::core::dock::MoveKind::ClearTopmost {
+            let _ = crate::platform::win32::clear_window_topmost_async(h);
+            return;
+        }
         if mv.kind == crate::core::dock::MoveKind::MinimizeFollow {
             let _ = crate::platform::win32::show_window_async(
                 h,
@@ -278,6 +275,10 @@ impl DockWorkerOps for ProdDockWorkerOps {
         original_state: Option<&crate::platform::win32::OriginalWindowState>,
     ) {
         let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        if kind == crate::core::dock::MoveKind::ClearTopmost {
+            let _ = crate::platform::win32::clear_window_topmost_async(h);
+            return;
+        }
         if kind == crate::core::dock::MoveKind::MinimizeFollow {
             let _ = crate::platform::win32::show_window_async(
                 h,
@@ -1542,8 +1543,13 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 }
             }
         }
-        for hwnd in inner.dock_runtime.take_pending_topmost_clears() {
-            ops.clear_window_topmost(hwnd);
+        let topmost_moves = super::dock::coordinator::flush_pending_topmost_clears(
+            &mut inner.dock_runtime,
+            |id| ops.verify_identity(id),
+            now,
+        );
+        for mv in topmost_moves {
+            ops.dispatch_move(&mv, None);
         }
         if need_replan && !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
             replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
@@ -6336,7 +6342,6 @@ mod tests {
             ) -> Option<crate::platform::win32::OriginalWindowState> {
                 None
             }
-            fn clear_window_topmost(&mut self, _hwnd: isize) {}
             fn dispatch_move(
                 &mut self,
                 mv: &crate::core::dock::PendingMove,
@@ -6690,7 +6695,6 @@ mod tests {
             ) -> Option<crate::platform::win32::OriginalWindowState> {
                 None
             }
-            fn clear_window_topmost(&mut self, _hwnd: isize) {}
             fn dispatch_move(
                 &mut self,
                 mv: &crate::core::dock::PendingMove,
@@ -6940,7 +6944,6 @@ mod tests {
             ) -> Option<crate::platform::win32::OriginalWindowState> {
                 None
             }
-            fn clear_window_topmost(&mut self, _hwnd: isize) {}
             fn dispatch_move(
                 &mut self,
                 mv: &crate::core::dock::PendingMove,
@@ -7186,7 +7189,6 @@ mod tests {
             ) -> Option<crate::platform::win32::OriginalWindowState> {
                 None
             }
-            fn clear_window_topmost(&mut self, _hwnd: isize) {}
             fn dispatch_move(
                 &mut self,
                 mv: &crate::core::dock::PendingMove,

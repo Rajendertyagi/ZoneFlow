@@ -1591,9 +1591,28 @@ impl Inner {
                     }
                 });
 
-                let status = if !effective_enabled && attached_hwnd.is_none() {
-                    DockSlotStatusDto::Disabled
-                } else if let Some(rb) = rel_binding {
+                let has_pending_apply = self
+                    .dock_runtime
+                    .pending_apply_slots
+                    .get(&id)
+                    .is_some_and(|e| e.apply_epoch > 0 && e.apply_epoch == cur_epoch);
+                let pending_apply_enabled = self
+                    .dock_runtime
+                    .pending_apply_slots
+                    .get(&id)
+                    .is_some_and(|e| {
+                        e.apply_epoch > 0 && e.apply_epoch == cur_epoch && e.config.enabled
+                    });
+                let has_active_runtime_status = rt.is_some_and(|r| {
+                    matches!(
+                        r.status,
+                        crate::api::dock::DockSlotStatus::Ambiguous
+                            | crate::api::dock::DockSlotStatus::CompetingSlots
+                            | crate::api::dock::DockSlotStatus::RelayoutInFlight
+                            | crate::api::dock::DockSlotStatus::Quarantined
+                    )
+                });
+                let status = if let Some(rb) = rel_binding {
                     if self.dock_runtime.queue.is_quarantined(rb.hwnd) {
                         DockSlotStatusDto::Quarantined
                     } else if self.dock_runtime.visibility_tokens.contains_key(&id) {
@@ -1603,9 +1622,15 @@ impl Inner {
                     }
                 } else if in_group_tx {
                     DockSlotStatusDto::RelayoutInFlight
+                } else if !effective_enabled
+                    && !pending_apply_enabled
+                    && attached_hwnd.is_none()
+                    && !has_active_runtime_status
+                {
+                    DockSlotStatusDto::Disabled
                 } else {
                     rt.map(|r| r.status.to_dto()).unwrap_or_else(|| {
-                        if effective_enabled {
+                        if effective_enabled || pending_apply_enabled {
                             DockSlotStatusDto::Watching
                         } else {
                             DockSlotStatusDto::Disabled
@@ -1647,11 +1672,6 @@ impl Inner {
                     .unwrap_or_default();
 
                 let is_saved_slot = saved_slots.contains_key(&id);
-                let has_pending_apply = self
-                    .dock_runtime
-                    .pending_apply_slots
-                    .get(&id)
-                    .is_some_and(|e| e.apply_epoch > 0 && e.apply_epoch == cur_epoch);
                 let last_landed_rect = rt
                     .and_then(|r| r.last_landed_rect.as_ref())
                     .or_else(|| {

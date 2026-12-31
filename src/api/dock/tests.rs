@@ -5747,7 +5747,14 @@ fn self_audit_p1_p2_immediate_undock_guards_quarantine_prunes_maps_and_clears_to
     assert!(runtime.in_flight_by_gen.is_empty());
     assert!(runtime.transaction_identities.is_empty());
     assert!(runtime.original_state(9701, 1).is_none());
-    assert_eq!(runtime.take_pending_topmost_clears(), vec![9701]);
+    assert_eq!(
+        runtime
+            .take_pending_topmost_clears()
+            .into_iter()
+            .map(|c| c.identity.hwnd)
+            .collect::<Vec<_>>(),
+        vec![9701]
+    );
 
     // Part 3: External maximize on an always_on_top slot (was_topmost=false) also prunes maps
     // and queues HWND_NOTOPMOST clear.
@@ -5781,7 +5788,14 @@ fn self_audit_p1_p2_immediate_undock_guards_quarantine_prunes_maps_and_clears_to
     assert!(!ownership.is_dock_protected(9702));
     assert!(runtime.transaction_identities.is_empty());
     assert!(runtime.original_state(9702, 2).is_none());
-    assert_eq!(runtime.take_pending_topmost_clears(), vec![9702]);
+    assert_eq!(
+        runtime
+            .take_pending_topmost_clears()
+            .into_iter()
+            .map(|c| c.identity.hwnd)
+            .collect::<Vec<_>>(),
+        vec![9702]
+    );
 }
 
 #[test]
@@ -13340,7 +13354,10 @@ fn m3a_relative_drag_to_undock_and_single_edge_resize_parity() {
         }
     );
     assert!(!runtime.relative_bindings.contains_key("rel-drag"));
-    assert!(runtime.pending_topmost_clears.contains(&hwnd));
+    assert!(runtime
+        .pending_topmost_clears
+        .iter()
+        .any(|c| c.identity.hwnd == hwnd));
     assert!(runtime.slots["rel-drag"].auto_reattach_suppressed);
     assert!(!runtime
         .manual_relative_companion_identities
@@ -14629,5 +14646,520 @@ fn m3a_ind_audit_p2_capture_anchor_retains_manual_identity_on_query_failure() {
         retained,
         Some(manual_id),
         "temporary QueryFailure must retain the manually selected anchor identity"
+    );
+}
+
+#[test]
+fn m3a_full_audit_p1_protected_window_marks_existing_blocked_not_no_match() {
+    use crate::api::commands::select_dock_matches_with_status;
+    use crate::core::config::{DockConfig, DockSlotConfig, DockTargetSpec};
+    use crate::core::engine_core::CandidateWindow;
+
+    let mut cfg = DockConfig {
+        enabled: true,
+        ..DockConfig::default()
+    };
+    cfg.slots.push(DockSlotConfig {
+        id: "slot-new".into(),
+        enabled: true,
+        auto_launch_on_startup: true,
+        target: DockTargetSpec {
+            exe_path: r"C:\Apps\tool.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let mut runtime = DockRuntime::default();
+    let mut ownership = DockOwnershipRegistry::new();
+    // Window 9801 is already dock-protected by another dock slot/anchor.
+    ownership
+        .claim_tentative(9801, "other-slot", false)
+        .expect("claim");
+
+    let cand = CandidateWindow {
+        hwnd: 9801,
+        pid: 5801,
+        process_path: r"C:\Apps\tool.exe".into(),
+        class: "ToolWnd".into(),
+        title: "Tool".into(),
+        rect: Rect {
+            x: 0,
+            y: 0,
+            w: 600,
+            h: 400,
+        },
+    };
+
+    let (assignments, matched_slots) = select_dock_matches_with_status(
+        &cfg,
+        &mut runtime,
+        &ownership,
+        &[cand],
+        Some("slot-new"),
+        true,
+    );
+    assert!(
+        assignments.is_empty(),
+        "protected window must never be stolen by another slot"
+    );
+    assert!(
+        matched_slots.contains("slot-new"),
+        "protected matching window must be recorded in matched_slots so startup sees ExistingBlocked, not NoMatch"
+    );
+    assert!(
+        !runtime.slots.get("slot-new").is_some_and(|s| matches!(
+            s.status,
+            DockSlotStatus::Ambiguous | DockSlotStatus::CompetingSlots
+        )),
+        "protected window must not mark slot Ambiguous or CompetingSlots"
+    );
+}
+
+#[test]
+fn m3a_full_audit_p1_topmost_clear_verifies_identity_and_settles_via_queue() {
+    use crate::api::dock::coordinator::{
+        flush_pending_topmost_clears, step_verifications, DockDispatchAction,
+    };
+    use crate::api::dock::PendingTopmostClear;
+    use crate::core::dock::MoveKind;
+
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::default();
+    let mut ownership = DockOwnershipRegistry::new();
+
+    // 1. ConfirmedGoneOrReplaced must be dropped without enqueuing or dispatching.
+    runtime.push_pending_topmost_clear(PendingTopmostClear {
+        slot_id: "s-gone".into(),
+        identity: test_identity(9811, 5811),
+        identity_epoch: 1,
+    });
+    // 2. QueryFailure must enqueue for deferred verification without immediate dispatch.
+    runtime.push_pending_topmost_clear(PendingTopmostClear {
+        slot_id: "s-defer".into(),
+        identity: test_identity(9812, 5812),
+        identity_epoch: 2,
+    });
+    // 3. Match must enqueue MoveKind::ClearTopmost and return it for immediate async dispatch.
+    runtime.push_pending_topmost_clear(PendingTopmostClear {
+        slot_id: "s-ok".into(),
+        identity: test_identity(9813, 5813),
+        identity_epoch: 3,
+    });
+
+    let dispatched = flush_pending_topmost_clears(
+        &mut runtime,
+        |id| match id.hwnd {
+            9811 => IdentityVerification::ConfirmedGoneOrReplaced,
+            9812 => IdentityVerification::QueryFailure,
+            9813 => IdentityVerification::Match,
+            _ => unreachable!(),
+        },
+        t0,
+    );
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].hwnd, 9813);
+    assert_eq!(dispatched[0].kind, MoveKind::ClearTopmost);
+    assert_eq!(dispatched[0].expected_topmost, Some(false));
+    assert!(
+        runtime.queue.active(9811).is_none(),
+        "recycled/gone HWND must never be enqueued for HWND_NOTOPMOST"
+    );
+    assert!(
+        runtime.queue.active(9812).is_some(),
+        "QueryFailure HWND must stay queued for deferred verification"
+    );
+    assert!(runtime.queue.active(9813).is_some());
+
+    // Settle 9813 via 2 consecutive stable is_topmost=false observations (ignoring geometry).
+    // Meanwhile, 9812 (deferred on QueryFailure) still has is_topmost=true and must dispatch
+    // ClearTopmost via RetryMove on its first verified tick.
+    let t1 = t0 + Duration::from_millis(60);
+    let step1 = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t1,
+        |h| {
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 420,
+                    y: 220,
+                    w: 640,
+                    h: 480,
+                },
+                false,
+                false,
+                h == 9812, // 9812 still topmost; 9813 cleared
+            ))
+        },
+        |_| IdentityVerification::Match,
+    );
+    assert!(
+        runtime.queue.active(9813).is_some(),
+        "single observation must not settle ClearTopmost yet"
+    );
+    assert!(
+        step1
+            .actions
+            .iter()
+            .any(|a| matches!(a, DockDispatchAction::RetryMove { hwnd: 9812, .. })),
+        "deferred QueryFailure HWND must dispatch ClearTopmost on verified retry"
+    );
+
+    let t2 = t1 + Duration::from_millis(60);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t2,
+        |_| {
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 420,
+                    y: 220,
+                    w: 640,
+                    h: 480,
+                },
+                false,
+                false,
+                false, // both 9812 and 9813 now non-topmost
+            ))
+        },
+        |_| IdentityVerification::Match,
+    );
+    assert!(
+        runtime.queue.active(9813).is_none(),
+        "two consecutive is_topmost=false reads must settle ClearTopmost"
+    );
+    assert!(
+        runtime.queue.active(9812).is_some(),
+        "9812 has only 1 non-topmost read so far and must require 2 stable reads"
+    );
+
+    let t3 = t2 + Duration::from_millis(60);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t3,
+        |_| {
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 420,
+                    y: 220,
+                    w: 640,
+                    h: 480,
+                },
+                false,
+                false,
+                false,
+            ))
+        },
+        |_| IdentityVerification::Match,
+    );
+    assert!(
+        runtime.queue.active(9812).is_none(),
+        "9812 must settle cleanly after 2 consecutive is_topmost=false reads"
+    );
+}
+
+#[test]
+fn m3a_full_audit_p1_ambiguous_makeroom_anchor_restores_after_last_companion_released() {
+    use crate::api::dock::group_tx::reconcile_relative_groups_for_config;
+    use crate::api::dock::RelativeBinding;
+    use crate::core::config::{
+        AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockAnchorTargetSpec, DockConfig,
+        DockLength, DockPlacement, DockSlotConfig, DockTargetSpec, EdgeAlignment, EdgeRelation,
+        EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::{DockOwnerKey, DockSide, MonitorInfo};
+
+    let t0 = Instant::now();
+    let mut cfg = DockConfig {
+        enabled: true,
+        ..DockConfig::default()
+    };
+    cfg.app_anchors.push(AppAnchorConfig {
+        id: "anchor-ambig".into(),
+        name: "IDE".into(),
+        mode: AppAnchorMode::MakeRoom,
+        matcher: DockAnchorTargetSpec {
+            exe_path: r"C:\Apps\ide.exe".into(),
+            ..DockAnchorTargetSpec::default()
+        },
+        ..AppAnchorConfig::default()
+    });
+    cfg.slots.push(DockSlotConfig {
+        id: "comp-1".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anchor-ambig".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(320),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: Default::default(),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::default(),
+            on_anchor_maximize: Default::default(),
+            hide_with_target: Default::default(),
+            min_width_px: 120,
+            min_height_px: 120,
+        },
+        target: DockTargetSpec {
+            exe_path: r"C:\Apps\notes.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let mut runtime = DockRuntime::default();
+    let mut ownership = DockOwnershipRegistry::new();
+    let anchor_hwnd = 9821;
+    let anchor_id = test_identity(anchor_hwnd, 5821);
+    let orig_envelope = Rect {
+        x: 100,
+        y: 100,
+        w: 1200,
+        h: 800,
+    };
+
+    runtime.relative_bindings.insert(
+        "anchor-ambig".into(),
+        RelativeBinding {
+            hwnd: anchor_hwnd,
+            identity: anchor_id.clone(),
+            identity_epoch: 1,
+            owner_key: DockOwnerKey::AnchorGroup("anchor-ambig".into()),
+        },
+    );
+    runtime
+        .make_room_accepted_envelopes
+        .insert("anchor-ambig".into(), orig_envelope);
+    runtime.capture_original_state_once(
+        anchor_hwnd,
+        1,
+        OriginalWindowState::from_visible_rect(orig_envelope, false, false, false),
+    );
+    ownership
+        .claim_tentative_owner(
+            anchor_hwnd,
+            DockOwnerKey::AnchorGroup("anchor-ambig".into()),
+        )
+        .expect("claim anchor");
+
+    // Last companion is already released (not in relative_bindings), and anchor auto-matching
+    // returns None (e.g. became ambiguous due to a second IDE window opening).
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: RAW_1080P,
+        work_area: RAW_1080P,
+        is_primary: true,
+    }];
+    let moves = reconcile_relative_groups_for_config(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_anchor| None,
+        |_slot| None,
+        |id| {
+            if id.hwnd == anchor_hwnd {
+                IdentityVerification::Match
+            } else {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            }
+        },
+        t0,
+    );
+
+    assert_eq!(
+        moves.len(),
+        1,
+        "bound MakeRoom anchor must still enqueue restore when auto-matching is ambiguous"
+    );
+    assert_eq!(moves[0].hwnd, anchor_hwnd);
+    assert_eq!(moves[0].desired_visible, orig_envelope);
+
+    // Settle the restore move via 2 stable observations and verify relative_bindings cleanup.
+    let t1 = t0 + Duration::from_millis(60);
+    let _ = crate::api::dock::coordinator::step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t1,
+        |_| Some(ObservedWindowState::new(orig_envelope, false, false, false)),
+        |_| IdentityVerification::Match,
+    );
+    let t2 = t1 + Duration::from_millis(60);
+    let _ = crate::api::dock::coordinator::step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t2,
+        |_| Some(ObservedWindowState::new(orig_envelope, false, false, false)),
+        |_| IdentityVerification::Match,
+    );
+    assert!(
+        !runtime.relative_bindings.contains_key("anchor-ambig"),
+        "restored MakeRoom anchor must be detached from relative_bindings once restore settles"
+    );
+}
+
+#[test]
+fn m3a_full_audit_p2_pending_apply_slot_dto_preserves_ambiguous_and_relayout_in_flight() {
+    use crate::api::dock::group_tx::{
+        reconcile_relative_groups_for_config, PreTxWindowState, ResolvedRelativeWindow,
+    };
+    use crate::api::dock::PendingApplySlot;
+    use crate::api::dto::DockSlotStatusDto;
+    use crate::api::state::Inner;
+    use crate::core::config::{
+        default_config, DockAnchorRef, DockLength, DockPlacement, DockSlotConfig, DockTargetSpec,
+        EdgeAlignment, EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination,
+        RelativeGeometry,
+    };
+    use crate::core::dock::{DockSide, MonitorInfo};
+
+    let cfg = default_config();
+    let mut inner = Inner::new(cfg);
+    let epoch = 3;
+    inner.dock_runtime.apply_epoch = epoch;
+
+    let s_ambig = DockSlotConfig {
+        id: "pending-ambig".into(),
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: r"C:\Apps\a.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    let s_tx = DockSlotConfig {
+        id: "pending-tx".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor {
+                selector: MonitorSelector::Primary,
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: Default::default(),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::default(),
+            on_anchor_maximize: Default::default(),
+            hide_with_target: Default::default(),
+            min_width_px: 120,
+            min_height_px: 120,
+        },
+        target: DockTargetSpec {
+            exe_path: r"C:\Apps\b.exe".into(),
+            ..DockTargetSpec::default()
+        },
+        ..DockSlotConfig::default()
+    };
+    inner.draft.dock.enabled = true;
+    inner.draft.dock.slots.push(s_ambig.clone());
+    inner.draft.dock.slots.push(s_tx.clone());
+
+    // Neither slot is in applied_dock_slots yet (still pending Apply at cur_epoch).
+    inner.dock_runtime.pending_apply_slots.insert(
+        "pending-ambig".into(),
+        PendingApplySlot {
+            apply_epoch: epoch,
+            originating_tx_id: 0,
+            config: s_ambig,
+        },
+    );
+    inner.dock_runtime.pending_apply_slots.insert(
+        "pending-tx".into(),
+        PendingApplySlot {
+            apply_epoch: epoch,
+            originating_tx_id: 0,
+            config: s_tx,
+        },
+    );
+
+    let mut ambig_rt = ManagedSlotRuntime::new("pending-ambig", DockSide::Right, false);
+    ambig_rt.status = DockSlotStatus::Ambiguous;
+    inner
+        .dock_runtime
+        .slots
+        .insert("pending-ambig".into(), ambig_rt);
+
+    // Start a real in-flight group transaction for pending-tx via production reconciliation.
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        monitor_rect: RAW_1080P,
+        work_area: RAW_1080P,
+        is_primary: true,
+    }];
+    let dock_cfg = inner.draft.dock.clone();
+    let moves = reconcile_relative_groups_for_config(
+        &mut inner.dock_runtime,
+        &mut inner.dock_ownership,
+        &dock_cfg,
+        epoch,
+        &monitors,
+        Some(RAW_1080P),
+        |_| None,
+        |slot| {
+            if slot.id == "pending-tx" {
+                Some(ResolvedRelativeWindow {
+                    identity: test_identity(9831, 5831),
+                    identity_epoch: 0,
+                    current_rect: Rect {
+                        x: 100,
+                        y: 100,
+                        w: 500,
+                        h: 500,
+                    },
+                    pre_tx_state: PreTxWindowState::default(),
+                    original_state: None,
+                    origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                })
+            } else {
+                None
+            }
+        },
+        |_| IdentityVerification::Match,
+        Instant::now(),
+    );
+    assert_eq!(moves.len(), 1);
+
+    let dto = inner.dock_state_dto_with_notifier(None);
+    let ambig_dto = dto
+        .slots
+        .iter()
+        .find(|s| s.slot_id == "pending-ambig")
+        .expect("pending-ambig dto");
+    let tx_dto = dto
+        .slots
+        .iter()
+        .find(|s| s.slot_id == "pending-tx")
+        .expect("pending-tx dto");
+
+    assert_eq!(
+        ambig_dto.status,
+        DockSlotStatusDto::Ambiguous,
+        "pending Apply slot in Ambiguous state must not collapse to Disabled"
+    );
+    assert_eq!(
+        tx_dto.status,
+        DockSlotStatusDto::RelayoutInFlight,
+        "pending Apply slot in active group transaction must report RelayoutInFlight, not Disabled"
     );
 }

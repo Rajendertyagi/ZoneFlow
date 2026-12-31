@@ -140,6 +140,10 @@ pub enum MoveKind {
     /// Restore follow (`ShowWindowAsync(SW_SHOWNOACTIVATE)` + verified geometry
     /// reconciliation to `desired_visible` with `observed.is_iconic == false`).
     RestoreFollow,
+    /// Topmost-only removal (`SetWindowPos(HWND_NOTOPMOST)`): verifies
+    /// `observed.is_topmost == false` via `expected_topmost` and skips geometry
+    /// verification so floating or maximized windows are never repositioned.
+    ClearTopmost,
 }
 
 impl MoveKind {
@@ -330,6 +334,29 @@ impl PendingMove {
         if now < self.next_verify_at {
             return PendingMoveOutcome::Wait;
         }
+        if self.kind == MoveKind::ClearTopmost {
+            // Topmost-only verification: settle after 2 stable `is_topmost == false`
+            // reads without enforcing geometry; retry `HWND_NOTOPMOST` up to `max_attempts`
+            // if topmost is still set (including after a deferred `QueryFailure` enqueue).
+            if self.observed_state_matches(observed) {
+                self.stable_hits = self.stable_hits.saturating_add(1);
+                if self.stable_hits >= 2 {
+                    return PendingMoveOutcome::Verified;
+                }
+                self.next_verify_at = now + verify_interval;
+                return PendingMoveOutcome::Wait;
+            }
+            self.stable_hits = 0;
+            if self.attempt < self.max_attempts {
+                self.attempt = self.attempt.saturating_add(1);
+                self.next_verify_at = now + verify_interval;
+                return PendingMoveOutcome::Retry {
+                    next_outer: self.last_outer,
+                };
+            }
+            self.next_verify_at = now + verify_interval;
+            return PendingMoveOutcome::Wait;
+        }
         if !self.observed_state_matches(observed) {
             self.stable_hits = 0;
             self.next_verify_at = now + verify_interval;
@@ -442,7 +469,9 @@ impl QuarantinedMove {
     /// (visible frame within ±1 px unless visibility-only `MinimizeFollow` +
     /// show-state + z-order topmost).
     pub fn observed_state_matches(&self, observed: ObservedWindowState) -> bool {
-        let rect_or_iconic_ok = if self.kind.is_visibility_only() {
+        let rect_or_iconic_ok = if self.kind == MoveKind::ClearTopmost {
+            true
+        } else if self.kind.is_visibility_only() {
             observed.is_iconic
         } else {
             rect_within_tolerance(observed.visible, self.desired_visible, 1)

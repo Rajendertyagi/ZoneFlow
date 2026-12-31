@@ -223,13 +223,13 @@ fn undock_slot_immediately(
     saved_floating_rect: Option<Rect>,
     had_always_on_top: bool,
 ) -> Option<isize> {
-    let (hwnd, epoch) = {
+    let (hwnd, epoch, identity_opt) = {
         let slot = runtime.slots.get(slot_id)?;
         if slot.status == DockSlotStatus::Quarantined {
             return None;
         }
-        let hwnd = slot.attached_hwnd()?;
-        (hwnd, slot.identity_epoch)
+        let identity = slot.attached_identity.clone()?;
+        (identity.hwnd, slot.identity_epoch, Some(identity))
     };
     if runtime.queue.is_quarantined(hwnd) || runtime.queue.active(hwnd).is_some() {
         return None;
@@ -239,7 +239,13 @@ fn undock_slot_immediately(
         .original_state(hwnd, epoch)
         .is_some_and(|o| o.was_topmost);
     if had_always_on_top && !was_originally_topmost {
-        runtime.push_pending_topmost_clear(hwnd);
+        if let Some(identity) = identity_opt {
+            runtime.push_pending_topmost_clear(super::PendingTopmostClear {
+                slot_id: slot_id.to_string(),
+                identity,
+                identity_epoch: epoch,
+            });
+        }
     }
 
     if let Some(slot) = runtime.slots.get_mut(slot_id) {
@@ -1169,7 +1175,11 @@ where
                             let orig =
                                 runtime.take_original_state(hwnd, matched_binding.identity_epoch);
                             if slot_cfg.always_on_top && orig.is_none_or(|o| !o.was_topmost) {
-                                runtime.pending_topmost_clears.push(hwnd);
+                                runtime.push_pending_topmost_clear(super::PendingTopmostClear {
+                                    slot_id: slot_id.clone(),
+                                    identity: matched_binding.identity.clone(),
+                                    identity_epoch: matched_binding.identity_epoch,
+                                });
                             }
                             runtime.relative_bindings.remove(&slot_id);
                             runtime.relative_occupancy.remove(&slot_id);

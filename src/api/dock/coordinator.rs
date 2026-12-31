@@ -645,6 +645,59 @@ where
     dispatched
 }
 
+/// Drain `runtime.pending_topmost_clears` and route every topmost removal through
+/// full 5-field `WindowIdentity` verification and `PendingMoveQueue` transaction
+/// settlement (`MoveKind::ClearTopmost`, `expected_topmost: Some(false)`):
+/// - `ConfirmedGoneOrReplaced`: dropped safely without touching any recycled HWND.
+/// - `QueryFailure`: enqueued into `PendingMoveQueue` with recorded transaction
+///   identity, but NOT returned for immediate Win32 dispatch until `step_verifications`
+///   re-verifies full 5-field identity.
+/// - `Match`: enqueued and returned (when promoted to active) for async dispatch.
+pub fn flush_pending_topmost_clears<FId>(
+    runtime: &mut DockRuntime,
+    mut verify_identity: FId,
+    now: Instant,
+) -> Vec<PendingMove>
+where
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
+    let mut dispatched = Vec::new();
+    for entry in runtime.take_pending_topmost_clears() {
+        let id_check = verify_identity(&entry.identity);
+        if id_check == IdentityVerification::ConfirmedGoneOrReplaced {
+            continue;
+        }
+        let hwnd = entry.identity.hwnd;
+        let tx_id = runtime.next_tx_id();
+        let mv = PendingMove::new(
+            tx_id,
+            hwnd,
+            Rect::default(),
+            Rect::default(),
+            Rect::default(),
+            now,
+            crate::core::dock::DEFAULT_MOVE_MAX_ATTEMPTS,
+        )
+        .with_kind(MoveKind::ClearTopmost)
+        .with_expected_state(None, None, Some(false))
+        .with_layout_generation(0)
+        .with_identity_epoch(entry.identity_epoch);
+        runtime.record_transaction_identity(
+            hwnd,
+            entry.identity_epoch,
+            entry.slot_id,
+            entry.identity,
+        );
+        let promoted = runtime.queue.enqueue(mv).cloned();
+        if id_check == IdentityVerification::Match {
+            if let Some(active_mv) = promoted {
+                dispatched.push(active_mv);
+            }
+        }
+    }
+    dispatched
+}
+
 /// Serialized Disable for all attached dock slots: enqueues a restore move for
 /// every attached slot through [`PendingMoveQueue`] (zero quarantine bypasses).
 pub fn disable_all_slots(
@@ -1070,7 +1123,13 @@ where
                     )
                     .cloned();
 
-                if active_snapshot.kind.is_visibility_follow() {
+                if active_snapshot.kind == MoveKind::ClearTopmost {
+                    if let Some(next_mv) = promoted {
+                        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
+                    }
+                    runtime.prune_stale_transaction_identities();
+                    out.state_changed = true;
+                } else if active_snapshot.kind.is_visibility_follow() {
                     let vis_slot_id = slot_id.clone().or_else(|| {
                         runtime
                             .visibility_tokens
@@ -1286,7 +1345,13 @@ where
                     .queue
                     .reconcile_quarantined_observed(hwnd, quar.tx_id, observed, now)
                     .cloned();
-                if quar.kind.is_restore() {
+                if quar.kind == MoveKind::ClearTopmost {
+                    if let Some(next_mv) = promoted {
+                        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
+                    }
+                    runtime.prune_stale_transaction_identities();
+                    out.state_changed = true;
+                } else if quar.kind.is_restore() {
                     if let Some(ref sid) = slot_id {
                         runtime.occupied_exclusions.remove(sid);
                     }
@@ -1732,7 +1797,8 @@ pub(crate) fn complete_restore_settlement(
                         }
                         MoveKind::AttachOrRelayout
                         | MoveKind::MinimizeFollow
-                        | MoveKind::RestoreFollow => DockSlotStatus::Disabled,
+                        | MoveKind::RestoreFollow
+                        | MoveKind::ClearTopmost => DockSlotStatus::Disabled,
                     };
                 }
             }

@@ -322,6 +322,16 @@ pub struct RelativeBinding {
 /// [`OriginalWindowState`]s, committed reservations, cross-generation in-flight
 /// reservations, quarantined exclusions, pending restore exclusions, and
 /// tiling-deferral state.
+/// Verified 5-field topmost-clear intent queued on immediate undock (drag-away or
+/// external maximize) so `HWND_NOTOPMOST` always goes through full identity
+/// verification and `PendingMoveQueue` transaction settlement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingTopmostClear {
+    pub slot_id: String,
+    pub identity: WindowIdentity,
+    pub identity_epoch: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DockRuntime {
     pub queue: PendingMoveQueue,
@@ -397,7 +407,11 @@ pub struct DockRuntime {
     /// HWNDs whose `WS_EX_TOPMOST` must be cleared asynchronously after an
     /// immediate undock (drag-to-undock or external maximize) of an
     /// `always_on_top` slot whose original window was not topmost.
-    pub pending_topmost_clears: Vec<isize>,
+    /// Verified 5-field topmost-clear intents queued by drag-undock or external maximize
+    /// when a slot had `always_on_top == true` and was not originally topmost.
+    /// Drained by `coordinator::flush_pending_topmost_clears` so every `HWND_NOTOPMOST`
+    /// goes through full identity verification and `PendingMoveQueue` settlement.
+    pub pending_topmost_clears: Vec<PendingTopmostClear>,
     /// True only while initial startup dock scanning/launching is in progress,
     /// keeping `EVENT_OBJECT_SHOW` armed before startup launches without leaving
     /// startup-only slots permanently watching after startup completes.
@@ -575,13 +589,15 @@ impl DockRuntime {
         std::mem::replace(&mut self.sse_state_dirty, false)
     }
 
-    pub fn push_pending_topmost_clear(&mut self, hwnd: isize) {
-        if !self.pending_topmost_clears.contains(&hwnd) {
-            self.pending_topmost_clears.push(hwnd);
+    pub fn push_pending_topmost_clear(&mut self, clear: PendingTopmostClear) {
+        if !self.pending_topmost_clears.iter().any(|c| {
+            c.identity.hwnd == clear.identity.hwnd && c.identity_epoch == clear.identity_epoch
+        }) {
+            self.pending_topmost_clears.push(clear);
         }
     }
 
-    pub fn take_pending_topmost_clears(&mut self) -> Vec<isize> {
+    pub fn take_pending_topmost_clears(&mut self) -> Vec<PendingTopmostClear> {
         std::mem::take(&mut self.pending_topmost_clears)
     }
 

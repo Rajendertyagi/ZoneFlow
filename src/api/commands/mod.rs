@@ -347,6 +347,10 @@ pub fn handle(
 
 fn dispatch_dock_move_prod(inner: &Inner, mv: &crate::core::dock::PendingMove) {
     let h = windows::Win32::Foundation::HWND(mv.hwnd as *mut _);
+    if mv.kind == crate::core::dock::MoveKind::ClearTopmost {
+        let _ = crate::platform::win32::clear_window_topmost_async(h);
+        return;
+    }
     if mv.kind == crate::core::dock::MoveKind::MinimizeFollow {
         let _ = crate::platform::win32::show_window_async(
             h,
@@ -854,7 +858,7 @@ fn handle_dock_geometry_cmd(
     if changed {
         inner.dock_runtime.mark_sse_state_dirty();
     }
-    flush_pending_topmost_clears(inner);
+    flush_pending_topmost_clears(inner, now);
     if !needs_snapback.is_empty() || changed {
         trigger_dock_relayout_prod(inner, &ctx.shutdown);
     }
@@ -888,11 +892,14 @@ fn handle_dock_geometry_cmd(
     ok()
 }
 
-fn flush_pending_topmost_clears(inner: &mut Inner) {
-    for hwnd in inner.dock_runtime.take_pending_topmost_clears() {
-        let _ = crate::platform::win32::clear_window_topmost_async(
-            windows::Win32::Foundation::HWND(hwnd as *mut _),
-        );
+fn flush_pending_topmost_clears(inner: &mut Inner, now: Instant) {
+    let moves = crate::api::dock::coordinator::flush_pending_topmost_clears(
+        &mut inner.dock_runtime,
+        crate::platform::win32::verify_window_identity_detailed,
+        now,
+    );
+    for mv in moves {
+        dispatch_dock_move_prod(inner, &mv);
     }
 }
 
@@ -1001,10 +1008,11 @@ pub(crate) fn select_dock_matches_with_status(
     let mut slot_to_windows: std::collections::BTreeMap<String, Vec<isize>> =
         std::collections::BTreeMap::new();
 
+    let mut protected_matched_slots: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
     for cand in candidates {
-        if ownership.is_dock_protected(cand.hwnd) {
-            continue;
-        }
+        let is_protected = ownership.is_dock_protected(cand.hwnd);
         let exe_norm = settings::normalize_path_key(&cand.process_path);
         let exe_base = exe_norm
             .rsplit(['\\', '/'])
@@ -1026,23 +1034,33 @@ pub(crate) fn select_dock_matches_with_status(
                 continue;
             }
             if dock_slot_matches_window(slot_cfg, &exe_norm, &exe_base, &cand.title, &cand.class) {
-                window_to_slots
-                    .entry(cand.hwnd)
-                    .or_default()
-                    .push(slot_cfg.id.clone());
-                slot_to_windows
-                    .entry(slot_cfg.id.clone())
-                    .or_default()
-                    .push(cand.hwnd);
+                if is_protected {
+                    // Already owned by another dock slot/anchor: never steal or mark
+                    // competing/ambiguous, but record as matched so callers receive
+                    // `ExistingBlocked` instead of `NoMatch` and never duplicate-launch.
+                    if target_slot_id.is_none_or(|t| t == slot_cfg.id.as_str()) {
+                        protected_matched_slots.insert(slot_cfg.id.clone());
+                    }
+                } else {
+                    window_to_slots
+                        .entry(cand.hwnd)
+                        .or_default()
+                        .push(slot_cfg.id.clone());
+                    slot_to_windows
+                        .entry(slot_cfg.id.clone())
+                        .or_default()
+                        .push(cand.hwnd);
+                }
             }
         }
     }
 
-    let matched_slots: std::collections::HashSet<String> = slot_to_windows
+    let mut matched_slots: std::collections::HashSet<String> = slot_to_windows
         .keys()
         .filter(|sid| target_slot_id.is_none_or(|t| t == sid.as_str()))
         .cloned()
         .collect();
+    matched_slots.extend(protected_matched_slots);
 
     let mut competing_slots = std::collections::HashSet::new();
     let mut dirty = false;
@@ -2265,7 +2283,7 @@ fn handle_dock_lifecycle_cmd(
                                     );
                                 }
                             }
-                            flush_pending_topmost_clears(inner);
+                            flush_pending_topmost_clears(inner, now);
                             ctx.notifier
                                 .sync_dock_protected(inner.dock_ownership.protected_hwnds());
                             inner.dock_runtime.mark_sse_state_dirty();
@@ -2392,7 +2410,7 @@ fn handle_dock_lifecycle_cmd(
         }
     }
 
-    flush_pending_topmost_clears(inner);
+    flush_pending_topmost_clears(inner, now);
     if relayout_needed {
         trigger_dock_relayout_prod(inner, &ctx.shutdown);
         if !inner.dock_runtime.is_dispatch_paused() {
@@ -2534,7 +2552,7 @@ fn handle_dock_reconcile_cmd(
     } else {
         false
     };
-    flush_pending_topmost_clears(inner);
+    flush_pending_topmost_clears(inner, now);
     if relayout_needed || !drifted.is_empty() || startup_claimed {
         trigger_dock_relayout_prod(inner, &ctx.shutdown);
     }

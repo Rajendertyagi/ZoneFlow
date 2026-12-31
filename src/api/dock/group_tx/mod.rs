@@ -423,6 +423,66 @@ where
             continue;
         };
         let Some(mut anchor_win) = resolve_anchor_window(anchor_cfg) else {
+            // If a MakeRoom anchor is already bound (we know its exact 5-field WindowIdentity)
+            // and anchor auto-matching became ambiguous (or unavailable), still restore the
+            // bound anchor once all companions are released/gone.
+            if anchor_cfg.mode == AppAnchorMode::MakeRoom {
+                if let Some(anchor_binding) = runtime.relative_bindings.get(&anchor_id).cloned() {
+                    if !runtime
+                        .active_relative_movesize_hwnds
+                        .contains_key(&anchor_binding.hwnd)
+                    {
+                        let mut any_companion_alive_or_restoring = false;
+                        for slot_cfg in &group_slots {
+                            if let Some(b) = runtime.relative_bindings.get(&slot_cfg.id) {
+                                if runtime.is_hwnd_restoring(b.hwnd)
+                                    || !matches!(
+                                        verify_identity(&b.identity),
+                                        IdentityVerification::ConfirmedGoneOrReplaced
+                                    )
+                                {
+                                    any_companion_alive_or_restoring = true;
+                                    break;
+                                }
+                            } else if runtime
+                                .slots
+                                .get(&slot_cfg.id)
+                                .and_then(|s| s.attached_hwnd())
+                                .is_some_and(|h| runtime.is_hwnd_restoring(h))
+                            {
+                                any_companion_alive_or_restoring = true;
+                                break;
+                            }
+                        }
+                        if !any_companion_alive_or_restoring {
+                            let restore_envelope = runtime
+                                .make_room_accepted_envelopes
+                                .get(&anchor_id)
+                                .copied();
+                            let current_fallback = runtime
+                                .relative_occupancy
+                                .get(&anchor_id)
+                                .and_then(|o| o.committed_rect)
+                                .or(restore_envelope)
+                                .unwrap_or_default();
+                            if let Some(mv) =
+                                crate::api::dock::coordinator::detach_relative_binding_with_restore_rect(
+                                    runtime,
+                                    ownership,
+                                    &anchor_id,
+                                    current_fallback,
+                                    restore_envelope,
+                                    0,
+                                    &mut verify_identity,
+                                    now,
+                                )
+                            {
+                                dispatched_moves.push(mv);
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         };
         if anchor_win.identity_epoch == 0 {
