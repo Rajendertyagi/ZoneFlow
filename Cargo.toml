@@ -77,6 +77,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     # Required by WTSRegisterSessionNotification / WTSUnRegisterSessionNotification (overlay.rs). Feature flag only.
     "Win32_System_RemoteDesktop",
+    # Required by cold-path QueryDisplayConfig / DisplayConfigGetDeviceInfo friendly monitor names (monitors.rs). Feature flag only.
+    "Win32_Devices_Display",
 ] }
 
 [profile.dev]

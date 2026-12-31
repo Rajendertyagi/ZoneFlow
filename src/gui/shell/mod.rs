@@ -131,9 +131,37 @@ impl RootView {
         resizable_state: Entity<gpui_kit::component::ResizableState>,
         canvas_store: Entity<CanvasStore>,
     ) -> Self {
-        cx.observe(&app_store, |_this, _, cx| cx.notify()).detach();
-        cx.observe(&editor_store, |_this, _, cx| cx.notify())
-            .detach();
+        cx.observe(&app_store, |this, app_store, cx| {
+            if this.editor_store.read(cx).view == View::Dock {
+                if let Some(topo_gen) = app_store
+                    .read(cx)
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.dock.topology_gen)
+                {
+                    this.dock_view
+                        .update(cx, |d, cx| d.maybe_fetch_monitors(topo_gen, cx));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&editor_store, |this, editor_store, cx| {
+            if editor_store.read(cx).view == View::Dock {
+                if let Some(topo_gen) = this
+                    .app_store
+                    .read(cx)
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.dock.topology_gen)
+                {
+                    this.dock_view
+                        .update(cx, |d, cx| d.maybe_fetch_monitors(topo_gen, cx));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe(&dialog_service, |_this, _, cx| cx.notify())
             .detach();
         cx.observe(&canvas_store, |_this, _, cx| cx.notify())
@@ -341,6 +369,13 @@ impl RootView {
 
     fn handle_save(&mut self, _window: &mut Window, cx: &mut App) {
         if self.dialog_service.read(cx).has_open() {
+            return;
+        }
+        if !crate::gui::commands::can_save(self.app_store.read(cx).snapshot.as_ref()) {
+            crate::gui::commands::push_error(
+                cx,
+                crate::gui::commands::FUTURE_SCHEMA_READONLY_SAVE_MSG,
+            );
             return;
         }
         // Apply pending Settings/Hotkeys form edits first (the same

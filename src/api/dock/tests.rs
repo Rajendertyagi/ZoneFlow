@@ -9411,6 +9411,7 @@ fn m2c_anchor_crud_and_atomic_delete_reassignment() {
     handle(
         CommandPayload::DockAnchorUpdate {
             anchor: Box::new(a1_upd),
+            expected_draft_rev: None,
         },
         &mut inner,
         &mut ctx,
@@ -9448,6 +9449,7 @@ fn m2c_anchor_crud_and_atomic_delete_reassignment() {
         CommandPayload::DockAnchorDelete {
             anchor_id: "anchor-a".into(),
             reassign_to_anchor_id: None,
+            expected_draft_rev: None,
         },
         &mut inner,
         &mut ctx,
@@ -9460,6 +9462,7 @@ fn m2c_anchor_crud_and_atomic_delete_reassignment() {
         CommandPayload::DockAnchorDelete {
             anchor_id: "anchor-a".into(),
             reassign_to_anchor_id: Some("anchor-b".into()),
+            expected_draft_rev: None,
         },
         &mut inner,
         &mut ctx,
@@ -9573,12 +9576,14 @@ fn m2c_command_emits_state_change_flags() {
     }
     .emits_state_change());
     assert!(CommandPayload::DockAnchorUpdate {
-        anchor: Box::default()
+        anchor: Box::default(),
+        expected_draft_rev: None,
     }
     .emits_state_change());
     assert!(CommandPayload::DockAnchorDelete {
         anchor_id: "a".into(),
         reassign_to_anchor_id: None,
+        expected_draft_rev: None,
     }
     .emits_state_change());
     assert!(CommandPayload::DockCaptureCurrentPosition {
@@ -9593,6 +9598,173 @@ fn m2c_command_emits_state_change_flags() {
         },
     }
     .emits_state_change());
+}
+
+#[test]
+fn m3b_anchor_update_and_delete_reject_stale_draft_rev() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::core::config::{AppAnchorConfig, AppAnchorMode};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    let a1 = AppAnchorConfig {
+        id: "anchor-rev-1".into(),
+        name: "Anchor Rev".into(),
+        mode: AppAnchorMode::Observe,
+        ..AppAnchorConfig::default()
+    };
+    handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(a1.clone()),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("create anchor");
+    let current_rev = inner.draft_rev();
+
+    // Stale expected_draft_rev on DockAnchorUpdate must fail with stale_draft_rev.
+    let mut a1_upd = a1.clone();
+    a1_upd.name = "Updated Name".into();
+    let err = handle(
+        CommandPayload::DockAnchorUpdate {
+            anchor: Box::new(a1_upd.clone()),
+            expected_draft_rev: Some(current_rev + 99),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect_err("stale update must fail");
+    assert!(
+        err.to_string().contains("stale_draft_rev"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(inner.draft.dock.app_anchors[0].name, "Anchor Rev");
+
+    // Matching expected_draft_rev on DockAnchorUpdate succeeds and bumps draft_rev.
+    handle(
+        CommandPayload::DockAnchorUpdate {
+            anchor: Box::new(a1_upd),
+            expected_draft_rev: Some(current_rev),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("matching rev update succeeds");
+    assert_eq!(inner.draft.dock.app_anchors[0].name, "Updated Name");
+    assert!(inner.draft_rev() > current_rev);
+
+    // Stale expected_draft_rev on DockAnchorDelete must fail with stale_draft_rev.
+    let err = handle(
+        CommandPayload::DockAnchorDelete {
+            anchor_id: "anchor-rev-1".into(),
+            reassign_to_anchor_id: None,
+            expected_draft_rev: Some(current_rev),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect_err("stale delete must fail");
+    assert!(
+        err.to_string().contains("stale_draft_rev"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(inner.draft.dock.app_anchors.len(), 1);
+
+    // Matching expected_draft_rev on DockAnchorDelete succeeds.
+    let latest_rev = inner.draft_rev();
+    handle(
+        CommandPayload::DockAnchorDelete {
+            anchor_id: "anchor-rev-1".into(),
+            reassign_to_anchor_id: None,
+            expected_draft_rev: Some(latest_rev),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("matching rev delete succeeds");
+    assert!(inner.draft.dock.app_anchors.is_empty());
+}
+
+#[test]
+fn m3b_monitors_list_caches_by_topology_gen_and_includes_friendly_name_field() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let mut inner = crate::api::state::Inner::new(crate::core::config::default_config());
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    // Seed cache for current topology_gen and verify MonitorsList serves cached payload.
+    let current_gen = inner.dock_runtime.topology_gen;
+    let cached_payload = serde_json::json!({
+        "topology_gen": current_gen,
+        "monitors": [{
+            "display_name": "\\\\.\\DISPLAY1",
+            "friendly_name": "Dell U2723QE",
+            "is_primary": true,
+            "work_area": { "x": 0, "y": 0, "w": 2560, "h": 1400 },
+            "bounds": { "x": 0, "y": 0, "w": 2560, "h": 1440 }
+        }]
+    });
+    inner.monitors_cache = Some((current_gen, cached_payload.clone()));
+
+    let res = handle(CommandPayload::MonitorsList, &mut inner, &mut ctx).expect("cached monitors");
+    assert_eq!(res, cached_payload);
+
+    // Bumping topology_gen invalidates cache and refreshes with new topology_gen.
+    inner.dock_runtime.topology_gen = current_gen + 1;
+    let refreshed =
+        handle(CommandPayload::MonitorsList, &mut inner, &mut ctx).expect("refreshed monitors");
+    assert_eq!(
+        refreshed.get("topology_gen").and_then(|v| v.as_u64()),
+        Some(current_gen + 1)
+    );
+    assert!(refreshed
+        .get("monitors")
+        .and_then(|v| v.as_array())
+        .is_some());
+    assert_eq!(
+        inner.monitors_cache.as_ref().map(|(g, _)| *g),
+        Some(current_gen + 1)
+    );
 }
 
 #[test]

@@ -466,16 +466,18 @@ pub enum CommandPayload {
     DockAnchorCreate {
         anchor: Box<AppAnchorConfig>,
     },
-    /// Draft-only update of an existing `AppAnchorConfig` by immutable ID (Stage 2 M2-C).
+    /// Draft-only update of an existing `AppAnchorConfig` by immutable ID (Stage 2 M2-C / M3-B).
     DockAnchorUpdate {
         anchor: Box<AppAnchorConfig>,
+        expected_draft_rev: Option<u64>,
     },
     /// Draft-only deletion of an `AppAnchorConfig` by immutable ID.
     /// Rejects deletion while referenced by slots unless `reassign_to_anchor_id`
-    /// atomically reassigns them to another existing anchor (Stage 2 M2-C).
+    /// atomically reassigns them to another existing anchor (Stage 2 M2-C / M3-B).
     DockAnchorDelete {
         anchor_id: String,
         reassign_to_anchor_id: Option<String>,
+        expected_draft_rev: Option<u64>,
     },
     /// Draft-only inverse capture of a verified window's current desktop position
     /// into a `Relative` slot's `RelativeGeometry`, preserving mode/side/relation/units

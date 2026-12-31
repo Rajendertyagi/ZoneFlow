@@ -126,6 +126,21 @@ pub(super) fn dock_slot_create(
     Ok(json!({ "ok": true, "slot": created }))
 }
 
+fn check_expected_draft_rev(
+    expected_draft_rev: Option<u64>,
+    inner: &Inner,
+) -> Result<(), ApiError> {
+    if let Some(expected) = expected_draft_rev {
+        if expected != inner.draft_rev() {
+            return Err(bad_request(format!(
+                "stale_draft_rev: expected {expected}, current {}",
+                inner.draft_rev()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn dock_slot_patch(
     slot_id: String,
     expected_draft_rev: Option<u64>,
@@ -133,14 +148,7 @@ pub(super) fn dock_slot_patch(
     inner: &mut Inner,
 ) -> Result<Value, ApiError> {
     if patch.touches_geometry() {
-        if let Some(expected) = expected_draft_rev {
-            if expected != inner.draft_rev() {
-                return Err(bad_request(format!(
-                    "stale_draft_rev: expected {expected}, current {}",
-                    inner.draft_rev()
-                )));
-            }
-        }
+        check_expected_draft_rev(expected_draft_rev, inner)?;
     }
     let Some(slot) = inner.draft.dock.slots.iter_mut().find(|s| s.id == slot_id) else {
         return Err(not_found("dock_slot"));
@@ -251,14 +259,7 @@ pub(super) fn dock_slot_reorder(
     expected_draft_rev: Option<u64>,
     inner: &mut Inner,
 ) -> Result<Value, ApiError> {
-    if let Some(expected) = expected_draft_rev {
-        if expected != inner.draft_rev() {
-            return Err(bad_request(format!(
-                "stale_draft_rev: expected {expected}, current {}",
-                inner.draft_rev()
-            )));
-        }
-    }
+    check_expected_draft_rev(expected_draft_rev, inner)?;
     if slot_ids.len() != inner.draft.dock.slots.len() {
         return Err(bad_request(
             "slot_ids must contain every draft dock slot exactly once",
@@ -1492,14 +1493,26 @@ pub(super) fn dock_list_windows(
     serde_json::to_value(candidates).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-/// On-demand read-only enumeration of connected monitors (Stage 2 M2-C).
-pub(super) fn monitors_list() -> Result<Value, ApiError> {
+/// On-demand read-only enumeration of connected monitors with cold-path CCD
+/// display-only friendly names, cached by `dock_runtime.topology_gen` (Stage 2 M2-C / M3-B).
+pub(super) fn monitors_list(inner: &mut Inner) -> Result<Value, ApiError> {
+    let topology_gen = inner.dock_runtime.topology_gen;
+    if let Some((cached_gen, cached_val)) = &inner.monitors_cache {
+        if *cached_gen == topology_gen {
+            return Ok(cached_val.clone());
+        }
+    }
     let monitors = crate::platform::win32::monitors::enumerate_monitors();
+    let friendly_names = crate::platform::win32::monitors::query_monitor_friendly_names();
     let dto: Vec<Value> = monitors
         .into_iter()
         .map(|m| {
+            let friendly_name = friendly_names
+                .get(&m.display_name.trim().to_ascii_lowercase())
+                .cloned();
             json!({
                 "display_name": m.display_name,
+                "friendly_name": friendly_name,
                 "monitor_rect": {
                     "x": m.monitor_rect.x,
                     "y": m.monitor_rect.y,
@@ -1516,7 +1529,13 @@ pub(super) fn monitors_list() -> Result<Value, ApiError> {
             })
         })
         .collect();
-    Ok(json!({ "ok": true, "monitors": dto }))
+    let payload = json!({
+        "ok": true,
+        "topology_gen": topology_gen,
+        "monitors": dto,
+    });
+    inner.monitors_cache = Some((topology_gen, payload.clone()));
+    Ok(payload)
 }
 
 fn generate_unique_anchor_id(inner: &Inner) -> String {
@@ -1569,11 +1588,13 @@ pub(super) fn dock_anchor_create(
     Ok(json!({ "ok": true, "anchor": created, "draft_rev": inner.draft_rev() }))
 }
 
-/// Draft-only update of an existing `AppAnchorConfig` by immutable ID (Stage 2 M2-C).
+/// Draft-only update of an existing `AppAnchorConfig` by immutable ID (Stage 2 M2-C / M3-B).
 pub(super) fn dock_anchor_update(
     mut anchor: crate::core::config::AppAnchorConfig,
+    expected_draft_rev: Option<u64>,
     inner: &mut Inner,
 ) -> Result<Value, ApiError> {
+    check_expected_draft_rev(expected_draft_rev, inner)?;
     anchor.validate();
     if anchor.id.is_empty() {
         return Err(bad_request("app anchor id is required"));
@@ -1600,8 +1621,10 @@ pub(super) fn dock_anchor_update(
 pub(super) fn dock_anchor_delete(
     anchor_id: String,
     reassign_to_anchor_id: Option<String>,
+    expected_draft_rev: Option<u64>,
     inner: &mut Inner,
 ) -> Result<Value, ApiError> {
+    check_expected_draft_rev(expected_draft_rev, inner)?;
     let target_id = anchor_id.trim();
     if !inner
         .draft
@@ -1681,14 +1704,7 @@ pub(super) fn dock_capture_current_position(
     inner: &mut Inner,
     ctx: &CommandContext<'_>,
 ) -> Result<Value, ApiError> {
-    if let Some(expected) = expected_draft_rev {
-        if expected != inner.draft_rev() {
-            return Err(bad_request(format!(
-                "stale_draft_rev: expected {expected}, current {}",
-                inner.draft_rev()
-            )));
-        }
-    }
+    check_expected_draft_rev(expected_draft_rev, inner)?;
     let Some(slot_idx) = inner.draft.dock.slots.iter().position(|s| s.id == slot_id) else {
         return Err(not_found("dock_slot"));
     };

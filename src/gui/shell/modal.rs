@@ -441,6 +441,8 @@ impl RootView {
             }
             DialogView::DirtyConfirm { profile, intent } => {
                 let cancel_svc = dialog_service.clone();
+                let save_allowed =
+                    crate::gui::commands::can_save(self.app_store.read(cx).snapshot.as_ref());
                 if intent == DirtyIntent::Exit {
                     // Exit offers Save first: the worker Save runs GUI-side
                     // and only its success answers `true` (proceed to exit);
@@ -458,10 +460,16 @@ impl RootView {
                         .child(Label::new(
                             "You have unsaved changes. Save them and exit, discard them and exit, or cancel?",
                         ))
+                        .when(!save_allowed, |el| {
+                            el.child(Label::new(
+                                crate::gui::commands::FUTURE_SCHEMA_READONLY_SAVE_MSG,
+                            ))
+                        })
                         .child(
                             Button::new("exit-save")
                                 .primary()
                                 .label("Save & exit")
+                                .disabled(!save_allowed)
                                 .on_click(move |_, _, cx| {
                                     let save_svc = save_svc.clone();
                                     // Apply live form edits first (the same
@@ -520,10 +528,16 @@ impl RootView {
                         .child(Label::new(
                             "You have unsaved changes. Save them and apply, discard them and apply, or cancel?",
                         ))
+                        .when(!save_allowed, |el| {
+                            el.child(Label::new(
+                                crate::gui::commands::FUTURE_SCHEMA_READONLY_SAVE_MSG,
+                            ))
+                        })
                         .child(
                             Button::new("apply-save")
                                 .primary()
                                 .label("Save & apply")
+                                .disabled(!save_allowed)
                                 .on_click(move |_, _, cx| {
                                     save_svc.update(cx, |d, cx| {
                                         d.resolve_dirty_outcome(
@@ -570,10 +584,16 @@ impl RootView {
                         .border_1()
                         .border_color(cx.theme().border)
                         .child(Label::new(message))
+                        .when(!save_allowed, |el| {
+                            el.child(Label::new(
+                                crate::gui::commands::FUTURE_SCHEMA_READONLY_SAVE_MSG,
+                            ))
+                        })
                         .child(
                             Button::new("switch-save")
                                 .primary()
                                 .label("Save & switch")
+                                .disabled(!save_allowed)
                                 .on_click(move |_, _, cx| {
                                     save_svc.update(cx, |d, cx| {
                                         d.resolve_dirty_outcome(

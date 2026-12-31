@@ -19,21 +19,58 @@ use gpui_kit::*;
 
 use crate::api::commands::CommandPayload;
 use crate::api::dto::{
-    DockSlotPatchDto, DockSlotRuntimeDto, DockSlotStatusDto, DockTargetPatchDto, StateSnapshot,
-    WindowIdentityDto,
+    DockSlotPatchDto, DockSlotRuntimeDto, DockSlotStatusDto, DockTargetPatchDto, RectDto,
+    StateSnapshot, WindowIdentityDto,
 };
-use crate::core::config::{DockSizeUnit, DockSlotConfig, LaunchMode};
+use crate::core::config::{
+    AppAnchorConfig, DockPlacement, DockSizeUnit, DockSlotConfig, EdgeSpan, LaunchMode,
+    RelativeGeometry,
+};
 use crate::core::dock::DockSide;
-use crate::gui::commands::{push_error, push_info, run_command, run_command_capture};
+use crate::gui::commands::{can_save, push_error, push_info, run_command, run_command_capture};
 use crate::gui::picker::PickerState;
 use crate::gui::state::{EditorStore, PickerTarget};
 use crate::gui::widgets::section;
 
 mod advanced;
+mod anchors;
+mod placement;
+mod preview;
 mod slot_cards;
 
 #[cfg(all(test, feature = "gui-test"))]
 mod tests;
+
+/// One monitor returned by `CommandPayload::MonitorsList` (display-only friendly name).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct CachedMonitorDto {
+    pub(crate) display_name: String,
+    #[serde(default)]
+    pub(crate) friendly_name: Option<String>,
+    #[serde(default)]
+    pub(crate) is_primary: bool,
+    pub(crate) work_area: RectDto,
+    pub(crate) monitor_rect: RectDto,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub(crate) struct MonitorsListResponseDto {
+    pub(crate) topology_gen: u64,
+    #[serde(default)]
+    pub(crate) monitors: Vec<CachedMonitorDto>,
+}
+
+/// Lazily allocated numeric inputs for `DockPlacement::Relative` slots.
+/// Dropped (`None`) whenever a slot uses `DockPlacement::ScreenEdge`.
+pub(crate) struct RelativeSlotInputs {
+    pub(crate) thickness_or_width: Entity<InputState>,
+    pub(crate) height_or_span: Entity<InputState>,
+    pub(crate) offset_x_or_along: Entity<InputState>,
+    pub(crate) offset_y_or_gap: Entity<InputState>,
+    pub(crate) min_width_px: Entity<InputState>,
+    pub(crate) min_height_px: Entity<InputState>,
+    pub(crate) signature: String,
+}
 
 /// Buffered text inputs for one dock slot's editable string fields so typing
 /// never dispatches on every keystroke and never loses cursor state on refresh.
@@ -44,18 +81,33 @@ pub(crate) struct SlotInputs {
     pub(crate) working_dir: Entity<InputState>,
     pub(crate) title_contains: Entity<InputState>,
     pub(crate) class_name: Entity<InputState>,
+    pub(crate) relative_inputs: Option<RelativeSlotInputs>,
+    pub(crate) signature: String,
+}
+
+/// Buffered text inputs for one `AppAnchorConfig` card (signature-gated).
+pub(crate) struct AnchorInputs {
+    pub(crate) name: Entity<InputState>,
+    pub(crate) exe_path: Entity<InputState>,
+    pub(crate) title_contains: Entity<InputState>,
+    pub(crate) class_name: Entity<InputState>,
     pub(crate) signature: String,
 }
 
 /// View-local UI state for `View::Dock`: scroll handle, expanded Advanced
-/// drawers, and per-slot text input entities. All authoritative state lives
-/// in `AppStore::snapshot`.
+/// drawers, per-slot/anchor text input entities, and cached monitor list.
+/// All authoritative state lives in `AppStore::snapshot`.
 pub struct DockViewState {
     pub(crate) scroll: ScrollHandle,
     pub(crate) expanded_advanced: BTreeSet<String>,
     pub(crate) slot_inputs: BTreeMap<String, SlotInputs>,
+    pub(crate) anchor_inputs: BTreeMap<String, AnchorInputs>,
+    pub(crate) monitors: Vec<CachedMonitorDto>,
+    pub(crate) monitors_fetched_gen: Option<u64>,
+    pub(crate) monitors_failed_gen: Option<u64>,
+    pub(crate) monitors_loading: bool,
+    pub(crate) pending_anchor_delete: Option<(String, Option<String>)>,
 }
-
 impl Default for DockViewState {
     fn default() -> Self {
         Self::new()
@@ -68,9 +120,66 @@ impl DockViewState {
             scroll: ScrollHandle::new(),
             expanded_advanced: BTreeSet::new(),
             slot_inputs: BTreeMap::new(),
+            anchor_inputs: BTreeMap::new(),
+            monitors: Vec::new(),
+            monitors_fetched_gen: None,
+            monitors_failed_gen: None,
+            monitors_loading: false,
+            pending_anchor_delete: None,
         }
     }
 
+    /// Cold-path, anti-loop `MonitorsList` fetch triggered outside `render()` on
+    /// `View::Dock` navigation or `topology_gen` change.
+    pub(crate) fn should_fetch_monitors(&self, topology_gen: u64) -> bool {
+        !self.monitors_loading
+            && self.monitors_fetched_gen != Some(topology_gen)
+            && self.monitors_failed_gen != Some(topology_gen)
+    }
+
+    pub fn maybe_fetch_monitors(&mut self, topology_gen: u64, cx: &mut Context<Self>) {
+        if !self.should_fetch_monitors(topology_gen) {
+            return;
+        }
+        let Some(tx) = cx
+            .try_global::<crate::gui::services::AppServices>()
+            .map(|s| s.cmd_requests_tx.clone())
+        else {
+            return;
+        };
+        self.monitors_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let sent = tx
+                .send(crate::gui::bridge::CommandRequest {
+                    payload: CommandPayload::MonitorsList,
+                    reply: reply_tx,
+                })
+                .is_ok();
+            let res = if sent { reply_rx.await.ok() } else { None };
+            let _ = this.update(cx, |this, cx| {
+                this.monitors_loading = false;
+                match res {
+                    Some(Ok(val)) => match serde_json::from_value::<MonitorsListResponseDto>(val) {
+                        Ok(parsed) => {
+                            this.monitors = parsed.monitors;
+                            this.monitors_fetched_gen = Some(parsed.topology_gen.max(topology_gen));
+                            this.monitors_failed_gen = None;
+                        }
+                        Err(_) => {
+                            this.monitors_failed_gen = Some(topology_gen);
+                        }
+                    },
+                    _ => {
+                        this.monitors_failed_gen = Some(topology_gen);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     pub(crate) fn toggle_advanced(&mut self, slot_id: &str, cx: &mut Context<Self>) {
         if !self.expanded_advanced.remove(slot_id) {
             self.expanded_advanced.insert(slot_id.to_string());
@@ -125,6 +234,12 @@ impl DockViewState {
                         .class_name
                         .update(cx, |i, cx| i.set_value(cls, window, cx));
                 }
+                sync_relative_slot_inputs(
+                    &mut existing.relative_inputs,
+                    &slot.placement,
+                    window,
+                    cx,
+                );
             } else {
                 let name = make_slot_input(window, cx, "Slot name", &slot.name);
                 let exe_path =
@@ -153,6 +268,8 @@ impl DockViewState {
                     "Optional Win32 class name",
                     slot.target.class_name.as_deref().unwrap_or(""),
                 );
+                let mut relative_inputs = None;
+                sync_relative_slot_inputs(&mut relative_inputs, &slot.placement, window, cx);
                 self.slot_inputs.insert(
                     slot.id.clone(),
                     SlotInputs {
@@ -160,6 +277,77 @@ impl DockViewState {
                         exe_path,
                         launch_args,
                         working_dir,
+                        title_contains,
+                        class_name,
+                        relative_inputs,
+                        signature: sig,
+                    },
+                );
+            }
+        }
+
+        // Synchronize signature-gated anchor inputs
+        let active_anchor_ids: BTreeSet<String> = snap
+            .draft
+            .dock
+            .app_anchors
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        self.anchor_inputs
+            .retain(|id, _| active_anchor_ids.contains(id));
+        if let Some((pending_id, _)) = &self.pending_anchor_delete {
+            if !active_anchor_ids.contains(pending_id) {
+                self.pending_anchor_delete = None;
+            }
+        }
+        for anchor in &snap.draft.dock.app_anchors {
+            let sig = anchor_text_signature(anchor);
+            if let Some(existing) = self.anchor_inputs.get_mut(&anchor.id) {
+                if existing.signature != sig {
+                    existing.signature = sig;
+                    let name = anchor.name.clone();
+                    let exe = anchor.matcher.exe_path.clone();
+                    let title = anchor.matcher.title_contains.clone().unwrap_or_default();
+                    let cls = anchor.matcher.class_name.clone().unwrap_or_default();
+                    existing
+                        .name
+                        .update(cx, |i, cx| i.set_value(name, window, cx));
+                    existing
+                        .exe_path
+                        .update(cx, |i, cx| i.set_value(exe, window, cx));
+                    existing
+                        .title_contains
+                        .update(cx, |i, cx| i.set_value(title, window, cx));
+                    existing
+                        .class_name
+                        .update(cx, |i, cx| i.set_value(cls, window, cx));
+                }
+            } else {
+                let name = make_slot_input(window, cx, "Anchor name", &anchor.name);
+                let exe_path = make_slot_input(
+                    window,
+                    cx,
+                    "C:\\Path\\To\\AnchorApp.exe",
+                    &anchor.matcher.exe_path,
+                );
+                let title_contains = make_slot_input(
+                    window,
+                    cx,
+                    "Title contains",
+                    anchor.matcher.title_contains.as_deref().unwrap_or(""),
+                );
+                let class_name = make_slot_input(
+                    window,
+                    cx,
+                    "Class name",
+                    anchor.matcher.class_name.as_deref().unwrap_or(""),
+                );
+                self.anchor_inputs.insert(
+                    anchor.id.clone(),
+                    AnchorInputs {
+                        name,
+                        exe_path,
                         title_contains,
                         class_name,
                         signature: sig,
@@ -190,7 +378,50 @@ impl DockViewState {
         let draft_rev = snap.draft_rev;
 
         let mut content: Vec<AnyElement> = Vec::new();
+        // 4 Diagnostic banners (Stage 2 M3-B)
+        if snap.draft.future_schema_readonly || dock_rt.future_schema_readonly {
+            content.push(diagnostic_banner(
+                "dock-banner-future-schema",
+                "Configuration uses a newer schema version — Save is disabled. Discard changes or upgrade ZoneFlow.",
+                cx.theme().danger,
+                cx,
+            ));
+        }
+        if !dock_rt.dpi_awareness_verified {
+            content.push(diagnostic_banner(
+                "dock-banner-dpi",
+                "DPI awareness could not be verified — relative dock coordinates may be inaccurate on mixed-DPI displays.",
+                cx.theme().warning,
+                cx,
+            ));
+        }
+        if dock_rt.wts_registration_degraded {
+            content.push(diagnostic_banner(
+                "dock-banner-wts",
+                "Session lock/unlock notifications are degraded — dock recovery after lock or sleep may be delayed.",
+                cx.theme().warning,
+                cx,
+            ));
+        }
+        if dock_rt.topology_settling {
+            content.push(diagnostic_banner(
+                "dock-banner-topo",
+                "Display topology changed — settling monitor layout before re-applying docks…",
+                cx.theme().border,
+                cx,
+            ));
+        }
+
         content.push(self.render_global_section(snap, cx));
+        content.push(preview::render_preview_card(self, this.clone(), snap, cx));
+        content.push(anchors::render_anchors_section(
+            self,
+            this.clone(),
+            snap,
+            picker.clone(),
+            editor_store.clone(),
+            cx,
+        ));
 
         // Slot cards header + Add button
         let can_add = dock_cfg.slots.len() < crate::core::config::MAX_DOCK_SLOTS;
@@ -261,6 +492,7 @@ impl DockViewState {
                     this.clone(),
                     slot,
                     rt,
+                    &dock_cfg.app_anchors,
                     bound_hotkey,
                     idx,
                     &all_ids,
@@ -393,7 +625,7 @@ impl DockViewState {
             .child(
                 Button::new("dock-save")
                     .label("Save")
-                    .disabled(!snap.dirty)
+                    .disabled(!snap.dirty || !can_save(Some(snap)))
                     .on_click(|_, _, cx| {
                         run_command_capture(cx, CommandPayload::Save, |app, res| match res {
                             Ok(_) => push_info(app, "Configuration saved."),
@@ -595,6 +827,125 @@ fn slot_text_signature(slot: &DockSlotConfig) -> String {
         slot.target.title_contains.as_deref().unwrap_or(""),
         slot.target.class_name.as_deref().unwrap_or(""),
     )
+}
+
+fn anchor_text_signature(anchor: &AppAnchorConfig) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        anchor.name,
+        anchor.matcher.exe_path,
+        anchor.matcher.title_contains.as_deref().unwrap_or(""),
+        anchor.matcher.class_name.as_deref().unwrap_or(""),
+    )
+}
+
+fn relative_values_and_sig(
+    placement: &DockPlacement,
+) -> Option<(String, String, String, String, String, String, String)> {
+    let DockPlacement::Relative {
+        geometry,
+        min_width_px,
+        min_height_px,
+        ..
+    } = placement
+    else {
+        return None;
+    };
+    let (v1, v2, v3, v4) = match geometry {
+        RelativeGeometry::Edge {
+            thickness,
+            span,
+            along_offset,
+            gap,
+            ..
+        } => {
+            let span_str = match span {
+                EdgeSpan::Stretch => String::new(),
+                EdgeSpan::Length(l) => placement::format_dock_length(*l),
+            };
+            (
+                placement::format_dock_length(*thickness),
+                span_str,
+                placement::format_dock_offset(*along_offset),
+                placement::format_dock_length(*gap),
+            )
+        }
+        RelativeGeometry::Free {
+            offset_x,
+            offset_y,
+            width,
+            height,
+            ..
+        } => (
+            placement::format_dock_length(*width),
+            placement::format_dock_length(*height),
+            placement::format_dock_offset(*offset_x),
+            placement::format_dock_offset(*offset_y),
+        ),
+    };
+    let mw = min_width_px.to_string();
+    let mh = min_height_px.to_string();
+    let sig = format!("{v1}|{v2}|{v3}|{v4}|{mw}|{mh}");
+    Some((v1, v2, v3, v4, mw, mh, sig))
+}
+
+fn sync_relative_slot_inputs(
+    slot_rel: &mut Option<RelativeSlotInputs>,
+    placement: &DockPlacement,
+    window: &mut Window,
+    cx: &mut Context<DockViewState>,
+) {
+    let Some((v1, v2, v3, v4, mw, mh, sig)) = relative_values_and_sig(placement) else {
+        // Lazily drop Relative inputs whenever switched back to ScreenEdge.
+        *slot_rel = None;
+        return;
+    };
+    if let Some(existing) = slot_rel.as_mut() {
+        if existing.signature != sig {
+            existing.signature = sig;
+            existing
+                .thickness_or_width
+                .update(cx, |i, cx| i.set_value(v1, window, cx));
+            existing
+                .height_or_span
+                .update(cx, |i, cx| i.set_value(v2, window, cx));
+            existing
+                .offset_x_or_along
+                .update(cx, |i, cx| i.set_value(v3, window, cx));
+            existing
+                .offset_y_or_gap
+                .update(cx, |i, cx| i.set_value(v4, window, cx));
+            existing
+                .min_width_px
+                .update(cx, |i, cx| i.set_value(mw, window, cx));
+            existing
+                .min_height_px
+                .update(cx, |i, cx| i.set_value(mh, window, cx));
+        }
+    } else {
+        *slot_rel = Some(RelativeSlotInputs {
+            thickness_or_width: make_slot_input(window, cx, "320", &v1),
+            height_or_span: make_slot_input(window, cx, "400", &v2),
+            offset_x_or_along: make_slot_input(window, cx, "0", &v3),
+            offset_y_or_gap: make_slot_input(window, cx, "0", &v4),
+            min_width_px: make_slot_input(window, cx, "200", &mw),
+            min_height_px: make_slot_input(window, cx, "150", &mh),
+            signature: sig,
+        });
+    }
+}
+
+fn diagnostic_banner(id: &'static str, text: &str, border_color: Hsla, cx: &App) -> AnyElement {
+    div()
+        .id(id)
+        .p_2()
+        .px_3()
+        .rounded_md()
+        .border_1()
+        .border_color(border_color)
+        .bg(cx.theme().muted)
+        .child(Label::new(text.to_string()).font_semibold())
+        .into_any_element()
 }
 
 fn make_slot_input(

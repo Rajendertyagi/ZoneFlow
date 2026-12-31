@@ -244,14 +244,16 @@ impl RootView {
         // outline otherwise; Apply stays outline; Launch & Arrange is
         // the primary action pinned at the row's right edge.
         let dirty = snapshot.map(|s| s.dirty).unwrap_or(false);
+        let save_allowed = crate::gui::commands::can_save(snapshot);
         let save_base = Button::new("save")
             .label("Save")
             .small()
             .outline()
+            .disabled(!save_allowed)
             .on_click(|_, _, cx| {
                 crate::gui::commands::run_command(cx, CommandPayload::Save, "save");
             });
-        let save_button = if dirty {
+        let save_button = if dirty && save_allowed {
             save_base.primary()
         } else {
             save_base

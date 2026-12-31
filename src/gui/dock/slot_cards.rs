@@ -10,6 +10,7 @@ pub(super) fn render_slot_card(
     this: Entity<DockViewState>,
     slot: &DockSlotConfig,
     rt: Option<&DockSlotRuntimeDto>,
+    anchors: &[crate::core::config::AppAnchorConfig],
     bound_hotkey: &str,
     idx: usize,
     all_ids: &[String],
@@ -82,7 +83,7 @@ pub(super) fn render_slot_card(
                         cx,
                         CommandPayload::DockSlotReorder {
                             ordered_ids: next,
-                            expected_draft_rev: None,
+                            expected_draft_rev: Some(draft_rev),
                         },
                         "reorder dock slot",
                     );
@@ -103,7 +104,7 @@ pub(super) fn render_slot_card(
                         cx,
                         CommandPayload::DockSlotReorder {
                             ordered_ids: next,
-                            expected_draft_rev: None,
+                            expected_draft_rev: Some(draft_rev),
                         },
                         "reorder dock slot",
                     );
@@ -530,9 +531,20 @@ pub(super) fn render_slot_card(
         }
     }
 
-    card_children.push(geom_row);
+    card_children.push(placement::render_placement_section(
+        state,
+        slot,
+        rt,
+        anchors,
+        draft_rev,
+        picker.clone(),
+        editor_store.clone(),
+        cx,
+    ));
+    if matches!(slot.placement, DockPlacement::ScreenEdge) {
+        card_children.push(geom_row);
+    }
     card_children.push(switches_row);
-
     // --- Advanced toggle + collapsible drawer ---
     let adv_toggle = {
         let this_adv = this.clone();

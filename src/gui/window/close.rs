@@ -416,13 +416,15 @@ fn finish_close(app: &mut App, decision: CloseDecision, persist: Option<CloseAct
         auto_start = options.auto_start;
     }
 
+    let save_allowed = crate::gui::commands::can_save_app(app);
     let task = app.spawn(async move |cx| {
         // Apply any pending form edits, then persist, then Save; abort the
         // close on any failure (plan §5.2): `abort_close` toasts, re-arms
         // the guards, and reopens the close dialog so the user can retry
-        // or cancel. Never minimize/exit.
+        // or cancel. Never minimize/exit. When `future_schema_readonly` is
+        // active, skip Save so Exit/Minimize remains usable.
         let mut aborted = false;
-        if !lost {
+        if !lost && save_allowed {
             if let Some((settings, options)) = pending_settings {
                 aborted = close_step(
                     &cmd_requests_tx,

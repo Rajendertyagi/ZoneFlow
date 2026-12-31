@@ -127,3 +127,521 @@ fn dock_view_renders_slots_advanced_drawer_and_ambiguous_candidates(
 
     window.update(|window, cx| window.render_frame(cx));
 }
+
+#[test]
+fn m3b_seed_placement_and_normalize_validate_strict() {
+    use crate::core::config::{
+        AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockConfig, DockLength, DockPlacement,
+        DockSlotConfig, EdgeRelation, RelativeDestination, RelativeGeometry,
+    };
+    use crate::gui::dock::placement::{
+        apply_9point_preset, format_monitor_label, normalize_placement_for_anchor_mode,
+        parse_dock_length, parse_dock_offset, placement_compatible_with_anchor_mode,
+        seed_placement_for_mode, PlacementMode,
+    };
+    use crate::gui::dock::CachedMonitorDto;
+
+    let observe_anchor = AppAnchorConfig {
+        id: "a-obs".into(),
+        name: "Browser".into(),
+        mode: AppAnchorMode::Observe,
+        ..AppAnchorConfig::default()
+    };
+    let makeroom_anchor = AppAnchorConfig {
+        id: "a-mr".into(),
+        name: "Editor".into(),
+        mode: AppAnchorMode::MakeRoom,
+        ..AppAnchorConfig::default()
+    };
+
+    // Every seeded mode must pass DockConfig::validate_strict().
+    for (mode, anchors) in [
+        (PlacementMode::ScreenEdge, vec![]),
+        (PlacementMode::Monitor, vec![]),
+        (PlacementMode::App, vec![observe_anchor.clone()]),
+        (PlacementMode::App, vec![makeroom_anchor.clone()]),
+    ] {
+        let p = seed_placement_for_mode(mode, &anchors);
+        let cfg = DockConfig {
+            enabled: true,
+            app_anchors: anchors,
+            slots: vec![DockSlotConfig {
+                id: "s1".into(),
+                name: "Slot 1".into(),
+                placement: p,
+                ..DockSlotConfig::default()
+            }],
+            ..DockConfig::default()
+        };
+        assert!(
+            cfg.validate_strict().is_ok(),
+            "seeded mode {mode:?} failed validate_strict: {:?}",
+            cfg.validate_strict()
+        );
+    }
+
+    // Observe -> MakeRoom normalization forces Inside + Stretch + AnchorMonitor while preserving side/thickness.
+    let obs_p = seed_placement_for_mode(PlacementMode::App, std::slice::from_ref(&observe_anchor));
+    assert!(!placement_compatible_with_anchor_mode(
+        &obs_p,
+        AppAnchorMode::MakeRoom
+    ));
+    let norm_mr =
+        normalize_placement_for_anchor_mode(&obs_p, &makeroom_anchor.id, AppAnchorMode::MakeRoom);
+    assert!(placement_compatible_with_anchor_mode(
+        &norm_mr,
+        AppAnchorMode::MakeRoom
+    ));
+    match &norm_mr {
+        DockPlacement::Relative {
+            anchor: DockAnchorRef::App { anchor_id },
+            geometry:
+                RelativeGeometry::Edge {
+                    relation: EdgeRelation::Inside,
+                    ..
+                },
+            destination: RelativeDestination::AnchorMonitor,
+            ..
+        } => assert_eq!(anchor_id, "a-mr"),
+        other => panic!("unexpected MakeRoom normalization: {other:?}"),
+    }
+
+    // MakeRoom -> Observe normalization switches Inside -> Outside.
+    let norm_obs =
+        normalize_placement_for_anchor_mode(&norm_mr, &observe_anchor.id, AppAnchorMode::Observe);
+    assert!(placement_compatible_with_anchor_mode(
+        &norm_obs,
+        AppAnchorMode::Observe
+    ));
+
+    // 9-point preset + tolerant numeric parsing
+    let free = RelativeGeometry::Free {
+        anchor_point: crate::core::config::PointFraction { x: 0.0, y: 0.0 },
+        self_point: crate::core::config::PointFraction { x: 0.0, y: 0.0 },
+        offset_x: crate::core::config::DockOffset::Px(0),
+        offset_y: crate::core::config::DockOffset::Px(0),
+        width: DockLength::Px(320),
+        height: DockLength::Px(400),
+        allow_overlap: true,
+    };
+    let center = apply_9point_preset(4, &free).expect("center preset");
+    match center {
+        RelativeGeometry::Free {
+            anchor_point,
+            self_point,
+            ..
+        } => {
+            assert!((anchor_point.x - 0.5).abs() < 0.001);
+            assert!((self_point.y - 0.5).abs() < 0.001);
+        }
+        _ => panic!("expected Free"),
+    }
+    assert_eq!(parse_dock_length("320px", false), Some(DockLength::Px(320)));
+    assert_eq!(
+        parse_dock_length("25%", false),
+        Some(DockLength::Percent(25.0))
+    );
+    assert_eq!(parse_dock_length("abc", false), None);
+    assert_eq!(
+        parse_dock_offset("-12px", false),
+        Some(crate::core::config::DockOffset::Px(-12))
+    );
+
+    // Monitor label uses CCD friendly_name when present, else resolution + szDevice fallback.
+    let with_friendly = CachedMonitorDto {
+        display_name: "\\\\.\\DISPLAY1".into(),
+        friendly_name: Some("Dell U2723QE".into()),
+        is_primary: true,
+        work_area: crate::api::dto::RectDto {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1400,
+        },
+        monitor_rect: crate::api::dto::RectDto {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        },
+    };
+    assert_eq!(
+        format_monitor_label(&with_friendly),
+        "Dell U2723QE (2560×1400) · Primary"
+    );
+    let fallback = CachedMonitorDto {
+        friendly_name: None,
+        is_primary: false,
+        ..with_friendly
+    };
+    assert_eq!(
+        format_monitor_label(&fallback),
+        "2560×1400 (\\\\.\\DISPLAY1)"
+    );
+}
+
+#[test]
+fn m3b_preview_scene_negative_coords_makeroom_and_errors() {
+    use crate::core::config::{AppAnchorConfig, AppAnchorMode, DockPlacement};
+    use crate::gui::dock::placement::{seed_placement_for_mode, PlacementMode};
+    use crate::gui::dock::preview::{build_preview_scene, PreviewRectKind};
+    use crate::gui::dock::CachedMonitorDto;
+
+    let mr_anchor = AppAnchorConfig {
+        id: "mr-1".into(),
+        name: "IDE".into(),
+        mode: AppAnchorMode::MakeRoom,
+        ..AppAnchorConfig::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.dock = DockConfig {
+        enabled: true,
+        app_anchors: vec![mr_anchor.clone()],
+        slots: vec![
+            DockSlotConfig {
+                id: "mr-slot-1".into(),
+                name: "Terminal".into(),
+                enabled: true,
+                placement: seed_placement_for_mode(PlacementMode::App, &[mr_anchor]),
+                ..DockSlotConfig::default()
+            },
+            DockSlotConfig {
+                id: "dangling-slot".into(),
+                name: "Broken".into(),
+                enabled: true,
+                placement: DockPlacement::Relative {
+                    anchor: crate::core::config::DockAnchorRef::App {
+                        anchor_id: "missing-anchor".into(),
+                    },
+                    geometry: crate::core::config::RelativeGeometry::Edge {
+                        side: DockSide::Right,
+                        relation: crate::core::config::EdgeRelation::Outside,
+                        thickness: crate::core::config::DockLength::Px(300),
+                        span: crate::core::config::EdgeSpan::Stretch,
+                        alignment: crate::core::config::EdgeAlignment::Center,
+                        along_offset: crate::core::config::DockOffset::Px(0),
+                        gap: crate::core::config::DockLength::Px(0),
+                    },
+                    destination: crate::core::config::RelativeDestination::AnchorMonitor,
+                    min_width_px: 120,
+                    min_height_px: 120,
+                    hide_with_target: false,
+                    on_anchor_maximize:
+                        crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+                },
+                ..DockSlotConfig::default()
+            },
+        ],
+        ..DockConfig::default()
+    };
+    let inner = crate::api::state::Inner::new(cfg);
+    let snap = inner.state_snapshot(
+        crate::api::dto::RectDto {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
+        &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        false,
+    );
+
+    let monitors = vec![
+        CachedMonitorDto {
+            display_name: "\\\\.\\DISPLAY2".into(),
+            friendly_name: Some("Left Monitor".into()),
+            is_primary: false,
+            work_area: crate::api::dto::RectDto {
+                x: -1920,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            monitor_rect: crate::api::dto::RectDto {
+                x: -1920,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+        },
+        CachedMonitorDto {
+            display_name: "\\\\.\\DISPLAY1".into(),
+            friendly_name: Some("Primary".into()),
+            is_primary: true,
+            work_area: crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            monitor_rect: crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+        },
+    ];
+
+    let scene = build_preview_scene(&snap, &monitors);
+    assert_eq!(scene.union_bounds.x, -1920);
+    assert_eq!(scene.union_bounds.w, 3840);
+    assert!(scene
+        .items
+        .iter()
+        .any(|i| i.kind == PreviewRectKind::MakeRoomInterior));
+    assert!(scene
+        .items
+        .iter()
+        .any(|i| i.kind == PreviewRectKind::MakeRoomCompanion));
+    assert!(
+        !scene.errors.is_empty(),
+        "dangling anchor should surface error"
+    );
+
+    // Empty cached_monitors falls back to synthetic primary monitor.
+    let synth = build_preview_scene(&snap, &[]);
+    assert_eq!(synth.monitors.len(), 1);
+}
+
+#[gpui_kit::test]
+fn m3b_dock_view_lazy_relative_inputs_diagnostic_banners_and_readonly_save(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::core::config::{AppAnchorConfig, AppAnchorMode, DockPlacement};
+    use crate::gui::commands::can_save;
+    use crate::gui::dock::placement::{seed_placement_for_mode, PlacementMode};
+
+    let (host, window) = cx.add_window_view(|window, cx| {
+        gpui_kit::init(cx);
+        let app_store = cx.new(|_| AppStore::new());
+        let editor_store = cx.new(|_| EditorStore::new());
+        let picker = cx.new(|cx| {
+            PickerState::new(
+                window,
+                cx,
+                PickerStores {
+                    app_store: app_store.clone(),
+                    editor_store: editor_store.clone(),
+                },
+            )
+        });
+        let dock = cx.new(|_| DockViewState::new());
+
+        let anchor = AppAnchorConfig {
+            id: "a1".into(),
+            name: "Browser".into(),
+            mode: AppAnchorMode::Observe,
+            ..AppAnchorConfig::default()
+        };
+        let mut cfg = AppConfig::default();
+        cfg.dock = DockConfig {
+            enabled: true,
+            app_anchors: vec![anchor.clone()],
+            slots: vec![
+                DockSlotConfig {
+                    id: "s-se".into(),
+                    name: "Edge Slot".into(),
+                    placement: DockPlacement::ScreenEdge,
+                    ..DockSlotConfig::default()
+                },
+                DockSlotConfig {
+                    id: "s-rel".into(),
+                    name: "Rel Slot".into(),
+                    placement: seed_placement_for_mode(PlacementMode::App, &[anchor]),
+                    ..DockSlotConfig::default()
+                },
+            ],
+            ..DockConfig::default()
+        };
+        let inner = crate::api::state::Inner::new(cfg);
+        let mut snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            false,
+        );
+        snap.draft.future_schema_readonly = true;
+        snap.dock.future_schema_readonly = true;
+        snap.dock.dpi_awareness_verified = false;
+        snap.dock.wts_registration_degraded = true;
+        snap.dock.topology_settling = true;
+
+        assert!(!can_save(Some(&snap)));
+
+        DockTestHost {
+            dock,
+            picker,
+            editor_store,
+            snapshot: snap,
+        }
+    });
+
+    window.update(|window, cx| window.render_frame(cx));
+
+    // Lazy RelativeSlotInputs: None for ScreenEdge, Some for Relative.
+    window.update(|_window, cx| {
+        let h = host.read(cx);
+        let d = h.dock.read(cx);
+        assert!(d.slot_inputs["s-se"].relative_inputs.is_none());
+        assert!(d.slot_inputs["s-rel"].relative_inputs.is_some());
+        assert!(d.anchor_inputs.contains_key("a1"));
+    });
+
+    // Switching s-rel back to ScreenEdge lazily drops its RelativeSlotInputs.
+    window.update(|window, cx| {
+        host.update(cx, |h, _| {
+            h.snapshot.draft.dock.slots[1].placement = DockPlacement::ScreenEdge;
+            h.snapshot.draft.future_schema_readonly = false;
+            h.snapshot.dock.future_schema_readonly = false;
+            assert!(can_save(Some(&h.snapshot)));
+        });
+        window.render_frame(cx);
+        let h = host.read(cx);
+        let d = h.dock.read(cx);
+        assert!(d.slot_inputs["s-rel"].relative_inputs.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn m3b_picker_anchor_and_minimized_capture_window_rendering(cx: &mut gpui_kit::TestAppContext) {
+    use crate::gui::state::PickerTarget;
+
+    let (_host, window) = cx.add_window_view(|window, cx| {
+        gpui_kit::init(cx);
+        let app_store = cx.new(|_| AppStore::new());
+        let editor_store = cx.new(|_| {
+            let mut e = EditorStore::new();
+            e.picker_target = Some(PickerTarget::DockCaptureWindow("s1".into()));
+            e
+        });
+        let picker = cx.new(|cx| {
+            let mut p = PickerState::new(
+                window,
+                cx,
+                PickerStores {
+                    app_store: app_store.clone(),
+                    editor_store: editor_store.clone(),
+                },
+            );
+            p.target = Some(PickerTarget::DockCaptureWindow("s1".into()));
+            p.selected_window = Some(DockWindowCandidateDto {
+                identity: WindowIdentityDto {
+                    hwnd: 0x5555,
+                    pid: 77,
+                    process_creation_time: 100,
+                    exe_path_normalized: "c:\\app.exe".into(),
+                    class_name: "AppWnd".into(),
+                },
+                exe_path: "C:\\app.exe".into(),
+                title: "Minimized App".into(),
+                is_elevated: false,
+                is_minimized: true,
+                already_docked_slot_id: None,
+                already_managed_anchor_id: None,
+                matches_slot_target: true,
+                matches_anchor_target: false,
+            });
+            p
+        });
+        let dock = cx.new(|_| DockViewState::new());
+        let inner = crate::api::state::Inner::new(AppConfig::default());
+        let snap = inner.state_snapshot(
+            crate::api::dto::RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            false,
+        );
+        DockTestHost {
+            dock,
+            picker,
+            editor_store,
+            snapshot: snap,
+        }
+    });
+
+    window.update(|window, cx| window.render_frame(cx));
+}
+
+#[test]
+fn m3b_monitors_fetch_anti_loop_and_wire_contract() {
+    use crate::gui::dock::MonitorsListResponseDto;
+
+    let mut d = DockViewState::new();
+    assert!(d.should_fetch_monitors(7));
+
+    // In-flight suppresses duplicate fetch for the same or any gen.
+    d.monitors_loading = true;
+    assert!(!d.should_fetch_monitors(7));
+    d.monitors_loading = false;
+
+    // Failed generation suppresses retry loop until topology_gen advances or user clicks Refresh.
+    d.monitors_failed_gen = Some(7);
+    assert!(!d.should_fetch_monitors(7));
+    assert!(d.should_fetch_monitors(8));
+
+    // Fetched generation suppresses repeat fetch until topology_gen advances.
+    d.monitors_failed_gen = None;
+    d.monitors_fetched_gen = Some(8);
+    assert!(!d.should_fetch_monitors(8));
+    assert!(d.should_fetch_monitors(9));
+
+    // Verify wire contract from backend `CommandPayload::MonitorsList` deserializes cleanly.
+    let wire = serde_json::json!({
+        "ok": true,
+        "topology_gen": 9,
+        "monitors": [{
+            "display_name": "\\\\.\\DISPLAY1",
+            "friendly_name": "DELL U2723QE",
+            "monitor_rect": { "x": 0, "y": 0, "w": 2560, "h": 1440 },
+            "work_area": { "x": 0, "y": 0, "w": 2560, "h": 1400 },
+            "is_primary": true
+        }]
+    });
+    let parsed: MonitorsListResponseDto =
+        serde_json::from_value(wire).expect("MonitorsList wire payload must deserialize");
+    assert_eq!(parsed.topology_gen, 9);
+    assert_eq!(parsed.monitors.len(), 1);
+    assert_eq!(
+        parsed.monitors[0].friendly_name.as_deref(),
+        Some("DELL U2723QE")
+    );
+    assert_eq!(parsed.monitors[0].monitor_rect.w, 2560);
+}
+
+#[test]
+fn m3b_readonly_save_guard_covers_draft_and_dock_flags() {
+    use crate::gui::commands::can_save;
+
+    let inner = crate::api::state::Inner::new(AppConfig::default());
+    let mut snap = inner.state_snapshot(
+        crate::api::dto::RectDto {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
+        &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        false,
+    );
+    assert!(can_save(None));
+    assert!(can_save(Some(&snap)));
+
+    snap.draft.future_schema_readonly = true;
+    assert!(!can_save(Some(&snap)));
+
+    snap.draft.future_schema_readonly = false;
+    snap.dock.future_schema_readonly = true;
+    assert!(!can_save(Some(&snap)));
+
+    snap.dock.future_schema_readonly = false;
+    assert!(can_save(Some(&snap)));
+}

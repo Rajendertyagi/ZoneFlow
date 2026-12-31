@@ -96,7 +96,11 @@ impl PickerState {
             meta_parts.push("Elevated".to_string());
         }
         if win.is_minimized {
-            meta_parts.push("Minimized".to_string());
+            if matches!(self.target, Some(PickerTarget::DockCaptureWindow(_))) {
+                meta_parts.push("Minimized (restore to capture)".to_string());
+            } else {
+                meta_parts.push("Minimized".to_string());
+            }
         }
         if let Some(slot_id) = &win.already_docked_slot_id {
             meta_parts.push(format!("Docked: {slot_id}"));

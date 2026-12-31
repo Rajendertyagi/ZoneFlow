@@ -252,7 +252,34 @@ impl PickerState {
                     input.update(cx, |input, cx| input.set_value(value, window, cx));
                 }
             }
-            PickerTarget::DockLiveWindow(_) => {
+            PickerTarget::DockAnchorTarget(anchor_id) => {
+                let anchor = snapshot
+                    .as_ref()
+                    .and_then(|s| s.draft.dock.app_anchors.iter().find(|a| a.id == *anchor_id))
+                    .cloned();
+                let (label, exe_path) = anchor
+                    .map(|a| (a.name, a.matcher.exe_path))
+                    .unwrap_or_default();
+                let exe_base = exe_path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                self.show_console = false;
+                for (input, value) in [
+                    (&self.launcher, String::new()),
+                    (&self.label, label),
+                    (&self.override_exe, exe_base),
+                    (&self.override_path, exe_path),
+                    (&self.query, String::new()),
+                ] {
+                    let input = input.clone();
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                }
+            }
+            PickerTarget::DockLiveWindow(_)
+            | PickerTarget::DockAnchorLiveWindow(_)
+            | PickerTarget::DockCaptureWindow(_) => {
                 self.source = PickerSource::Windows;
                 self.query
                     .update(cx, |input, cx| input.set_value(String::new(), window, cx));
@@ -311,11 +338,13 @@ impl PickerState {
             return;
         }
         if self.source == PickerSource::Windows {
-            let slot_id = match &self.target {
-                Some(PickerTarget::DockTarget(id)) | Some(PickerTarget::DockLiveWindow(id)) => {
-                    Some(id.clone())
-                }
-                _ => None,
+            let (slot_id, anchor_id) = match &self.target {
+                Some(PickerTarget::DockTarget(id))
+                | Some(PickerTarget::DockLiveWindow(id))
+                | Some(PickerTarget::DockCaptureWindow(id)) => (Some(id.clone()), None),
+                Some(PickerTarget::DockAnchorTarget(id))
+                | Some(PickerTarget::DockAnchorLiveWindow(id)) => (None, Some(id.clone())),
+                _ => (None, None),
             };
             self.loading = true;
             self.load_error = None;
@@ -323,10 +352,7 @@ impl PickerState {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if tx
                     .send(CommandRequest {
-                        payload: CommandPayload::DockListWindows {
-                            slot_id,
-                            anchor_id: None,
-                        },
+                        payload: CommandPayload::DockListWindows { slot_id, anchor_id },
                         reply: reply_tx,
                     })
                     .is_err()
@@ -433,7 +459,12 @@ impl PickerState {
             return div().into_any_element();
         };
         let is_zone = matches!(target, PickerTarget::Zone(_));
-        let is_live_window = matches!(target, PickerTarget::DockLiveWindow(_));
+        let is_windows_only = matches!(
+            target,
+            PickerTarget::DockLiveWindow(_)
+                | PickerTarget::DockAnchorLiveWindow(_)
+                | PickerTarget::DockCaptureWindow(_)
+        );
         let header_title = match &target {
             PickerTarget::Zone(zone_id) => {
                 let zone_label = self
@@ -468,10 +499,43 @@ impl PickerState {
                     .unwrap_or_else(|| slot_id.clone());
                 format!("Attach running window · {slot_name}")
             }
+            PickerTarget::DockAnchorTarget(anchor_id) => {
+                let anchor_name = self
+                    .app_store
+                    .read(cx)
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.draft.dock.app_anchors.iter().find(|a| a.id == *anchor_id))
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| anchor_id.clone());
+                format!("Choose anchor target · {anchor_name}")
+            }
+            PickerTarget::DockAnchorLiveWindow(anchor_id) => {
+                let anchor_name = self
+                    .app_store
+                    .read(cx)
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.draft.dock.app_anchors.iter().find(|a| a.id == *anchor_id))
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| anchor_id.clone());
+                format!("Pick live anchor window · {anchor_name}")
+            }
+            PickerTarget::DockCaptureWindow(slot_id) => {
+                let slot_name = self
+                    .app_store
+                    .read(cx)
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.draft.dock.slots.iter().find(|sl| sl.id == *slot_id))
+                    .map(|sl| sl.name.clone())
+                    .unwrap_or_else(|| slot_id.clone());
+                format!("Capture current window position · {slot_name}")
+            }
         };
 
         let mut tabs: Vec<AnyElement> = Vec::new();
-        let tab_specs: &[(&str, PickerSource)] = if is_live_window {
+        let tab_specs: &[(&str, PickerSource)] = if is_windows_only {
             &[("Windows", PickerSource::Windows)]
         } else if is_zone {
             &[
@@ -514,14 +578,23 @@ impl PickerState {
                     && !launcher_error
                     && (!launcher_value.trim().is_empty() || self.selected.is_some())
             }
-            PickerTarget::DockTarget(_) => {
+            PickerTarget::DockTarget(_) | PickerTarget::DockAnchorTarget(_) => {
                 !self.loading
                     && (self.selected.is_some()
                         || self.selected_window.is_some()
                         || !self.override_path.read(cx).value().trim().is_empty()
                         || !self.override_exe.read(cx).value().trim().is_empty())
             }
-            PickerTarget::DockLiveWindow(_) => !self.loading && self.selected_window.is_some(),
+            PickerTarget::DockLiveWindow(_) | PickerTarget::DockAnchorLiveWindow(_) => {
+                !self.loading && self.selected_window.is_some()
+            }
+            PickerTarget::DockCaptureWindow(_) => {
+                !self.loading
+                    && self
+                        .selected_window
+                        .as_ref()
+                        .is_some_and(|w| !w.is_minimized)
+            }
         };
         let show_console = self.show_console;
         let this_assign = this.clone();
@@ -580,7 +653,7 @@ impl PickerState {
             panel.push(Input::new(&self.override_exe).into_any_element());
             panel.push(Label::new("Label").into_any_element());
             panel.push(Input::new(&self.label).into_any_element());
-        } else if !is_live_window {
+        } else if !is_windows_only {
             panel.push(Label::new("Executable path").into_any_element());
             panel.push(Input::new(&self.override_path).into_any_element());
         }
@@ -603,6 +676,17 @@ impl PickerState {
                 .into_any_element(),
             );
         }
+        let selected_minimized_capture = matches!(&target, PickerTarget::DockCaptureWindow(_))
+            && self
+                .selected_window
+                .as_ref()
+                .is_some_and(|w| w.is_minimized);
+        if selected_minimized_capture {
+            panel.push(
+                Label::new("Minimized windows cannot be captured — restore the window first.")
+                    .into_any_element(),
+            );
+        }
         let confirm_label = match &target {
             PickerTarget::Zone(_) => "Assign to zone",
             PickerTarget::DockTarget(_) => "Set dock target",
@@ -613,6 +697,9 @@ impl PickerState {
                     "Attach window"
                 }
             }
+            PickerTarget::DockAnchorTarget(_) => "Set anchor target",
+            PickerTarget::DockAnchorLiveWindow(_) => "Use window for anchor",
+            PickerTarget::DockCaptureWindow(_) => "Capture position",
         };
         let target_confirm = target.clone();
         panel.push(
@@ -667,12 +754,19 @@ impl PickerState {
                                 );
                             }
                             PickerTarget::DockTarget(slot_id) => {
-                                let (selected_win, path, exe) = {
+                                let (selected_win, path, exe, expected_draft_rev) = {
                                     let p = this_assign.read(cx);
+                                    let rev = p
+                                        .app_store
+                                        .read(cx)
+                                        .snapshot
+                                        .as_ref()
+                                        .map(|s| s.draft_rev);
                                     (
                                         p.selected_window.clone(),
                                         p.override_path.read(cx).value().trim().to_string(),
                                         p.override_exe.read(cx).value().trim().to_string(),
+                                        rev,
                                     )
                                 };
                                 let target_patch = if let Some(w) = selected_win {
@@ -697,7 +791,7 @@ impl PickerState {
                                     cx,
                                     CommandPayload::DockSlotPatch {
                                         id: slot_id.clone(),
-                                        expected_draft_rev: None,
+                                        expected_draft_rev,
                                         patch: Box::new(DockSlotPatchDto {
                                             target: Some(target_patch),
                                             ..Default::default()
@@ -724,6 +818,149 @@ impl PickerState {
                                     slot_id.clone(),
                                     win,
                                     cx,
+                                );
+                            }
+                            PickerTarget::DockAnchorTarget(anchor_id) => {
+                                let (selected_win, path, exe, current_anchor, draft_rev) = {
+                                    let p = this_assign.read(cx);
+                                    let snap = p.app_store.read(cx).snapshot.clone();
+                                    let rev = snap.as_ref().map(|s| s.draft_rev);
+                                    let anchor = snap.as_ref().and_then(|s| {
+                                        s.draft
+                                            .dock
+                                            .app_anchors
+                                            .iter()
+                                            .find(|a| a.id == *anchor_id)
+                                            .cloned()
+                                    });
+                                    (
+                                        p.selected_window.clone(),
+                                        p.override_path.read(cx).value().trim().to_string(),
+                                        p.override_exe.read(cx).value().trim().to_string(),
+                                        anchor,
+                                        rev,
+                                    )
+                                };
+                                let Some(mut anchor) = current_anchor else {
+                                    crate::gui::commands::push_error(
+                                        cx,
+                                        "Anchor no longer exists in draft.",
+                                    );
+                                    return;
+                                };
+                                if let Some(w) = selected_win {
+                                    anchor.matcher.exe_path = w.exe_path;
+                                    if !w.identity.class_name.trim().is_empty() {
+                                        anchor.matcher.class_name = Some(w.identity.class_name);
+                                    }
+                                } else {
+                                    anchor.matcher.exe_path =
+                                        if !path.is_empty() { path } else { exe };
+                                }
+                                let close_target = this_assign.clone();
+                                crate::gui::commands::run_command_capture(
+                                    cx,
+                                    CommandPayload::DockAnchorUpdate {
+                                        anchor: Box::new(anchor),
+                                        expected_draft_rev: draft_rev,
+                                    },
+                                    move |app, res| {
+                                        if let Err(e) = res {
+                                            crate::gui::commands::push_error(
+                                                app,
+                                                &format!("anchor target update failed: {e}"),
+                                            );
+                                        } else {
+                                            close_target.update(app, |p, cx| p.close(cx));
+                                        }
+                                    },
+                                );
+                            }
+                            PickerTarget::DockAnchorLiveWindow(anchor_id) => {
+                                let (win, current_anchor, draft_rev) = {
+                                    let p = this_assign.read(cx);
+                                    let snap = p.app_store.read(cx).snapshot.clone();
+                                    let rev = snap.as_ref().map(|s| s.draft_rev);
+                                    let anchor = snap.as_ref().and_then(|s| {
+                                        s.draft
+                                            .dock
+                                            .app_anchors
+                                            .iter()
+                                            .find(|a| a.id == *anchor_id)
+                                            .cloned()
+                                    });
+                                    (p.selected_window.clone(), anchor, rev)
+                                };
+                                let (Some(win), Some(mut anchor)) = (win, current_anchor) else {
+                                    return;
+                                };
+                                anchor.matcher.exe_path = win.exe_path;
+                                anchor.matcher.class_name =
+                                    (!win.identity.class_name.trim().is_empty())
+                                        .then_some(win.identity.class_name);
+                                anchor.matcher.title_contains = None;
+                                let close_target = this_assign.clone();
+                                crate::gui::commands::run_command_capture(
+                                    cx,
+                                    CommandPayload::DockAnchorUpdate {
+                                        anchor: Box::new(anchor),
+                                        expected_draft_rev: draft_rev,
+                                    },
+                                    move |app, res| {
+                                        if let Err(e) = res {
+                                            crate::gui::commands::push_error(
+                                                app,
+                                                &format!("anchor live window update failed: {e}"),
+                                            );
+                                        } else {
+                                            close_target.update(app, |p, cx| p.close(cx));
+                                        }
+                                    },
+                                );
+                            }
+                            PickerTarget::DockCaptureWindow(slot_id) => {
+                                let (win, draft_rev) = {
+                                    let p = this_assign.read(cx);
+                                    let rev = p
+                                        .app_store
+                                        .read(cx)
+                                        .snapshot
+                                        .as_ref()
+                                        .map(|s| s.draft_rev);
+                                    (p.selected_window.clone(), rev)
+                                };
+                                let Some(win) = win else {
+                                    return;
+                                };
+                                if win.is_minimized {
+                                    crate::gui::commands::push_error(
+                                        cx,
+                                        "Minimized windows cannot be captured — restore the window first.",
+                                    );
+                                    return;
+                                }
+                                let close_target = this_assign.clone();
+                                crate::gui::commands::run_command_capture(
+                                    cx,
+                                    CommandPayload::DockCaptureCurrentPosition {
+                                        slot_id: slot_id.clone(),
+                                        expected_draft_rev: draft_rev,
+                                        identity: win.identity,
+                                    },
+                                    move |app, res| {
+                                        if let Err(e) = res {
+                                            crate::gui::commands::push_error(
+                                                app,
+                                                &format!("capture position failed: {e}"),
+                                            );
+                                        } else {
+                                            crate::gui::commands::push_info(
+                                                app,
+                                                "Captured window position.",
+                                            );
+                                            close_target.update(app, |p, cx| p.close(cx));
+                                        }
+                                    },
                                 );
                             }
                         })

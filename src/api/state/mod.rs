@@ -102,6 +102,9 @@ pub struct Inner {
         usize,
         Vec<crate::platform::apps::AppEntry>,
     )>,
+    /// Cold-path `MonitorsList` response cache keyed by `dock_runtime.topology_gen`
+    /// (Stage 2 M3-B). Runtime-only; auto-invalidates whenever `topology_gen` advances.
+    pub monitors_cache: Option<(u64, serde_json::Value)>,
     /// Most recent apply outcome + monotonic sequence (Task 4.1), mirrored
     /// into every snapshot so tray-originated applies surface in the GUI
     /// results panel exactly like toolbar applies.
@@ -194,6 +197,7 @@ impl Inner {
             save_path: None,
             hotkey_registration_seq: 0,
             installed_cache: None,
+            monitors_cache: None,
             last_apply: None,
             last_apply_inactive: false,
             last_apply_seq: 0,

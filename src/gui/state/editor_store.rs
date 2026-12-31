@@ -6,6 +6,9 @@ pub enum PickerTarget {
     Zone(i32),
     DockTarget(String),
     DockLiveWindow(String),
+    DockAnchorTarget(String),
+    DockAnchorLiveWindow(String),
+    DockCaptureWindow(String),
 }
 
 /// Editor-local UI state that must survive window minimize/recreate.

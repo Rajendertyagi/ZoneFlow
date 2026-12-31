@@ -13,6 +13,24 @@ use crate::gui::bridge::CommandRequest;
 use crate::gui::services::AppServices;
 use crate::gui::state::{ApplyDtoOrInactive, StatusTone};
 
+/// Shared user-facing message when Save is blocked by `future_schema_readonly`.
+pub const FUTURE_SCHEMA_READONLY_SAVE_MSG: &str =
+    "Saving is disabled because the configuration uses a newer schema version.";
+
+/// Centralized Save guard (Stage 2 M3-B): returns `false` when the active
+/// snapshot is in `future_schema_readonly` mode.
+pub fn can_save(snapshot: Option<&StateSnapshot>) -> bool {
+    !snapshot.is_some_and(|s| s.draft.future_schema_readonly || s.dock.future_schema_readonly)
+}
+
+/// Convenience helper reading `can_save` from `AppServices.app_store`.
+pub fn can_save_app(app: &App) -> bool {
+    let Some(store) = app.try_global::<AppServices>().map(|s| s.app_store.clone()) else {
+        return true;
+    };
+    can_save(store.read(app).snapshot.as_ref())
+}
+
 /// Push an error notification through the editor window (no-op when no
 /// window is open).
 pub fn push_error(app: &mut App, message: &str) {
@@ -62,6 +80,10 @@ fn push_notification(app: &mut App, notification: Notification) {
 /// clone (never the worker sender — the bridge releases its own in
 /// `on_app_quit`), so it cannot leak a worker join.
 pub fn run_command(app: &mut App, payload: CommandPayload, what: &'static str) {
+    if matches!(payload, CommandPayload::Save) && !can_save_app(app) {
+        push_error(app, FUTURE_SCHEMA_READONLY_SAVE_MSG);
+        return;
+    }
     // Settings Apply is a one-shot form submit with no other visible result,
     // so its success announces itself; other commands show their effect in
     // the refreshed snapshot/panels and stay silent on success.
@@ -220,6 +242,15 @@ pub fn run_command_capture(
     payload: CommandPayload,
     on_value: impl FnOnce(&mut App, Result<serde_json::Value, crate::api::ApiError>) + 'static,
 ) {
+    if matches!(payload, CommandPayload::Save) && !can_save_app(app) {
+        on_value(
+            app,
+            Err(crate::api::ApiError::BadRequest(
+                FUTURE_SCHEMA_READONLY_SAVE_MSG.to_string(),
+            )),
+        );
+        return;
+    }
     let Some(tx) = app
         .try_global::<AppServices>()
         .map(|s| s.cmd_requests_tx.clone())
@@ -383,6 +414,10 @@ pub fn run_apply(app: &mut App, payload: CommandPayload) {
             .unwrap_or(crate::core::contracts::ui::DirtyOutcome::Cancel);
         let retry = match outcome {
             crate::core::contracts::ui::DirtyOutcome::Save => {
+                if !cx.update(|app| can_save_app(app)) {
+                    cx.update(|app| push_error(app, FUTURE_SCHEMA_READONLY_SAVE_MSG));
+                    return;
+                }
                 match dispatch_apply(&tx, CommandPayload::Save).await {
                     Ok(Ok(_)) => retry_payload(false),
                     Ok(Err(e)) => {
@@ -466,6 +501,10 @@ pub fn run_discardable(
                     .unwrap_or(crate::core::contracts::ui::DirtyOutcome::Cancel);
                 let retry_payload = match outcome {
                     crate::core::contracts::ui::DirtyOutcome::Save => {
+                        if !cx.update(|app| can_save_app(app)) {
+                            cx.update(|app| push_error(app, FUTURE_SCHEMA_READONLY_SAVE_MSG));
+                            return;
+                        }
                         match dispatch_apply(&tx, CommandPayload::Save).await {
                             Ok(Ok(_)) => save_retry,
                             Ok(Err(e)) => {

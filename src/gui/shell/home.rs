@@ -113,6 +113,7 @@ impl RootView {
                                 Button::new("home-save-draft")
                                     .small()
                                     .label("Save")
+                                    .disabled(!crate::gui::commands::can_save(Some(snap)))
                                     .on_click(|_, _, cx| {
                                         crate::gui::commands::run_command(
                                             cx,

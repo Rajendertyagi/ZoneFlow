@@ -330,13 +330,17 @@ pub fn handle(
         CommandPayload::DockListWindows { slot_id, anchor_id } => {
             dock::dock_list_windows(slot_id, anchor_id, inner)
         }
-        CommandPayload::MonitorsList => dock::monitors_list(),
+        CommandPayload::MonitorsList => dock::monitors_list(inner),
         CommandPayload::DockAnchorCreate { anchor } => dock::dock_anchor_create(*anchor, inner),
-        CommandPayload::DockAnchorUpdate { anchor } => dock::dock_anchor_update(*anchor, inner),
+        CommandPayload::DockAnchorUpdate {
+            anchor,
+            expected_draft_rev,
+        } => dock::dock_anchor_update(*anchor, expected_draft_rev, inner),
         CommandPayload::DockAnchorDelete {
             anchor_id,
             reassign_to_anchor_id,
-        } => dock::dock_anchor_delete(anchor_id, reassign_to_anchor_id, inner),
+            expected_draft_rev,
+        } => dock::dock_anchor_delete(anchor_id, reassign_to_anchor_id, expected_draft_rev, inner),
         CommandPayload::DockCaptureCurrentPosition {
             slot_id,
             expected_draft_rev,
