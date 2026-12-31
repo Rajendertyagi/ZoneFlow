@@ -522,46 +522,91 @@ where
         let mut participants: Vec<GroupParticipantSpec> = Vec::new();
         let (prior_env, proposed_env) = match anchor_cfg.mode {
             AppAnchorMode::MakeRoom => {
-                let comp_inputs: Vec<MakeRoomCompanionInput> = resolved_companions
-                    .iter()
-                    .filter_map(|(s, _)| match &s.placement {
-                        DockPlacement::Relative {
-                            geometry,
-                            destination,
-                            min_width_px,
-                            min_height_px,
-                            ..
-                        } => Some(MakeRoomCompanionInput {
-                            slot_id: s.id.clone(),
-                            geometry: *geometry,
-                            destination: destination.clone(),
-                            min_width_px: *min_width_px,
-                            min_height_px: *min_height_px,
-                        }),
-                        DockPlacement::ScreenEdge => None,
-                    })
-                    .collect();
+                let build_comp_inputs = |use_pending: bool, rt: &DockRuntime| {
+                    resolved_companions
+                        .iter()
+                        .filter_map(|(s, _)| match &s.placement {
+                            DockPlacement::Relative {
+                                geometry,
+                                destination,
+                                min_width_px,
+                                min_height_px,
+                                ..
+                            } => {
+                                let eff_geom = if use_pending {
+                                    rt.pending_relative_geometry_saves
+                                        .get(&s.id)
+                                        .copied()
+                                        .unwrap_or(*geometry)
+                                } else {
+                                    *geometry
+                                };
+                                Some(MakeRoomCompanionInput {
+                                    slot_id: s.id.clone(),
+                                    geometry: eff_geom,
+                                    destination: destination.clone(),
+                                    min_width_px: *min_width_px,
+                                    min_height_px: *min_height_px,
+                                })
+                            }
+                            DockPlacement::ScreenEdge => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
                 let prior_accepted = runtime
                     .make_room_accepted_envelopes
                     .get(&anchor_id)
                     .copied();
-                let accepted_envelope = prior_accepted.unwrap_or(anchor_win.current_rect);
-                let Ok(sol) = solve_make_room_group(
+                let pending_env = runtime.pending_make_room_envelopes.remove(&anchor_id);
+                let has_pending_geom = resolved_companions
+                    .iter()
+                    .any(|(s, _)| runtime.pending_relative_geometry_saves.contains_key(&s.id));
+                let proposed_envelope = pending_env
+                    .or(prior_accepted)
+                    .unwrap_or(anchor_win.current_rect);
+                let (accepted_envelope, sol) = match solve_make_room_group(
                     &MakeRoomGroupInput {
                         anchor_id: anchor_id.clone(),
-                        accepted_envelope,
+                        accepted_envelope: proposed_envelope,
                         split_precedence: anchor_cfg.split_precedence,
                         min_target_width_px: anchor_cfg.min_target_width_px,
                         min_target_height_px: anchor_cfg.min_target_height_px,
-                        companions: comp_inputs,
+                        companions: build_comp_inputs(true, runtime),
                     },
                     &env,
-                ) else {
-                    failed_anchor_ids.insert(anchor_id.clone());
-                    if apply_epoch > 0 {
-                        runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);
+                ) {
+                    Ok(sol) => (proposed_envelope, sol),
+                    Err(_) if pending_env.is_some() || has_pending_geom => {
+                        for (s, _) in &resolved_companions {
+                            runtime.pending_relative_geometry_saves.remove(&s.id);
+                        }
+                        let fallback_env = prior_accepted.unwrap_or(anchor_win.current_rect);
+                        let Ok(sol) = solve_make_room_group(
+                            &MakeRoomGroupInput {
+                                anchor_id: anchor_id.clone(),
+                                accepted_envelope: fallback_env,
+                                split_precedence: anchor_cfg.split_precedence,
+                                min_target_width_px: anchor_cfg.min_target_width_px,
+                                min_target_height_px: anchor_cfg.min_target_height_px,
+                                companions: build_comp_inputs(false, runtime),
+                            },
+                            &env,
+                        ) else {
+                            failed_anchor_ids.insert(anchor_id.clone());
+                            if apply_epoch > 0 {
+                                runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);
+                            }
+                            continue;
+                        };
+                        (fallback_env, sol)
                     }
-                    continue;
+                    Err(_) => {
+                        failed_anchor_ids.insert(anchor_id.clone());
+                        if apply_epoch > 0 {
+                            runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);
+                        }
+                        continue;
+                    }
                 };
                 let target_on_primary = is_primary_mon(&sol.monitor_display_name);
                 let target_cross = anchor_win
@@ -633,21 +678,47 @@ where
                     else {
                         continue;
                     };
-                    let Ok(sol) = solve_relative_slot(
+                    let pending_geom = runtime
+                        .pending_relative_geometry_saves
+                        .get(&slot_cfg.id)
+                        .copied();
+                    let eff_geom = pending_geom.unwrap_or(*geometry);
+                    let sol = match solve_relative_slot(
                         &RelativeSlotInput {
                             slot_id: slot_cfg.id.clone(),
                             anchor: ResolvedAnchorKind::AppObserve {
                                 anchor_id: anchor_id.clone(),
                                 anchor_rect: anchor_win.current_rect,
                             },
-                            geometry: *geometry,
+                            geometry: eff_geom,
                             destination: destination.clone(),
                             min_width_px: *min_width_px,
                             min_height_px: *min_height_px,
                         },
                         &group_env,
-                    ) else {
-                        continue;
+                    ) {
+                        Ok(sol) => sol,
+                        Err(_) if pending_geom.is_some() => {
+                            runtime.pending_relative_geometry_saves.remove(&slot_cfg.id);
+                            let Ok(sol) = solve_relative_slot(
+                                &RelativeSlotInput {
+                                    slot_id: slot_cfg.id.clone(),
+                                    anchor: ResolvedAnchorKind::AppObserve {
+                                        anchor_id: anchor_id.clone(),
+                                        anchor_rect: anchor_win.current_rect,
+                                    },
+                                    geometry: *geometry,
+                                    destination: destination.clone(),
+                                    min_width_px: *min_width_px,
+                                    min_height_px: *min_height_px,
+                                },
+                                &group_env,
+                            ) else {
+                                continue;
+                            };
+                            sol
+                        }
+                        Err(_) => continue,
                     };
                     let comp_cross = win
                         .origin_monitor
@@ -729,6 +800,9 @@ where
             }
             Err(_) => {
                 runtime.pending_observe_bindings.remove(&anchor_id);
+                for (s, _) in &resolved_companions {
+                    runtime.pending_relative_geometry_saves.remove(&s.id);
+                }
                 failed_anchor_ids.insert(anchor_id.clone());
                 if apply_epoch > 0 {
                     runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);
@@ -809,21 +883,47 @@ where
             primary_effective_work_area,
             occupied_regions: all_occupied,
         };
-        let Ok(sol) = solve_relative_slot(
+        let pending_geom = runtime
+            .pending_relative_geometry_saves
+            .get(&slot_cfg.id)
+            .copied();
+        let eff_geom = pending_geom.unwrap_or(*geometry);
+        let sol = match solve_relative_slot(
             &RelativeSlotInput {
                 slot_id: slot_cfg.id.clone(),
                 anchor: ResolvedAnchorKind::Monitor {
                     selector: selector.clone(),
                     on_attach_display_name: win.origin_monitor.clone(),
                 },
-                geometry: *geometry,
+                geometry: eff_geom,
                 destination: destination.clone(),
                 min_width_px: *min_width_px,
                 min_height_px: *min_height_px,
             },
             &env,
-        ) else {
-            continue;
+        ) {
+            Ok(sol) => sol,
+            Err(_) if pending_geom.is_some() => {
+                runtime.pending_relative_geometry_saves.remove(&slot_cfg.id);
+                let Ok(sol) = solve_relative_slot(
+                    &RelativeSlotInput {
+                        slot_id: slot_cfg.id.clone(),
+                        anchor: ResolvedAnchorKind::Monitor {
+                            selector: selector.clone(),
+                            on_attach_display_name: win.origin_monitor.clone(),
+                        },
+                        geometry: *geometry,
+                        destination: destination.clone(),
+                        min_width_px: *min_width_px,
+                        min_height_px: *min_height_px,
+                    },
+                    &env,
+                ) else {
+                    continue;
+                };
+                sol
+            }
+            Err(_) => continue,
         };
         let cross_monitor = win
             .origin_monitor

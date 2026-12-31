@@ -10488,3 +10488,770 @@ fn m2_self_audit_shutdown_skips_quarantined_visibility_token_without_bypass() {
     );
     assert!(summary.skipped >= 1);
 }
+
+#[test]
+fn m2_reaudit_p1_observe_anchor_removal_never_dispatches_move() {
+    use super::coordinator::detach_relative_binding;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    // Observe-mode anchor: tracked in relative_bindings as AnchorGroup, NOT owned by
+    // DockOwnershipRegistry, and has NO captured OriginalWindowState (read-only).
+    let e_obs = runtime.next_identity_epoch();
+    let obs_key = "anchor:anc-obs".to_string();
+    runtime.relative_bindings.insert(
+        obs_key.clone(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::AnchorGroup("anc-obs".into()),
+            hwnd: 9501,
+            identity_epoch: e_obs,
+            identity: test_identity(9501, 5501),
+        },
+    );
+    assert!(!ownership.is_dock_protected(9501));
+
+    let dispatched = detach_relative_binding(
+        &mut runtime,
+        &mut ownership,
+        &obs_key,
+        RAW_1080P,
+        0,
+        |_| IdentityVerification::Match,
+        t0,
+    );
+    assert!(
+        dispatched.is_none(),
+        "read-only Observe anchor removal must never dispatch a DetachRestore move"
+    );
+    assert!(!runtime.relative_bindings.contains_key(&obs_key));
+    assert!(runtime.queue.active_hwnds().is_empty());
+}
+
+#[test]
+fn m2_reaudit_p1_visibility_follow_respects_pause_and_fresh_identity() {
+    use super::events::handle_dock_lifecycle_batch;
+    use crate::core::config::{
+        DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::DockLifecycleEvent;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    let e_anc = runtime.next_identity_epoch();
+    let e_comp = runtime.next_identity_epoch();
+    runtime.relative_bindings.insert(
+        "anchor:anc-gate".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::AnchorGroup("anc-gate".into()),
+            hwnd: 9601,
+            identity_epoch: e_anc,
+            identity: test_identity(9601, 5601),
+        },
+    );
+    runtime.relative_bindings.insert(
+        "comp-gate".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::Slot("comp-gate".into()),
+            hwnd: 9602,
+            identity_epoch: e_comp,
+            identity: test_identity(9602, 5602),
+        },
+    );
+
+    let mut dock_cfg = DockConfig::default();
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "comp-gate".into(),
+        name: "Companion".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anc-gate".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: true,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let comp_rect = Rect {
+        x: 100,
+        y: 100,
+        w: 300,
+        h: 400,
+    };
+
+    // 1. Paused dispatch (session lock) must block visibility-follow planning/dispatch.
+    runtime.on_session_lock();
+    assert!(runtime.is_dispatch_paused());
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeStart {
+            hwnd: 9601,
+            binding_epoch: e_anc,
+        }],
+        t0,
+        |_| Some(ObservedWindowState::new(comp_rect, false, false, false)),
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.pending_visibility_dispatches.is_empty());
+    assert!(runtime.visibility_tokens.is_empty());
+
+    // 2. Resume after settle debounce, then fail fresh identity verification (QueryFailure) -> blocked.
+    runtime.on_session_unlock(t0 + Duration::from_secs(1));
+    let _ = runtime.poll_topology_settle(t0 + Duration::from_secs(3));
+    assert!(!runtime.is_dispatch_paused());
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeStart {
+            hwnd: 9601,
+            binding_epoch: e_anc,
+        }],
+        t0 + Duration::from_secs(4),
+        |_| Some(ObservedWindowState::new(comp_rect, false, false, false)),
+        |_| IdentityVerification::QueryFailure,
+    );
+    assert!(runtime.pending_visibility_dispatches.is_empty());
+    assert!(runtime.visibility_tokens.is_empty());
+
+    // 3. Companion ConfirmedGoneOrReplaced -> blocked and no token created.
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeStart {
+            hwnd: 9601,
+            binding_epoch: e_anc,
+        }],
+        t0 + Duration::from_secs(5),
+        |_| Some(ObservedWindowState::new(comp_rect, false, false, false)),
+        |id| {
+            if id.hwnd == 9602 {
+                IdentityVerification::ConfirmedGoneOrReplaced
+            } else {
+                IdentityVerification::Match
+            }
+        },
+    );
+    assert!(runtime.pending_visibility_dispatches.is_empty());
+    assert!(runtime.visibility_tokens.is_empty());
+}
+
+#[test]
+fn m2_reaudit_p1_hidden_and_shown_anchor_drive_visibility_follow_and_arm_show_hook() {
+    use super::events::handle_dock_lifecycle_batch;
+    use crate::api::dock::VisibilityFollowState;
+    use crate::core::config::{
+        DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::DockLifecycleEvent;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    let e_anc = runtime.next_identity_epoch();
+    let e_comp = runtime.next_identity_epoch();
+    runtime.relative_bindings.insert(
+        "anchor:anc-hide".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::AnchorGroup("anc-hide".into()),
+            hwnd: 9701,
+            identity_epoch: e_anc,
+            identity: test_identity(9701, 5701),
+        },
+    );
+    runtime.relative_bindings.insert(
+        "comp-hide".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::Slot("comp-hide".into()),
+            hwnd: 9702,
+            identity_epoch: e_comp,
+            identity: test_identity(9702, 5702),
+        },
+    );
+
+    let mut dock_cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "comp-hide".into(),
+        name: "Companion".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anc-hide".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: true,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let comp_rect = Rect {
+        x: 100,
+        y: 100,
+        w: 300,
+        h: 400,
+    };
+
+    // Anchor hides to tray (EVENT_OBJECT_HIDE -> Hidden while identity still matches).
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::Hidden {
+            hwnd: 9701,
+            binding_epoch: e_anc,
+        }],
+        t0,
+        |_| Some(ObservedWindowState::new(comp_rect, false, false, false)),
+        |_| IdentityVerification::Match,
+    );
+    assert_eq!(runtime.pending_visibility_dispatches.len(), 1);
+    assert_eq!(
+        runtime.pending_visibility_dispatches[0].kind,
+        MoveKind::MinimizeFollow
+    );
+    runtime.pending_visibility_dispatches.clear();
+
+    // Settle MinimizeFollow -> MinimizedByZoneFlow.
+    let mut t = t0;
+    for _ in 0..4 {
+        t += Duration::from_millis(60);
+        let _ = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t,
+            |_| Some(ObservedWindowState::new(comp_rect, false, true, false)),
+            |_| IdentityVerification::Match,
+        );
+    }
+    assert_eq!(
+        runtime
+            .visibility_tokens
+            .get("comp-hide")
+            .map(|tok| tok.state),
+        Some(VisibilityFollowState::MinimizedByZoneFlow)
+    );
+
+    // Even though all slots are bound, `watching_show` MUST stay armed while visibility tokens exist!
+    runtime.mark_native_sync_dirty();
+    let (sync_state, _) = runtime.build_native_sync_snapshot(&dock_cfg);
+    assert!(
+        sync_state.expect("dirty native sync").2,
+        "EVENT_OBJECT_SHOW must stay armed so hidden anchors returning from tray restore companions"
+    );
+
+    // Anchor returns from tray (EVENT_OBJECT_SHOW -> WindowShown).
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::WindowShown {
+            hwnd: 9701,
+            auto_snap_eligible: false,
+        }],
+        t + Duration::from_millis(20),
+        |_| Some(ObservedWindowState::new(comp_rect, false, true, false)),
+        |_| IdentityVerification::Match,
+    );
+    assert_eq!(runtime.pending_visibility_dispatches.len(), 1);
+    assert_eq!(
+        runtime.pending_visibility_dispatches[0].kind,
+        MoveKind::RestoreFollow
+    );
+}
+
+#[test]
+fn m2_reaudit_p1_relative_drag_and_makeroom_envelope_commit_only_on_group_verified() {
+    use super::coordinator::DockDispatchAction;
+    use super::group_tx::{
+        advance_active_group_tx_on_failed, advance_active_group_tx_on_settled,
+        reconcile_relative_groups_for_config_with_native_gate, PreTxWindowState,
+        ResolvedRelativeWindow,
+    };
+    use crate::core::config::{
+        AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockConfig, DockLength, DockOffset,
+        DockPlacement, DockSlotConfig, EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination,
+        RelativeGeometry,
+    };
+    use crate::core::dock::MonitorInfo;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    let monitors = vec![MonitorInfo {
+        display_name: "DISPLAY1".into(),
+        monitor_rect: RAW_1080P,
+        work_area: RAW_1080P,
+        is_primary: true,
+    }];
+    let mut dock_cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    dock_cfg.app_anchors.push(AppAnchorConfig {
+        id: "anc-mr".into(),
+        name: "MakeRoom Anchor".into(),
+        mode: AppAnchorMode::MakeRoom,
+        ..AppAnchorConfig::default()
+    });
+    let base_geom = RelativeGeometry::Edge {
+        side: DockSide::Right,
+        relation: EdgeRelation::Inside,
+        thickness: DockLength::Px(300),
+        span: EdgeSpan::Stretch,
+        alignment: EdgeAlignment::Center,
+        along_offset: DockOffset::Px(0),
+        gap: DockLength::Px(0),
+    };
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "comp-mr".into(),
+        name: "Companion".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anc-mr".into(),
+            },
+            geometry: base_geom,
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let proposed_geom = RelativeGeometry::Edge {
+        side: DockSide::Right,
+        relation: EdgeRelation::Inside,
+        thickness: DockLength::Px(360),
+        span: EdgeSpan::Stretch,
+        alignment: EdgeAlignment::Center,
+        along_offset: DockOffset::Px(0),
+        gap: DockLength::Px(0),
+    };
+    let proposed_envelope = Rect {
+        x: 100,
+        y: 80,
+        w: 1200,
+        h: 800,
+    };
+    let anc_orig = Rect {
+        x: 100,
+        y: 80,
+        w: 900,
+        h: 800,
+    };
+    let comp_orig = Rect {
+        x: 1000,
+        y: 80,
+        w: 300,
+        h: 800,
+    };
+
+    let make_resolved = |hwnd: isize, pid: u32, epoch: u64, rect: Rect| ResolvedRelativeWindow {
+        identity: test_identity(hwnd, pid),
+        identity_epoch: epoch,
+        current_rect: rect,
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: Some(OriginalWindowState::from_visible_rect(
+            rect, false, false, false,
+        )),
+        origin_monitor: Some("DISPLAY1".into()),
+    };
+
+    // 1. Stage proposed drag geometry + MakeRoom envelope, start group tx, then force rollback.
+    runtime
+        .pending_relative_geometry_saves
+        .insert("comp-mr".into(), proposed_geom);
+    runtime
+        .pending_make_room_envelopes
+        .insert("anc-mr".into(), proposed_envelope);
+
+    let e_anc1 = runtime.next_identity_epoch();
+    let e_comp1 = runtime.next_identity_epoch();
+    let moves = reconcile_relative_groups_for_config_with_native_gate(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_| Some(make_resolved(9801, 5801, e_anc1, anc_orig)),
+        |_| Some(make_resolved(9802, 5802, e_comp1, comp_orig)),
+        |_| IdentityVerification::Match,
+        |_| true,
+        t0,
+    );
+    assert!(!moves.is_empty());
+
+    // Force timeout rollback by returning unchanged rects past deadline, feeding
+    // MoveFailed/MoveSettled into the production group-tx advance helpers just like worker.rs.
+    let mut t = t0;
+    for _ in 0..8 {
+        t += Duration::from_secs(1);
+        let step = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t,
+            |h| {
+                let r = if h == 9801 { anc_orig } else { comp_orig };
+                Some(ObservedWindowState::new(r, false, false, false))
+            },
+            |_| IdentityVerification::Match,
+        );
+        for action in step.actions {
+            match action {
+                DockDispatchAction::MoveQuarantined { hwnd, tx_id, .. } => {
+                    let _ = advance_active_group_tx_on_failed(
+                        &mut runtime,
+                        &mut ownership,
+                        hwnd,
+                        tx_id,
+                        false,
+                        true,
+                        |_| IdentityVerification::Match,
+                        |h| Some(if h == 9801 { anc_orig } else { comp_orig }),
+                        t,
+                    );
+                }
+                DockDispatchAction::MoveSettled {
+                    hwnd,
+                    tx_id,
+                    landed,
+                    clamped,
+                    ..
+                } => {
+                    let _ = advance_active_group_tx_on_settled(
+                        &mut runtime,
+                        &mut ownership,
+                        hwnd,
+                        tx_id,
+                        landed,
+                        clamped,
+                        |_| IdentityVerification::Match,
+                        |h| Some(if h == 9801 { anc_orig } else { comp_orig }),
+                        t,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        runtime.committed_relative_geometry_saves.is_empty(),
+        "rolled-back drag must NEVER commit pending relative geometry"
+    );
+    assert!(
+        runtime.pending_relative_geometry_saves.is_empty(),
+        "rolled-back drag must clear staged pending relative geometry"
+    );
+    assert!(
+        !runtime.make_room_accepted_envelopes.contains_key("anc-mr"),
+        "rolled-back MakeRoom anchor drag must NOT update make_room_accepted_envelopes"
+    );
+
+    // 2. Use fresh HWNDs (not quarantined), re-stage proposed geometry + envelope, and verify commit on success.
+    runtime
+        .pending_relative_geometry_saves
+        .insert("comp-mr".into(), proposed_geom);
+    runtime
+        .pending_make_room_envelopes
+        .insert("anc-mr".into(), proposed_envelope);
+
+    let e_anc2 = runtime.next_identity_epoch();
+    let e_comp2 = runtime.next_identity_epoch();
+    let moves2 = reconcile_relative_groups_for_config_with_native_gate(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_| Some(make_resolved(9811, 5811, e_anc2, anc_orig)),
+        |_| Some(make_resolved(9812, 5812, e_comp2, comp_orig)),
+        |_| IdentityVerification::Match,
+        |_| true,
+        t,
+    );
+    assert!(!moves2.is_empty());
+
+    // Land each wave at its exact desired_visible so the group transaction commits.
+    for _ in 0..16 {
+        t += Duration::from_millis(60);
+        let desired_map: std::collections::HashMap<isize, Rect> = runtime
+            .queue
+            .active_hwnds()
+            .into_iter()
+            .filter_map(|h| runtime.queue.active(h).map(|m| (h, m.desired_visible)))
+            .collect();
+        let step = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t,
+            |h| {
+                let r = desired_map.get(&h).copied().unwrap_or(if h == 9811 {
+                    anc_orig
+                } else {
+                    comp_orig
+                });
+                Some(ObservedWindowState::new(r, false, false, false))
+            },
+            |_| IdentityVerification::Match,
+        );
+        for action in step.actions {
+            if let DockDispatchAction::MoveSettled {
+                hwnd,
+                tx_id,
+                landed,
+                clamped,
+                ..
+            } = action
+            {
+                let _ = advance_active_group_tx_on_settled(
+                    &mut runtime,
+                    &mut ownership,
+                    hwnd,
+                    tx_id,
+                    landed,
+                    clamped,
+                    |_| IdentityVerification::Match,
+                    |h| {
+                        Some(desired_map.get(&h).copied().unwrap_or(if h == 9811 {
+                            anc_orig
+                        } else {
+                            comp_orig
+                        }))
+                    },
+                    t,
+                );
+            }
+        }
+    }
+    assert!(
+        runtime
+            .committed_relative_geometry_saves
+            .iter()
+            .any(|(sid, g)| sid == "comp-mr" && g == &proposed_geom),
+        "verified group commit must promote staged relative geometry for persistence"
+    );
+    assert_eq!(
+        runtime.make_room_accepted_envelopes.get("anc-mr"),
+        Some(&proposed_envelope),
+        "verified MakeRoom commit must learn the proposed outer envelope"
+    );
+}
+
+#[test]
+fn m2_reaudit_p1_anchor_launched_after_companion_triggers_reconcile_anchor() {
+    use super::events::{evaluate_window_shown_for_dock_with_anchors, WindowShownDecision};
+    use crate::core::config::{
+        AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockConfig, DockLength, DockOffset,
+        DockPlacement, DockSlotConfig, EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination,
+        RelativeGeometry,
+    };
+
+    let mut runtime = DockRuntime::new();
+    let ownership = DockOwnershipRegistry::new();
+    let mut dock_cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    dock_cfg.app_anchors.push(AppAnchorConfig {
+        id: "anc-late".into(),
+        name: "Late Anchor".into(),
+        mode: AppAnchorMode::Observe,
+        ..AppAnchorConfig::default()
+    });
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "comp-waiting".into(),
+        name: "Waiting Companion".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anc-late".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let decision = evaluate_window_shown_for_dock_with_anchors(
+        &mut runtime,
+        &ownership,
+        &dock_cfg,
+        9901,
+        true,
+        |_| false,
+        |anc| anc.id == "anc-late",
+    );
+    assert_eq!(
+        decision,
+        WindowShownDecision::ReconcileAnchor {
+            anchor_id: "anc-late".into()
+        }
+    );
+}
+
+#[test]
+fn m2_reaudit_p1_shutdown_serializes_active_minimize_follow_through_queue() {
+    use super::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+    use crate::api::dock::{VisibilityFollowState, VisibilityFollowToken};
+    use crate::core::dock::PendingMove;
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    runtime.applied_dock_global.restore_on_exit = false;
+    let t0 = Instant::now();
+
+    let e1 = runtime.next_identity_epoch();
+    let rect = Rect {
+        x: 200,
+        y: 120,
+        w: 400,
+        h: 300,
+    };
+    let mut s = ManagedSlotRuntime::new("s_inflight", DockSide::Right, true);
+    s.status = DockSlotStatus::Attached;
+    s.identity_epoch = e1;
+    s.attached_identity = Some(test_identity(9951, 5951));
+    runtime.slots.insert("s_inflight".into(), s);
+    ownership
+        .claim_tentative(9951, "s_inflight", false)
+        .unwrap();
+
+    // Enqueue an in-flight MinimizeFollow in PendingMoveQueue with token in Minimizing.
+    let min_tx = runtime.next_tx_id();
+    let min_mv = PendingMove::new(min_tx, 9951, rect, rect, rect, t0, 3)
+        .with_kind(MoveKind::MinimizeFollow)
+        .with_expected_state(None, Some(true), None)
+        .with_identity_epoch(e1);
+    runtime.queue.enqueue(min_mv);
+    runtime.record_transaction_identity(9951, e1, "s_inflight".into(), test_identity(9951, 5951));
+    runtime.visibility_tokens.insert(
+        "s_inflight".into(),
+        VisibilityFollowToken {
+            hwnd: 9951,
+            identity_epoch: e1,
+            anchor_id: "anc-1".into(),
+            anchor_visibility_gen: 1,
+            follow_tx_id: min_tx,
+            state: VisibilityFollowState::Minimizing,
+        },
+    );
+
+    struct SerializedOps {
+        now: Instant,
+        restored_minimized: Vec<isize>,
+    }
+    impl ShutdownRestoreOps for SerializedOps {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, dur: Duration) {
+            self.now += dur;
+        }
+        fn observe(&self, hwnd: isize) -> Option<ObservedWindowState> {
+            // Delayed OS minimize lands first (is_iconic = true) until RestoreFollow dispatches.
+            let is_iconic = !self.restored_minimized.contains(&hwnd);
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 200,
+                    y: 120,
+                    w: 400,
+                    h: 300,
+                },
+                false,
+                is_iconic,
+                false,
+            ))
+        }
+        fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+            IdentityVerification::Match
+        }
+        fn dispatch_restore(
+            &mut self,
+            _hwnd: isize,
+            _original: Option<&OriginalWindowState>,
+            _target: Rect,
+        ) {
+        }
+        fn dispatch_restore_minimized(&mut self, hwnd: isize) {
+            self.restored_minimized.push(hwnd);
+        }
+    }
+
+    let mut ops = SerializedOps {
+        now: t0,
+        restored_minimized: Vec::new(),
+    };
+    let _ = run_shutdown_dock_release_with(&mut runtime, &mut ownership, RAW_1080P, &mut ops);
+    assert_eq!(
+        ops.restored_minimized,
+        vec![9951],
+        "in-flight MinimizeFollow must settle via CancellingMinimize and issue one serialized RestoreFollow"
+    );
+    assert!(
+        !runtime.visibility_tokens.contains_key("s_inflight"),
+        "visibility token must be cleared only after serialized RestoreFollow verification"
+    );
+    assert!(runtime.queue.active_hwnds().is_empty());
+}

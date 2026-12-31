@@ -424,6 +424,14 @@ pub struct DockRuntime {
     /// Newly enqueued visibility-follow moves (`MinimizeFollow` / `RestoreFollow`) waiting
     /// to be dispatched by `handle_dock_lifecycle_cmd` on the current worker tick.
     pub pending_visibility_dispatches: Vec<crate::core::dock::PendingMove>,
+    /// Proposed relative drag geometries staged until the verifying group transaction commits.
+    pub pending_relative_geometry_saves: HashMap<String, crate::core::config::RelativeGeometry>,
+    /// Verified relative drag geometries promoted on `GroupTxPhase::Committed`, drained by the
+    /// worker to persist via `save_relative_geometry_only`.
+    pub committed_relative_geometry_saves: Vec<(String, crate::core::config::RelativeGeometry)>,
+    /// Proposed `MakeRoom` outer `accepted_envelope` updates from anchor drags, staged until
+    /// `reconcile_relative_groups_for_config_with_native_gate` validates and commits via `ActiveGroupTransaction`.
+    pub pending_make_room_envelopes: HashMap<String, Rect>,
     /// Per-slot `anchor_visibility_gen` manual override guard so ZoneFlow never fights user hides/restores.
     pub manual_visibility_overrides: HashMap<String, u64>,
     /// Monotonic visibility generation per anchor/slot for manual override scoping.
@@ -719,6 +727,9 @@ impl DockRuntime {
         self.pending_apply_anchor_removals.clear();
         self.ready_apply_txs.clear();
         self.pending_visibility_dispatches.clear();
+        self.pending_relative_geometry_saves.clear();
+        self.committed_relative_geometry_saves.clear();
+        self.pending_make_room_envelopes.clear();
         self.topology_settling = None;
         for slot in self.slots.values_mut() {
             slot.clear_movesize_tracking();
@@ -1152,10 +1163,12 @@ impl DockRuntime {
             let watching_show = !self.shutting_down
                 && (self.startup_scan_active
                     || has_startup_deadline
+                    || !self.visibility_tokens.is_empty()
                     || (dock_cfg.enabled
                         && dock_cfg.slots.iter().any(|s| {
                             s.enabled
                                 && s.auto_reattach
+                                && !self.relative_bindings.contains_key(&s.id)
                                 && self.slots.get(&s.id).is_none_or(|rt| {
                                     rt.attached_hwnd().is_none() && !rt.auto_reattach_suppressed
                                 })

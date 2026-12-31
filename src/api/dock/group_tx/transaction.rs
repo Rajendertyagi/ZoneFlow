@@ -925,6 +925,15 @@ impl ActiveGroupTransaction {
                                 .make_room_accepted_envelopes
                                 .insert(anchor_id.clone(), env_rect);
                         }
+                        if let GroupParticipantRole::Companion { slot_id, .. } = &p.role {
+                            if let Some(learned_geom) =
+                                runtime.pending_relative_geometry_saves.remove(slot_id)
+                            {
+                                runtime
+                                    .committed_relative_geometry_saves
+                                    .push((slot_id.clone(), learned_geom));
+                            }
+                        }
                     }
                     if let Some(ref anchor_id) = self.observe_anchor_id {
                         if let Some(binding) = runtime.pending_observe_bindings.remove(anchor_id) {
@@ -1304,6 +1313,11 @@ impl ActiveGroupTransaction {
                         runtime.fail_pending_apply_anchor(anchor_id, self.key.apply_epoch, p_tx_id);
                     }
                 }
+            }
+        }
+        for p in &self.participants {
+            if let GroupParticipantRole::Companion { slot_id, .. } = &p.role {
+                runtime.pending_relative_geometry_saves.remove(slot_id);
             }
         }
 

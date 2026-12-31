@@ -183,12 +183,17 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
         }
     }
 
-    // Always restore verified ZoneFlow-minimized windows (`MinimizedByZoneFlow` /
-    // `CancellingMinimize`) before exit, even when `restore_on_exit == false`.
-    // Never touch user-minimized windows (only tokens minted by ZoneFlow), and
-    // never bypass `PendingMoveQueue` for quarantined or busy HWNDs.
-    let zf_minimized = super::group_tx::visibility::collect_zoneflow_minimized_tokens(runtime);
-    for (slot_id, tok) in zf_minimized {
+    // Always restore verified ZoneFlow-minimized windows before exit, even when
+    // `restore_on_exit == false`. Serialize EVERY visibility restore through
+    // `PendingMoveQueue` + `step_verifications` + `on_visibility_move_settled` so
+    // shutdown never bypasses active visibility transactions or quarantined HWNDs
+    // and never removes tokens before verification.
+    let vis_tokens: Vec<(String, super::group_tx::visibility::VisibilityFollowToken)> = runtime
+        .visibility_tokens
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (slot_id, tok) in vis_tokens {
         if runtime.queue.is_quarantined(tok.hwnd)
             || runtime
                 .queue
@@ -227,40 +232,169 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                     .values()
                     .find(|b| b.hwnd == tok.hwnd && b.identity_epoch == tok.identity_epoch)
                     .map(|b| b.identity.clone())
+            })
+            .or_else(|| {
+                runtime
+                    .transaction_identities
+                    .get(&(tok.hwnd, tok.identity_epoch))
+                    .map(|(_, id)| id.clone())
             });
-        let verified = identity
-            .as_ref()
-            .is_some_and(|id| ops.verify_identity(id) == IdentityVerification::Match);
-        if verified {
-            ops.dispatch_restore_minimized(tok.hwnd);
-            let win_deadline = total_deadline.min(ops.now() + SHUTDOWN_PER_WINDOW_BUDGET);
-            let mut settled = false;
-            loop {
-                if let Some(obs) = ops.observe(tok.hwnd) {
-                    if !obs.is_iconic {
-                        settled = true;
-                        break;
+
+        // If a MinimizeFollow is still in-flight, transition to CancellingMinimize so
+        // `step_verifications` + `on_visibility_move_settled` deterministically settles
+        // it and enqueues ONE serialized compensating `RestoreFollow` through `PendingMoveQueue`.
+        if tok.state == super::group_tx::visibility::VisibilityFollowState::Minimizing {
+            if let Some(t) = runtime.visibility_tokens.get_mut(&slot_id) {
+                t.state = super::group_tx::visibility::VisibilityFollowState::CancellingMinimize {
+                    cancelled_tx_id: tok.follow_tx_id,
+                };
+            }
+        }
+
+        // Ensure `transaction_identities` is populated so `step_verifications` verifies
+        // full 5-field identity on every tick.
+        if let Some(ref id) = identity {
+            runtime.record_transaction_identity(
+                tok.hwnd,
+                tok.identity_epoch,
+                slot_id.clone(),
+                id.clone(),
+            );
+        }
+
+        // If no visibility-follow move is currently active in `PendingMoveQueue` and the
+        // window is `MinimizedByZoneFlow`, verify identity first and enqueue `RestoreFollow`
+        // through `on_anchor_visible_return` (never bypassing `PendingMoveQueue`).
+        if runtime.queue.active(tok.hwnd).is_none()
+            && matches!(
+                runtime.visibility_tokens.get(&slot_id).map(|t| t.state),
+                Some(super::group_tx::visibility::VisibilityFollowState::MinimizedByZoneFlow)
+            )
+        {
+            match identity.as_ref().map(|id| ops.verify_identity(id)) {
+                Some(IdentityVerification::ConfirmedGoneOrReplaced) => {
+                    super::group_tx::visibility::on_visibility_identity_gone(
+                        runtime, &slot_id, tok.hwnd,
+                    );
+                    continue;
+                }
+                Some(IdentityVerification::Match) => {
+                    if let Some(obs) = ops.observe(tok.hwnd) {
+                        if !obs.is_iconic {
+                            runtime.visibility_tokens.remove(&slot_id);
+                            continue;
+                        }
+                        // Visibility-only un-minimize during shutdown: pass zero-sized
+                        // `desired_rect` so `PendingMove::evaluate_verify` verifies
+                        // `!observed.is_iconic` across 2 stable reads without repositioning
+                        // the window when `restore_on_exit == false`.
+                        let desired_rect = Rect {
+                            x: 0,
+                            y: 0,
+                            w: 0,
+                            h: 0,
+                        };
+                        let action = super::group_tx::visibility::on_anchor_visible_return(
+                            runtime,
+                            &slot_id,
+                            tok.anchor_visibility_gen.saturating_add(1),
+                            tok.hwnd,
+                            tok.identity_epoch,
+                            obs.visible,
+                            desired_rect,
+                            obs.is_iconic,
+                            None,
+                            ops.now(),
+                        );
+                        if let super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(
+                            mv,
+                        ) = action
+                        {
+                            ops.dispatch_restore_minimized(mv.hwnd);
+                        }
+                    } else {
+                        if terminals
+                            .insert(tok.hwnd, ShutdownTerminal::Skipped)
+                            .is_none()
+                        {
+                            summary.skipped += 1;
+                        }
+                        continue;
                     }
-                } else if identity.as_ref().is_some_and(|id| {
-                    ops.verify_identity(id) == IdentityVerification::ConfirmedGoneOrReplaced
-                }) {
-                    settled = true;
+                }
+                Some(IdentityVerification::QueryFailure) | None => {
+                    if terminals
+                        .insert(tok.hwnd, ShutdownTerminal::Skipped)
+                        .is_none()
+                    {
+                        summary.skipped += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Drive any active visibility-follow transaction (`MinimizeFollow` / `RestoreFollow`)
+        // to verified settlement through `step_verifications` under the per-window budget.
+        if runtime
+            .queue
+            .active(tok.hwnd)
+            .is_some_and(|m| m.kind.is_visibility_follow())
+        {
+            let win_deadline = total_deadline.min(ops.now() + SHUTDOWN_PER_WINDOW_BUDGET);
+            loop {
+                let tick_now = ops.now();
+                let step = step_verifications(
+                    runtime,
+                    ownership,
+                    raw_work_area,
+                    tick_now,
+                    |h| ops.observe(h),
+                    |id| ops.verify_identity(id),
+                );
+                for action in step.actions {
+                    match action {
+                        DockDispatchAction::DispatchMove(mv)
+                            if mv.kind == MoveKind::RestoreFollow =>
+                        {
+                            ops.dispatch_restore_minimized(mv.hwnd);
+                        }
+                        DockDispatchAction::RetryMove { hwnd, .. }
+                            if hwnd == tok.hwnd
+                                && runtime
+                                    .queue
+                                    .active(hwnd)
+                                    .is_some_and(|m| m.kind == MoveKind::RestoreFollow) =>
+                        {
+                            ops.dispatch_restore_minimized(hwnd);
+                        }
+                        _ => {}
+                    }
+                }
+                if !runtime.visibility_tokens.contains_key(&slot_id)
+                    && runtime.queue.active(tok.hwnd).is_none()
+                {
+                    break;
+                }
+                if runtime.queue.is_quarantined(tok.hwnd) {
+                    if terminals
+                        .insert(tok.hwnd, ShutdownTerminal::Skipped)
+                        .is_none()
+                    {
+                        summary.skipped += 1;
+                    }
                     break;
                 }
                 if ops.now() >= win_deadline {
+                    tracing::warn!(
+                        slot_id = %slot_id,
+                        hwnd = tok.hwnd,
+                        "shutdown visibility restore timed out before serialized verification settled"
+                    );
+                    summary.timed_out += 1;
                     break;
                 }
                 ops.sleep(SHUTDOWN_POLL_STEP);
-            }
-            if settled {
-                runtime.visibility_tokens.remove(&slot_id);
-            } else {
-                tracing::warn!(
-                    slot_id = %slot_id,
-                    hwnd = tok.hwnd,
-                    "shutdown visibility restore timed out before verifying non-iconic state"
-                );
-                summary.timed_out += 1;
             }
         }
     }

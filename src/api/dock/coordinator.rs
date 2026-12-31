@@ -489,6 +489,26 @@ where
     FId: FnMut(&WindowIdentity) -> IdentityVerification,
 {
     let binding = runtime.relative_bindings.get(binding_id)?.clone();
+    // Observe-mode anchors are tracked for WinEvent notifications only — they are never
+    // owned in `DockOwnershipRegistry` and must NEVER be moved or restored on removal.
+    let is_unowned_observe_anchor = binding.owner_key.is_anchor_group()
+        && !ownership.is_dock_protected(binding.hwnd)
+        && runtime
+            .original_state(binding.hwnd, binding.identity_epoch)
+            .is_none();
+    if is_unowned_observe_anchor {
+        runtime.relative_bindings.remove(binding_id);
+        runtime.relative_occupancy.remove(binding_id);
+        runtime.make_room_accepted_envelopes.remove(binding_id);
+        runtime.pending_observe_bindings.remove(binding_id);
+        if apply_epoch > 0 {
+            if let crate::core::dock::DockOwnerKey::AnchorGroup(ref aid) = binding.owner_key {
+                let _ = runtime.settle_pending_apply_anchor_removal(aid, apply_epoch, 0);
+            }
+        }
+        runtime.mark_native_sync_dirty();
+        return None;
+    }
     if runtime.is_hwnd_restoring(binding.hwnd) {
         return None;
     }
@@ -1009,11 +1029,20 @@ where
                             .map(|(sid, _)| sid.clone())
                     });
                     if let Some(ref sid) = vis_slot_id {
-                        let desired_restore = runtime
-                            .relative_occupancy
-                            .get(sid)
-                            .and_then(|o| o.committed_rect)
-                            .unwrap_or(active_snapshot.desired_visible);
+                        let desired_restore = if runtime.is_shutting_down() {
+                            Rect {
+                                x: 0,
+                                y: 0,
+                                w: 0,
+                                h: 0,
+                            }
+                        } else {
+                            runtime
+                                .relative_occupancy
+                                .get(sid)
+                                .and_then(|o| o.committed_rect)
+                                .unwrap_or(active_snapshot.desired_visible)
+                        };
                         let action = super::group_tx::visibility::on_visibility_move_settled(
                             runtime,
                             sid,

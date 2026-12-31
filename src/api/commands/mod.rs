@@ -751,6 +751,35 @@ pub(crate) fn dock_slot_matches_window(
     true
 }
 
+pub(crate) fn app_anchor_matches_window(
+    anchor_cfg: &crate::core::config::AppAnchorConfig,
+    exe_norm: &str,
+    exe_base: &str,
+    title: &str,
+    class_name: &str,
+) -> bool {
+    if anchor_cfg.matcher.exe_path.trim().is_empty() || exe_base.is_empty() {
+        return false;
+    }
+    let target = settings::normalize_path_key(&anchor_cfg.matcher.exe_path);
+    if target != exe_norm && target != exe_base {
+        return false;
+    }
+    if let Some(title_filter) = anchor_cfg.matcher.title_contains.as_deref() {
+        let needle = title_filter.trim();
+        if !needle.is_empty() && !title.to_lowercase().contains(&needle.to_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(class_filter) = anchor_cfg.matcher.class_name.as_deref() {
+        let expected = class_filter.trim();
+        if !expected.is_empty() && !class_name.eq_ignore_ascii_case(expected) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Validate that attaching `slot_cfg` produces a valid, non-shed coordinated dock
 /// geometry and valid reservation set against all existing requests and exclusions
 /// BEFORE any window is claimed or moved.
@@ -1838,10 +1867,26 @@ fn handle_dock_lifecycle_cmd(
         inner.dock_runtime.mark_sse_state_dirty();
     }
     // Dispatch any newly enqueued visibility-follow moves (`MinimizeFollow` / `RestoreFollow`)
-    // produced by anchor or companion visibility events (`hide_with_target`).
+    // produced by anchor or companion visibility events (`hide_with_target`), strictly gated on
+    // pause/shutdown state and fresh 5-field identity verification.
     let pending_vis_moves = std::mem::take(&mut inner.dock_runtime.pending_visibility_dispatches);
-    for mv in pending_vis_moves {
-        dispatch_dock_move_prod(inner, &mv);
+    if !ctx.shutdown.is_shutting_down()
+        && !inner.dock_runtime.is_shutting_down()
+        && !inner.dock_runtime.is_dispatch_paused()
+    {
+        for mv in pending_vis_moves {
+            let verified = inner
+                .dock_runtime
+                .transaction_identities
+                .get(&(mv.hwnd, mv.identity_epoch))
+                .is_some_and(|(_, id)| {
+                    crate::platform::win32::verify_window_identity_detailed(id)
+                        == crate::platform::win32::IdentityVerification::Match
+                });
+            if verified {
+                dispatch_dock_move_prod(inner, &mv);
+            }
+        }
     }
     if dock::drain_ready_pending_manual_dock_attaches(inner, &ctx.notifier, &ctx.shutdown, now) {
         inner.dock_runtime.mark_sse_state_dirty();
@@ -1894,11 +1939,57 @@ fn handle_dock_lifecycle_cmd(
                 .find(|(_, b)| {
                     b.hwnd == hwnd && (binding_epoch == 0 || b.identity_epoch == binding_epoch)
                 })
-                .and_then(|(k, b)| match &b.owner_key {
-                    crate::core::dock::DockOwnerKey::Slot(sid) => Some((k.clone(), sid.clone())),
-                    crate::core::dock::DockOwnerKey::AnchorGroup(_) => None,
-                });
-            if let Some((_k, slot_id)) = matched {
+                .map(|(k, b)| (k.clone(), b.owner_key.clone()));
+            if let Some((_k, crate::core::dock::DockOwnerKey::AnchorGroup(anchor_id))) =
+                matched.as_ref()
+            {
+                let is_make_room = dock_cfg
+                    .app_anchors
+                    .iter()
+                    .find(|a| a.id == *anchor_id)
+                    .is_some_and(|a| a.mode == crate::core::config::AppAnchorMode::MakeRoom);
+                if is_make_room {
+                    let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+                    if let Some(obs) = crate::platform::win32::observe_window_state(h) {
+                        if !obs.is_iconic && obs.is_visible && !obs.is_zoomed {
+                            let proposed_envelope = match (
+                                inner
+                                    .dock_runtime
+                                    .make_room_accepted_envelopes
+                                    .get(anchor_id)
+                                    .copied(),
+                                inner
+                                    .dock_runtime
+                                    .relative_occupancy
+                                    .get(anchor_id)
+                                    .and_then(|o| o.committed_rect),
+                            ) {
+                                (Some(prior_env), Some(committed_interior)) => {
+                                    let left_margin = committed_interior.x - prior_env.x;
+                                    let top_margin = committed_interior.y - prior_env.y;
+                                    let right_margin = (prior_env.x + prior_env.w)
+                                        - (committed_interior.x + committed_interior.w);
+                                    let bottom_margin = (prior_env.y + prior_env.h)
+                                        - (committed_interior.y + committed_interior.h);
+                                    crate::core::engine_core::Rect {
+                                        x: obs.visible.x - left_margin,
+                                        y: obs.visible.y - top_margin,
+                                        w: (obs.visible.w + left_margin + right_margin).max(1),
+                                        h: (obs.visible.h + top_margin + bottom_margin).max(1),
+                                    }
+                                }
+                                _ => obs.visible,
+                            };
+                            inner
+                                .dock_runtime
+                                .pending_make_room_envelopes
+                                .insert(anchor_id.clone(), proposed_envelope);
+                            relayout_needed = true;
+                        }
+                    }
+                }
+            }
+            if let Some((_k, crate::core::dock::DockOwnerKey::Slot(slot_id))) = matched {
                 let slot_cfg = dock_cfg.slots.iter().find(|s| s.id == slot_id).cloned();
                 if let Some(slot_cfg) = slot_cfg {
                     if slot_cfg.learn_size_on_drag {
@@ -2065,12 +2156,12 @@ fn handle_dock_lifecycle_cmd(
                                         }
                                     };
                                     if let Some(new_geom) = inverted {
-                                        if let Err(e) =
-                                            inner.save_relative_geometry_only(&slot_id, new_geom)
-                                        {
-                                            tracing::warn!(slot_id = %slot_id, error = %e, "relative drag geometry save failed");
-                                        }
-                                        inner.dock_runtime.mark_sse_state_dirty();
+                                        // Stage learned relative geometry until the verifying
+                                        // group transaction reaches `GroupTxPhase::Committed`.
+                                        inner
+                                            .dock_runtime
+                                            .pending_relative_geometry_saves
+                                            .insert(slot_id.clone(), new_geom);
                                     }
                                     relayout_needed = true;
                                 }
@@ -2099,7 +2190,7 @@ fn handle_dock_lifecycle_cmd(
         let title = crate::platform::win32::window_title(h);
         let class_name = crate::platform::win32::window_class_name(h);
 
-        let decision = crate::api::dock::events::evaluate_window_shown_for_dock(
+        let decision = crate::api::dock::events::evaluate_window_shown_for_dock_with_anchors(
             &mut inner.dock_runtime,
             &inner.dock_ownership,
             &match_cfg,
@@ -2107,6 +2198,9 @@ fn handle_dock_lifecycle_cmd(
             auto_snap_eligible,
             |slot_cfg| {
                 dock_slot_matches_window(slot_cfg, &exe_norm, &exe_base, &title, &class_name)
+            },
+            |anchor_cfg| {
+                app_anchor_matches_window(anchor_cfg, &exe_norm, &exe_base, &title, &class_name)
             },
         );
 
@@ -2170,6 +2264,20 @@ fn handle_dock_lifecycle_cmd(
                 if auto_snap_eligible {
                     ctx.notifier.auto_snap_result(hwnd, false);
                 }
+            }
+            crate::api::dock::events::WindowShownDecision::ReconcileAnchor { .. } => {
+                if auto_snap_eligible {
+                    ctx.notifier.auto_snap_result(hwnd, false);
+                }
+                let apply_epoch = inner.dock_runtime.apply_epoch;
+                reconcile_relative_groups_prod(
+                    inner,
+                    &ctx.notifier,
+                    &ctx.shutdown,
+                    &match_cfg,
+                    apply_epoch,
+                    now,
+                );
             }
             crate::api::dock::events::WindowShownDecision::NoOp => {
                 if auto_snap_eligible {

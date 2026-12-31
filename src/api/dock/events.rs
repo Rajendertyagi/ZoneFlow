@@ -51,6 +51,9 @@ pub enum WindowShownDecision {
     /// Multiple competing slots matched the same window: marked `CompetingSlots`,
     /// suppress Auto-Snap.
     CompetingSlots { slot_ids: Vec<String> },
+    /// Matched an unbound App Anchor that has enabled relative companion slots waiting
+    /// to attach; caller should run relative group reconciliation.
+    ReconcileAnchor { anchor_id: String },
     /// Suppressed (e.g. dock-protected or no-op).
     NoOp,
 }
@@ -466,74 +469,31 @@ where
                         TrackedTargetRef::RelativeBinding { owner_key, .. } => {
                             match owner_key {
                                 crate::core::dock::DockOwnerKey::Slot(ref sid) => {
-                                    if let Some(obs) = observe(hwnd) {
-                                        let action = super::group_tx::visibility::on_companion_visibility_winevent(
-                                            runtime,
-                                            sid,
-                                            hwnd,
-                                            binding_epoch,
-                                            obs,
-                                            obs.visible,
-                                            None,
-                                            now,
-                                        );
-                                        if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
-                                        | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) = action
-                                        {
-                                            runtime.pending_visibility_dispatches.push(mv);
-                                        }
-                                    }
+                                    let _ = handle_companion_visibility_event(
+                                        runtime,
+                                        ownership,
+                                        raw_work_area,
+                                        sid,
+                                        hwnd,
+                                        binding_epoch,
+                                        now,
+                                        &mut observe,
+                                        &mut verify_identity,
+                                    );
                                 }
                                 crate::core::dock::DockOwnerKey::AnchorGroup(ref anchor_id) => {
-                                    let next_gen = {
-                                        let entry = runtime
-                                            .anchor_visibility_gens
-                                            .entry(anchor_id.clone())
-                                            .or_insert(0);
-                                        *entry = entry.saturating_add(1);
-                                        *entry
-                                    };
-                                    let comp_slots: Vec<String> = dock_cfg
-                                        .slots
-                                        .iter()
-                                        .filter(|s| {
-                                            s.enabled
-                                                && matches!(
-                                                    &s.placement,
-                                                    crate::core::config::DockPlacement::Relative {
-                                                        anchor: crate::core::config::DockAnchorRef::App { anchor_id: a },
-                                                        hide_with_target: true,
-                                                        ..
-                                                    } if a == anchor_id
-                                                )
-                                        })
-                                        .map(|s| s.id.clone())
-                                        .collect();
-                                    for comp_sid in comp_slots {
-                                        if let Some(comp_binding) =
-                                            runtime.relative_bindings.get(&comp_sid).cloned()
-                                        {
-                                            if let Some(obs) = observe(comp_binding.hwnd) {
-                                                let action = super::group_tx::visibility::plan_minimize_follow(
-                                                    runtime,
-                                                    &comp_sid,
-                                                    anchor_id,
-                                                    next_gen,
-                                                    comp_binding.hwnd,
-                                                    comp_binding.identity_epoch,
-                                                    obs.visible,
-                                                    obs.is_iconic,
-                                                    obs.is_visible,
-                                                    now,
-                                                );
-                                                if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
-                                                | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) = action
-                                                {
-                                                    runtime.pending_visibility_dispatches.push(mv);
-                                                }
-                                            }
-                                        }
-                                    }
+                                    let _ = handle_anchor_visibility_hidden(
+                                        runtime,
+                                        ownership,
+                                        dock_cfg,
+                                        raw_work_area,
+                                        anchor_id,
+                                        hwnd,
+                                        binding_epoch,
+                                        now,
+                                        &mut observe,
+                                        &mut verify_identity,
+                                    );
                                 }
                             }
                             relayout_needed = true;
@@ -561,79 +521,31 @@ where
                         TrackedTargetRef::RelativeBinding { owner_key, .. } => {
                             match owner_key {
                                 crate::core::dock::DockOwnerKey::Slot(ref sid) => {
-                                    if let Some(obs) = observe(hwnd) {
-                                        let action = super::group_tx::visibility::on_companion_visibility_winevent(
-                                            runtime,
-                                            sid,
-                                            hwnd,
-                                            binding_epoch,
-                                            obs,
-                                            obs.visible,
-                                            None,
-                                            now,
-                                        );
-                                        if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
-                                        | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) = action
-                                        {
-                                            runtime.pending_visibility_dispatches.push(mv);
-                                        }
-                                    }
+                                    let _ = handle_companion_visibility_event(
+                                        runtime,
+                                        ownership,
+                                        raw_work_area,
+                                        sid,
+                                        hwnd,
+                                        binding_epoch,
+                                        now,
+                                        &mut observe,
+                                        &mut verify_identity,
+                                    );
                                 }
                                 crate::core::dock::DockOwnerKey::AnchorGroup(ref anchor_id) => {
-                                    let next_gen = {
-                                        let entry = runtime
-                                            .anchor_visibility_gens
-                                            .entry(anchor_id.clone())
-                                            .or_insert(0);
-                                        *entry = entry.saturating_add(1);
-                                        *entry
-                                    };
-                                    let comp_slots: Vec<String> = dock_cfg
-                                        .slots
-                                        .iter()
-                                        .filter(|s| {
-                                            s.enabled
-                                                && matches!(
-                                                    &s.placement,
-                                                    crate::core::config::DockPlacement::Relative {
-                                                        anchor: crate::core::config::DockAnchorRef::App { anchor_id: a },
-                                                        hide_with_target: true,
-                                                        ..
-                                                    } if a == anchor_id
-                                                )
-                                        })
-                                        .map(|s| s.id.clone())
-                                        .collect();
-                                    for comp_sid in comp_slots {
-                                        if let Some(comp_binding) =
-                                            runtime.relative_bindings.get(&comp_sid).cloned()
-                                        {
-                                            if let Some(obs) = observe(comp_binding.hwnd) {
-                                                let desired = runtime
-                                                    .relative_occupancy
-                                                    .get(&comp_sid)
-                                                    .and_then(|o| o.committed_rect)
-                                                    .unwrap_or(obs.visible);
-                                                let action = super::group_tx::visibility::on_anchor_visible_return(
-                                                    runtime,
-                                                    &comp_sid,
-                                                    next_gen,
-                                                    comp_binding.hwnd,
-                                                    comp_binding.identity_epoch,
-                                                    obs.visible,
-                                                    desired,
-                                                    obs.is_iconic,
-                                                    None,
-                                                    now,
-                                                );
-                                                if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
-                                                | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) = action
-                                                {
-                                                    runtime.pending_visibility_dispatches.push(mv);
-                                                }
-                                            }
-                                        }
-                                    }
+                                    let _ = handle_anchor_visibility_shown(
+                                        runtime,
+                                        ownership,
+                                        dock_cfg,
+                                        raw_work_area,
+                                        anchor_id,
+                                        hwnd,
+                                        binding_epoch,
+                                        now,
+                                        &mut observe,
+                                        &mut verify_identity,
+                                    );
                                 }
                             }
                             relayout_needed = true;
@@ -680,7 +592,70 @@ where
                 hwnd,
                 auto_snap_eligible,
             } => {
-                shown_candidates.push((hwnd, auto_snap_eligible));
+                if let Some((_key, binding)) = runtime
+                    .relative_bindings
+                    .iter()
+                    .find(|(_, b)| b.hwnd == hwnd)
+                    .map(|(k, b)| (k.clone(), b.clone()))
+                {
+                    let owner_key = binding.owner_key.clone();
+                    let res = verify_identity(&binding.identity);
+                    match res {
+                        IdentityVerification::ConfirmedGoneOrReplaced => {
+                            if handle_identity_verification(
+                                runtime,
+                                ownership,
+                                raw_work_area,
+                                hwnd,
+                                binding.identity_epoch,
+                                res,
+                            ) {
+                                relayout_needed = true;
+                                state_changed = true;
+                            }
+                            // Recycled HWND: allow normal WindowShown evaluation for the new window.
+                            shown_candidates.push((hwnd, auto_snap_eligible));
+                        }
+                        IdentityVerification::Match => match owner_key {
+                            crate::core::dock::DockOwnerKey::AnchorGroup(ref anchor_id) => {
+                                if handle_anchor_visibility_shown(
+                                    runtime,
+                                    ownership,
+                                    dock_cfg,
+                                    raw_work_area,
+                                    anchor_id,
+                                    hwnd,
+                                    binding.identity_epoch,
+                                    now,
+                                    &mut observe,
+                                    &mut verify_identity,
+                                ) {
+                                    relayout_needed = true;
+                                    state_changed = true;
+                                }
+                            }
+                            crate::core::dock::DockOwnerKey::Slot(ref sid) => {
+                                if handle_companion_visibility_event(
+                                    runtime,
+                                    ownership,
+                                    raw_work_area,
+                                    sid,
+                                    hwnd,
+                                    binding.identity_epoch,
+                                    now,
+                                    &mut observe,
+                                    &mut verify_identity,
+                                ) {
+                                    relayout_needed = true;
+                                    state_changed = true;
+                                }
+                            }
+                        },
+                        IdentityVerification::QueryFailure => {}
+                    }
+                } else {
+                    shown_candidates.push((hwnd, auto_snap_eligible));
+                }
             }
             DockLifecycleEvent::Hidden {
                 hwnd,
@@ -699,18 +674,64 @@ where
                     };
                     if let Some(id) = identity.as_ref() {
                         let res = verify_identity(id);
-                        if matches!(res, IdentityVerification::ConfirmedGoneOrReplaced)
-                            && handle_identity_verification(
-                                runtime,
-                                ownership,
-                                raw_work_area,
-                                hwnd,
-                                binding_epoch,
-                                res,
-                            )
-                        {
-                            relayout_needed = true;
-                            state_changed = true;
+                        match res {
+                            IdentityVerification::ConfirmedGoneOrReplaced => {
+                                if handle_identity_verification(
+                                    runtime,
+                                    ownership,
+                                    raw_work_area,
+                                    hwnd,
+                                    binding_epoch,
+                                    res,
+                                ) {
+                                    relayout_needed = true;
+                                    state_changed = true;
+                                }
+                            }
+                            IdentityVerification::Match => {
+                                if let TrackedTargetRef::RelativeBinding { owner_key, .. } =
+                                    target_ref
+                                {
+                                    match owner_key {
+                                        crate::core::dock::DockOwnerKey::AnchorGroup(
+                                            ref anchor_id,
+                                        ) => {
+                                            if handle_anchor_visibility_hidden(
+                                                runtime,
+                                                ownership,
+                                                dock_cfg,
+                                                raw_work_area,
+                                                anchor_id,
+                                                hwnd,
+                                                binding_epoch,
+                                                now,
+                                                &mut observe,
+                                                &mut verify_identity,
+                                            ) {
+                                                relayout_needed = true;
+                                                state_changed = true;
+                                            }
+                                        }
+                                        crate::core::dock::DockOwnerKey::Slot(ref sid) => {
+                                            if handle_companion_visibility_event(
+                                                runtime,
+                                                ownership,
+                                                raw_work_area,
+                                                sid,
+                                                hwnd,
+                                                binding_epoch,
+                                                now,
+                                                &mut observe,
+                                                &mut verify_identity,
+                                            ) {
+                                                relayout_needed = true;
+                                                state_changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            IdentityVerification::QueryFailure => {}
                         }
                     }
                 }
@@ -1262,7 +1283,8 @@ pub fn is_slot_match_eligible(
             && (slot_cfg.auto_attach_on_startup || slot_cfg.auto_launch_on_startup))
 }
 
-/// Evaluate a newly shown window against armed dock slots BEFORE Auto-Snap (§6.2).
+/// Evaluate a newly shown window against armed dock slots and unbound App Anchors
+/// BEFORE Auto-Snap (§6.2).
 ///
 /// `matches_slot(slot_cfg)` returns whether the window matches that slot's matcher.
 pub fn evaluate_window_shown_for_dock<FMatch>(
@@ -1271,10 +1293,37 @@ pub fn evaluate_window_shown_for_dock<FMatch>(
     dock_cfg: &DockConfig,
     hwnd: isize,
     auto_snap_eligible: bool,
-    mut matches_slot: FMatch,
+    matches_slot: FMatch,
 ) -> WindowShownDecision
 where
     FMatch: FnMut(&DockSlotConfig) -> bool,
+{
+    evaluate_window_shown_for_dock_with_anchors(
+        runtime,
+        ownership,
+        dock_cfg,
+        hwnd,
+        auto_snap_eligible,
+        matches_slot,
+        |_| false,
+    )
+}
+
+/// Evaluate a newly shown window against armed dock slots AND unbound App Anchors
+/// BEFORE Auto-Snap (§6.2), so an anchor launched after its companion still triggers
+/// relative group reconciliation.
+pub fn evaluate_window_shown_for_dock_with_anchors<FSlot, FAnchor>(
+    runtime: &mut DockRuntime,
+    ownership: &DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    hwnd: isize,
+    auto_snap_eligible: bool,
+    mut matches_slot: FSlot,
+    mut matches_anchor: FAnchor,
+) -> WindowShownDecision
+where
+    FSlot: FnMut(&DockSlotConfig) -> bool,
+    FAnchor: FnMut(&crate::core::config::AppAnchorConfig) -> bool,
 {
     if ownership.is_dock_protected(hwnd) {
         return WindowShownDecision::NoOp;
@@ -1308,6 +1357,32 @@ where
         if let Some(slot_id) = matched_slots.into_iter().next() {
             return WindowShownDecision::ClaimSlot { slot_id };
         }
+
+        for anchor_cfg in &dock_cfg.app_anchors {
+            if runtime.relative_bindings.contains_key(&anchor_cfg.id)
+                || runtime
+                    .pending_observe_bindings
+                    .contains_key(&anchor_cfg.id)
+            {
+                continue;
+            }
+            let has_waiting_companion = dock_cfg.slots.iter().any(|s| {
+                s.enabled
+                    && !runtime.relative_bindings.contains_key(&s.id)
+                    && matches!(
+                        &s.placement,
+                        crate::core::config::DockPlacement::Relative {
+                            anchor: crate::core::config::DockAnchorRef::App { anchor_id },
+                            ..
+                        } if anchor_id == &anchor_cfg.id
+                    )
+            });
+            if has_waiting_companion && matches_anchor(anchor_cfg) {
+                return WindowShownDecision::ReconcileAnchor {
+                    anchor_id: anchor_cfg.id.clone(),
+                };
+            }
+        }
     }
 
     if auto_snap_eligible {
@@ -1315,6 +1390,337 @@ where
     } else {
         WindowShownDecision::NoOp
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_companion_visibility_event<FObs, FId>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    raw_work_area: Rect,
+    slot_id: &str,
+    hwnd: isize,
+    binding_epoch: u64,
+    now: Instant,
+    observe: &mut FObs,
+    verify_identity: &mut FId,
+) -> bool
+where
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
+    let Some(binding) = runtime.relative_bindings.get(slot_id).cloned() else {
+        return false;
+    };
+    let id_check = verify_identity(&binding.identity);
+    if id_check == IdentityVerification::ConfirmedGoneOrReplaced {
+        return handle_identity_verification(
+            runtime,
+            ownership,
+            raw_work_area,
+            hwnd,
+            binding.identity_epoch,
+            id_check,
+        );
+    }
+    if id_check != IdentityVerification::Match {
+        return false;
+    }
+    let Some(obs) = observe(hwnd) else {
+        return false;
+    };
+    let desired_restore = runtime
+        .relative_occupancy
+        .get(slot_id)
+        .and_then(|o| o.committed_rect)
+        .unwrap_or(obs.visible);
+    let action = super::group_tx::visibility::on_companion_visibility_winevent(
+        runtime,
+        slot_id,
+        hwnd,
+        if binding_epoch > 0 {
+            binding_epoch
+        } else {
+            binding.identity_epoch
+        },
+        obs,
+        desired_restore,
+        None,
+        now,
+    );
+    match action {
+        super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
+        | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) => {
+            if !runtime.is_dispatch_paused() && !runtime.is_shutting_down() {
+                runtime.record_transaction_identity(
+                    binding.hwnd,
+                    binding.identity_epoch,
+                    slot_id.to_string(),
+                    binding.identity,
+                );
+                runtime.pending_visibility_dispatches.push(mv);
+            }
+            runtime.mark_native_sync_dirty();
+            true
+        }
+        super::group_tx::visibility::VisibilityFollowAction::StateUpdated(_)
+        | super::group_tx::visibility::VisibilityFollowAction::Cleared
+        | super::group_tx::visibility::VisibilityFollowAction::Quarantined { .. } => {
+            runtime.mark_native_sync_dirty();
+            true
+        }
+        super::group_tx::visibility::VisibilityFollowAction::Ignored => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_anchor_visibility_hidden<FObs, FId>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    raw_work_area: Rect,
+    anchor_id: &str,
+    anchor_hwnd: isize,
+    anchor_binding_epoch: u64,
+    now: Instant,
+    observe: &mut FObs,
+    verify_identity: &mut FId,
+) -> bool
+where
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
+    if let Some(anchor_binding) = runtime.relative_bindings.get(anchor_id).cloned() {
+        let id_check = verify_identity(&anchor_binding.identity);
+        if id_check == IdentityVerification::ConfirmedGoneOrReplaced {
+            return handle_identity_verification(
+                runtime,
+                ownership,
+                raw_work_area,
+                anchor_hwnd,
+                if anchor_binding_epoch > 0 {
+                    anchor_binding_epoch
+                } else {
+                    anchor_binding.identity_epoch
+                },
+                id_check,
+            );
+        }
+        if id_check != IdentityVerification::Match {
+            return false;
+        }
+    }
+    if runtime.is_dispatch_paused() || runtime.is_shutting_down() {
+        return false;
+    }
+    let next_gen = {
+        let entry = runtime
+            .anchor_visibility_gens
+            .entry(anchor_id.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    };
+    let comp_slots: Vec<String> = dock_cfg
+        .slots
+        .iter()
+        .filter(|s| {
+            s.enabled
+                && matches!(
+                    &s.placement,
+                    crate::core::config::DockPlacement::Relative {
+                        anchor: crate::core::config::DockAnchorRef::App { anchor_id: a },
+                        hide_with_target: true,
+                        ..
+                    } if a == anchor_id
+                )
+        })
+        .map(|s| s.id.clone())
+        .collect();
+    let mut changed = false;
+    for comp_sid in comp_slots {
+        if let Some(comp_binding) = runtime.relative_bindings.get(&comp_sid).cloned() {
+            let comp_id_check = verify_identity(&comp_binding.identity);
+            if comp_id_check == IdentityVerification::ConfirmedGoneOrReplaced {
+                if handle_identity_verification(
+                    runtime,
+                    ownership,
+                    raw_work_area,
+                    comp_binding.hwnd,
+                    comp_binding.identity_epoch,
+                    comp_id_check,
+                ) {
+                    changed = true;
+                }
+                continue;
+            }
+            if comp_id_check != IdentityVerification::Match {
+                continue;
+            }
+            if let Some(obs) = observe(comp_binding.hwnd) {
+                let action = super::group_tx::visibility::plan_minimize_follow(
+                    runtime,
+                    &comp_sid,
+                    anchor_id,
+                    next_gen,
+                    comp_binding.hwnd,
+                    comp_binding.identity_epoch,
+                    obs.visible,
+                    obs.is_iconic,
+                    obs.is_visible,
+                    now,
+                );
+                if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
+                | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) =
+                    action
+                {
+                    runtime.record_transaction_identity(
+                        comp_binding.hwnd,
+                        comp_binding.identity_epoch,
+                        comp_sid.clone(),
+                        comp_binding.identity,
+                    );
+                    runtime.pending_visibility_dispatches.push(mv);
+                    runtime.mark_native_sync_dirty();
+                    changed = true;
+                } else if !matches!(
+                    action,
+                    super::group_tx::visibility::VisibilityFollowAction::Ignored
+                ) {
+                    runtime.mark_native_sync_dirty();
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_anchor_visibility_shown<FObs, FId>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    raw_work_area: Rect,
+    anchor_id: &str,
+    anchor_hwnd: isize,
+    anchor_binding_epoch: u64,
+    now: Instant,
+    observe: &mut FObs,
+    verify_identity: &mut FId,
+) -> bool
+where
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
+    if let Some(anchor_binding) = runtime.relative_bindings.get(anchor_id).cloned() {
+        let id_check = verify_identity(&anchor_binding.identity);
+        if id_check == IdentityVerification::ConfirmedGoneOrReplaced {
+            return handle_identity_verification(
+                runtime,
+                ownership,
+                raw_work_area,
+                anchor_hwnd,
+                if anchor_binding_epoch > 0 {
+                    anchor_binding_epoch
+                } else {
+                    anchor_binding.identity_epoch
+                },
+                id_check,
+            );
+        }
+        if id_check != IdentityVerification::Match {
+            return false;
+        }
+    }
+    if runtime.is_dispatch_paused() || runtime.is_shutting_down() {
+        return false;
+    }
+    let next_gen = {
+        let entry = runtime
+            .anchor_visibility_gens
+            .entry(anchor_id.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    };
+    let comp_slots: Vec<String> = dock_cfg
+        .slots
+        .iter()
+        .filter(|s| {
+            s.enabled
+                && matches!(
+                    &s.placement,
+                    crate::core::config::DockPlacement::Relative {
+                        anchor: crate::core::config::DockAnchorRef::App { anchor_id: a },
+                        hide_with_target: true,
+                        ..
+                    } if a == anchor_id
+                )
+        })
+        .map(|s| s.id.clone())
+        .collect();
+    let mut changed = false;
+    for comp_sid in comp_slots {
+        if let Some(comp_binding) = runtime.relative_bindings.get(&comp_sid).cloned() {
+            let comp_id_check = verify_identity(&comp_binding.identity);
+            if comp_id_check == IdentityVerification::ConfirmedGoneOrReplaced {
+                if handle_identity_verification(
+                    runtime,
+                    ownership,
+                    raw_work_area,
+                    comp_binding.hwnd,
+                    comp_binding.identity_epoch,
+                    comp_id_check,
+                ) {
+                    changed = true;
+                }
+                continue;
+            }
+            if comp_id_check != IdentityVerification::Match {
+                continue;
+            }
+            if let Some(obs) = observe(comp_binding.hwnd) {
+                let desired = runtime
+                    .relative_occupancy
+                    .get(&comp_sid)
+                    .and_then(|o| o.committed_rect)
+                    .unwrap_or(obs.visible);
+                let action = super::group_tx::visibility::on_anchor_visible_return(
+                    runtime,
+                    &comp_sid,
+                    next_gen,
+                    comp_binding.hwnd,
+                    comp_binding.identity_epoch,
+                    obs.visible,
+                    desired,
+                    obs.is_iconic,
+                    None,
+                    now,
+                );
+                if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
+                | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) =
+                    action
+                {
+                    runtime.record_transaction_identity(
+                        comp_binding.hwnd,
+                        comp_binding.identity_epoch,
+                        comp_sid.clone(),
+                        comp_binding.identity,
+                    );
+                    runtime.pending_visibility_dispatches.push(mv);
+                    runtime.mark_native_sync_dirty();
+                    changed = true;
+                } else if !matches!(
+                    action,
+                    super::group_tx::visibility::VisibilityFollowAction::Ignored
+                ) {
+                    runtime.mark_native_sync_dirty();
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// Result of one authoritative validated dock-window attachment attempt.

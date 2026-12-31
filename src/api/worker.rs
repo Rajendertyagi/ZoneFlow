@@ -1035,6 +1035,17 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                     {
                         relative_reconcile_needed = true;
                     }
+                    let committed_geom_saves =
+                        std::mem::take(&mut inner.dock_runtime.committed_relative_geometry_saves);
+                    for (geom_slot_id, geom) in committed_geom_saves {
+                        if let Err(e) = inner.save_relative_geometry_only(&geom_slot_id, geom) {
+                            tracing::warn!(
+                                slot_id = %geom_slot_id,
+                                error = %e,
+                                "relative drag geometry save failed after group commit"
+                            );
+                        }
+                    }
                     reservations_changed = true;
                     state_changed = true;
                 }

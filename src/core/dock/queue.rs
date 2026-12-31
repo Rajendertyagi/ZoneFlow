@@ -335,10 +335,21 @@ impl PendingMove {
             self.next_verify_at = now + verify_interval;
             return PendingMoveOutcome::Wait;
         }
-        if self.kind.is_visibility_only() {
-            // MinimizeFollow verifies `observed.is_iconic == true` and skips
-            // `rect_within_tolerance` because minimized windows report `-32000, -32000`.
-            if observed.is_iconic {
+        if self.kind.is_visibility_only()
+            || (self.kind == MoveKind::RestoreFollow
+                && self.desired_visible.w == 0
+                && self.desired_visible.h == 0)
+        {
+            // Visibility-only verification: MinimizeFollow verifies `observed.is_iconic == true`
+            // (minimized windows report `-32000, -32000`), and shutdown visibility-only
+            // RestoreFollow (`desired_visible == 0x0`) verifies `observed.is_iconic == false`
+            // without forcing a geometry reposition.
+            let state_ok = if self.kind == MoveKind::MinimizeFollow {
+                observed.is_iconic
+            } else {
+                !observed.is_iconic
+            };
+            if state_ok {
                 self.stable_hits = self.stable_hits.saturating_add(1);
                 if self.stable_hits >= 2 {
                     return PendingMoveOutcome::Verified;
