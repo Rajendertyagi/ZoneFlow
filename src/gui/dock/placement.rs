@@ -367,6 +367,7 @@ pub(crate) fn apply_9point_preset(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_placement_section(
     state: &DockViewState,
+    dock_view: Entity<DockViewState>,
     slot: &DockSlotConfig,
     rt: Option<&DockSlotRuntimeDto>,
     anchors: &[AppAnchorConfig],
@@ -611,6 +612,25 @@ pub(super) fn render_placement_section(
                             .into_any_element(),
                     );
                 }
+            }
+            {
+                let dv_refresh = dock_view.clone();
+                let is_loading = state.monitors_loading;
+                mon_btns.push(
+                    Button::new(format!("dock-mon-refresh-{slot_id}"))
+                        .label(if is_loading {
+                            "Refreshing..."
+                        } else {
+                            "Refresh"
+                        })
+                        .ghost()
+                        .small()
+                        .disabled(is_loading)
+                        .on_click(move |_, _, cx| {
+                            dv_refresh.update(cx, |st, cx| st.force_refresh_monitors(cx));
+                        })
+                        .into_any_element(),
+                );
             }
             rows.push(
                 div()

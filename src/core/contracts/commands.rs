@@ -460,8 +460,11 @@ pub enum CommandPayload {
         slot_id: Option<String>,
         anchor_id: Option<String>,
     },
-    /// On-demand read-only enumeration of connected monitors (Stage 2 M2-C).
-    MonitorsList,
+    /// On-demand read-only enumeration of connected monitors (Stage 2 M2-C / M3-B).
+    /// When `force` is true, bypasses the `topology_gen` response cache.
+    MonitorsList {
+        force: bool,
+    },
     /// Draft-only creation of a shared `AppAnchorConfig` (Stage 2 M2-C).
     DockAnchorCreate {
         anchor: Box<AppAnchorConfig>,
@@ -527,7 +530,7 @@ impl CommandPayload {
             | CommandPayload::DockWorkAreaChanged { .. }
             | CommandPayload::DockReconcile { .. }
             | CommandPayload::DockListWindows { .. }
-            | CommandPayload::MonitorsList
+            | CommandPayload::MonitorsList { .. }
             | CommandPayload::LogsGet { .. } => false,
 
             // --- mutations / actions ---

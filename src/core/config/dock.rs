@@ -663,11 +663,14 @@ impl DockConfig {
         let mut next_anchor_seq = 1usize;
         for anchor in &mut self.app_anchors {
             anchor.id = anchor.id.trim().to_string();
-            if anchor.id.is_empty() || !seen_anchors.insert(anchor.id.clone()) {
+            if anchor.id.is_empty()
+                || seen.contains(&anchor.id)
+                || !seen_anchors.insert(anchor.id.clone())
+            {
                 loop {
                     let candidate = format!("anchor-{next_anchor_seq}");
                     next_anchor_seq += 1;
-                    if seen_anchors.insert(candidate.clone()) {
+                    if !seen.contains(&candidate) && seen_anchors.insert(candidate.clone()) {
                         anchor.id = candidate;
                         break;
                     }
@@ -748,6 +751,12 @@ impl DockConfig {
                 return Err(DockValidationError::new(
                     format!("slot:{sid}"),
                     "duplicate slot id",
+                ));
+            }
+            if anchors_by_id.contains_key(sid) {
+                return Err(DockValidationError::new(
+                    format!("slot:{sid}"),
+                    format!("slot id '{sid}' collides with an app anchor id"),
                 ));
             }
             let scope = format!("slot:{sid}");

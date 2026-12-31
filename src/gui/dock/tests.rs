@@ -1111,3 +1111,117 @@ fn dock_view_renders_reselect_action_for_disconnected_fixed_monitor(
 
     window.update(|window, cx| window.render_frame(cx));
 }
+
+#[gpui_kit::test]
+fn m3b_round3_force_refresh_monitors_bypasses_same_gen_guard(cx: &mut gpui_kit::TestAppContext) {
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::gui::bridge::CommandRequest;
+    use crate::gui::dock::{DockViewState, MonitorsListResponseDto};
+    use crate::gui::services::AppServices;
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<CommandRequest>();
+    let (to_ui_tx, _to_ui_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+    cx.update(|app| {
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
+        let dialog_service = app.new(|_| crate::gui::state::DialogService::new());
+        let app_store = app.new(|_| crate::gui::state::AppStore::new());
+        let editor_store = app.new(|_| crate::gui::state::EditorStore::new());
+        let canvas_store = app.new(|cx| crate::gui::state::CanvasStore::new(cx));
+        let apply_results = app.new(|_| crate::gui::state::ApplyResultsStore::default());
+        let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+        app.set_global(AppServices {
+            app_store,
+            editor_store,
+            dialog_service,
+            canvas_store,
+            apply_results,
+            resizable_state,
+            cmd_requests_tx: cmd_tx,
+            to_ui_tx,
+            shutdown,
+            startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bridge_task: None,
+            shutdown_task: None,
+            exit_task: None,
+            quit_subscription: None,
+            window_closed_sub: None,
+            appearance_sub: None,
+            window_open: true,
+            window_handle: None,
+            close_in_progress: false,
+            exiting: false,
+            last_window_bounds: None,
+            settings_form: None,
+            window_opening: false,
+            open_generation: 0,
+            open_task: None,
+            open_waiters: Vec::new(),
+        });
+    });
+
+    let dock = cx.new(|_| DockViewState::new());
+
+    // Pre-populate cache at topology_gen = 3 so maybe_fetch_monitors(3) is suppressed.
+    dock.update(cx, |st, cx| {
+        st.apply_monitors_response(MonitorsListResponseDto {
+            topology_gen: 3,
+            monitors: Vec::new(),
+        });
+        st.maybe_fetch_monitors(3, cx);
+    });
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "same-generation maybe_fetch_monitors must be suppressed"
+    );
+
+    // Explicit force_refresh_monitors must bypass the same-generation guard
+    // and dispatch CommandPayload::MonitorsList { force: true }.
+    dock.update(cx, |st, cx| {
+        st.force_refresh_monitors(cx);
+    });
+    cx.run_until_parked();
+
+    let req = cmd_rx
+        .try_recv()
+        .expect("force_refresh_monitors must dispatch MonitorsList");
+    assert!(matches!(
+        req.payload,
+        CommandPayload::MonitorsList { force: true }
+    ));
+
+    // Calling force_refresh_monitors while a fetch is already in flight queues one follow-up.
+    dock.update(cx, |st, cx| {
+        assert!(st.monitors_loading);
+        st.force_refresh_monitors(cx);
+        assert!(st.monitors_force_pending);
+    });
+
+    // Complete first request; completion should immediately dispatch the queued forced refresh.
+    let _ = req.reply.send(Ok(serde_json::json!({
+        "ok": true,
+        "topology_gen": 3,
+        "monitors": []
+    })));
+    cx.run_until_parked();
+
+    let req2 = cmd_rx
+        .try_recv()
+        .expect("queued force_refresh_monitors must dispatch after in-flight finishes");
+    assert!(matches!(
+        req2.payload,
+        CommandPayload::MonitorsList { force: true }
+    ));
+    let _ = req2.reply.send(Ok(serde_json::json!({
+        "ok": true,
+        "topology_gen": 3,
+        "monitors": []
+    })));
+    cx.run_until_parked();
+
+    dock.read_with(cx, |st, _| {
+        assert!(!st.monitors_loading);
+        assert!(!st.monitors_force_pending);
+        assert_eq!(st.monitors_fetched_gen, Some(3));
+    });
+}

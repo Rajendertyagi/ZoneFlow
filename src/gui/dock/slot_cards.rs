@@ -533,6 +533,7 @@ pub(super) fn render_slot_card(
 
     card_children.push(placement::render_placement_section(
         state,
+        this.clone(),
         slot,
         rt,
         anchors,

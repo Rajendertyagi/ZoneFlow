@@ -9570,7 +9570,8 @@ fn m2c_command_emits_state_change_flags() {
     use crate::core::contracts::commands::CommandPayload;
     use crate::core::contracts::dto::WindowIdentityDto;
 
-    assert!(!CommandPayload::MonitorsList.emits_state_change());
+    assert!(!CommandPayload::MonitorsList { force: false }.emits_state_change());
+    assert!(!CommandPayload::MonitorsList { force: true }.emits_state_change());
     assert!(CommandPayload::DockAnchorCreate {
         anchor: Box::default()
     }
@@ -9746,13 +9747,39 @@ fn m3b_monitors_list_caches_by_topology_gen_and_includes_friendly_name_field() {
     });
     inner.monitors_cache = Some((current_gen, cached_payload.clone()));
 
-    let res = handle(CommandPayload::MonitorsList, &mut inner, &mut ctx).expect("cached monitors");
+    let res = handle(
+        CommandPayload::MonitorsList { force: false },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("cached monitors");
     assert_eq!(res, cached_payload);
+
+    // Explicit force=true bypasses the same-generation cache and refreshes live monitors.
+    let forced = handle(
+        CommandPayload::MonitorsList { force: true },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("forced monitors");
+    assert_ne!(forced, cached_payload);
+    assert_eq!(
+        forced.get("topology_gen").and_then(|v| v.as_u64()),
+        Some(current_gen)
+    );
+    assert_eq!(
+        inner.monitors_cache.as_ref().map(|(g, _)| *g),
+        Some(current_gen)
+    );
 
     // Bumping topology_gen invalidates cache and refreshes with new topology_gen.
     inner.dock_runtime.topology_gen = current_gen + 1;
-    let refreshed =
-        handle(CommandPayload::MonitorsList, &mut inner, &mut ctx).expect("refreshed monitors");
+    let refreshed = handle(
+        CommandPayload::MonitorsList { force: false },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("refreshed monitors");
     assert_eq!(
         refreshed.get("topology_gen").and_then(|v| v.as_u64()),
         Some(current_gen + 1)
@@ -15471,4 +15498,159 @@ fn dock_anchor_create_does_not_reuse_applied_or_pending_anchor_ids() {
         .expect_err("must reject pending anchor id");
         assert!(format!("{err:?}").contains("already exists"));
     }
+}
+
+#[test]
+fn m3b_round3_cross_kind_slot_anchor_id_collision_rejected() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::state::Inner;
+    use crate::core::config::{AppAnchorConfig, DockConfig, DockSlotConfig};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, OnceLock};
+
+    // 1. validate_strict rejects cross-kind anchor/slot ID collision.
+    let bad_dock = DockConfig {
+        slots: vec![DockSlotConfig {
+            id: "shared-id".into(),
+            ..DockSlotConfig::default()
+        }],
+        app_anchors: vec![AppAnchorConfig {
+            id: "shared-id".into(),
+            ..AppAnchorConfig::default()
+        }],
+        ..DockConfig::default()
+    };
+    let err = bad_dock
+        .validate_strict()
+        .expect_err("validate_strict must reject slot/anchor ID collision");
+    assert!(err.message.contains("collides with an app anchor id"));
+
+    // 2. validate() deduplicates an anchor whose ID collides with a slot ID.
+    let mut norm_dock = bad_dock.clone();
+    norm_dock.validate();
+    assert_ne!(norm_dock.slots[0].id, norm_dock.app_anchors[0].id);
+
+    // 3. Runtime command paths reject cross-kind collisions in both directions
+    // and auto-generated IDs skip colliding IDs from the other kind.
+    let mut inner = Inner::new(crate::core::config::default_config());
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    // Create a slot with ID "anchor-1".
+    handle(
+        CommandPayload::DockSlotCreate {
+            slot: Box::new(DockSlotConfig {
+                id: "anchor-1".into(),
+                ..DockSlotConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("create slot anchor-1");
+
+    // Explicit anchor creation with "anchor-1" must be rejected.
+    let anchor_err = handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(AppAnchorConfig {
+                id: "anchor-1".into(),
+                ..AppAnchorConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect_err("must reject anchor colliding with slot id");
+    assert!(format!("{anchor_err:?}").contains("already exists"));
+
+    // Auto-generated anchor ID must skip "anchor-1" and pick "anchor-2".
+    let auto_anchor = handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(AppAnchorConfig {
+                id: String::new(),
+                ..AppAnchorConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("auto anchor create");
+    assert_eq!(auto_anchor["anchor"]["id"].as_str(), Some("anchor-2"));
+
+    // Create an anchor with ID "slot-1" and verify slot creation rejects & skips it.
+    handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(AppAnchorConfig {
+                id: "slot-1".into(),
+                ..AppAnchorConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("create anchor slot-1");
+
+    let slot_err = handle(
+        CommandPayload::DockSlotCreate {
+            slot: Box::new(DockSlotConfig {
+                id: "slot-1".into(),
+                ..DockSlotConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect_err("must reject slot colliding with anchor id");
+    assert!(format!("{slot_err:?}").contains("already exists"));
+
+    let auto_slot = handle(
+        CommandPayload::DockSlotCreate {
+            slot: Box::new(DockSlotConfig {
+                id: String::new(),
+                ..DockSlotConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("auto slot create");
+    assert_eq!(auto_slot["slot"]["id"].as_str(), Some("slot-2"));
+
+    // Also verify applied anchor ID blocks DockSlotCreate even if removed from Draft.
+    inner.dock_runtime.applied_dock_anchors = BTreeMap::from([(
+        "applied-anchor".to_string(),
+        AppAnchorConfig {
+            id: "applied-anchor".into(),
+            ..AppAnchorConfig::default()
+        },
+    )]);
+    let applied_slot_err = handle(
+        CommandPayload::DockSlotCreate {
+            slot: Box::new(DockSlotConfig {
+                id: "applied-anchor".into(),
+                ..DockSlotConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect_err("must reject slot colliding with applied anchor id");
+    assert!(format!("{applied_slot_err:?}").contains("already exists"));
 }

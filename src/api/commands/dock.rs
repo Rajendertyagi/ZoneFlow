@@ -51,7 +51,7 @@ fn sanitize_slot_bounds(slot: &mut DockSlotConfig) {
     }
 }
 
-fn generate_unique_slot_id(inner: &Inner) -> String {
+fn all_used_dock_ids(inner: &Inner) -> HashSet<String> {
     let mut used: HashSet<String> = inner
         .draft
         .dock
@@ -59,9 +59,54 @@ fn generate_unique_slot_id(inner: &Inner) -> String {
         .iter()
         .map(|s| s.id.clone())
         .collect();
+    used.extend(inner.draft.dock.app_anchors.iter().map(|a| a.id.clone()));
     used.extend(inner.saved_dock_slot_ids());
+    if let Ok(saved) = inner.saved_baseline_config() {
+        used.extend(saved.dock.app_anchors.into_iter().map(|a| a.id));
+    }
     used.extend(inner.dock_runtime.applied_dock_slots.keys().cloned());
     used.extend(inner.dock_runtime.slots.keys().cloned());
+    used.extend(inner.dock_runtime.applied_dock_anchors.keys().cloned());
+    used.extend(
+        inner
+            .dock_runtime
+            .applied_dock_global
+            .slots
+            .iter()
+            .map(|s| s.id.clone()),
+    );
+    used.extend(
+        inner
+            .dock_runtime
+            .applied_dock_global
+            .app_anchors
+            .iter()
+            .map(|a| a.id.clone()),
+    );
+    used.extend(inner.dock_runtime.pending_apply_anchors.keys().cloned());
+    used.extend(
+        inner
+            .dock_runtime
+            .pending_apply_anchor_removals
+            .keys()
+            .cloned(),
+    );
+    used.extend(inner.dock_runtime.relative_bindings.keys().cloned());
+    used.extend(
+        inner
+            .dock_runtime
+            .anchor_ambiguous_candidates
+            .keys()
+            .cloned(),
+    );
+    used.extend(inner.dock_runtime.anchor_resolved_monitors.keys().cloned());
+    used.extend(inner.dock_runtime.anchor_observed_rects.keys().cloned());
+    used.extend(inner.dock_runtime.anchor_last_errors.keys().cloned());
+    used
+}
+
+fn generate_unique_slot_id(inner: &Inner) -> String {
+    let used = all_used_dock_ids(inner);
     let mut n = 1usize;
     loop {
         let candidate = format!("slot-{n}");
@@ -109,7 +154,7 @@ pub(super) fn dock_slot_create(
     if trimmed.is_empty() {
         slot.id = generate_unique_slot_id(inner);
     } else {
-        if inner.draft.dock.slots.iter().any(|s| s.id == trimmed) {
+        if all_used_dock_ids(inner).contains(&trimmed) {
             return Err(bad_request(format!(
                 "dock slot id '{trimmed}' already exists"
             )));
@@ -1495,11 +1540,13 @@ pub(super) fn dock_list_windows(
 
 /// On-demand read-only enumeration of connected monitors with cold-path CCD
 /// display-only friendly names, cached by `dock_runtime.topology_gen` (Stage 2 M2-C / M3-B).
-pub(super) fn monitors_list(inner: &mut Inner) -> Result<Value, ApiError> {
+pub(super) fn monitors_list(force: bool, inner: &mut Inner) -> Result<Value, ApiError> {
     let topology_gen = inner.dock_runtime.topology_gen;
-    if let Some((cached_gen, cached_val)) = &inner.monitors_cache {
-        if *cached_gen == topology_gen {
-            return Ok(cached_val.clone());
+    if !force {
+        if let Some((cached_gen, cached_val)) = &inner.monitors_cache {
+            if *cached_gen == topology_gen {
+                return Ok(cached_val.clone());
+            }
         }
     }
     let monitors = crate::platform::win32::monitors::enumerate_monitors();
@@ -1538,57 +1585,8 @@ pub(super) fn monitors_list(inner: &mut Inner) -> Result<Value, ApiError> {
     Ok(payload)
 }
 
-fn all_used_anchor_ids(inner: &Inner) -> HashSet<String> {
-    let mut used: HashSet<String> = inner
-        .draft
-        .dock
-        .app_anchors
-        .iter()
-        .map(|a| a.id.clone())
-        .collect();
-    if let Ok(saved) = inner.saved_baseline_config() {
-        used.extend(saved.dock.app_anchors.into_iter().map(|a| a.id));
-    }
-    used.extend(inner.dock_runtime.applied_dock_anchors.keys().cloned());
-    used.extend(
-        inner
-            .dock_runtime
-            .applied_dock_global
-            .app_anchors
-            .iter()
-            .map(|a| a.id.clone()),
-    );
-    used.extend(inner.dock_runtime.pending_apply_anchors.keys().cloned());
-    used.extend(
-        inner
-            .dock_runtime
-            .pending_apply_anchor_removals
-            .keys()
-            .cloned(),
-    );
-    used.extend(
-        inner
-            .dock_runtime
-            .relative_bindings
-            .iter()
-            .filter(|(_, binding)| binding.owner_key.is_anchor_group())
-            .map(|(id, _)| id.clone()),
-    );
-    used.extend(
-        inner
-            .dock_runtime
-            .anchor_ambiguous_candidates
-            .keys()
-            .cloned(),
-    );
-    used.extend(inner.dock_runtime.anchor_resolved_monitors.keys().cloned());
-    used.extend(inner.dock_runtime.anchor_observed_rects.keys().cloned());
-    used.extend(inner.dock_runtime.anchor_last_errors.keys().cloned());
-    used
-}
-
 fn generate_unique_anchor_id(inner: &Inner) -> String {
-    let used = all_used_anchor_ids(inner);
+    let used = all_used_dock_ids(inner);
     let mut n = 1usize;
     loop {
         let candidate = format!("anchor-{n}");
@@ -1607,7 +1605,7 @@ pub(super) fn dock_anchor_create(
     anchor.validate();
     if anchor.id.is_empty() {
         anchor.id = generate_unique_anchor_id(inner);
-    } else if all_used_anchor_ids(inner).contains(&anchor.id) {
+    } else if all_used_dock_ids(inner).contains(&anchor.id) {
         return Err(bad_request(format!(
             "app anchor id '{}' already exists",
             anchor.id

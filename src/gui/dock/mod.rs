@@ -109,6 +109,7 @@ pub struct DockViewState {
     pub(crate) monitors_failed_gen: Option<u64>,
     pub(crate) monitors_requested_gen: Option<u64>,
     pub(crate) monitors_loading: bool,
+    pub(crate) monitors_force_pending: bool,
     pub(crate) pending_anchor_delete: Option<(String, Option<String>)>,
 }
 impl Default for DockViewState {
@@ -129,6 +130,7 @@ impl DockViewState {
             monitors_failed_gen: None,
             monitors_requested_gen: None,
             monitors_loading: false,
+            monitors_force_pending: false,
             pending_anchor_delete: None,
         }
     }
@@ -184,6 +186,25 @@ impl DockViewState {
         if !self.should_fetch_monitors(target_gen) {
             return;
         }
+        self.spawn_monitors_fetch(target_gen, false, cx);
+    }
+
+    /// Explicit user-triggered monitor refresh that bypasses both the UI
+    /// same-generation guard and the backend `topology_gen` cache.
+    pub fn force_refresh_monitors(&mut self, cx: &mut Context<Self>) {
+        self.monitors_failed_gen = None;
+        if self.monitors_loading {
+            self.monitors_force_pending = true;
+            return;
+        }
+        let target_gen = self
+            .monitors_requested_gen
+            .or(self.monitors_fetched_gen)
+            .unwrap_or(0);
+        self.spawn_monitors_fetch(target_gen, true, cx);
+    }
+
+    fn spawn_monitors_fetch(&mut self, target_gen: u64, force: bool, cx: &mut Context<Self>) {
         let Some(tx) = cx
             .try_global::<crate::gui::services::AppServices>()
             .map(|s| s.cmd_requests_tx.clone())
@@ -196,7 +217,7 @@ impl DockViewState {
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             let sent = tx
                 .send(crate::gui::bridge::CommandRequest {
-                    payload: CommandPayload::MonitorsList,
+                    payload: CommandPayload::MonitorsList { force },
                     reply: reply_tx,
                 })
                 .is_ok();
@@ -216,7 +237,10 @@ impl DockViewState {
                         this.monitors_failed_gen = Some(target_gen);
                     }
                 }
-                if let Some(next_gen) = this.pending_monitors_refetch_gen(target_gen) {
+                if this.monitors_force_pending {
+                    this.monitors_force_pending = false;
+                    this.force_refresh_monitors(cx);
+                } else if let Some(next_gen) = this.pending_monitors_refetch_gen(target_gen) {
                     this.maybe_fetch_monitors(next_gen, cx);
                 }
                 cx.notify();
