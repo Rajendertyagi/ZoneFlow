@@ -157,6 +157,7 @@ pub struct PendingApplyRemoval {
 /// Bounded drag-end recovery probe state for an active relative-binding `MoveSizeStart..End`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelativeMoveSizeState {
+    pub binding_epoch: u64,
     pub movesize_inactive_streak: u8,
     pub movesize_last_frame: Option<Rect>,
     pub movesize_static_since: Option<Instant>,

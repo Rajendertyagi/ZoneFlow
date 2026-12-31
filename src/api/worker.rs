@@ -167,6 +167,9 @@ trait DockWorkerOps {
     fn refresh_monitors(&mut self) -> Vec<crate::core::dock::MonitorInfo> {
         Vec::new()
     }
+    fn monitor_display_name_for_hwnd(&self, _hwnd: isize) -> Option<String> {
+        None
+    }
     fn reconcile_relative_groups_with_monitors(
         &mut self,
         inner: &mut Inner,
@@ -409,6 +412,10 @@ impl DockWorkerOps for ProdDockWorkerOps {
 
     fn refresh_monitors(&mut self) -> Vec<crate::core::dock::MonitorInfo> {
         crate::platform::win32::monitors::enumerate_monitors()
+    }
+
+    fn monitor_display_name_for_hwnd(&self, hwnd: isize) -> Option<String> {
+        crate::platform::win32::monitors::monitor_display_name_for_hwnd(hwnd)
     }
 
     fn reconcile_relative_groups_with_monitors(
@@ -1455,7 +1462,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
             |h| ops.observe(h),
             || ops.is_lbutton_down(),
         );
-        let relative_drag_recovered =
+        let mut relative_drag_recovered =
             inner.dock_runtime.active_relative_movesize_hwnds.len() < relative_drag_count_before;
         if drag_changed {
             state_changed = true;
@@ -1483,6 +1490,35 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 }
                 UserMoveSizeOutcome::SnapBack { .. } => {
                     need_replan = true;
+                }
+                UserMoveSizeOutcome::RelativeCompleted {
+                    hwnd,
+                    binding_epoch,
+                } => {
+                    if !shutdown.is_shutting_down()
+                        && !inner.dock_runtime.is_shutting_down()
+                        && !inner.dock_runtime.is_dispatch_paused()
+                    {
+                        if inner.dock_runtime.cached_monitors.is_empty() {
+                            let fresh = ops.refresh_monitors();
+                            if !fresh.is_empty() {
+                                inner.dock_runtime.cached_monitors = fresh;
+                            }
+                        }
+                        let eff_work_area = inner.effective_work_area();
+                        let _ = super::dock::events::stage_relative_drag_completion(
+                            &mut inner.dock_runtime,
+                            &applied_cfg,
+                            eff_work_area,
+                            hwnd,
+                            binding_epoch,
+                            |h| ops.observe(h),
+                            |id| ops.verify_identity(id),
+                            Vec::new,
+                            |h| ops.monitor_display_name_for_hwnd(h),
+                        );
+                    }
+                    relative_drag_recovered = true;
                 }
             }
         }

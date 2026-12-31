@@ -38,6 +38,9 @@ pub enum UserMoveSizeOutcome {
         slot_id: String,
         floating_rect: Rect,
     },
+    /// Stage 2 relative binding completed a user drag/resize (via normal `MoveSizeEnd`
+    /// or bounded drag-end recovery) -> stage learned geometry / MakeRoom envelope & reconcile.
+    RelativeCompleted { hwnd: isize, binding_epoch: u64 },
 }
 
 /// Decision emitted by [`evaluate_window_shown_for_dock`] for a newly shown window.
@@ -417,6 +420,7 @@ where
                             runtime.active_relative_movesize_hwnds.insert(
                                 hwnd,
                                 super::RelativeMoveSizeState {
+                                    binding_epoch,
                                     movesize_inactive_streak: 0,
                                     movesize_last_frame: last_frame,
                                     movesize_static_since: Some(now),
@@ -461,6 +465,10 @@ where
                         }
                         TrackedTargetRef::RelativeBinding { .. } => {
                             runtime.active_relative_movesize_hwnds.remove(&hwnd);
+                            movesize_outcomes.push(UserMoveSizeOutcome::RelativeCompleted {
+                                hwnd,
+                                binding_epoch,
+                            });
                             relayout_needed = true;
                             state_changed = true;
                         }
@@ -927,16 +935,20 @@ where
                     if let Some(st) = runtime.active_relative_movesize_hwnds.get_mut(&hwnd) {
                         st.movesize_inactive_streak = st.movesize_inactive_streak.saturating_add(1);
                         if st.movesize_inactive_streak >= 2 {
-                            true
+                            Some(st.binding_epoch)
                         } else {
                             st.next_movesize_probe_at = now + DRAG_PROBE_INTERVAL;
-                            false
+                            None
                         }
                     } else {
-                        false
+                        None
                     };
-                if confirmed {
+                if let Some(binding_epoch) = confirmed {
                     runtime.active_relative_movesize_hwnds.remove(&hwnd);
+                    outcomes.push(UserMoveSizeOutcome::RelativeCompleted {
+                        hwnd,
+                        binding_epoch,
+                    });
                     state_changed = true;
                 }
             }
@@ -952,28 +964,35 @@ where
                                 st.movesize_last_frame = Some(rect);
                                 st.movesize_static_since = Some(now);
                                 st.next_movesize_probe_at = now + DRAG_PROBE_INTERVAL;
-                                false
+                                None
                             } else {
                                 let static_since = st.movesize_static_since.get_or_insert(now);
                                 if now.saturating_duration_since(*static_since)
                                     >= UIPI_STATIC_FALLBACK_WINDOW
                                     && !is_lbutton_down()
                                 {
-                                    true
+                                    Some((true, st.binding_epoch))
                                 } else {
                                     st.next_movesize_probe_at = now + DRAG_PROBE_INTERVAL;
-                                    false
+                                    None
                                 }
                             }
                         } else {
-                            // Window can no longer be observed (destroyed/invalid): clear drag hold.
-                            true
+                            // Window can no longer be observed (destroyed/invalid): clear drag hold
+                            // without staging learned geometry.
+                            Some((false, st.binding_epoch))
                         }
                     } else {
-                        false
+                        None
                     };
-                if uipi_done {
+                if let Some((live_window, binding_epoch)) = uipi_done {
                     runtime.active_relative_movesize_hwnds.remove(&hwnd);
+                    if live_window {
+                        outcomes.push(UserMoveSizeOutcome::RelativeCompleted {
+                            hwnd,
+                            binding_epoch,
+                        });
+                    }
                     state_changed = true;
                 }
             }
@@ -981,6 +1000,241 @@ where
     }
 
     (outcomes, state_changed)
+}
+
+/// Stage learned relative geometry and/or `MakeRoom` outer envelope updates after a user
+/// drag/resize completes on a relative binding (shared by normal `MoveSizeEnd` and bounded
+/// missed drag-end recovery).
+///
+/// Strictly gated on fresh 5-field identity verification and live visible/non-iconic/non-zoomed
+/// observation; proposed geometries remain staged in `pending_relative_geometry_saves` /
+/// `pending_make_room_envelopes` until the verifying group transaction reaches `Committed`.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_relative_drag_completion<FObs, FId, FMon, FHwndMon>(
+    runtime: &mut DockRuntime,
+    dock_cfg: &DockConfig,
+    primary_effective_work_area: Rect,
+    hwnd: isize,
+    binding_epoch: u64,
+    mut observe: FObs,
+    mut verify_identity: FId,
+    mut enumerate_monitors: FMon,
+    mut monitor_for_hwnd: FHwndMon,
+) -> bool
+where
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    FMon: FnMut() -> Vec<crate::core::dock::MonitorInfo>,
+    FHwndMon: FnMut(isize) -> Option<String>,
+{
+    let matched = runtime
+        .relative_bindings
+        .iter()
+        .find(|(_, b)| b.hwnd == hwnd && (binding_epoch == 0 || b.identity_epoch == binding_epoch))
+        .map(|(_, b)| b.clone());
+    let Some(matched_binding) = matched else {
+        return false;
+    };
+    if verify_identity(&matched_binding.identity) != IdentityVerification::Match {
+        return false;
+    }
+    let mut staged_or_relayout = false;
+
+    if let crate::core::dock::DockOwnerKey::AnchorGroup(ref anchor_id) = matched_binding.owner_key {
+        let is_make_room = dock_cfg
+            .app_anchors
+            .iter()
+            .find(|a| a.id == *anchor_id)
+            .is_some_and(|a| a.mode == crate::core::config::AppAnchorMode::MakeRoom);
+        if is_make_room {
+            if let Some(obs) = observe(hwnd) {
+                if !obs.is_iconic && obs.is_visible && !obs.is_zoomed {
+                    let proposed_envelope = match (
+                        runtime.make_room_accepted_envelopes.get(anchor_id).copied(),
+                        runtime
+                            .relative_occupancy
+                            .get(anchor_id)
+                            .and_then(|o| o.committed_rect),
+                    ) {
+                        (Some(prior_env), Some(committed_interior)) => {
+                            let left_margin = committed_interior.x - prior_env.x;
+                            let top_margin = committed_interior.y - prior_env.y;
+                            let right_margin = (prior_env.x + prior_env.w)
+                                - (committed_interior.x + committed_interior.w);
+                            let bottom_margin = (prior_env.y + prior_env.h)
+                                - (committed_interior.y + committed_interior.h);
+                            Rect {
+                                x: obs.visible.x - left_margin,
+                                y: obs.visible.y - top_margin,
+                                w: (obs.visible.w + left_margin + right_margin).max(1),
+                                h: (obs.visible.h + top_margin + bottom_margin).max(1),
+                            }
+                        }
+                        _ => obs.visible,
+                    };
+                    runtime
+                        .pending_make_room_envelopes
+                        .insert(anchor_id.clone(), proposed_envelope);
+                    staged_or_relayout = true;
+                }
+            }
+        }
+    }
+
+    if let crate::core::dock::DockOwnerKey::Slot(slot_id) = matched_binding.owner_key {
+        let slot_cfg = dock_cfg.slots.iter().find(|s| s.id == slot_id).cloned();
+        if let Some(slot_cfg) = slot_cfg {
+            if slot_cfg.learn_size_on_drag {
+                if let crate::core::config::DockPlacement::Relative {
+                    ref anchor,
+                    geometry,
+                    ref destination,
+                    min_width_px,
+                    min_height_px,
+                    ..
+                } = slot_cfg.placement
+                {
+                    if let Some(obs) = observe(hwnd) {
+                        if !obs.is_iconic && obs.is_visible && !obs.is_zoomed {
+                            let inverted = match anchor {
+                                crate::core::config::DockAnchorRef::App { anchor_id } => {
+                                    let mode = dock_cfg
+                                        .app_anchors
+                                        .iter()
+                                        .find(|a| a.id == *anchor_id)
+                                        .map(|a| a.mode);
+                                    if mode == Some(crate::core::config::AppAnchorMode::MakeRoom) {
+                                        if let (
+                                            crate::core::config::RelativeGeometry::Edge {
+                                                side,
+                                                relation: crate::core::config::EdgeRelation::Inside,
+                                                thickness,
+                                                span: crate::core::config::EdgeSpan::Stretch,
+                                                alignment,
+                                                along_offset,
+                                                gap,
+                                            },
+                                            Some(&accepted_env),
+                                        ) = (
+                                            geometry,
+                                            runtime.make_room_accepted_envelopes.get(anchor_id),
+                                        ) {
+                                            crate::core::dock::invert_make_room_thickness(
+                                                obs.visible,
+                                                accepted_env,
+                                                side,
+                                                thickness,
+                                            )
+                                            .ok()
+                                            .map(
+                                                |new_thickness| {
+                                                    crate::core::config::RelativeGeometry::Edge {
+                                                    side,
+                                                    relation:
+                                                        crate::core::config::EdgeRelation::Inside,
+                                                    thickness: new_thickness,
+                                                    span: crate::core::config::EdgeSpan::Stretch,
+                                                    alignment,
+                                                    along_offset,
+                                                    gap,
+                                                }
+                                                },
+                                            )
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        let anchor_rect = runtime
+                                            .relative_bindings
+                                            .get(anchor_id)
+                                            .filter(|ab| {
+                                                verify_identity(&ab.identity)
+                                                    == IdentityVerification::Match
+                                            })
+                                            .and_then(|ab| observe(ab.hwnd).map(|o| o.visible));
+                                        anchor_rect.and_then(|rect| {
+                                            let monitors = if !runtime.cached_monitors.is_empty() {
+                                                runtime.cached_monitors.clone()
+                                            } else {
+                                                let fresh = enumerate_monitors();
+                                                if !fresh.is_empty() {
+                                                    runtime.cached_monitors = fresh.clone();
+                                                }
+                                                fresh
+                                            };
+                                            let env = crate::core::dock::RelativeSolveEnv {
+                                                monitors,
+                                                primary_effective_work_area: Some(
+                                                    primary_effective_work_area,
+                                                ),
+                                                occupied_regions: runtime
+                                                    .all_relative_occupied_regions(),
+                                            };
+                                            crate::core::dock::invert_relative_geometry(
+                                                &slot_id,
+                                                obs.visible,
+                                                geometry,
+                                                &crate::core::dock::ResolvedAnchorKind::AppObserve {
+                                                    anchor_id: anchor_id.clone(),
+                                                    anchor_rect: rect,
+                                                },
+                                                destination,
+                                                min_width_px,
+                                                min_height_px,
+                                                &env,
+                                            )
+                                            .ok()
+                                        })
+                                    }
+                                }
+                                crate::core::config::DockAnchorRef::Monitor { selector } => {
+                                    let monitors = if !runtime.cached_monitors.is_empty() {
+                                        runtime.cached_monitors.clone()
+                                    } else {
+                                        let fresh = enumerate_monitors();
+                                        if !fresh.is_empty() {
+                                            runtime.cached_monitors = fresh.clone();
+                                        }
+                                        fresh
+                                    };
+                                    let on_attach = monitor_for_hwnd(hwnd);
+                                    let env = crate::core::dock::RelativeSolveEnv {
+                                        monitors,
+                                        primary_effective_work_area: Some(
+                                            primary_effective_work_area,
+                                        ),
+                                        occupied_regions: runtime.all_relative_occupied_regions(),
+                                    };
+                                    crate::core::dock::invert_relative_geometry(
+                                        &slot_id,
+                                        obs.visible,
+                                        geometry,
+                                        &crate::core::dock::ResolvedAnchorKind::Monitor {
+                                            selector: selector.clone(),
+                                            on_attach_display_name: on_attach,
+                                        },
+                                        destination,
+                                        min_width_px,
+                                        min_height_px,
+                                        &env,
+                                    )
+                                    .ok()
+                                }
+                            };
+                            if let Some(new_geom) = inverted {
+                                runtime
+                                    .pending_relative_geometry_saves
+                                    .insert(slot_id.clone(), new_geom);
+                            }
+                            staged_or_relayout = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    staged_or_relayout
 }
 
 /// Evaluate delayed minimize/restore verification polls (`40 ms` poll, `600 ms` deadline, §5.3).

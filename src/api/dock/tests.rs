@@ -12535,3 +12535,205 @@ fn m2_reaudit3_p1_missed_relative_drag_end_recovers_via_bounded_probe_and_destru
     );
     assert_eq!(runtime.next_verify_at(), None);
 }
+
+#[test]
+fn m2_reaudit3_p1_recovered_relative_drag_end_stages_and_commits_learned_geometry() {
+    use crate::api::dock::events::{
+        handle_dock_lifecycle_batch, stage_relative_drag_completion, step_drag_recovery_probes,
+        UserMoveSizeOutcome,
+    };
+    use crate::api::dock::group_tx::{
+        reconcile_relative_groups_for_config_with_native_gate, PreTxWindowState,
+        ResolvedRelativeWindow,
+    };
+    use crate::api::dock::{RelativeBinding, DRAG_PROBE_INTERVAL};
+    use crate::core::config::{
+        AnchorMaximizePolicy, DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement,
+        DockSlotConfig, EdgeAlignment, EdgeRelation, EdgeSpan, MonitorSelector,
+        RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::DockLifecycleEvent;
+    use crate::core::dock::{DockOwnerKey, MonitorInfo};
+    use crate::platform::win32::MoveSizeProbe;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        is_primary: true,
+        work_area: RAW_1080P,
+        monitor_rect: RAW_1080P,
+    }];
+    let cfg = DockConfig {
+        enabled: true,
+        restore_on_exit: true,
+        slots: vec![DockSlotConfig {
+            id: "rel-learn".into(),
+            enabled: true,
+            learn_size_on_drag: true,
+            placement: DockPlacement::Relative {
+                anchor: DockAnchorRef::Monitor {
+                    selector: MonitorSelector::Primary,
+                },
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Right,
+                    relation: EdgeRelation::Inside,
+                    thickness: DockLength::Px(320),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Center,
+                    along_offset: DockOffset::Px(0),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 120,
+                min_height_px: 120,
+                hide_with_target: false,
+                on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let ep = runtime.next_identity_epoch();
+    runtime.relative_bindings.insert(
+        "rel-learn".into(),
+        RelativeBinding {
+            owner_key: DockOwnerKey::Slot("rel-learn".into()),
+            hwnd: 9941,
+            identity_epoch: ep,
+            identity: test_identity(9941, 5941),
+        },
+    );
+
+    let resized_rect = Rect {
+        x: RAW_1080P.x + RAW_1080P.w - 440,
+        y: RAW_1080P.y,
+        w: 440,
+        h: RAW_1080P.h,
+    };
+    let obs_resized = ObservedWindowState {
+        visible: resized_rect,
+        is_visible: true,
+        is_iconic: false,
+        is_zoomed: false,
+        is_topmost: false,
+    };
+
+    // 1. User starts dragging/resizing; MoveSizeEnd is missed.
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MoveSizeStart {
+            hwnd: 9941,
+            binding_epoch: ep,
+        }],
+        t0,
+        |_| Some(obs_resized),
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.active_relative_movesize_hwnds.contains_key(&9941));
+
+    // 2. Bounded drag-end probe recovers after 2 Inactive reads and emits RelativeCompleted.
+    let (o1, _) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        t0 + DRAG_PROBE_INTERVAL,
+        |_| MoveSizeProbe::Inactive,
+        |_| Some(obs_resized),
+        || false,
+    );
+    assert!(o1.is_empty());
+
+    let (o2, ch2) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        t0 + DRAG_PROBE_INTERVAL * 2,
+        |_| MoveSizeProbe::Inactive,
+        |_| Some(obs_resized),
+        || false,
+    );
+    assert!(ch2);
+    assert_eq!(
+        o2,
+        vec![UserMoveSizeOutcome::RelativeCompleted {
+            hwnd: 9941,
+            binding_epoch: ep,
+        }]
+    );
+
+    // 3. Shared relative drag-completion helper stages learned 440px thickness identically to normal MoveSizeEnd.
+    let staged = stage_relative_drag_completion(
+        &mut runtime,
+        &cfg,
+        RAW_1080P,
+        9941,
+        ep,
+        |_| Some(obs_resized),
+        |_| IdentityVerification::Match,
+        || monitors.clone(),
+        |_| Some(r"\\.\DISPLAY1".into()),
+    );
+    assert!(staged);
+    match runtime.pending_relative_geometry_saves.get("rel-learn") {
+        Some(RelativeGeometry::Edge {
+            thickness: DockLength::Px(px),
+            ..
+        }) => assert_eq!(*px, 440),
+        other => panic!("expected staged 440px learned geometry, got {other:?}"),
+    }
+
+    // 4. Reconciling and committing the verifying group transaction promotes the learned geometry.
+    let moves = reconcile_relative_groups_for_config_with_native_gate(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_| None,
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9941, 5941),
+                identity_epoch: ep,
+                current_rect: resized_rect,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+            })
+        },
+        |_| IdentityVerification::Match,
+        |_| true,
+        t0 + DRAG_PROBE_INTERVAL * 3,
+    );
+    assert_eq!(moves.len(), 1);
+    let mv = &moves[0];
+    let _ = super::group_tx::advance_active_group_tx_on_settled(
+        &mut runtime,
+        &mut ownership,
+        mv.hwnd,
+        mv.tx_id,
+        mv.desired_visible,
+        false,
+        |_| IdentityVerification::Match,
+        |_| None,
+        t0 + DRAG_PROBE_INTERVAL * 4,
+    );
+    assert_eq!(runtime.committed_relative_geometry_saves.len(), 1);
+    assert_eq!(runtime.committed_relative_geometry_saves[0].0, "rel-learn");
+    match runtime.committed_relative_geometry_saves[0].1 {
+        RelativeGeometry::Edge {
+            thickness: DockLength::Px(px),
+            ..
+        } => assert_eq!(px, 440),
+        other => panic!("expected committed 440px learned geometry, got {other:?}"),
+    }
+}
