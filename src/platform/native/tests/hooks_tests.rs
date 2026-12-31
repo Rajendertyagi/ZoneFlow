@@ -948,3 +948,79 @@ fn m2a_classify_power_and_session_messages_covers_all_required_codes() {
     );
     assert_eq!(classify_power_or_session_message(0, 0), None);
 }
+
+#[test]
+fn m2_self_audit_cross_domain_session_lock_survives_512_power_events() {
+    use crate::core::contracts::commands::{CommandPayload, DockLifecycleEvent};
+    use crate::platform::native::hooks::DockEventProducer;
+    use crate::platform::native::queue::{DockNativeSyncSnapshot, DockProducerAcks};
+    use std::collections::HashMap;
+
+    let mut producer = DockEventProducer::default();
+    let mut acks = DockProducerAcks::default();
+    producer.apply_sync(&DockNativeSyncSnapshot {
+        tracked_hwnds: HashMap::new(),
+        hooks_needed: true,
+        watching_show: false,
+        state_gen: 1,
+        acks,
+        show_hook_installed_gen: 0,
+    });
+
+    // Saturate the 512-entry lifecycle queue with alternating power events.
+    for i in 0..512 {
+        let ev = if i % 2 == 0 {
+            DockLifecycleEvent::PowerSuspend
+        } else {
+            DockLifecycleEvent::PowerResumeAutomatic
+        };
+        producer.record_lifecycle(ev);
+    }
+
+    // Now push the first SessionLock: it must NEVER be dropped.
+    let evicted = producer.record_lifecycle(DockLifecycleEvent::SessionLock);
+    assert!(
+        !matches!(evicted, Some(DockLifecycleEvent::SessionLock)),
+        "first cross-domain SessionLock must never be dropped on power-event saturation"
+    );
+    assert!(producer.is_paused());
+
+    // Drain all lifecycle batches and verify SessionLock reaches the worker.
+    let mut saw_session_lock = false;
+    for _ in 0..16 {
+        let mut emitted = Vec::new();
+        producer.flush(|p| {
+            emitted.push(p);
+            true
+        });
+        if emitted.is_empty() {
+            break;
+        }
+        for p in &emitted {
+            match p {
+                CommandPayload::DockLifecycleBatch { gen, events } => {
+                    if events.contains(&DockLifecycleEvent::SessionLock) {
+                        saw_session_lock = true;
+                    }
+                    acks.lifecycle_ack_gen = *gen;
+                }
+                CommandPayload::DockReconcile { gen, .. } => {
+                    acks.reconcile_ack_gen = *gen;
+                }
+                _ => {}
+            }
+        }
+        producer.apply_sync(&DockNativeSyncSnapshot {
+            tracked_hwnds: HashMap::new(),
+            hooks_needed: true,
+            watching_show: false,
+            state_gen: 1,
+            acks,
+            show_hook_installed_gen: 0,
+        });
+    }
+    assert!(
+        saw_session_lock,
+        "SessionLock must be delivered to the worker even after 512 power events"
+    );
+}

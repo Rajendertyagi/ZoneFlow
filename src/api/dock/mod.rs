@@ -421,6 +421,9 @@ pub struct DockRuntime {
     pub cached_monitors: Vec<crate::core::dock::MonitorInfo>,
     /// Identity- & transaction-scoped visibility-follow tokens keyed by companion `slot_id`.
     pub visibility_tokens: HashMap<String, VisibilityFollowToken>,
+    /// Newly enqueued visibility-follow moves (`MinimizeFollow` / `RestoreFollow`) waiting
+    /// to be dispatched by `handle_dock_lifecycle_cmd` on the current worker tick.
+    pub pending_visibility_dispatches: Vec<crate::core::dock::PendingMove>,
     /// Per-slot `anchor_visibility_gen` manual override guard so ZoneFlow never fights user hides/restores.
     pub manual_visibility_overrides: HashMap<String, u64>,
     /// Monotonic visibility generation per anchor/slot for manual override scoping.
@@ -715,6 +718,7 @@ impl DockRuntime {
         self.pending_apply_anchors.clear();
         self.pending_apply_anchor_removals.clear();
         self.ready_apply_txs.clear();
+        self.pending_visibility_dispatches.clear();
         self.topology_settling = None;
         for slot in self.slots.values_mut() {
             slot.clear_movesize_tracking();

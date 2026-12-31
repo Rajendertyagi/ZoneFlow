@@ -551,6 +551,39 @@ pub(crate) fn reconcile_relative_groups_prod_with_monitors(
     let min_px = inner.draft.settings.min_window_px.max(1);
     let windows = crate::platform::win32::enumerate_real_windows(min_px);
     let primary_effective = inner.effective_work_area_for_tiling().ok();
+    // Precompute maximized anchor IDs once per reconcile pass for `YieldWhileMaximized`
+    // instead of re-resolving and calling `observe_window_state` per companion slot.
+    let maximized_anchors: std::collections::HashSet<String> = next_dock
+        .app_anchors
+        .iter()
+        .filter(|anchor_cfg| {
+            next_dock.slots.iter().any(|s| {
+                s.enabled
+                    && matches!(
+                        &s.placement,
+                        crate::core::config::DockPlacement::Relative {
+                            anchor: crate::core::config::DockAnchorRef::App { anchor_id },
+                            on_anchor_maximize:
+                                crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+                            ..
+                        } if anchor_id == &anchor_cfg.id
+                    )
+            })
+        })
+        .filter_map(|anchor_cfg| {
+            let anchor_win = resolve_unambiguous_relative_window(
+                &windows,
+                &anchor_cfg.matcher.exe_path,
+                anchor_cfg.matcher.title_contains.as_deref(),
+                anchor_cfg.matcher.class_name.as_deref(),
+            )?;
+            let is_zoomed = crate::platform::win32::observe_window_state(
+                windows::Win32::Foundation::HWND(anchor_win.identity.hwnd as *mut _),
+            )
+            .is_some_and(|o| o.is_zoomed);
+            is_zoomed.then(|| anchor_cfg.id.clone())
+        })
+        .collect();
     let moves = crate::api::dock::group_tx::reconcile_relative_groups_for_config_with_native_gate(
         &mut inner.dock_runtime,
         &mut inner.dock_ownership,
@@ -573,22 +606,8 @@ pub(crate) fn reconcile_relative_groups_prod_with_monitors(
                 ..
             } = &slot_cfg.placement
             {
-                if let Some(anchor_cfg) = next_dock.app_anchors.iter().find(|a| a.id == *anchor_id)
-                {
-                    if let Some(anchor_win) = resolve_unambiguous_relative_window(
-                        &windows,
-                        &anchor_cfg.matcher.exe_path,
-                        anchor_cfg.matcher.title_contains.as_deref(),
-                        anchor_cfg.matcher.class_name.as_deref(),
-                    ) {
-                        let is_zoomed = crate::platform::win32::observe_window_state(
-                            windows::Win32::Foundation::HWND(anchor_win.identity.hwnd as *mut _),
-                        )
-                        .is_some_and(|o| o.is_zoomed);
-                        if is_zoomed {
-                            return None;
-                        }
-                    }
+                if maximized_anchors.contains(anchor_id) {
+                    return None;
                 }
             }
             resolve_unambiguous_relative_window(
@@ -792,6 +811,9 @@ pub(crate) fn select_dock_matches_with_status(
         for slot_cfg in &dock_cfg.slots {
             // Always evaluate ALL eligible enabled slots globally before filtering by
             // `target_slot_id` so cross-slot `CompetingSlots` conflicts are never hidden.
+            if runtime.relative_bindings.contains_key(&slot_cfg.id) {
+                continue;
+            }
             let slot_rt = runtime.slots.get(&slot_cfg.id);
             if !crate::api::dock::events::is_slot_match_eligible(
                 slot_cfg,
@@ -1093,10 +1115,20 @@ pub(crate) fn scan_existing_windows_for_dock_detailed(
     for sid in matched_slots {
         outcomes.insert(sid, DockScanSlotOutcome::ExistingBlocked);
     }
+    let mut relative_slot_ids: Vec<String> = Vec::new();
     for (slot_id, hwnd) in matches {
         if shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
             inner.dock_runtime.begin_shutdown();
             break;
+        }
+        let is_relative = dock_cfg
+            .slots
+            .iter()
+            .find(|s| s.id == slot_id)
+            .is_some_and(|s| !s.is_screen_edge());
+        if is_relative {
+            relative_slot_ids.push(slot_id);
+            continue;
         }
         let res = claim_and_attach_dock_window(
             inner, notifier, shutdown, dock_cfg, &slot_id, hwnd, raw, now,
@@ -1104,6 +1136,29 @@ pub(crate) fn scan_existing_windows_for_dock_detailed(
         outcomes.insert(slot_id, res);
         if target_slot_id.is_some() && res == DockScanSlotOutcome::Claimed {
             break;
+        }
+    }
+    if !relative_slot_ids.is_empty()
+        && !shutdown.is_shutting_down()
+        && !inner.dock_runtime.is_shutting_down()
+    {
+        let apply_epoch = inner.dock_runtime.apply_epoch;
+        reconcile_relative_groups_prod(inner, notifier, shutdown, dock_cfg, apply_epoch, now);
+        for sid in relative_slot_ids {
+            let claimed = inner.dock_runtime.relative_bindings.contains_key(&sid)
+                || inner
+                    .dock_runtime
+                    .active_group_transactions
+                    .values()
+                    .any(|tx| tx.participants.iter().any(|p| p.id == sid));
+            outcomes.insert(
+                sid,
+                if claimed {
+                    DockScanSlotOutcome::Claimed
+                } else {
+                    DockScanSlotOutcome::ExistingBlocked
+                },
+            );
         }
     }
     outcomes
@@ -1783,15 +1838,8 @@ fn handle_dock_lifecycle_cmd(
         inner.dock_runtime.mark_sse_state_dirty();
     }
     // Dispatch any newly enqueued visibility-follow moves (`MinimizeFollow` / `RestoreFollow`)
-    // produced by anchor minimize/restore events (`hide_with_target`).
-    let pending_vis_moves: Vec<crate::core::dock::PendingMove> = inner
-        .dock_runtime
-        .queue
-        .active_hwnds()
-        .into_iter()
-        .filter_map(|h| inner.dock_runtime.queue.active(h).cloned())
-        .filter(|m| m.kind.is_visibility_follow() && m.attempt == 0)
-        .collect();
+    // produced by anchor or companion visibility events (`hide_with_target`).
+    let pending_vis_moves = std::mem::take(&mut inner.dock_runtime.pending_visibility_dispatches);
     for mv in pending_vis_moves {
         dispatch_dock_move_prod(inner, &mv);
     }
@@ -1939,7 +1987,12 @@ fn handle_dock_lifecycle_cmd(
                                                     {
                                                         inner.dock_runtime.cached_monitors.clone()
                                                     } else {
-                                                        crate::platform::win32::monitors::enumerate_monitors()
+                                                        let fresh = crate::platform::win32::monitors::enumerate_monitors();
+                                                        if !fresh.is_empty() {
+                                                            inner.dock_runtime.cached_monitors =
+                                                                fresh.clone();
+                                                        }
+                                                        fresh
                                                     };
                                                     let env = crate::core::dock::RelativeSolveEnv {
                                                         monitors,
@@ -1977,8 +2030,12 @@ fn handle_dock_lifecycle_cmd(
                                             {
                                                 inner.dock_runtime.cached_monitors.clone()
                                             } else {
-                                                crate::platform::win32::monitors::enumerate_monitors(
-                                                )
+                                                let fresh = crate::platform::win32::monitors::enumerate_monitors();
+                                                if !fresh.is_empty() {
+                                                    inner.dock_runtime.cached_monitors =
+                                                        fresh.clone();
+                                                }
+                                                fresh
                                             };
                                             let on_attach =
                                                 crate::platform::win32::monitors::monitor_display_name_for_hwnd(hwnd);

@@ -123,11 +123,91 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
     let total_deadline = ops.now() + SHUTDOWN_TOTAL_BUDGET;
     let restore_on_exit = runtime.applied_dock_global.restore_on_exit;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ShutdownTerminal {
+        Restored,
+        ConfirmedGone,
+        Skipped,
+    }
+    // Track terminal outcomes across ALL HWNDs so sibling actions produced by
+    // `step_verifications` (including the initial quarantine reconciliation pass)
+    // are NEVER dropped or double-counted.
+    let mut terminals: std::collections::HashMap<isize, ShutdownTerminal> =
+        std::collections::HashMap::new();
+
+    // Reconcile any quarantined HWNDs up front before visibility restoration or
+    // building the shutdown release set so windows whose hung/out-of-band move
+    // already settled or disappeared can unquarantine instead of colliding with
+    // out-of-band shutdown calls.
+    if !runtime.queue.quarantined_hwnds().is_empty() {
+        runtime.force_quarantine_check_now();
+        let q_step = step_verifications(
+            runtime,
+            ownership,
+            raw_work_area,
+            ops.now(),
+            |h| ops.observe(h),
+            |id| ops.verify_identity(id),
+        );
+        for action in q_step.actions {
+            match action {
+                DockDispatchAction::DispatchMove(mv) if mv.kind.is_restore() => {
+                    if restore_on_exit {
+                        let orig = runtime.original_state(mv.hwnd, mv.identity_epoch).copied();
+                        ops.dispatch_restore(mv.hwnd, orig.as_ref(), mv.desired_visible);
+                    } else if terminals
+                        .insert(mv.hwnd, ShutdownTerminal::Skipped)
+                        .is_none()
+                    {
+                        summary.skipped += 1;
+                    }
+                }
+                DockDispatchAction::DetachCompleted {
+                    hwnd: done_hwnd, ..
+                } if terminals
+                    .insert(done_hwnd, ShutdownTerminal::Restored)
+                    .is_none() =>
+                {
+                    summary.restored += 1;
+                }
+                DockDispatchAction::IdentityGone {
+                    hwnd: gone_hwnd, ..
+                } if terminals
+                    .insert(gone_hwnd, ShutdownTerminal::ConfirmedGone)
+                    .is_none() =>
+                {
+                    summary.confirmed_gone += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Always restore verified ZoneFlow-minimized windows (`MinimizedByZoneFlow` /
     // `CancellingMinimize`) before exit, even when `restore_on_exit == false`.
-    // Never touch user-minimized windows (only tokens minted by ZoneFlow).
+    // Never touch user-minimized windows (only tokens minted by ZoneFlow), and
+    // never bypass `PendingMoveQueue` for quarantined or busy HWNDs.
     let zf_minimized = super::group_tx::visibility::collect_zoneflow_minimized_tokens(runtime);
     for (slot_id, tok) in zf_minimized {
+        if runtime.queue.is_quarantined(tok.hwnd)
+            || runtime
+                .queue
+                .active(tok.hwnd)
+                .is_some_and(|m| !m.kind.is_visibility_follow())
+        {
+            tracing::warn!(
+                slot_id = %slot_id,
+                hwnd = tok.hwnd,
+                "shutdown visibility restore skipped for active/quarantined HWND; retaining token"
+            );
+            if terminals
+                .insert(tok.hwnd, ShutdownTerminal::Skipped)
+                .is_none()
+            {
+                summary.skipped += 1;
+            }
+            continue;
+        }
         if ops.now() >= total_deadline {
             tracing::warn!(
                 slot_id = %slot_id,
@@ -181,65 +261,6 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                     "shutdown visibility restore timed out before verifying non-iconic state"
                 );
                 summary.timed_out += 1;
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum ShutdownTerminal {
-        Restored,
-        ConfirmedGone,
-        Skipped,
-    }
-    // Track terminal outcomes across ALL HWNDs so sibling actions produced by
-    // `step_verifications` (including the initial quarantine reconciliation pass)
-    // are NEVER dropped or double-counted.
-    let mut terminals: std::collections::HashMap<isize, ShutdownTerminal> =
-        std::collections::HashMap::new();
-
-    // Reconcile any quarantined HWNDs up front before building the shutdown release
-    // set so windows whose hung/out-of-band move already settled or disappeared can
-    // unquarantine and be restored (or cleaned up) instead of being blindly skipped.
-    if !runtime.queue.quarantined_hwnds().is_empty() {
-        runtime.force_quarantine_check_now();
-        let q_step = step_verifications(
-            runtime,
-            ownership,
-            raw_work_area,
-            ops.now(),
-            |h| ops.observe(h),
-            |id| ops.verify_identity(id),
-        );
-        for action in q_step.actions {
-            match action {
-                DockDispatchAction::DispatchMove(mv) if mv.kind.is_restore() => {
-                    if restore_on_exit {
-                        let orig = runtime.original_state(mv.hwnd, mv.identity_epoch).copied();
-                        ops.dispatch_restore(mv.hwnd, orig.as_ref(), mv.desired_visible);
-                    } else if terminals
-                        .insert(mv.hwnd, ShutdownTerminal::Skipped)
-                        .is_none()
-                    {
-                        summary.skipped += 1;
-                    }
-                }
-                DockDispatchAction::DetachCompleted {
-                    hwnd: done_hwnd, ..
-                } if terminals
-                    .insert(done_hwnd, ShutdownTerminal::Restored)
-                    .is_none() =>
-                {
-                    summary.restored += 1;
-                }
-                DockDispatchAction::IdentityGone {
-                    hwnd: gone_hwnd, ..
-                } if terminals
-                    .insert(gone_hwnd, ShutdownTerminal::ConfirmedGone)
-                    .is_none() =>
-                {
-                    summary.confirmed_gone += 1;
-                }
-                _ => {}
             }
         }
     }

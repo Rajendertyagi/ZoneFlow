@@ -723,6 +723,15 @@ fn handle_identity_verification_with_tx_meta(
                 .filter(|(_, b)| b.hwnd == hwnd && b.identity_epoch == identity_epoch)
                 .map(|(id, _)| id.clone())
                 .collect();
+            let vis_gone_slots: Vec<String> = runtime
+                .visibility_tokens
+                .iter()
+                .filter(|(_, t)| t.hwnd == hwnd && t.identity_epoch == identity_epoch)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            for sid in vis_gone_slots {
+                super::group_tx::visibility::on_visibility_identity_gone(runtime, &sid, hwnd);
+            }
             for rid in &cleared_relative_ids {
                 runtime.relative_bindings.remove(rid);
                 runtime.relative_occupancy.remove(rid);
@@ -989,7 +998,47 @@ where
                     )
                     .cloned();
 
-                if active_snapshot.kind.is_restore() {
+                if active_snapshot.kind.is_visibility_follow() {
+                    let vis_slot_id = slot_id.clone().or_else(|| {
+                        runtime
+                            .visibility_tokens
+                            .iter()
+                            .find(|(_, t)| {
+                                t.hwnd == hwnd && t.identity_epoch == active_snapshot.identity_epoch
+                            })
+                            .map(|(sid, _)| sid.clone())
+                    });
+                    if let Some(ref sid) = vis_slot_id {
+                        let desired_restore = runtime
+                            .relative_occupancy
+                            .get(sid)
+                            .and_then(|o| o.committed_rect)
+                            .unwrap_or(active_snapshot.desired_visible);
+                        let action = super::group_tx::visibility::on_visibility_move_settled(
+                            runtime,
+                            sid,
+                            hwnd,
+                            active_snapshot.identity_epoch,
+                            active_snapshot.tx_id,
+                            observed,
+                            desired_restore,
+                            active_snapshot.expected_topmost,
+                            now,
+                        );
+                        if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
+                        | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) =
+                            action
+                        {
+                            out.actions.push(DockDispatchAction::DispatchMove(mv));
+                        }
+                    }
+                    if let Some(next_mv) = promoted {
+                        out.actions.push(DockDispatchAction::DispatchMove(next_mv));
+                    }
+                    runtime.prune_superseded_in_flight();
+                    runtime.prune_stale_transaction_identities();
+                    out.state_changed = true;
+                } else if active_snapshot.kind.is_restore() {
                     if !clamped || promoted.is_some() {
                         complete_restore_settlement(
                             runtime,

@@ -10165,3 +10165,326 @@ fn m2_audit_anchor_minimize_start_and_end_drive_visibility_follow_lifecycle() {
         "anchor MinimizeEnd must bump anchor_visibility_gens"
     );
 }
+
+#[test]
+fn m2_self_audit_visibility_follow_dispatches_and_settles_through_coordinator() {
+    use super::coordinator::step_verifications;
+    use super::events::handle_dock_lifecycle_batch;
+    use crate::api::dock::group_tx::visibility::VisibilityFollowState;
+    use crate::core::config::{
+        DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::DockLifecycleEvent;
+    use crate::core::dock::MoveKind;
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+
+    let e_anc = runtime.next_identity_epoch();
+    let e_comp = runtime.next_identity_epoch();
+    runtime.relative_bindings.insert(
+        "anc-1".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::AnchorGroup("anc-1".into()),
+            hwnd: 9201,
+            identity_epoch: e_anc,
+            identity: test_identity(9201, 5201),
+        },
+    );
+    runtime.relative_bindings.insert(
+        "comp-1".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::Slot("comp-1".into()),
+            hwnd: 9202,
+            identity_epoch: e_comp,
+            identity: test_identity(9202, 5202),
+        },
+    );
+
+    let mut dock_cfg = DockConfig::default();
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "comp-1".into(),
+        name: "Companion".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anc-1".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: true,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let comp_rect = Rect {
+        x: 100,
+        y: 100,
+        w: 300,
+        h: 400,
+    };
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeStart {
+            hwnd: 9201,
+            binding_epoch: e_anc,
+        }],
+        t0,
+        |_| Some(ObservedWindowState::new(comp_rect, false, false, false)),
+        |_| IdentityVerification::Match,
+    );
+    assert_eq!(runtime.pending_visibility_dispatches.len(), 1);
+    assert_eq!(
+        runtime.pending_visibility_dispatches[0].kind,
+        MoveKind::MinimizeFollow
+    );
+    runtime.pending_visibility_dispatches.clear();
+
+    // Two stable iconic observations settle MinimizeFollow -> MinimizedByZoneFlow.
+    let mut t = t0;
+    for _ in 0..4 {
+        t += Duration::from_millis(60);
+        let _ = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t,
+            |_| Some(ObservedWindowState::new(comp_rect, false, true, false)),
+            |_| IdentityVerification::Match,
+        );
+    }
+    assert_eq!(
+        runtime.visibility_tokens.get("comp-1").map(|tok| tok.state),
+        Some(VisibilityFollowState::MinimizedByZoneFlow),
+        "MinimizeFollow settlement must promote token to MinimizedByZoneFlow"
+    );
+
+    // Anchor MinimizeEnd enqueues RestoreFollow for immediate dispatch.
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeEnd {
+            hwnd: 9201,
+            binding_epoch: e_anc,
+        }],
+        t,
+        |_| Some(ObservedWindowState::new(comp_rect, false, true, false)),
+        |_| IdentityVerification::Match,
+    );
+    assert_eq!(runtime.pending_visibility_dispatches.len(), 1);
+    assert_eq!(
+        runtime.pending_visibility_dispatches[0].kind,
+        MoveKind::RestoreFollow
+    );
+    runtime.pending_visibility_dispatches.clear();
+
+    // Two stable non-iconic observations settle RestoreFollow and clear the token.
+    for _ in 0..4 {
+        t += Duration::from_millis(60);
+        let _ = step_verifications(
+            &mut runtime,
+            &mut ownership,
+            RAW_1080P,
+            t,
+            |_| Some(ObservedWindowState::new(comp_rect, false, false, false)),
+            |_| IdentityVerification::Match,
+        );
+    }
+    assert!(
+        !runtime.visibility_tokens.contains_key("comp-1"),
+        "RestoreFollow settlement must clear visibility token"
+    );
+}
+
+#[test]
+fn m2_self_audit_bound_relative_slot_skipped_by_window_shown() {
+    use super::events::{evaluate_window_shown_for_dock, WindowShownDecision};
+    use crate::core::config::{
+        DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+
+    let mut runtime = DockRuntime::new();
+    let ownership = DockOwnershipRegistry::new();
+    let e = runtime.next_identity_epoch();
+    runtime.relative_bindings.insert(
+        "rel-bound".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::Slot("rel-bound".into()),
+            hwnd: 9301,
+            identity_epoch: e,
+            identity: test_identity(9301, 5301),
+        },
+    );
+
+    let mut dock_cfg = DockConfig {
+        enabled: true,
+        ..DockConfig::default()
+    };
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "rel-bound".into(),
+        name: "Bound Relative".into(),
+        enabled: true,
+        auto_reattach: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anc-1".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let dec =
+        evaluate_window_shown_for_dock(&mut runtime, &ownership, &dock_cfg, 9302, false, |_| true);
+    assert_eq!(
+        dec,
+        WindowShownDecision::NoOp,
+        "already-bound Relative slot must not match a second window"
+    );
+}
+
+#[test]
+fn m2_self_audit_shutdown_skips_quarantined_visibility_token_without_bypass() {
+    use super::coordinator::step_verifications;
+    use super::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+    use crate::api::dock::group_tx::visibility::{VisibilityFollowState, VisibilityFollowToken};
+    use crate::core::dock::PendingMove;
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    runtime.applied_dock_global.restore_on_exit = false;
+
+    let e1 = runtime.next_identity_epoch();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 300,
+    };
+    let target = Rect {
+        x: 500,
+        y: 0,
+        w: 400,
+        h: 300,
+    };
+    let mut s_zf = ManagedSlotRuntime::new("s_q", DockSide::Right, true);
+    s_zf.status = DockSlotStatus::Quarantined;
+    s_zf.identity_epoch = e1;
+    s_zf.attached_identity = Some(test_identity(7401, 3401));
+    runtime.slots.insert("s_q".into(), s_zf);
+    ownership.claim_tentative(7401, "s_q", false).unwrap();
+    runtime.visibility_tokens.insert(
+        "s_q".into(),
+        VisibilityFollowToken {
+            hwnd: 7401,
+            identity_epoch: e1,
+            anchor_id: "anchor-1".into(),
+            anchor_visibility_gen: 1,
+            follow_tx_id: 1,
+            state: VisibilityFollowState::MinimizedByZoneFlow,
+        },
+    );
+
+    // Put HWND 7401 into Quarantine in PendingMoveQueue via timeout in step_verifications.
+    let tx_id = runtime.next_tx_id();
+    let mv = PendingMove::new(tx_id, 7401, rect, target, target, t0, 1).with_identity_epoch(e1);
+    runtime.queue.enqueue(mv);
+    let _ = step_verifications(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        t0 + Duration::from_secs(2),
+        |_| Some(ObservedWindowState::new(rect, false, true, false)),
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.queue.is_quarantined(7401));
+
+    struct QuarantinedOps {
+        now: Instant,
+        restored_minimized: Vec<isize>,
+    }
+    impl ShutdownRestoreOps for QuarantinedOps {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, dur: Duration) {
+            self.now += dur;
+        }
+        fn observe(&self, _hwnd: isize) -> Option<ObservedWindowState> {
+            Some(ObservedWindowState::new(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 400,
+                    h: 300,
+                },
+                false,
+                true,
+                false,
+            ))
+        }
+        fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+            IdentityVerification::Match
+        }
+        fn dispatch_restore(
+            &mut self,
+            _hwnd: isize,
+            _original: Option<&OriginalWindowState>,
+            _target: Rect,
+        ) {
+        }
+        fn dispatch_restore_minimized(&mut self, hwnd: isize) {
+            self.restored_minimized.push(hwnd);
+        }
+    }
+
+    let mut ops = QuarantinedOps {
+        now: t0 + Duration::from_secs(3),
+        restored_minimized: Vec::new(),
+    };
+    let summary = run_shutdown_dock_release_with(&mut runtime, &mut ownership, RAW_1080P, &mut ops);
+    assert!(
+        ops.restored_minimized.is_empty(),
+        "quarantined HWND must never receive out-of-band dispatch_restore_minimized"
+    );
+    assert!(
+        runtime.visibility_tokens.contains_key("s_q"),
+        "visibility token must be retained when HWND is quarantined"
+    );
+    assert!(summary.skipped >= 1);
+}

@@ -567,8 +567,11 @@ impl DockEventProducer {
                 }) {
                     self.pending_lifecycle.remove(pos)
                 } else {
-                    self.pending_reconcile.lifecycle_overflow = true;
-                    return Some(event);
+                    // Queue is saturated with the other power/session domain: evict
+                    // the oldest redundant entry from that domain so the first
+                    // cross-domain transition (e.g. SessionLock during power storm)
+                    // is never dropped.
+                    self.pending_lifecycle.pop_front()
                 }
             };
             self.pending_reconcile.lifecycle_overflow = true;

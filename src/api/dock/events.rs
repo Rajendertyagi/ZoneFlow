@@ -467,7 +467,7 @@ where
                             match owner_key {
                                 crate::core::dock::DockOwnerKey::Slot(ref sid) => {
                                     if let Some(obs) = observe(hwnd) {
-                                        let _ = super::group_tx::visibility::on_companion_visibility_winevent(
+                                        let action = super::group_tx::visibility::on_companion_visibility_winevent(
                                             runtime,
                                             sid,
                                             hwnd,
@@ -477,6 +477,11 @@ where
                                             None,
                                             now,
                                         );
+                                        if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
+                                        | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) = action
+                                        {
+                                            runtime.pending_visibility_dispatches.push(mv);
+                                        }
                                     }
                                 }
                                 crate::core::dock::DockOwnerKey::AnchorGroup(ref anchor_id) => {
@@ -509,7 +514,7 @@ where
                                             runtime.relative_bindings.get(&comp_sid).cloned()
                                         {
                                             if let Some(obs) = observe(comp_binding.hwnd) {
-                                                let _ = super::group_tx::visibility::plan_minimize_follow(
+                                                let action = super::group_tx::visibility::plan_minimize_follow(
                                                     runtime,
                                                     &comp_sid,
                                                     anchor_id,
@@ -521,6 +526,11 @@ where
                                                     obs.is_visible,
                                                     now,
                                                 );
+                                                if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
+                                                | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) = action
+                                                {
+                                                    runtime.pending_visibility_dispatches.push(mv);
+                                                }
                                             }
                                         }
                                     }
@@ -552,7 +562,7 @@ where
                             match owner_key {
                                 crate::core::dock::DockOwnerKey::Slot(ref sid) => {
                                     if let Some(obs) = observe(hwnd) {
-                                        let _ = super::group_tx::visibility::on_companion_visibility_winevent(
+                                        let action = super::group_tx::visibility::on_companion_visibility_winevent(
                                             runtime,
                                             sid,
                                             hwnd,
@@ -562,6 +572,11 @@ where
                                             None,
                                             now,
                                         );
+                                        if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
+                                        | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) = action
+                                        {
+                                            runtime.pending_visibility_dispatches.push(mv);
+                                        }
                                     }
                                 }
                                 crate::core::dock::DockOwnerKey::AnchorGroup(ref anchor_id) => {
@@ -599,7 +614,7 @@ where
                                                     .get(&comp_sid)
                                                     .and_then(|o| o.committed_rect)
                                                     .unwrap_or(obs.visible);
-                                                let _ = super::group_tx::visibility::on_anchor_visible_return(
+                                                let action = super::group_tx::visibility::on_anchor_visible_return(
                                                     runtime,
                                                     &comp_sid,
                                                     next_gen,
@@ -611,6 +626,11 @@ where
                                                     None,
                                                     now,
                                                 );
+                                                if let super::group_tx::visibility::VisibilityFollowAction::DispatchMinimize(mv)
+                                                | super::group_tx::visibility::VisibilityFollowAction::DispatchRestore(mv) = action
+                                                {
+                                                    runtime.pending_visibility_dispatches.push(mv);
+                                                }
                                             }
                                         }
                                     }
@@ -1262,6 +1282,9 @@ where
     if dock_cfg.enabled {
         let mut matched_slots = Vec::new();
         for slot_cfg in &dock_cfg.slots {
+            if runtime.relative_bindings.contains_key(&slot_cfg.id) {
+                continue;
+            }
             let slot_rt = runtime.slots.get(&slot_cfg.id);
             if !is_slot_match_eligible(slot_cfg, slot_rt, false) {
                 continue;
