@@ -344,7 +344,11 @@ pub struct DockWindowCandidateDto {
     #[serde(default)]
     pub already_docked_slot_id: Option<String>,
     #[serde(default)]
+    pub already_managed_anchor_id: Option<String>,
+    #[serde(default)]
     pub matches_slot_target: bool,
+    #[serde(default)]
+    pub matches_anchor_target: bool,
 }
 
 /// Wire mirror of `DockSlotStatus` (Layer 1 contract).
@@ -403,6 +407,53 @@ impl Default for DockAppliedGlobalDto {
     }
 }
 
+/// Wire mirror of live `AppAnchorConfig` runtime status (Stage 2 M3-A).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DockAnchorStatusDto {
+    #[default]
+    Watching,
+    Bound,
+    Hidden,
+    Maximized,
+    Ambiguous,
+    Quarantined,
+}
+
+impl DockAnchorStatusDto {
+    /// Human-readable status badge shared by GUI and diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Watching => "Watching",
+            Self::Bound => "Bound",
+            Self::Hidden => "Hidden",
+            Self::Maximized => "Maximized",
+            Self::Ambiguous => "Multiple matches",
+            Self::Quarantined => "Quarantined",
+        }
+    }
+}
+
+/// Authoritative per-anchor runtime view inside `DockStateDto` (Stage 2 M3-A).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockAnchorRuntimeDto {
+    pub anchor_id: String,
+    pub status: DockAnchorStatusDto,
+    pub status_label: String,
+    pub bound_hwnd: Option<isize>,
+    pub bound_identity: Option<WindowIdentityDto>,
+    pub bound_title: Option<String>,
+    pub bound_exe: Option<String>,
+    pub resolved_monitor: Option<String>,
+    pub observed_rect: Option<RectDto>,
+    pub accepted_envelope: Option<RectDto>,
+    pub last_error: Option<String>,
+    pub ambiguous_candidates: Vec<DockWindowCandidateDto>,
+    pub has_pending_apply: bool,
+    pub has_unsaved_changes: bool,
+    pub has_unapplied_changes: bool,
+}
+
 /// Authoritative per-slot runtime view inside `DockStateDto`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -412,8 +463,10 @@ pub struct DockSlotRuntimeDto {
     pub status_label: String,
     pub effective_enabled: bool,
     pub attached_hwnd: Option<isize>,
+    pub attached_identity: Option<WindowIdentityDto>,
     pub attached_title: Option<String>,
     pub attached_exe: Option<String>,
+    pub resolved_monitor: Option<String>,
     pub last_landed_rect: Option<RectDto>,
     pub last_error: Option<String>,
     pub has_pending_apply: bool,
@@ -441,7 +494,13 @@ pub struct DockStateDto {
     pub work_area_constrained_by_quarantine: bool,
     pub dpi_awareness_verified: bool,
     pub wts_registration_degraded: bool,
+    pub future_schema_readonly: bool,
+    pub system_suspended: bool,
+    pub session_locked: bool,
+    pub topology_settling: bool,
+    pub topology_gen: u64,
     pub pending_apply_epoch: Option<u64>,
+    pub anchors: Vec<DockAnchorRuntimeDto>,
     pub slots: Vec<DockSlotRuntimeDto>,
 }
 

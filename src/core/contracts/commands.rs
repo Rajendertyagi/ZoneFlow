@@ -420,6 +420,7 @@ pub enum CommandPayload {
     /// Draft-only reorder of dock slots by immutable IDs.
     DockSlotReorder {
         ordered_ids: Vec<String>,
+        expected_draft_rev: Option<u64>,
     },
     /// Immediate-persist hotkey binding for a saved/applied dock slot (`dock_toggle:<slot_id>`).
     SetDockSlotHotkey {
@@ -442,14 +443,22 @@ pub enum CommandPayload {
     DockReleaseSlot {
         slot_id: String,
     },
-    /// Manual or ambiguity-resolution attachment with full 5-field `WindowIdentity`.
+    /// Manual or ambiguity-resolution attachment with full 5-field `WindowIdentity`
+    /// (supports both `ScreenEdge` and `Relative` companion slots).
     DockAttachWindow {
         slot_id: String,
+        identity: WindowIdentityDto,
+    },
+    /// Manual or ambiguity-resolution anchor attachment with full 5-field `WindowIdentity`
+    /// (Stage 2 M3-A; retained in runtime-only disambiguation state).
+    DockAttachAnchor {
+        anchor_id: String,
         identity: WindowIdentityDto,
     },
     /// On-demand read-only enumeration of live desktop windows (never emitted during render).
     DockListWindows {
         slot_id: Option<String>,
+        anchor_id: Option<String>,
     },
     /// On-demand read-only enumeration of connected monitors (Stage 2 M2-C).
     MonitorsList,
@@ -570,6 +579,7 @@ impl CommandPayload {
             | CommandPayload::DockRetrySlot { .. }
             | CommandPayload::DockReleaseSlot { .. }
             | CommandPayload::DockAttachWindow { .. }
+            | CommandPayload::DockAttachAnchor { .. }
             | CommandPayload::DockAnchorCreate { .. }
             | CommandPayload::DockAnchorUpdate { .. }
             | CommandPayload::DockAnchorDelete { .. }

@@ -248,8 +248,17 @@ pub(super) fn dock_slot_delete(slot_id: String, inner: &mut Inner) -> Result<Val
 
 pub(super) fn dock_slot_reorder(
     slot_ids: Vec<String>,
+    expected_draft_rev: Option<u64>,
     inner: &mut Inner,
 ) -> Result<Value, ApiError> {
+    if let Some(expected) = expected_draft_rev {
+        if expected != inner.draft_rev() {
+            return Err(bad_request(format!(
+                "stale_draft_rev: expected {expected}, current {}",
+                inner.draft_rev()
+            )));
+        }
+    }
     if slot_ids.len() != inner.draft.dock.slots.len() {
         return Err(bad_request(
             "slot_ids must contain every draft dock slot exactly once",
@@ -388,8 +397,9 @@ pub(super) fn toggle_all_docks(
         // Drop queued busy-claim retries immediately when docking is toggled off.
         inner.dock_runtime.busy_claims.clear();
     } else {
-        // Global toggle-on cancels conflicting pending removals for all docks.
+        // Global toggle-on cancels conflicting pending removals for all docks and anchors.
         inner.dock_runtime.pending_apply_removals.clear();
+        inner.dock_runtime.pending_apply_anchor_removals.clear();
     }
     let eff = inner.matching_dock_config();
     reconcile_live_docks_for_config(
@@ -461,6 +471,10 @@ pub(super) fn toggle_dock_slot(
             .busy_claims
             .retain(|b| b.slot_id != slot_id);
         inner.dock_runtime.pending_apply_slots.remove(&slot_id);
+        inner
+            .dock_runtime
+            .manual_relative_companion_identities
+            .remove(&slot_id);
         if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
             rt.startup_match_deadline = None;
             rt.ambiguous_candidates.clear();
@@ -536,6 +550,52 @@ pub(super) fn dock_retry_slot(
     inner.dock_runtime.mark_sse_state_dirty();
 
     let now = Instant::now();
+    if !slot_cfg.is_screen_edge() {
+        if inner.dock_runtime.relative_bindings.contains_key(&slot_id) {
+            return ok();
+        }
+        super::reconcile_relative_groups_prod(
+            inner,
+            &ctx.notifier,
+            &ctx.shutdown,
+            &match_cfg,
+            0,
+            now,
+        );
+        let bound_or_active = inner.dock_runtime.relative_bindings.contains_key(&slot_id)
+            || inner
+                .dock_runtime
+                .active_group_transactions
+                .values()
+                .any(|tx| tx.participants.iter().any(|p| p.id == slot_id));
+        if !bound_or_active && slot_cfg.auto_launch_on_startup {
+            match crate::platform::win32::launch_dock_target(&slot_cfg.target) {
+                Ok(()) => {
+                    if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
+                        rt.startup_match_deadline =
+                            Some(now + crate::api::dock::STARTUP_MATCH_DEADLINE);
+                    }
+                    super::reconcile_relative_groups_prod(
+                        inner,
+                        &ctx.notifier,
+                        &ctx.shutdown,
+                        &match_cfg,
+                        0,
+                        now,
+                    );
+                }
+                Err(e) => {
+                    if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
+                        rt.last_error = Some(e.clone());
+                    }
+                    return Err(bad_request(format!("launch failed: {e}")));
+                }
+            }
+        }
+        ctx.notifier.rebuild_menu(inner.tray_menu_state());
+        return ok();
+    }
+
     let outcomes = scan_existing_windows_for_dock_detailed(
         inner,
         &ctx.notifier,
@@ -589,6 +649,90 @@ pub(super) fn dock_release_slot(
         .dock_runtime
         .busy_claims
         .retain(|b| b.slot_id != slot_id);
+    inner
+        .dock_runtime
+        .manual_relative_companion_identities
+        .remove(&slot_id);
+
+    let match_cfg = inner.matching_dock_config();
+    let slot_cfg_opt = match_cfg
+        .slots
+        .iter()
+        .find(|s| s.id == slot_id)
+        .cloned()
+        .or_else(|| {
+            inner
+                .draft
+                .dock
+                .slots
+                .iter()
+                .find(|s| s.id == slot_id)
+                .cloned()
+        });
+
+    if let Some(rel_binding) = inner.dock_runtime.relative_bindings.get(&slot_id).cloned() {
+        let rt = inner
+            .dock_runtime
+            .slots
+            .entry(slot_id.clone())
+            .or_insert_with(|| {
+                let (side, reserve) = slot_cfg_opt
+                    .as_ref()
+                    .map(|c| (c.side, c.reserve_space))
+                    .unwrap_or((crate::core::dock::DockSide::Right, false));
+                crate::api::dock::ManagedSlotRuntime::new(slot_id.clone(), side, reserve)
+            });
+        rt.auto_reattach_suppressed = true;
+        rt.startup_match_deadline = None;
+        rt.ambiguous_candidates.clear();
+        rt.ambiguous_slot_config = None;
+        rt.pending_manual_attach = None;
+        rt.last_error = None;
+
+        let current = crate::platform::win32::observe_window_state(
+            windows::Win32::Foundation::HWND(rel_binding.hwnd as *mut _),
+        )
+        .map(|o| o.visible)
+        .unwrap_or(raw);
+        let restore_override = slot_cfg_opt
+            .as_ref()
+            .filter(|c| c.remember_floating_rect)
+            .and_then(|c| c.saved_floating_rect.as_ref())
+            .map(|r| crate::core::engine_core::Rect {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            });
+        if let Some(mv) = crate::api::dock::coordinator::detach_relative_binding_with_restore_rect(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            &slot_id,
+            current,
+            restore_override,
+            0,
+            verify_window_identity_detailed,
+            now,
+        ) {
+            dispatch_dock_move_prod(inner, &mv);
+        } else {
+            // Window already gone/unowned: immediately reconcile remaining group members.
+            super::reconcile_relative_groups_prod(
+                inner,
+                &ctx.notifier,
+                &ctx.shutdown,
+                &match_cfg,
+                0,
+                now,
+            );
+        }
+        inner.dock_runtime.mark_native_sync_dirty();
+        inner.dock_runtime.mark_sse_state_dirty();
+        ctx.notifier.rebuild_menu(inner.tray_menu_state());
+        inner.log("info", format!("Released relative dock slot {slot_id}"));
+        return ok();
+    }
+
     let attached_hwnd = if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
         rt.auto_reattach_suppressed = true;
         rt.startup_match_deadline = None;
@@ -596,6 +740,21 @@ pub(super) fn dock_release_slot(
         rt.ambiguous_slot_config = None;
         rt.pending_manual_attach = None;
         rt.attached_hwnd()
+    } else if let Some(cfg) = slot_cfg_opt {
+        let rt = inner
+            .dock_runtime
+            .slots
+            .entry(slot_id.clone())
+            .or_insert_with(|| {
+                crate::api::dock::ManagedSlotRuntime::new(
+                    slot_id.clone(),
+                    cfg.side,
+                    cfg.reserve_space,
+                )
+            });
+        rt.auto_reattach_suppressed = true;
+        rt.status = crate::api::dock::DockSlotStatus::Disabled;
+        None
     } else {
         return Err(not_found("dock_slot"));
     };
@@ -784,6 +943,66 @@ pub(super) fn dock_attach_window(
         match_cfg
     };
 
+    if !slot_cfg.is_screen_edge() {
+        // Relative companion manual attach / ambiguity resolution:
+        // Retain verified 5-field identity in runtime-only memory and reconcile via the
+        // authoritative group transaction engine.
+        if let Some(owner_slot) = inner.dock_ownership.owner(identity.hwnd).slot_id() {
+            if owner_slot != slot_id {
+                return Err(bad_request(
+                    "Selected window is already managed by another dock slot",
+                ));
+            }
+        }
+        if inner
+            .dock_ownership
+            .owner(identity.hwnd)
+            .anchor_id()
+            .is_some()
+        {
+            return Err(bad_request(
+                "Selected window is already managed as a MakeRoom App Anchor",
+            ));
+        }
+        inner
+            .dock_runtime
+            .manual_relative_companion_identities
+            .insert(slot_id.clone(), (slot_cfg.target.clone(), identity.clone()));
+        let rt = inner
+            .dock_runtime
+            .slots
+            .entry(slot_id.clone())
+            .or_insert_with(|| {
+                crate::api::dock::ManagedSlotRuntime::new(
+                    slot_id.clone(),
+                    slot_cfg.side,
+                    slot_cfg.reserve_space,
+                )
+            });
+        rt.auto_reattach_suppressed = false;
+        rt.ambiguous_candidates.clear();
+        rt.ambiguous_slot_config = None;
+        rt.pending_manual_attach = None;
+        rt.last_error = None;
+        let apply_epoch = if staged_from_ambiguity {
+            inner.dock_runtime.apply_epoch
+        } else {
+            0
+        };
+        super::reconcile_relative_groups_prod(
+            inner,
+            &ctx.notifier,
+            &ctx.shutdown,
+            &effective_match_cfg,
+            apply_epoch,
+            now,
+        );
+        inner.dock_runtime.mark_native_sync_dirty();
+        inner.dock_runtime.mark_sse_state_dirty();
+        ctx.notifier.rebuild_menu(inner.tray_menu_state());
+        return ok();
+    }
+
     // Delegate single ownership claim + capture + request seeding + relayout to the
     // authoritative path so failed claims never leave mutated requests or wipe ambiguity state.
     let outcome = claim_and_attach_dock_identity(
@@ -950,11 +1169,144 @@ pub(crate) fn drain_ready_pending_manual_dock_attaches(
     attached_any
 }
 
+pub(super) fn anchor_matcher_matches_window(
+    matcher: &crate::core::config::DockAnchorTargetSpec,
+    exe_norm: &str,
+    exe_base: &str,
+    title: &str,
+    class_name: &str,
+) -> bool {
+    let want_exe = settings::normalize_path_key(&matcher.exe_path);
+    if !want_exe.is_empty() {
+        let exe_ok = if want_exe.contains('\\') || want_exe.contains('/') {
+            exe_norm == want_exe
+        } else {
+            exe_base == want_exe
+        };
+        if !exe_ok {
+            return false;
+        }
+    }
+    if let Some(sub) = matcher.title_contains.as_deref() {
+        let sub = sub.trim();
+        if !sub.is_empty() && !title.to_lowercase().contains(&sub.to_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(cls) = matcher.class_name.as_deref() {
+        let cls = cls.trim();
+        if !cls.is_empty() && !class_name.eq_ignore_ascii_case(cls) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Manual App Anchor attachment / ambiguity resolution (Stage 2 M3-A):
+/// validates complete 5-field `WindowIdentity`, verifies target matcher agreement,
+/// retains the verified identity in runtime-only memory (never persisted to disk),
+/// and reconciles the anchor's relative group immediately.
+pub(super) fn dock_attach_anchor(
+    anchor_id: String,
+    identity_dto: WindowIdentityDto,
+    inner: &mut Inner,
+    ctx: &mut CommandContext<'_>,
+) -> Result<Value, ApiError> {
+    let match_cfg = inner.matching_dock_config();
+    if !match_cfg.enabled {
+        return Err(bad_request("Docking is currently disabled"));
+    }
+    let Some(anchor_cfg) = match_cfg
+        .app_anchors
+        .iter()
+        .find(|a| a.id == anchor_id)
+        .cloned()
+    else {
+        return Err(not_found("app_anchor"));
+    };
+
+    let identity = WindowIdentity {
+        hwnd: identity_dto.hwnd,
+        pid: identity_dto.pid,
+        process_creation_time: identity_dto.process_creation_time,
+        exe_path_normalized: identity_dto.exe_path_normalized,
+        class_name: identity_dto.class_name,
+    };
+
+    match verify_window_identity_detailed(&identity) {
+        IdentityVerification::Match => {}
+        IdentityVerification::ConfirmedGoneOrReplaced => {
+            return Err(bad_request(
+                "Selected window is no longer available or its identity changed",
+            ));
+        }
+        IdentityVerification::QueryFailure => {
+            return Err(bad_request(
+                "Could not verify selected window identity (may be elevated)",
+            ));
+        }
+    }
+
+    let h = windows::Win32::Foundation::HWND(identity.hwnd as *mut _);
+    let exe_norm = settings::normalize_path_key(&identity.exe_path_normalized);
+    let exe_base = exe_norm
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let title = crate::platform::win32::window_title(h);
+    if !anchor_matcher_matches_window(
+        &anchor_cfg.matcher,
+        &exe_norm,
+        &exe_base,
+        &title,
+        &identity.class_name,
+    ) {
+        return Err(bad_request(
+            "Selected window does not match this app anchor's configured matcher",
+        ));
+    }
+
+    if let Some(owner_slot) = inner.dock_ownership.owner(identity.hwnd).slot_id() {
+        return Err(bad_request(format!(
+            "Selected window is already managed by dock slot '{owner_slot}'"
+        )));
+    }
+    if let Some(owner_anchor) = inner.dock_ownership.owner(identity.hwnd).anchor_id() {
+        if owner_anchor != anchor_id {
+            return Err(bad_request(format!(
+                "Selected window is already managed by app anchor '{owner_anchor}'"
+            )));
+        }
+    }
+
+    inner
+        .dock_runtime
+        .manual_anchor_identities
+        .insert(anchor_id.clone(), (anchor_cfg.matcher.clone(), identity));
+    inner
+        .dock_runtime
+        .anchor_ambiguous_candidates
+        .remove(&anchor_id);
+    inner.dock_runtime.anchor_last_errors.remove(&anchor_id);
+
+    let now = Instant::now();
+    super::reconcile_relative_groups_prod(inner, &ctx.notifier, &ctx.shutdown, &match_cfg, 0, now);
+    inner.dock_runtime.mark_native_sync_dirty();
+    inner.dock_runtime.mark_sse_state_dirty();
+    ctx.notifier.rebuild_menu(inner.tray_menu_state());
+    inner.log("info", format!("Attached window to app anchor {anchor_id}"));
+    ok()
+}
+
 /// On-demand live window enumeration for the Dock window picker (never called per render).
-/// Evaluates `matches_slot_target` strictly against the authoritative runtime target
-/// (matching `dock_attach_window` precedence: active `ambiguous_slot_config`, then
-/// `matching_dock_config()`), never unsaved Draft edits.
-pub(super) fn dock_list_windows(slot_id: Option<String>, inner: &Inner) -> Result<Value, ApiError> {
+/// Evaluates `matches_slot_target` / `matches_anchor_target` strictly against the authoritative
+/// runtime target (matching `dock_attach_window` / `dock_attach_anchor` precedence), never unsaved Draft edits.
+pub(super) fn dock_list_windows(
+    slot_id: Option<String>,
+    anchor_id: Option<String>,
+    inner: &Inner,
+) -> Result<Value, ApiError> {
     let min_px = inner.draft.settings.min_window_px.max(1);
     let match_cfg = inner.matching_dock_config();
     let slot_cfg = slot_id.as_deref().and_then(|sid| {
@@ -986,6 +1338,12 @@ pub(super) fn dock_list_windows(slot_id: Option<String>, inner: &Inner) -> Resul
                     .cloned()
             })
     });
+    let anchor_cfg = anchor_id.as_deref().and_then(|aid| {
+        if !match_cfg.enabled {
+            return None;
+        }
+        match_cfg.app_anchors.iter().find(|a| a.id == aid).cloned()
+    });
     let candidates: Vec<DockWindowCandidateDto> = enumerate_live_dock_candidates(min_px)
         .into_iter()
         .map(|c| {
@@ -995,11 +1353,9 @@ pub(super) fn dock_list_windows(slot_id: Option<String>, inner: &Inner) -> Resul
                 .next()
                 .unwrap_or("")
                 .to_string();
-            let already_docked_slot = inner
-                .dock_ownership
-                .owner(c.identity.hwnd)
-                .slot_id()
-                .map(str::to_string);
+            let owner = inner.dock_ownership.owner(c.identity.hwnd);
+            let already_docked_slot = owner.slot_id().map(str::to_string);
+            let already_managed_anchor = owner.anchor_id().map(str::to_string);
             let matches_slot_target = slot_cfg.as_ref().is_some_and(|slot| {
                 dock_target_is_empty(&slot.target)
                     || dock_slot_matches_window(
@@ -1009,6 +1365,15 @@ pub(super) fn dock_list_windows(slot_id: Option<String>, inner: &Inner) -> Resul
                         &c.title,
                         &c.identity.class_name,
                     )
+            });
+            let matches_anchor_target = anchor_cfg.as_ref().is_some_and(|anchor| {
+                anchor_matcher_matches_window(
+                    &anchor.matcher,
+                    &exe_norm,
+                    &exe_base,
+                    &c.title,
+                    &c.identity.class_name,
+                )
             });
             DockWindowCandidateDto {
                 identity: WindowIdentityDto {
@@ -1023,7 +1388,9 @@ pub(super) fn dock_list_windows(slot_id: Option<String>, inner: &Inner) -> Resul
                 is_elevated: c.is_elevated,
                 is_minimized: c.is_minimized,
                 already_docked_slot_id: already_docked_slot,
+                already_managed_anchor_id: already_managed_anchor,
                 matches_slot_target,
+                matches_anchor_target,
             }
         })
         .collect();
@@ -1330,12 +1697,31 @@ pub(super) fn dock_capture_current_position(
             };
             let min_px = inner.draft.settings.min_window_px.max(1);
             let windows = crate::platform::win32::enumerate_real_windows(min_px);
-            let Some(anchor_win) = super::resolve_unambiguous_relative_window(
-                &windows,
-                &anchor_cfg.matcher.exe_path,
-                anchor_cfg.matcher.title_contains.as_deref(),
-                anchor_cfg.matcher.class_name.as_deref(),
-            ) else {
+            let anchor_win = inner
+                .dock_runtime
+                .manual_anchor_identities
+                .get(anchor_id)
+                .filter(|(_, id)| {
+                    verify_window_identity_detailed(id) == IdentityVerification::Match
+                })
+                .and_then(|(_, id)| {
+                    super::resolve_retained_relative_window(
+                        &windows,
+                        id,
+                        &anchor_cfg.matcher.exe_path,
+                        anchor_cfg.matcher.title_contains.as_deref(),
+                        anchor_cfg.matcher.class_name.as_deref(),
+                    )
+                })
+                .or_else(|| {
+                    super::resolve_unambiguous_relative_window(
+                        &windows,
+                        &anchor_cfg.matcher.exe_path,
+                        anchor_cfg.matcher.title_contains.as_deref(),
+                        anchor_cfg.matcher.class_name.as_deref(),
+                    )
+                });
+            let Some(anchor_win) = anchor_win else {
                 return Err(bad_request(format!(
                     "app anchor '{anchor_id}' window is missing or ambiguous"
                 )));
@@ -1369,7 +1755,7 @@ pub(super) fn dock_capture_current_position(
                         thickness,
                     )
                     .map_err(|e| bad_request(format!("position not representable: {e}")))?;
-                    crate::core::config::RelativeGeometry::Edge {
+                    let candidate_geom = crate::core::config::RelativeGeometry::Edge {
                         side,
                         relation: crate::core::config::EdgeRelation::Inside,
                         thickness: new_thickness,
@@ -1377,7 +1763,56 @@ pub(super) fn dock_capture_current_position(
                         alignment,
                         along_offset,
                         gap,
-                    }
+                    };
+                    // Validate the full MakeRoom group (including sibling strips and
+                    // min_target_width_px / min_target_height_px) before mutating Draft.
+                    let companions: Vec<crate::core::dock::MakeRoomCompanionInput> = inner
+                        .draft
+                        .dock
+                        .slots
+                        .iter()
+                        .filter(|s| s.enabled)
+                        .filter_map(|s| match &s.placement {
+                            crate::core::config::DockPlacement::Relative {
+                                anchor: crate::core::config::DockAnchorRef::App { anchor_id: aid },
+                                geometry,
+                                destination,
+                                min_width_px,
+                                min_height_px,
+                                ..
+                            } if aid == anchor_id => {
+                                Some(crate::core::dock::MakeRoomCompanionInput {
+                                    slot_id: s.id.clone(),
+                                    geometry: if s.id == slot_id {
+                                        candidate_geom
+                                    } else {
+                                        *geometry
+                                    },
+                                    destination: destination.clone(),
+                                    min_width_px: *min_width_px,
+                                    min_height_px: *min_height_px,
+                                })
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    crate::core::dock::solve_make_room_group(
+                        &crate::core::dock::MakeRoomGroupInput {
+                            anchor_id: anchor_id.clone(),
+                            accepted_envelope,
+                            split_precedence: anchor_cfg.split_precedence,
+                            min_target_width_px: anchor_cfg.min_target_width_px,
+                            min_target_height_px: anchor_cfg.min_target_height_px,
+                            companions,
+                        },
+                        &env,
+                    )
+                    .map_err(|e| {
+                        bad_request(format!(
+                            "MakeRoom capture rejected (violates anchor/sibling minimum sizes): {e}"
+                        ))
+                    })?;
+                    candidate_geom
                 }
                 crate::core::config::AppAnchorMode::Observe => {
                     let resolved_anchor = crate::core::dock::ResolvedAnchorKind::AppObserve {

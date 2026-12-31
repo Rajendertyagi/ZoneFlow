@@ -252,7 +252,7 @@ pub fn plan_coupled_make_room_resize(
 }
 
 /// Live window metadata resolved for a relative anchor or companion slot prior to group dispatch.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedRelativeWindow {
     pub identity: WindowIdentity,
     pub identity_epoch: u64,
@@ -417,13 +417,26 @@ where
         if !slot.enabled {
             continue;
         }
-        if apply_epoch == 0
-            && runtime
-                .slots
-                .get(&slot.id)
-                .is_some_and(|rt| rt.auto_reattach_suppressed)
-        {
-            continue;
+        if apply_epoch == 0 {
+            let slot_rt = runtime.slots.get(&slot.id);
+            if slot_rt.is_some_and(|rt| rt.auto_reattach_suppressed) {
+                continue;
+            }
+            let currently_bound = runtime.relative_bindings.contains_key(&slot.id);
+            let has_manual = runtime
+                .manual_relative_companion_identities
+                .contains_key(&slot.id);
+            let in_startup_window = slot_rt
+                .and_then(|rt| rt.startup_match_deadline)
+                .is_some_and(|deadline| now < deadline);
+            if !currently_bound
+                && slot_rt.is_some()
+                && !slot.auto_reattach
+                && !has_manual
+                && !in_startup_window
+            {
+                continue;
+            }
         }
         if let DockPlacement::Relative { anchor, .. } = &slot.placement {
             match anchor {
@@ -473,6 +486,14 @@ where
                 .filter(|b| b.identity == anchor_win.identity)
                 .map(|b| b.identity_epoch)
                 .unwrap_or_else(|| runtime.next_identity_epoch());
+        }
+        runtime
+            .anchor_observed_rects
+            .insert(anchor_id.clone(), anchor_win.current_rect);
+        if let Some(mon) = anchor_win.origin_monitor.clone() {
+            runtime
+                .anchor_resolved_monitors
+                .insert(anchor_id.clone(), mon);
         }
 
         let mut any_companion_restoring = false;
@@ -582,6 +603,14 @@ where
             String,
             crate::core::config::RelativeGeometry,
         > = std::collections::HashMap::new();
+        let mut tx_expand_bounds: std::collections::HashMap<String, Rect> =
+            std::collections::HashMap::new();
+        let monitor_work_area = |name: &str| {
+            monitors
+                .iter()
+                .find(|m| m.display_name == name)
+                .map(|m| m.work_area)
+        };
         let (prior_env, proposed_env) = match anchor_cfg.mode {
             AppAnchorMode::MakeRoom => {
                 let mut staged_geoms: std::collections::HashMap<
@@ -659,6 +688,11 @@ where
                             &env,
                         ) else {
                             failed_anchor_ids.insert(anchor_id.clone());
+                            runtime.anchor_last_errors.insert(
+                                anchor_id.clone(),
+                                "Not enough room on the anchor monitor to satisfy minimum sizes."
+                                    .to_string(),
+                            );
                             if apply_epoch > 0 {
                                 runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);
                             }
@@ -666,14 +700,21 @@ where
                         };
                         (fallback_env, sol)
                     }
-                    Err(_) => {
+                    Err(e) => {
                         failed_anchor_ids.insert(anchor_id.clone());
+                        runtime
+                            .anchor_last_errors
+                            .insert(anchor_id.clone(), format!("{e:?}"));
                         if apply_epoch > 0 {
                             runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);
                         }
                         continue;
                     }
                 };
+                runtime.anchor_last_errors.remove(&anchor_id);
+                runtime
+                    .anchor_resolved_monitors
+                    .insert(anchor_id.clone(), sol.monitor_display_name.clone());
                 let target_on_primary = is_primary_mon(&sol.monitor_display_name);
                 let target_cross = anchor_win
                     .origin_monitor
@@ -705,6 +746,14 @@ where
                             .origin_monitor
                             .as_deref()
                             .is_some_and(|m| m != comp_sol.monitor_display_name);
+                        runtime
+                            .relative_slot_resolved_monitors
+                            .insert(slot_cfg.id.clone(), comp_sol.monitor_display_name.clone());
+                        if slot_cfg.allow_min_size_expand {
+                            if let Some(wa) = monitor_work_area(&comp_sol.monitor_display_name) {
+                                tx_expand_bounds.insert(slot_cfg.id.clone(), wa);
+                            }
+                        }
                         participants.push(GroupParticipantSpec {
                             id: slot_cfg.id.clone(),
                             role: GroupParticipantRole::Companion {
@@ -796,6 +845,14 @@ where
                         rect: sol.rect,
                         allow_overlap: sol.allow_overlap,
                     });
+                    runtime
+                        .relative_slot_resolved_monitors
+                        .insert(slot_cfg.id.clone(), sol.monitor_display_name.clone());
+                    if slot_cfg.allow_min_size_expand {
+                        if let Some(wa) = monitor_work_area(&sol.monitor_display_name) {
+                            tx_expand_bounds.insert(slot_cfg.id.clone(), wa);
+                        }
+                    }
                     participants.push(GroupParticipantSpec {
                         id: slot_cfg.id.clone(),
                         role: GroupParticipantRole::Companion {
@@ -862,15 +919,20 @@ where
             now,
         ) {
             Ok((tx, moves)) => {
+                runtime.anchor_last_errors.remove(&anchor_id);
                 runtime.active_group_transactions.insert(
                     anchor_id,
-                    tx.with_proposed_relative_geometry_saves(tx_proposed_geometries),
+                    tx.with_proposed_relative_geometry_saves(tx_proposed_geometries)
+                        .with_allow_min_size_expand(tx_expand_bounds),
                 );
                 dispatched_moves.extend(moves);
             }
-            Err(_) => {
+            Err(err) => {
                 runtime.pending_observe_bindings.remove(&anchor_id);
                 failed_anchor_ids.insert(anchor_id.clone());
+                runtime
+                    .anchor_last_errors
+                    .insert(anchor_id.clone(), format!("{err:?}"));
                 if apply_epoch > 0 {
                     runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);
                 }
@@ -1004,6 +1066,19 @@ where
             .origin_monitor
             .as_deref()
             .is_some_and(|m| m != sol.monitor_display_name);
+        runtime
+            .relative_slot_resolved_monitors
+            .insert(slot_cfg.id.clone(), sol.monitor_display_name.clone());
+        let mut mon_expand_bounds = std::collections::HashMap::new();
+        if slot_cfg.allow_min_size_expand {
+            if let Some(wa) = monitors
+                .iter()
+                .find(|m| m.display_name == sol.monitor_display_name)
+                .map(|m| m.work_area)
+            {
+                mon_expand_bounds.insert(slot_cfg.id.clone(), wa);
+            }
+        }
         let participant = GroupParticipantSpec {
             id: slot_cfg.id.clone(),
             role: GroupParticipantRole::Companion {
@@ -1048,7 +1123,8 @@ where
         ) {
             runtime.active_group_transactions.insert(
                 group_id,
-                tx.with_proposed_relative_geometry_saves(monitor_tx_geoms),
+                tx.with_proposed_relative_geometry_saves(monitor_tx_geoms)
+                    .with_allow_min_size_expand(mon_expand_bounds),
             );
             dispatched_moves.extend(moves);
         }

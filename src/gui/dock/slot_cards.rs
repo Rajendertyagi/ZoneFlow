@@ -80,7 +80,10 @@ pub(super) fn render_slot_card(
                     next.swap(idx - 1, idx);
                     run_command(
                         cx,
-                        CommandPayload::DockSlotReorder { ordered_ids: next },
+                        CommandPayload::DockSlotReorder {
+                            ordered_ids: next,
+                            expected_draft_rev: None,
+                        },
                         "reorder dock slot",
                     );
                 }
@@ -98,7 +101,10 @@ pub(super) fn render_slot_card(
                     next.swap(idx, idx + 1);
                     run_command(
                         cx,
-                        CommandPayload::DockSlotReorder { ordered_ids: next },
+                        CommandPayload::DockSlotReorder {
+                            ordered_ids: next,
+                            expected_draft_rev: None,
+                        },
                         "reorder dock slot",
                     );
                 }

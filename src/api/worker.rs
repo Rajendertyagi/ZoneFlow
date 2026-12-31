@@ -1506,8 +1506,13 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                             }
                         }
                         let eff_work_area = inner.effective_work_area();
-                        let _ = super::dock::events::stage_relative_drag_completion(
+                        if let super::dock::events::RelativeDragOutcome::Undocked {
+                            slot_id,
+                            floating_rect,
+                            save_floating_rect,
+                        } = super::dock::events::stage_relative_drag_completion_with_undock(
                             &mut inner.dock_runtime,
+                            Some(&mut inner.dock_ownership),
                             &applied_cfg,
                             eff_work_area,
                             hwnd,
@@ -1516,7 +1521,21 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                             |id| ops.verify_identity(id),
                             Vec::new,
                             |h| ops.monitor_display_name_for_hwnd(h),
-                        );
+                        ) {
+                            if save_floating_rect {
+                                if let Err(e) =
+                                    inner.save_dock_floating_rect_only(&slot_id, floating_rect)
+                                {
+                                    tracing::warn!(
+                                        slot_id = %slot_id,
+                                        error = %e,
+                                        "relative dock floating rect save failed"
+                                    );
+                                }
+                            }
+                            notifier.sync_dock_protected(inner.dock_ownership.protected_hwnds());
+                            inner.dock_runtime.mark_sse_state_dirty();
+                        }
                     }
                     relative_drag_recovered = true;
                 }

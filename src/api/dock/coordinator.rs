@@ -482,6 +482,34 @@ pub fn detach_relative_binding<FId>(
     binding_id: &str,
     current_visible: Rect,
     apply_epoch: u64,
+    verify_identity: FId,
+    now: Instant,
+) -> Option<PendingMove>
+where
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
+    detach_relative_binding_with_restore_rect(
+        runtime,
+        ownership,
+        binding_id,
+        current_visible,
+        None,
+        apply_epoch,
+        verify_identity,
+        now,
+    )
+}
+
+/// Like [`detach_relative_binding`], with an optional `restore_rect_override`
+/// (e.g. `saved_floating_rect` when `remember_floating_rect` is enabled on a slot).
+#[allow(clippy::too_many_arguments)]
+pub fn detach_relative_binding_with_restore_rect<FId>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    binding_id: &str,
+    current_visible: Rect,
+    restore_rect_override: Option<Rect>,
+    apply_epoch: u64,
     mut verify_identity: FId,
     now: Instant,
 ) -> Option<PendingMove>
@@ -519,6 +547,22 @@ where
         runtime.relative_bindings.remove(binding_id);
         runtime.relative_occupancy.remove(binding_id);
         runtime.make_room_accepted_envelopes.remove(binding_id);
+        if runtime
+            .manual_relative_companion_identities
+            .get(binding_id)
+            .is_some_and(|(_, id)| id == &binding.identity)
+        {
+            runtime
+                .manual_relative_companion_identities
+                .remove(binding_id);
+        }
+        if runtime
+            .manual_anchor_identities
+            .get(binding_id)
+            .is_some_and(|(_, id)| id == &binding.identity)
+        {
+            runtime.manual_anchor_identities.remove(binding_id);
+        }
         runtime.take_original_state(binding.hwnd, binding.identity_epoch);
         let _ = runtime
             .queue
@@ -549,7 +593,9 @@ where
     let orig = runtime
         .original_state(binding.hwnd, binding.identity_epoch)
         .copied();
-    let target_rect = orig.map(|o| o.visible_rect).unwrap_or(current_visible);
+    let target_rect = restore_rect_override
+        .or_else(|| orig.map(|o| o.visible_rect))
+        .unwrap_or(current_visible);
     let expected_zoomed = orig.map(|o| o.was_zoomed).or(Some(false));
     let expected_iconic = orig.map(|o| o.was_iconic).or(Some(false));
     let expected_topmost = orig.map(|o| o.was_topmost);

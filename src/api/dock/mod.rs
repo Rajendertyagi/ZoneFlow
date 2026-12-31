@@ -470,8 +470,28 @@ pub struct DockRuntime {
     pub topology_gen: u64,
     /// Non-fatal diagnostic flag set if `WTSRegisterSessionNotification` fails.
     pub wts_session_notification_degraded: bool,
+    /// Runtime-only user-selected 5-field identities for manual Relative companion
+    /// ambiguity resolution (`DockAttachWindow`). Never persisted to disk; retained
+    /// across temporary `QueryFailure` and cleared on `ConfirmedGoneOrReplaced`,
+    /// explicit detach/release, or target/config change.
+    pub manual_relative_companion_identities: HashMap<String, (DockTargetSpec, WindowIdentity)>,
+    /// Runtime-only user-selected 5-field identities for manual App Anchor ambiguity
+    /// resolution (`DockAttachAnchor`). Never persisted to disk; retained across
+    /// temporary `QueryFailure` and cleared on `ConfirmedGoneOrReplaced`, explicit
+    /// detach/release, or matcher/config change.
+    pub manual_anchor_identities:
+        HashMap<String, (crate::core::config::DockAnchorTargetSpec, WindowIdentity)>,
+    /// Live candidate identities captured when an `AppAnchorConfig` matches `>= 2` windows.
+    pub anchor_ambiguous_candidates: HashMap<String, Vec<WindowIdentity>>,
+    /// Last group/anchor error per `anchor_id` projected into `DockAnchorRuntimeDto`.
+    pub anchor_last_errors: HashMap<String, String>,
+    /// Last resolved monitor display name (`szDevice`) per `anchor_id`.
+    pub anchor_resolved_monitors: HashMap<String, String>,
+    /// Last resolved monitor display name (`szDevice`) per Relative `slot_id`.
+    pub relative_slot_resolved_monitors: HashMap<String, String>,
+    /// Last observed visible rect per bound `anchor_id` (for pure-solver UI preview).
+    pub anchor_observed_rects: HashMap<String, Rect>,
 }
-
 impl DockRuntime {
     pub fn new() -> Self {
         Self::default()
@@ -517,6 +537,36 @@ impl DockRuntime {
             self.native_state_dirty = true;
         }
     }
+
+    /// Clear any runtime-only manual disambiguation identities whose slot/anchor
+    /// was removed or whose target/matcher changed in `next_dock`.
+    pub fn prune_manual_identities_for_config(&mut self, next_dock: &DockConfig) {
+        self.manual_relative_companion_identities
+            .retain(|slot_id, (saved_target, _)| {
+                next_dock
+                    .slots
+                    .iter()
+                    .find(|s| s.id == *slot_id && s.enabled && !s.is_screen_edge())
+                    .is_some_and(|s| s.target == *saved_target)
+            });
+        self.manual_anchor_identities
+            .retain(|anchor_id, (saved_matcher, _)| {
+                next_dock
+                    .app_anchors
+                    .iter()
+                    .find(|a| a.id == *anchor_id)
+                    .is_some_and(|a| a.matcher == *saved_matcher)
+            });
+        self.anchor_ambiguous_candidates
+            .retain(|anchor_id, _| next_dock.app_anchors.iter().any(|a| a.id == *anchor_id));
+        self.anchor_last_errors
+            .retain(|anchor_id, _| next_dock.app_anchors.iter().any(|a| a.id == *anchor_id));
+        self.anchor_resolved_monitors
+            .retain(|anchor_id, _| next_dock.app_anchors.iter().any(|a| a.id == *anchor_id));
+        self.anchor_observed_rects
+            .retain(|anchor_id, _| next_dock.app_anchors.iter().any(|a| a.id == *anchor_id));
+    }
+
     pub fn mark_sse_state_dirty(&mut self) {
         self.sse_state_dirty = true;
     }

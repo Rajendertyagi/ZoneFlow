@@ -323,7 +323,10 @@ impl PickerState {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if tx
                     .send(CommandRequest {
-                        payload: CommandPayload::DockListWindows { slot_id },
+                        payload: CommandPayload::DockListWindows {
+                            slot_id,
+                            anchor_id: None,
+                        },
                         reply: reply_tx,
                     })
                     .is_err()

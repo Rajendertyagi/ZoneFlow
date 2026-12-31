@@ -895,23 +895,65 @@ impl Inner {
             .slots
             .iter()
             .map(|slot| {
+                let rel_binding = self.dock_runtime.relative_bindings.get(&slot.id);
+                let rt_opt = self.dock_runtime.slots.get(&slot.id);
+                let in_group_tx = self
+                    .dock_runtime
+                    .active_group_transactions
+                    .values()
+                    .any(|tx| tx.participants.iter().any(|p| p.id == slot.id));
                 let status_label = if !eff.enabled || !slot.enabled {
                     "Disabled".to_string()
+                } else if let Some(rb) = rel_binding {
+                    if self.dock_runtime.queue.is_quarantined(rb.hwnd) {
+                        "Quarantined".to_string()
+                    } else if self.dock_runtime.visibility_tokens.contains_key(&slot.id) {
+                        "Minimized".to_string()
+                    } else {
+                        "Docked".to_string()
+                    }
+                } else if in_group_tx {
+                    "Docking".to_string()
                 } else {
-                    self.dock_runtime
-                        .slots
-                        .get(&slot.id)
+                    rt_opt
                         .map(|rt| rt.status.to_dto().label().to_string())
                         .unwrap_or_else(|| "Waiting".to_string())
                 };
-                let rt_opt = self.dock_runtime.slots.get(&slot.id);
                 let active = eff.enabled
                     && slot.enabled
-                    && rt_opt.is_some_and(|rt| rt.attached_hwnd().is_some());
+                    && (rt_opt.is_some_and(|rt| rt.attached_hwnd().is_some())
+                        || rel_binding.is_some());
+                let side = match &slot.placement {
+                    crate::core::config::DockPlacement::ScreenEdge => format!("{:?}", slot.side),
+                    crate::core::config::DockPlacement::Relative {
+                        anchor, geometry, ..
+                    } => {
+                        let anchor_lbl = match anchor {
+                            crate::core::config::DockAnchorRef::App { anchor_id } => eff
+                                .app_anchors
+                                .iter()
+                                .find(|a| a.id == *anchor_id)
+                                .map(|a| a.name.clone())
+                                .unwrap_or_else(|| anchor_id.clone()),
+                            crate::core::config::DockAnchorRef::Monitor { .. } => {
+                                "Monitor".to_string()
+                            }
+                        };
+                        let geom_lbl = match geometry {
+                            crate::core::config::RelativeGeometry::Edge { side, .. } => {
+                                format!("{side:?}")
+                            }
+                            crate::core::config::RelativeGeometry::Free { .. } => {
+                                "Free".to_string()
+                            }
+                        };
+                        format!("{anchor_lbl} · {geom_lbl}")
+                    }
+                };
                 crate::core::contracts::commands::TrayDockSlotState {
                     id: slot.id.clone(),
                     name: slot.name.clone(),
-                    side: format!("{:?}", slot.side),
+                    side,
                     enabled: eff.enabled && slot.enabled,
                     status_label,
                     active,
@@ -1437,21 +1479,43 @@ impl Inner {
     /// Build the authoritative [`crate::core::contracts::dto::DockStateDto`]
     /// projecting Applied, Saved, Draft, and live runtime override/status state.
     pub fn dock_state_dto(&self) -> crate::core::contracts::dto::DockStateDto {
+        self.dock_state_dto_with_notifier(None)
+    }
+
+    /// Like [`Self::dock_state_dto`], optionally combining `zoneflow-native`'s DPI awareness
+    /// status with the worker's own status via [`Self::effective_dpi_status`].
+    pub fn dock_state_dto_with_notifier(
+        &self,
+        notifier: Option<&crate::platform::native::NativeNotifier>,
+    ) -> crate::core::contracts::dto::DockStateDto {
         use crate::core::contracts::dto::{
-            DockAppliedGlobalDto, DockSlotRuntimeDto, DockSlotStatusDto, DockStateDto,
-            WindowIdentityDto,
+            DockAnchorRuntimeDto, DockAnchorStatusDto, DockAppliedGlobalDto, DockSlotRuntimeDto,
+            DockSlotStatusDto, DockStateDto, DockWindowCandidateDto, WindowIdentityDto,
         };
         let raw = self.raw_work_area();
         let eff_area = self.effective_work_area();
         let applied_global = &self.dock_runtime.applied_dock_global;
         let eff_cfg = self.effective_runtime_dock_config();
+        let saved_cfg = self.saved_baseline_config().ok();
         let saved_slots: std::collections::HashMap<String, crate::core::config::DockSlotConfig> =
-            self.saved_baseline_config()
+            saved_cfg
+                .as_ref()
                 .map(|c| {
                     c.dock
                         .slots
-                        .into_iter()
-                        .map(|s| (s.id.clone(), s))
+                        .iter()
+                        .map(|s| (s.id.clone(), s.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+        let saved_anchors: std::collections::HashMap<String, crate::core::config::AppAnchorConfig> =
+            saved_cfg
+                .as_ref()
+                .map(|c| {
+                    c.dock
+                        .app_anchors
+                        .iter()
+                        .map(|a| (a.id.clone(), a.clone()))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1475,6 +1539,13 @@ impl Inner {
                 ordered_ids.push(id.clone());
             }
         }
+        for (id, binding) in &self.dock_runtime.relative_bindings {
+            if !binding.owner_key.is_anchor_group() && seen.insert(id.clone()) {
+                ordered_ids.push(id.clone());
+            }
+        }
+
+        let cur_epoch = self.dock_runtime.apply_epoch();
 
         let slots = ordered_ids
             .into_iter()
@@ -1483,6 +1554,12 @@ impl Inner {
                 let saved_slot = saved_slots.get(&id);
                 let applied_slot = self.dock_runtime.applied_dock_slots.get(&id);
                 let rt = self.dock_runtime.slots.get(&id);
+                let rel_binding = self.dock_runtime.relative_bindings.get(&id);
+                let in_group_tx = self
+                    .dock_runtime
+                    .active_group_transactions
+                    .values()
+                    .any(|tx| tx.participants.iter().any(|p| p.id == id));
                 let runtime_ov = self
                     .dock_runtime
                     .runtime_slot_enabled_overrides
@@ -1490,21 +1567,19 @@ impl Inner {
                     .copied();
                 let applied_enabled = applied_slot.is_some_and(|s| s.enabled);
                 let effective_enabled = eff_cfg.enabled && runtime_ov.unwrap_or(applied_enabled);
-                let status = if !effective_enabled && rt.is_none_or(|r| r.attached_hwnd().is_none())
-                {
-                    DockSlotStatusDto::Disabled
-                } else {
-                    rt.map(|r| r.status.to_dto()).unwrap_or_else(|| {
-                        if effective_enabled {
-                            DockSlotStatusDto::Watching
-                        } else {
-                            DockSlotStatusDto::Disabled
-                        }
-                    })
-                };
-                let attached_identity = rt.and_then(|r| r.attached_identity.as_ref());
-                let attached_hwnd = attached_identity.map(|i| i.hwnd);
-                let attached_exe = attached_identity.map(|i| i.exe_path_normalized.clone());
+
+                let attached_identity_ref = rt
+                    .and_then(|r| r.attached_identity.as_ref())
+                    .or_else(|| rel_binding.map(|b| &b.identity));
+                let attached_hwnd = attached_identity_ref.map(|i| i.hwnd);
+                let attached_identity = attached_identity_ref.map(|i| WindowIdentityDto {
+                    hwnd: i.hwnd,
+                    pid: i.pid,
+                    process_creation_time: i.process_creation_time,
+                    exe_path_normalized: i.exe_path_normalized.clone(),
+                    class_name: i.class_name.clone(),
+                });
+                let attached_exe = attached_identity_ref.map(|i| i.exe_path_normalized.clone());
                 let attached_title = attached_hwnd.and_then(|h| {
                     let t = crate::platform::win32::window_title(windows::Win32::Foundation::HWND(
                         h as *mut _,
@@ -1515,33 +1590,56 @@ impl Inner {
                         Some(t)
                     }
                 });
+
+                let status = if !effective_enabled && attached_hwnd.is_none() {
+                    DockSlotStatusDto::Disabled
+                } else if let Some(rb) = rel_binding {
+                    if self.dock_runtime.queue.is_quarantined(rb.hwnd) {
+                        DockSlotStatusDto::Quarantined
+                    } else if self.dock_runtime.visibility_tokens.contains_key(&id) {
+                        DockSlotStatusDto::Minimized
+                    } else {
+                        DockSlotStatusDto::Attached
+                    }
+                } else if in_group_tx {
+                    DockSlotStatusDto::RelayoutInFlight
+                } else {
+                    rt.map(|r| r.status.to_dto()).unwrap_or_else(|| {
+                        if effective_enabled {
+                            DockSlotStatusDto::Watching
+                        } else {
+                            DockSlotStatusDto::Disabled
+                        }
+                    })
+                };
+
                 let ambiguous_candidates = rt
                     .map(|r| {
                         r.ambiguous_candidates
                             .iter()
-                            .map(|id| {
+                            .map(|cid| {
                                 let title = crate::platform::win32::window_title(
-                                    windows::Win32::Foundation::HWND(id.hwnd as *mut _),
+                                    windows::Win32::Foundation::HWND(cid.hwnd as *mut _),
                                 );
-                                let already_docked_slot_id = self
-                                    .dock_ownership
-                                    .owner(id.hwnd)
-                                    .slot_id()
-                                    .map(str::to_string);
-                                crate::core::contracts::dto::DockWindowCandidateDto {
+                                let owner = self.dock_ownership.owner(cid.hwnd);
+                                DockWindowCandidateDto {
                                     identity: WindowIdentityDto {
-                                        hwnd: id.hwnd,
-                                        pid: id.pid,
-                                        process_creation_time: id.process_creation_time,
-                                        exe_path_normalized: id.exe_path_normalized.clone(),
-                                        class_name: id.class_name.clone(),
+                                        hwnd: cid.hwnd,
+                                        pid: cid.pid,
+                                        process_creation_time: cid.process_creation_time,
+                                        exe_path_normalized: cid.exe_path_normalized.clone(),
+                                        class_name: cid.class_name.clone(),
                                     },
-                                    exe_path: id.exe_path_normalized.clone(),
+                                    exe_path: cid.exe_path_normalized.clone(),
                                     title,
                                     is_elevated: false,
                                     is_minimized: false,
-                                    already_docked_slot_id,
+                                    already_docked_slot_id: owner.slot_id().map(str::to_string),
+                                    already_managed_anchor_id: owner
+                                        .anchor_id()
+                                        .map(str::to_string),
                                     matches_slot_target: true,
+                                    matches_anchor_target: false,
                                 }
                             })
                             .collect()
@@ -1549,12 +1647,25 @@ impl Inner {
                     .unwrap_or_default();
 
                 let is_saved_slot = saved_slots.contains_key(&id);
-                let cur_epoch = self.dock_runtime.apply_epoch();
                 let has_pending_apply = self
                     .dock_runtime
                     .pending_apply_slots
                     .get(&id)
                     .is_some_and(|e| e.apply_epoch > 0 && e.apply_epoch == cur_epoch);
+                let last_landed_rect = rt
+                    .and_then(|r| r.last_landed_rect.as_ref())
+                    .or_else(|| {
+                        self.dock_runtime
+                            .relative_occupancy
+                            .get(&id)
+                            .and_then(|o| o.committed_rect.as_ref())
+                    })
+                    .map(RectDto::from);
+                let resolved_monitor = self
+                    .dock_runtime
+                    .relative_slot_resolved_monitors
+                    .get(&id)
+                    .cloned();
 
                 DockSlotRuntimeDto {
                     slot_id: id,
@@ -1562,11 +1673,11 @@ impl Inner {
                     status_label: status.label().to_string(),
                     effective_enabled,
                     attached_hwnd,
+                    attached_identity,
                     attached_title,
                     attached_exe,
-                    last_landed_rect: rt
-                        .and_then(|r| r.last_landed_rect.as_ref())
-                        .map(RectDto::from),
+                    resolved_monitor,
+                    last_landed_rect,
                     last_error: rt.and_then(|r| r.last_error.clone()),
                     has_pending_apply,
                     has_unsaved_changes: draft_slot != saved_slot,
@@ -1578,17 +1689,164 @@ impl Inner {
             })
             .collect();
 
+        // Collect all App Anchor IDs in deterministic display order: Draft, Applied, runtime bindings.
+        let mut ordered_anchor_ids: Vec<String> = Vec::new();
+        let mut seen_anchors = std::collections::HashSet::new();
+        for a in &self.draft.dock.app_anchors {
+            if seen_anchors.insert(a.id.clone()) {
+                ordered_anchor_ids.push(a.id.clone());
+            }
+        }
+        for id in self.dock_runtime.applied_dock_anchors.keys() {
+            if seen_anchors.insert(id.clone()) {
+                ordered_anchor_ids.push(id.clone());
+            }
+        }
+        for (id, binding) in &self.dock_runtime.relative_bindings {
+            if binding.owner_key.is_anchor_group() && seen_anchors.insert(id.clone()) {
+                ordered_anchor_ids.push(id.clone());
+            }
+        }
+
+        let anchors: Vec<DockAnchorRuntimeDto> = ordered_anchor_ids
+            .into_iter()
+            .map(|aid| {
+                let draft_anchor = self.draft.dock.app_anchors.iter().find(|a| a.id == aid);
+                let saved_anchor = saved_anchors.get(&aid);
+                let applied_anchor = self.dock_runtime.applied_dock_anchors.get(&aid);
+                let binding = self.dock_runtime.relative_bindings.get(&aid);
+                let bound_identity = binding.map(|b| WindowIdentityDto {
+                    hwnd: b.identity.hwnd,
+                    pid: b.identity.pid,
+                    process_creation_time: b.identity.process_creation_time,
+                    exe_path_normalized: b.identity.exe_path_normalized.clone(),
+                    class_name: b.identity.class_name.clone(),
+                });
+                let bound_hwnd = binding.map(|b| b.hwnd);
+                let bound_exe = binding.map(|b| b.identity.exe_path_normalized.clone());
+                let bound_title = bound_hwnd.and_then(|h| {
+                    let t = crate::platform::win32::window_title(windows::Win32::Foundation::HWND(
+                        h as *mut _,
+                    ));
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t)
+                    }
+                });
+                let ambiguous_candidates: Vec<DockWindowCandidateDto> = self
+                    .dock_runtime
+                    .anchor_ambiguous_candidates
+                    .get(&aid)
+                    .map(|list| {
+                        list.iter()
+                            .map(|cid| {
+                                let title = crate::platform::win32::window_title(
+                                    windows::Win32::Foundation::HWND(cid.hwnd as *mut _),
+                                );
+                                let owner = self.dock_ownership.owner(cid.hwnd);
+                                DockWindowCandidateDto {
+                                    identity: WindowIdentityDto {
+                                        hwnd: cid.hwnd,
+                                        pid: cid.pid,
+                                        process_creation_time: cid.process_creation_time,
+                                        exe_path_normalized: cid.exe_path_normalized.clone(),
+                                        class_name: cid.class_name.clone(),
+                                    },
+                                    exe_path: cid.exe_path_normalized.clone(),
+                                    title,
+                                    is_elevated: false,
+                                    is_minimized: false,
+                                    already_docked_slot_id: owner.slot_id().map(str::to_string),
+                                    already_managed_anchor_id: owner
+                                        .anchor_id()
+                                        .map(str::to_string),
+                                    matches_slot_target: false,
+                                    matches_anchor_target: true,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let status = if !ambiguous_candidates.is_empty() {
+                    DockAnchorStatusDto::Ambiguous
+                } else if let Some(b) = binding {
+                    if self.dock_runtime.queue.is_quarantined(b.hwnd) {
+                        DockAnchorStatusDto::Quarantined
+                    } else if let Some(obs) = crate::platform::win32::observe_window_state(
+                        windows::Win32::Foundation::HWND(b.hwnd as *mut _),
+                    ) {
+                        if obs.is_iconic || !obs.is_visible {
+                            DockAnchorStatusDto::Hidden
+                        } else if obs.is_zoomed {
+                            DockAnchorStatusDto::Maximized
+                        } else {
+                            DockAnchorStatusDto::Bound
+                        }
+                    } else {
+                        DockAnchorStatusDto::Bound
+                    }
+                } else {
+                    DockAnchorStatusDto::Watching
+                };
+
+                let has_pending_apply = self
+                    .dock_runtime
+                    .pending_apply_anchors
+                    .get(&aid)
+                    .is_some_and(|e| e.apply_epoch > 0 && e.apply_epoch == cur_epoch);
+
+                DockAnchorRuntimeDto {
+                    anchor_id: aid.clone(),
+                    status,
+                    status_label: status.label().to_string(),
+                    bound_hwnd,
+                    bound_identity,
+                    bound_title,
+                    bound_exe,
+                    resolved_monitor: self
+                        .dock_runtime
+                        .anchor_resolved_monitors
+                        .get(&aid)
+                        .cloned(),
+                    observed_rect: self
+                        .dock_runtime
+                        .anchor_observed_rects
+                        .get(&aid)
+                        .map(RectDto::from),
+                    accepted_envelope: self
+                        .dock_runtime
+                        .make_room_accepted_envelopes
+                        .get(&aid)
+                        .map(RectDto::from),
+                    last_error: self.dock_runtime.anchor_last_errors.get(&aid).cloned(),
+                    ambiguous_candidates,
+                    has_pending_apply,
+                    has_unsaved_changes: draft_anchor != saved_anchor,
+                    has_unapplied_changes: draft_anchor != applied_anchor,
+                }
+            })
+            .collect();
+
         let pending_apply_epoch = {
             let ep = self.dock_runtime.apply_epoch();
             if ep > 0
                 && (!self.dock_runtime.pending_apply_slots.is_empty()
-                    || !self.dock_runtime.pending_apply_removals.is_empty())
+                    || !self.dock_runtime.pending_apply_removals.is_empty()
+                    || !self.dock_runtime.pending_apply_anchors.is_empty()
+                    || !self.dock_runtime.pending_apply_anchor_removals.is_empty())
             {
                 Some(ep)
             } else {
                 None
             }
         };
+
+        let dpi_awareness_verified = notifier.map_or_else(
+            || self.dpi_awareness.is_verified(),
+            |n| self.effective_dpi_status(n).is_verified(),
+        );
 
         DockStateDto {
             applied_global: DockAppliedGlobalDto {
@@ -1599,8 +1857,13 @@ impl Inner {
             },
             applied_slots: self.dock_runtime.applied_dock_slots.clone(),
             applied_anchors: self.dock_runtime.applied_dock_anchors.clone(),
-            dpi_awareness_verified: self.dpi_awareness.is_verified(),
+            dpi_awareness_verified,
             wts_registration_degraded: self.dock_runtime.wts_session_notification_degraded,
+            future_schema_readonly: self.draft.future_schema_readonly,
+            system_suspended: self.dock_runtime.system_suspended,
+            session_locked: self.dock_runtime.session_locked,
+            topology_settling: self.dock_runtime.topology_settling.is_some(),
+            topology_gen: self.dock_runtime.topology_gen,
             runtime_enabled_override: self.dock_runtime.runtime_enabled_override,
             runtime_slot_enabled_overrides: self
                 .dock_runtime
@@ -1615,6 +1878,7 @@ impl Inner {
             work_area_constrained_by_quarantine: !self.dock_runtime.occupied_exclusions.is_empty(),
             pending_apply_epoch,
             slots,
+            anchors,
         }
     }
 
@@ -1821,6 +2085,18 @@ impl Inner {
         hotkey_failures: &HotkeyFailures,
         auto_start_registered: bool,
     ) -> StateSnapshot {
+        self.state_snapshot_with_notifier(work_area, hotkey_failures, auto_start_registered, None)
+    }
+
+    /// Like [`Self::state_snapshot`], optionally passing `NativeNotifier` so `dock.dpi_awareness_verified`
+    /// reflects the combined worker + native Per-Monitor V2 verification status.
+    pub fn state_snapshot_with_notifier(
+        &self,
+        work_area: RectDto,
+        hotkey_failures: &HotkeyFailures,
+        auto_start_registered: bool,
+        notifier: Option<&crate::platform::native::NativeNotifier>,
+    ) -> StateSnapshot {
         let profiles: Vec<ProfileSummary> = self
             .draft
             .profiles
@@ -1877,7 +2153,7 @@ impl Inner {
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
             draft_rev: self.draft_rev,
-            dock: self.dock_state_dto(),
+            dock: self.dock_state_dto_with_notifier(notifier),
         }
     }
 

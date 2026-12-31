@@ -8911,6 +8911,7 @@ fn reaudit_m3_ambiguity_resolution_prioritizes_new_ambiguous_target_over_stale_a
         let list_val = handle(
             CommandPayload::DockListWindows {
                 slot_id: Some(new_slot.id.clone()),
+                anchor_id: None,
             },
             &mut inner,
             &mut ctx,
@@ -9081,6 +9082,7 @@ fn reaudit17e_dock_list_windows_uses_authoritative_runtime_target_not_unsaved_dr
     let list_rt = handle(
         CommandPayload::DockListWindows {
             slot_id: Some(applied_slot.id.clone()),
+            anchor_id: None,
         },
         &mut inner,
         &mut ctx,
@@ -9104,6 +9106,7 @@ fn reaudit17e_dock_list_windows_uses_authoritative_runtime_target_not_unsaved_dr
     let list_draft_only = handle(
         CommandPayload::DockListWindows {
             slot_id: Some(draft_only_slot.id.clone()),
+            anchor_id: None,
         },
         &mut inner,
         &mut ctx,
@@ -9140,6 +9143,7 @@ fn reaudit17e_dock_list_windows_uses_authoritative_runtime_target_not_unsaved_dr
     let list_flipped = handle(
         CommandPayload::DockListWindows {
             slot_id: Some(applied_slot.id.clone()),
+            anchor_id: None,
         },
         &mut inner,
         &mut ctx,
@@ -12736,4 +12740,989 @@ fn m2_reaudit3_p1_recovered_relative_drag_end_stages_and_commits_learned_geometr
         } => assert_eq!(px, 440),
         other => panic!("expected committed 440px learned geometry, got {other:?}"),
     }
+}
+
+// =========================================================================
+// Stage 2 M3-A: Backend, Runtime Parity & Contract Readiness Regressions
+// =========================================================================
+
+#[test]
+fn m3a_manual_identity_retention_survives_ambiguity_and_temporary_query_failure() {
+    use crate::api::commands::{
+        resolve_relative_window_with_manual_retention, RelativeWindowResolution,
+    };
+    use crate::api::dock::group_tx::{PreTxWindowState, ResolvedRelativeWindow};
+    use crate::core::config::{
+        AppAnchorConfig, DockAnchorTargetSpec, DockConfig, DockSlotConfig, DockTargetSpec,
+    };
+    use crate::core::engine_core::CandidateWindow;
+    use crate::platform::win32::IdentityVerification;
+
+    let cand1 = CandidateWindow {
+        hwnd: 0x3101,
+        pid: 3101,
+        title: "Companion One".into(),
+        class: "CompWnd".into(),
+        process_path: r"C:\Apps\Companion.exe".into(),
+        rect: Rect {
+            x: 100,
+            y: 100,
+            w: 300,
+            h: 600,
+        },
+    };
+    let cand2 = CandidateWindow {
+        hwnd: 0x3102,
+        pid: 3102,
+        title: "Companion Two".into(),
+        class: "CompWnd".into(),
+        process_path: r"C:\Apps\Companion.exe".into(),
+        rect: Rect {
+            x: 420,
+            y: 100,
+            w: 300,
+            h: 600,
+        },
+    };
+    let id1 = WindowIdentity {
+        hwnd: 0x3101,
+        pid: 3101,
+        process_creation_time: 1001,
+        exe_path_normalized: r"c:\apps\companion.exe".into(),
+        class_name: "CompWnd".into(),
+    };
+    let id2 = WindowIdentity {
+        hwnd: 0x3102,
+        pid: 3102,
+        process_creation_time: 1002,
+        exe_path_normalized: r"c:\apps\companion.exe".into(),
+        class_name: "CompWnd".into(),
+    };
+    let candidates = vec![cand1.clone(), cand2.clone()];
+
+    let build_resolved = |c: &CandidateWindow| {
+        let identity = if c.hwnd == 0x3101 {
+            id1.clone()
+        } else {
+            id2.clone()
+        };
+        Some(ResolvedRelativeWindow {
+            identity,
+            identity_epoch: 0,
+            current_rect: c.rect,
+            origin_monitor: Some(r"\\.\DISPLAY1".into()),
+            pre_tx_state: PreTxWindowState::default(),
+            original_state: None,
+        })
+    };
+    let build_ambig = |c: &CandidateWindow| {
+        Some(if c.hwnd == 0x3101 {
+            id1.clone()
+        } else {
+            id2.clone()
+        })
+    };
+
+    // 1. No retained manual identity + 2 live matches -> Ambiguous with both candidates.
+    let mut manual: Option<WindowIdentity> = None;
+    let res1 = resolve_relative_window_with_manual_retention(
+        &candidates,
+        &mut manual,
+        r"C:\Apps\Companion.exe",
+        None,
+        None,
+        |_| IdentityVerification::Match,
+        build_resolved,
+        build_ambig,
+    );
+    match res1 {
+        RelativeWindowResolution::Ambiguous(list) => assert_eq!(list.len(), 2),
+        other => panic!("expected Ambiguous with 2 candidates, got {other:?}"),
+    }
+
+    // 2. Retained manual identity selecting cand2 -> Resolved(cand2) despite 2 live matches.
+    let mut manual = Some(id2.clone());
+    let res2 = resolve_relative_window_with_manual_retention(
+        &candidates,
+        &mut manual,
+        r"C:\Apps\Companion.exe",
+        None,
+        None,
+        |_| IdentityVerification::Match,
+        build_resolved,
+        build_ambig,
+    );
+    match res2 {
+        RelativeWindowResolution::Resolved(win) => assert_eq!(win.identity, id2),
+        other => panic!("expected Resolved(cand2), got {other:?}"),
+    }
+    assert_eq!(manual.as_ref(), Some(&id2));
+
+    // 3. Temporary QueryFailure MUST retain manual identity (never evict on transient error).
+    let res3 = resolve_relative_window_with_manual_retention(
+        &candidates,
+        &mut manual,
+        r"C:\Apps\Companion.exe",
+        None,
+        None,
+        |_| IdentityVerification::QueryFailure,
+        build_resolved,
+        build_ambig,
+    );
+    assert!(
+        matches!(res3, RelativeWindowResolution::NotReady),
+        "QueryFailure must pause resolution cleanly without falling back to Ambiguous"
+    );
+    assert_eq!(
+        manual.as_ref(),
+        Some(&id2),
+        "manual identity MUST be retained across temporary QueryFailure"
+    );
+
+    // 4. ConfirmedGoneOrReplaced clears manual identity and falls back to normal matching.
+    let res4 = resolve_relative_window_with_manual_retention(
+        &candidates,
+        &mut manual,
+        r"C:\Apps\Companion.exe",
+        None,
+        None,
+        |_| IdentityVerification::ConfirmedGoneOrReplaced,
+        build_resolved,
+        build_ambig,
+    );
+    assert!(
+        manual.is_none(),
+        "ConfirmedGoneOrReplaced must clear stale manual identity"
+    );
+    assert!(matches!(res4, RelativeWindowResolution::Ambiguous(ref l) if l.len() == 2));
+
+    // 5. prune_manual_identities_for_config clears entries whose matcher changed or was removed,
+    //    while preserving entries whose matcher is unchanged.
+    let mut runtime = DockRuntime::default();
+    let slot_target_a = DockTargetSpec {
+        exe_path: r"C:\Apps\Companion.exe".into(),
+        ..Default::default()
+    };
+    let anchor_target_a = DockAnchorTargetSpec {
+        exe_path: r"C:\Apps\Host.exe".into(),
+        ..Default::default()
+    };
+    runtime
+        .manual_relative_companion_identities
+        .insert("slot-keep".into(), (slot_target_a.clone(), id1.clone()));
+    runtime
+        .manual_relative_companion_identities
+        .insert("slot-changed".into(), (slot_target_a.clone(), id2.clone()));
+    runtime
+        .manual_anchor_identities
+        .insert("anchor-keep".into(), (anchor_target_a.clone(), id1.clone()));
+    runtime.manual_anchor_identities.insert(
+        "anchor-removed".into(),
+        (anchor_target_a.clone(), id2.clone()),
+    );
+
+    let next_cfg = DockConfig {
+        enabled: true,
+        app_anchors: vec![AppAnchorConfig {
+            id: "anchor-keep".into(),
+            matcher: anchor_target_a,
+            ..Default::default()
+        }],
+        slots: vec![
+            DockSlotConfig {
+                id: "slot-keep".into(),
+                target: slot_target_a,
+                placement: crate::core::config::DockPlacement::Relative {
+                    anchor: crate::core::config::DockAnchorRef::App {
+                        anchor_id: "anchor-keep".into(),
+                    },
+                    geometry: crate::core::config::RelativeGeometry::Edge {
+                        side: DockSide::Right,
+                        relation: crate::core::config::EdgeRelation::Outside,
+                        thickness: crate::core::config::DockLength::Px(300),
+                        span: crate::core::config::EdgeSpan::Stretch,
+                        alignment: crate::core::config::EdgeAlignment::Start,
+                        along_offset: crate::core::config::DockOffset::Px(0),
+                        gap: crate::core::config::DockLength::Px(0),
+                    },
+                    destination: crate::core::config::RelativeDestination::AnchorMonitor,
+                    hide_with_target: false,
+                    on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::KeepDocked,
+                    min_width_px: 120,
+                    min_height_px: 120,
+                },
+                ..Default::default()
+            },
+            DockSlotConfig {
+                id: "slot-changed".into(),
+                target: DockTargetSpec {
+                    exe_path: r"C:\Apps\Other.exe".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    runtime.prune_manual_identities_for_config(&next_cfg);
+    assert!(runtime
+        .manual_relative_companion_identities
+        .contains_key("slot-keep"));
+    assert!(!runtime
+        .manual_relative_companion_identities
+        .contains_key("slot-changed"));
+    assert!(runtime.manual_anchor_identities.contains_key("anchor-keep"));
+    assert!(!runtime
+        .manual_anchor_identities
+        .contains_key("anchor-removed"));
+}
+
+#[test]
+fn m3a_dock_state_dto_projects_anchors_unified_relative_slots_and_runtime_flags() {
+    use crate::api::dock::group_tx::{
+        PendingApplyAnchor, RelativeOccupancyEntry, TopologySettleReason, TopologySettleState,
+    };
+    use crate::api::state::Inner;
+    use crate::core::config::{
+        default_config, AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, DockAnchorRef,
+        DockAnchorTargetSpec, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        DockTargetSpec, EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination,
+        RelativeGeometry,
+    };
+    use crate::core::contracts::dto::{DockAnchorStatusDto, DockSlotStatusDto};
+    use crate::core::dock::DockOwnerKey;
+
+    let mut cfg = default_config();
+    cfg.dock.enabled = true;
+    let anchor = AppAnchorConfig {
+        id: "anchor-1".into(),
+        name: "Browser".into(),
+        mode: AppAnchorMode::MakeRoom,
+        matcher: DockAnchorTargetSpec {
+            exe_path: r"C:\Apps\Browser.exe".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let rel_slot = DockSlotConfig {
+        id: "rel-1".into(),
+        name: "Notes".into(),
+        enabled: true,
+        target: DockTargetSpec {
+            exe_path: r"C:\Apps\Notes.exe".into(),
+            ..Default::default()
+        },
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anchor-1".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(320),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            hide_with_target: true,
+            on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+            min_width_px: 200,
+            min_height_px: 120,
+        },
+        ..Default::default()
+    };
+    cfg.dock.app_anchors.push(anchor.clone());
+    cfg.dock.slots.push(rel_slot.clone());
+
+    let mut inner = Inner::new(cfg.clone());
+    inner.dock_runtime.applied_dock_global.enabled = true;
+    inner
+        .dock_runtime
+        .applied_dock_anchors
+        .insert(anchor.id.clone(), anchor.clone());
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert(rel_slot.id.clone(), rel_slot.clone());
+
+    let anchor_id = test_identity(0x4101, 4101);
+    let comp_id = test_identity(0x4102, 4102);
+    inner.dock_runtime.relative_bindings.insert(
+        "anchor-1".into(),
+        super::RelativeBinding {
+            owner_key: DockOwnerKey::AnchorGroup("anchor-1".into()),
+            hwnd: anchor_id.hwnd,
+            identity: anchor_id.clone(),
+            identity_epoch: 11,
+        },
+    );
+    inner.dock_runtime.relative_bindings.insert(
+        "rel-1".into(),
+        super::RelativeBinding {
+            owner_key: DockOwnerKey::Slot("rel-1".into()),
+            hwnd: comp_id.hwnd,
+            identity: comp_id.clone(),
+            identity_epoch: 12,
+        },
+    );
+    inner.dock_runtime.anchor_observed_rects.insert(
+        "anchor-1".into(),
+        Rect {
+            x: 0,
+            y: 0,
+            w: 1200,
+            h: 900,
+        },
+    );
+    inner
+        .dock_runtime
+        .anchor_resolved_monitors
+        .insert("anchor-1".into(), r"\\.\DISPLAY1".into());
+    inner
+        .dock_runtime
+        .relative_slot_resolved_monitors
+        .insert("rel-1".into(), r"\\.\DISPLAY1".into());
+    inner.dock_runtime.relative_occupancy.insert(
+        "rel-1".into(),
+        RelativeOccupancyEntry::committed(
+            "rel-1",
+            Rect {
+                x: 1200,
+                y: 0,
+                w: 320,
+                h: 900,
+            },
+            false,
+            true,
+        ),
+    );
+    inner.dock_runtime.topology_gen = 7;
+    inner.dock_runtime.system_suspended = true;
+    inner.dock_runtime.session_locked = true;
+    inner.dock_runtime.topology_settling = Some(TopologySettleState::arm(
+        Instant::now(),
+        TopologySettleReason::DisplayChange,
+    ));
+    let ep = inner.dock_runtime.bump_apply_epoch();
+    inner.dock_runtime.pending_apply_anchors.insert(
+        "anchor-1".into(),
+        PendingApplyAnchor {
+            apply_epoch: ep,
+            originating_tx_id: 99,
+            config: anchor.clone(),
+        },
+    );
+    inner.draft.future_schema_readonly = true;
+
+    let dto = inner.dock_state_dto();
+    assert_eq!(dto.topology_gen, 7);
+    assert!(dto.future_schema_readonly);
+    assert!(dto.system_suspended);
+    assert!(dto.session_locked);
+    assert!(dto.topology_settling);
+    assert_eq!(dto.pending_apply_epoch, Some(ep));
+
+    assert_eq!(dto.anchors.len(), 1);
+    let a_dto = &dto.anchors[0];
+    assert_eq!(a_dto.anchor_id, "anchor-1");
+    assert_eq!(a_dto.status, DockAnchorStatusDto::Bound);
+    assert_eq!(a_dto.bound_hwnd, Some(anchor_id.hwnd));
+    assert_eq!(
+        a_dto.bound_identity.as_ref().map(|i| i.hwnd),
+        Some(anchor_id.hwnd)
+    );
+    assert_eq!(a_dto.resolved_monitor.as_deref(), Some(r"\\.\DISPLAY1"));
+    assert_eq!(a_dto.observed_rect.map(|r| r.w), Some(1200));
+    assert!(a_dto.has_pending_apply);
+
+    assert_eq!(dto.slots.len(), 1);
+    let s_dto = &dto.slots[0];
+    assert_eq!(s_dto.slot_id, "rel-1");
+    assert_eq!(s_dto.status, DockSlotStatusDto::Attached);
+    assert_eq!(s_dto.attached_hwnd, Some(comp_id.hwnd));
+    assert_eq!(
+        s_dto.attached_identity.as_ref().map(|i| i.pid),
+        Some(comp_id.pid)
+    );
+    assert_eq!(s_dto.resolved_monitor.as_deref(), Some(r"\\.\DISPLAY1"));
+    assert_eq!(s_dto.last_landed_rect.map(|r| r.w), Some(320));
+
+    // Tray menu state reflects live Relative binding.
+    let tray = inner.tray_menu_state();
+    assert_eq!(tray.dock_slots.len(), 1);
+    assert!(tray.dock_slots[0].active);
+    assert_eq!(tray.dock_slots[0].status_label, "Docked");
+}
+
+#[test]
+fn m3a_relative_drag_to_undock_and_single_edge_resize_parity() {
+    use crate::api::dock::events::{
+        stage_relative_drag_completion_with_undock, RelativeDragOutcome,
+    };
+    use crate::api::dock::group_tx::RelativeOccupancyEntry;
+    use crate::core::config::{
+        AnchorMaximizePolicy, DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement,
+        DockSlotConfig, DockTargetSpec, EdgeAlignment, EdgeRelation, EdgeSpan, MonitorSelector,
+        RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::{DockOwnerKey, MonitorInfo, ObservedWindowState};
+
+    let mut runtime = DockRuntime::default();
+    let mut ownership = DockOwnershipRegistry::new();
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        is_primary: true,
+        work_area: RAW_1080P,
+        monitor_rect: RAW_1080P,
+    }];
+
+    let mut slot = DockSlotConfig {
+        id: "rel-drag".into(),
+        enabled: true,
+        drag_to_undock: true,
+        always_on_top: true,
+        remember_floating_rect: true,
+        target: DockTargetSpec {
+            exe_path: r"C:\Apps\Notes.exe".into(),
+            ..Default::default()
+        },
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor {
+                selector: MonitorSelector::Primary,
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::KeepDocked,
+            min_width_px: 200,
+            min_height_px: 120,
+        },
+        ..Default::default()
+    };
+    let mut cfg = DockConfig {
+        enabled: true,
+        drag_undock_threshold_px: 40,
+        slots: vec![slot.clone()],
+        ..Default::default()
+    };
+
+    let hwnd = 0x5201;
+    let id = test_identity(hwnd, 5201);
+    let ep = runtime.next_identity_epoch();
+    let committed = Rect {
+        x: 1620,
+        y: 0,
+        w: 300,
+        h: 1040,
+    };
+    let _ = ownership.claim_tentative(hwnd, "rel-drag", false);
+    runtime.relative_bindings.insert(
+        "rel-drag".into(),
+        super::RelativeBinding {
+            owner_key: DockOwnerKey::Slot("rel-drag".into()),
+            hwnd,
+            identity: id.clone(),
+            identity_epoch: ep,
+        },
+    );
+    runtime.relative_occupancy.insert(
+        "rel-drag".into(),
+        RelativeOccupancyEntry::committed("rel-drag", committed, false, true),
+    );
+    runtime
+        .manual_relative_companion_identities
+        .insert("rel-drag".into(), (slot.target.clone(), id.clone()));
+
+    // 1. Single-edge resize (left edge moves by 80px, right edge stays at 1920) -> NOT undocked.
+    let resized = Rect {
+        x: 1540,
+        y: 0,
+        w: 380,
+        h: 1040,
+    };
+    let out_resize = stage_relative_drag_completion_with_undock(
+        &mut runtime,
+        Some(&mut ownership),
+        &cfg,
+        RAW_1080P,
+        hwnd,
+        ep,
+        |_| {
+            Some(ObservedWindowState {
+                visible: resized,
+                is_iconic: false,
+                is_visible: true,
+                is_zoomed: false,
+                is_topmost: true,
+            })
+        },
+        |_| IdentityVerification::Match,
+        || monitors.clone(),
+        |_| Some(r"\\.\DISPLAY1".into()),
+    );
+    assert_eq!(out_resize, RelativeDragOutcome::Relayout);
+    assert!(runtime.relative_bindings.contains_key("rel-drag"));
+
+    // 2. Drag-away with drag_to_undock=false -> Relayout (snaps back, stays bound).
+    slot.drag_to_undock = false;
+    cfg.slots[0] = slot.clone();
+    let dragged = Rect {
+        x: 700,
+        y: 200,
+        w: 300,
+        h: 700,
+    };
+    let out_no_undock = stage_relative_drag_completion_with_undock(
+        &mut runtime,
+        Some(&mut ownership),
+        &cfg,
+        RAW_1080P,
+        hwnd,
+        ep,
+        |_| {
+            Some(ObservedWindowState {
+                visible: dragged,
+                is_iconic: false,
+                is_visible: true,
+                is_zoomed: false,
+                is_topmost: true,
+            })
+        },
+        |_| IdentityVerification::Match,
+        || monitors.clone(),
+        |_| Some(r"\\.\DISPLAY1".into()),
+    );
+    assert_eq!(out_no_undock, RelativeDragOutcome::Relayout);
+    assert!(runtime.relative_bindings.contains_key("rel-drag"));
+
+    // 3. Drag-away with drag_to_undock=true -> Undocked, topmost clear queued, ownership released,
+    //    auto_reattach_suppressed latched, manual identity cleared, save_floating_rect=true.
+    slot.drag_to_undock = true;
+    cfg.slots[0] = slot;
+    let out_undock = stage_relative_drag_completion_with_undock(
+        &mut runtime,
+        Some(&mut ownership),
+        &cfg,
+        RAW_1080P,
+        hwnd,
+        ep,
+        |_| {
+            Some(ObservedWindowState {
+                visible: dragged,
+                is_iconic: false,
+                is_visible: true,
+                is_zoomed: false,
+                is_topmost: true,
+            })
+        },
+        |_| IdentityVerification::Match,
+        || monitors.clone(),
+        |_| Some(r"\\.\DISPLAY1".into()),
+    );
+    assert_eq!(
+        out_undock,
+        RelativeDragOutcome::Undocked {
+            slot_id: "rel-drag".into(),
+            floating_rect: dragged,
+            save_floating_rect: true,
+        }
+    );
+    assert!(!runtime.relative_bindings.contains_key("rel-drag"));
+    assert!(runtime.pending_topmost_clears.contains(&hwnd));
+    assert!(runtime.slots["rel-drag"].auto_reattach_suppressed);
+    assert!(!runtime
+        .manual_relative_companion_identities
+        .contains_key("rel-drag"));
+    assert!(!ownership.is_dock_protected(hwnd));
+}
+
+#[test]
+fn m3a_detach_relative_binding_honors_saved_floating_rect_and_clears_manual_identity() {
+    use crate::api::dock::coordinator::detach_relative_binding_with_restore_rect;
+    use crate::core::config::DockTargetSpec;
+    use crate::core::dock::DockOwnerKey;
+
+    let mut runtime = DockRuntime::default();
+    let mut ownership = DockOwnershipRegistry::new();
+    let now = Instant::now();
+
+    let hwnd = 0x5301;
+    let id = test_identity(hwnd, 5301);
+    let ep = runtime.next_identity_epoch();
+    let orig_rect = Rect {
+        x: 50,
+        y: 50,
+        w: 400,
+        h: 400,
+    };
+    let current_docked = Rect {
+        x: 1620,
+        y: 0,
+        w: 300,
+        h: 1040,
+    };
+    let saved_floating = Rect {
+        x: 600,
+        y: 250,
+        w: 500,
+        h: 600,
+    };
+    runtime.capture_original_state_once(
+        hwnd,
+        ep,
+        crate::platform::win32::OriginalWindowState {
+            placement: Default::default(),
+            visible_rect: orig_rect,
+            was_zoomed: false,
+            was_iconic: false,
+            was_topmost: false,
+        },
+    );
+    let _ = ownership.claim_tentative(hwnd, "rel-float", false);
+    runtime.relative_bindings.insert(
+        "rel-float".into(),
+        super::RelativeBinding {
+            owner_key: DockOwnerKey::Slot("rel-float".into()),
+            hwnd,
+            identity: id.clone(),
+            identity_epoch: ep,
+        },
+    );
+    runtime
+        .manual_relative_companion_identities
+        .insert("rel-float".into(), (DockTargetSpec::default(), id.clone()));
+
+    let mv = detach_relative_binding_with_restore_rect(
+        &mut runtime,
+        &mut ownership,
+        "rel-float",
+        current_docked,
+        Some(saved_floating),
+        1,
+        |_| IdentityVerification::Match,
+        now,
+    )
+    .expect("expected restore move");
+    assert_eq!(mv.hwnd, hwnd);
+    assert_eq!(
+        mv.desired_visible, saved_floating,
+        "saved_floating_rect override must take precedence over original_state.visible_rect"
+    );
+    // Relative binding stays live until the DetachRestore move settles (ownership safety).
+    assert!(runtime.relative_bindings.contains_key("rel-float"));
+
+    // GoneOrReplaced path removes both relative_bindings and manual_relative_companion_identities.
+    let mut rt_gone = DockRuntime::default();
+    let mut own_gone = DockOwnershipRegistry::new();
+    let ep_gone = rt_gone.next_identity_epoch();
+    let _ = own_gone.claim_tentative(hwnd, "rel-gone", false);
+    rt_gone.relative_bindings.insert(
+        "rel-gone".into(),
+        super::RelativeBinding {
+            owner_key: DockOwnerKey::Slot("rel-gone".into()),
+            hwnd,
+            identity: id.clone(),
+            identity_epoch: ep_gone,
+        },
+    );
+    rt_gone
+        .manual_relative_companion_identities
+        .insert("rel-gone".into(), (DockTargetSpec::default(), id));
+    let mv_gone = detach_relative_binding_with_restore_rect(
+        &mut rt_gone,
+        &mut own_gone,
+        "rel-gone",
+        current_docked,
+        Some(saved_floating),
+        1,
+        |_| IdentityVerification::ConfirmedGoneOrReplaced,
+        now,
+    );
+    assert!(mv_gone.is_none());
+    assert!(!rt_gone.relative_bindings.contains_key("rel-gone"));
+    assert!(!rt_gone
+        .manual_relative_companion_identities
+        .contains_key("rel-gone"));
+}
+
+#[test]
+fn m3a_allow_min_size_expand_bounded_and_non_overlapping_acceptance() {
+    use crate::api::dock::group_tx::{
+        ActiveGroupTransaction, GroupParticipantRole, GroupParticipantSpec, GroupTxKey,
+        GroupTxStepOutcome, PreTxWindowState,
+    };
+    use crate::core::dock::MoveCompletion;
+
+    let now = Instant::now();
+    let work_area = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    let p_target = GroupParticipantSpec {
+        id: "s1".into(),
+        role: GroupParticipantRole::Companion {
+            slot_id: "s1".into(),
+            allow_overlap: false,
+        },
+        hwnd: 0x6101,
+        identity: test_identity(0x6101, 6101),
+        identity_epoch: 1,
+        pre_tx_rect: Rect {
+            x: 800,
+            y: 100,
+            w: 300,
+            h: 600,
+        },
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
+        pre_tx_accepted_envelope: None,
+        target_rect: Rect {
+            x: 1620,
+            y: 0,
+            w: 300,
+            h: 1040,
+        },
+        expected_topmost: None,
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+    let p_sibling = GroupParticipantSpec {
+        id: "s2".into(),
+        role: GroupParticipantRole::Companion {
+            slot_id: "s2".into(),
+            allow_overlap: false,
+        },
+        hwnd: 0x6102,
+        identity: test_identity(0x6102, 6102),
+        identity_epoch: 2,
+        pre_tx_rect: Rect {
+            x: 400,
+            y: 100,
+            w: 300,
+            h: 600,
+        },
+        pre_tx_state: PreTxWindowState::default(),
+        original_state: None,
+        pre_tx_accepted_envelope: None,
+        target_rect: Rect {
+            x: 0,
+            y: 0,
+            w: 300,
+            h: 1040,
+        },
+        expected_topmost: None,
+        cross_monitor: false,
+        on_primary_monitor: true,
+    };
+
+    // 1. Bounded non-overlapping expansion (300px -> 360px within 1920px monitor) -> accepted.
+    let mut rt_ok = DockRuntime::default();
+    let mut own_ok = DockOwnershipRegistry::new();
+    let key_ok = GroupTxKey {
+        group_id: "grp-ok".into(),
+        layout_generation: 0,
+        topology_gen: 0,
+        apply_epoch: 0,
+    };
+    let (tx_ok, moves_ok) = ActiveGroupTransaction::start(
+        &mut rt_ok,
+        &mut own_ok,
+        key_ok,
+        vec![p_target.clone(), p_sibling.clone()],
+        &[],
+        &[],
+        None,
+        None,
+        |_| IdentityVerification::Match,
+        now,
+    )
+    .expect("start tx_ok");
+    let mut bounds = HashMap::new();
+    bounds.insert("s1".into(), work_area);
+    let mut tx_ok = tx_ok.with_allow_min_size_expand(bounds.clone());
+    let mv_s1 = moves_ok.iter().find(|m| m.hwnd == 0x6101).unwrap();
+    let expanded = Rect {
+        x: 1560,
+        y: 0,
+        w: 360,
+        h: 1040,
+    };
+    let _ = rt_ok.queue.finish_active(
+        mv_s1.hwnd,
+        mv_s1.tx_id,
+        MoveCompletion::Settled,
+        expanded,
+        now,
+    );
+    let out_ok = tx_ok.record_settled(
+        &mut rt_ok,
+        &mut own_ok,
+        mv_s1.hwnd,
+        mv_s1.tx_id,
+        expanded,
+        true,
+        |_| IdentityVerification::Match,
+        |_| None,
+        now,
+    );
+    assert!(matches!(
+        out_ok,
+        GroupTxStepOutcome::InProgress {
+            remaining_in_wave: 1
+        }
+    ));
+    assert_eq!(tx_ok.participants[0].target_rect, expanded);
+
+    // 2. Out-of-bounds clamped expansion (exceeds monitor right edge 1920) -> Draining/Rollback.
+    let mut rt_oob = DockRuntime::default();
+    let mut own_oob = DockOwnershipRegistry::new();
+    let key_oob = GroupTxKey {
+        group_id: "grp-oob".into(),
+        layout_generation: 0,
+        topology_gen: 0,
+        apply_epoch: 0,
+    };
+    let (tx_oob, moves_oob) = ActiveGroupTransaction::start(
+        &mut rt_oob,
+        &mut own_oob,
+        key_oob,
+        vec![p_target, p_sibling],
+        &[],
+        &[],
+        None,
+        None,
+        |_| IdentityVerification::Match,
+        now,
+    )
+    .expect("start tx_oob");
+    let mut tx_oob = tx_oob.with_allow_min_size_expand(bounds);
+    let mv_s1_oob = moves_oob.iter().find(|m| m.hwnd == 0x6101).unwrap();
+    let oob_rect = Rect {
+        x: 1620,
+        y: 0,
+        w: 400,
+        h: 1040,
+    };
+    let _ = rt_oob.queue.finish_active(
+        mv_s1_oob.hwnd,
+        mv_s1_oob.tx_id,
+        MoveCompletion::Settled,
+        oob_rect,
+        now,
+    );
+    let out_oob = tx_oob.record_settled(
+        &mut rt_oob,
+        &mut own_oob,
+        mv_s1_oob.hwnd,
+        mv_s1_oob.tx_id,
+        oob_rect,
+        true,
+        |_| IdentityVerification::Match,
+        |_| None,
+        now,
+    );
+    assert!(
+        matches!(
+            out_oob,
+            GroupTxStepOutcome::DrainingForRollback { .. }
+                | GroupTxStepOutcome::RollbackDispatched { .. }
+                | GroupTxStepOutcome::RolledBack { .. }
+        ),
+        "out-of-bounds clamped expansion must trigger rollback, got {out_oob:?}"
+    );
+}
+
+#[test]
+fn m3a_slot_reorder_expected_draft_rev_and_toggle_all_clears_anchor_removals() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::dock::group_tx::PendingApplyAnchorRemoval;
+    use crate::api::state::Inner;
+    use crate::core::config::{default_config, DockSlotConfig};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let mut cfg = default_config();
+    cfg.dock.enabled = false;
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "s1".into(),
+        ..Default::default()
+    });
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "s2".into(),
+        ..Default::default()
+    });
+    let mut inner = Inner::new(cfg);
+
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    // 1. Stale expected_draft_rev is rejected without mutating order.
+    let stale_err = handle(
+        CommandPayload::DockSlotReorder {
+            ordered_ids: vec!["s2".into(), "s1".into()],
+            expected_draft_rev: Some(inner.draft_rev() + 99),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(stale_err.is_err());
+    assert_eq!(inner.draft.dock.slots[0].id, "s1");
+
+    // 2. Matching expected_draft_rev succeeds.
+    let current_rev = inner.draft_rev();
+    handle(
+        CommandPayload::DockSlotReorder {
+            ordered_ids: vec!["s2".into(), "s1".into()],
+            expected_draft_rev: Some(current_rev),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("matching expected_draft_rev should succeed");
+    assert_eq!(inner.draft.dock.slots[0].id, "s2");
+    assert_eq!(inner.draft.dock.slots[1].id, "s1");
+
+    // 3. DockToggleAll toggling on clears pending_apply_anchor_removals.
+    inner.dock_runtime.pending_apply_anchor_removals.insert(
+        "anchor-old".into(),
+        PendingApplyAnchorRemoval {
+            apply_epoch: 2,
+            originating_tx_id: 42,
+        },
+    );
+    inner.dock_runtime.applied_dock_global.enabled = false;
+    handle(CommandPayload::DockToggleAll, &mut inner, &mut ctx).expect("DockToggleAll on");
+    assert_eq!(inner.dock_runtime.runtime_enabled_override, Some(true));
+    assert!(
+        inner.dock_runtime.pending_apply_anchor_removals.is_empty(),
+        "toggling docks on must clear stale pending_apply_anchor_removals"
+    );
 }

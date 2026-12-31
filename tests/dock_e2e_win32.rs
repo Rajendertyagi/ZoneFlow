@@ -895,6 +895,7 @@ fn e2e_ambiguity_manual_attach_and_runtime_toggle_isolation() {
     let list_val = worker
         .send(CommandPayload::DockListWindows {
             slot_id: Some("amb1".into()),
+            anchor_id: None,
         })
         .expect("DockListWindows");
     let candidates: Vec<DockWindowCandidateDto> =

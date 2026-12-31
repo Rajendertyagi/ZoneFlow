@@ -399,6 +399,11 @@ pub struct ActiveGroupTransaction {
     /// reaches `GroupTxPhase::Committed`, and discarded on rollback/abort without touching newer
     /// staged entries in `runtime.pending_relative_geometry_saves`).
     pub proposed_relative_geometry_saves: HashMap<String, crate::core::config::RelativeGeometry>,
+    /// Per-participant monitor work-area bounds for `allow_min_size_expand` companions.
+    /// When a companion settles clamped due to its own minimum window size, it is accepted
+    /// only if it stays within bounds and does not overlap any non-overlap-permitted sibling
+    /// or committed relative occupancy.
+    pub allow_min_size_expand_bounds: HashMap<String, Rect>,
 }
 
 impl ActiveGroupTransaction {
@@ -557,6 +562,7 @@ impl ActiveGroupTransaction {
             observe_anchor_tx_id: 0,
             stale_generation_aborted: false,
             proposed_relative_geometry_saves: HashMap::new(),
+            allow_min_size_expand_bounds: HashMap::new(),
         };
         let dispatched = tx.dispatch_wave_unchecked(runtime, 0, now);
         Ok((tx, dispatched))
@@ -569,6 +575,12 @@ impl ActiveGroupTransaction {
         saves: HashMap<String, crate::core::config::RelativeGeometry>,
     ) -> Self {
         self.proposed_relative_geometry_saves = saves;
+        self
+    }
+
+    /// Bind per-participant monitor work-area bounds for `allow_min_size_expand` companions.
+    pub fn with_allow_min_size_expand(mut self, bounds: HashMap<String, Rect>) -> Self {
+        self.allow_min_size_expand_bounds = bounds;
         self
     }
 
@@ -803,9 +815,58 @@ impl ActiveGroupTransaction {
                     return GroupTxStepOutcome::StaleOrInactive;
                 }
 
-                // Never advance the group barrier or commit unverified/clamped geometry!
+                // Never advance the group barrier or commit unverified/clamped geometry unless
+                // `allow_min_size_expand` explicitly permits bounded, non-overlapping expansion.
                 let expected_target = self.participants[idx].target_rect;
-                if clamped || !rect_within_tolerance(landed, expected_target, 1) {
+                let geometry_ok = if clamped || !rect_within_tolerance(landed, expected_target, 1) {
+                    if let Some(&mon_bounds) = self
+                        .allow_min_size_expand_bounds
+                        .get(&self.participants[idx].id)
+                    {
+                        let within_bounds = landed.x >= mon_bounds.x - 1
+                            && landed.y >= mon_bounds.y - 1
+                            && landed.x + landed.w <= mon_bounds.x + mon_bounds.w + 1
+                            && landed.y + landed.h <= mon_bounds.y + mon_bounds.h + 1
+                            && landed.w >= expected_target.w - 1
+                            && landed.h >= expected_target.h - 1;
+                        let overlaps_sibling =
+                            self.participants
+                                .iter()
+                                .enumerate()
+                                .any(|(other_idx, other)| {
+                                    if other_idx == idx {
+                                        return false;
+                                    }
+                                    if pair_overlap_permitted(
+                                        &self.participants[idx].role,
+                                        &other.role,
+                                    ) {
+                                        return false;
+                                    }
+                                    let other_rect = self
+                                        .rollback_observed_rects
+                                        .get(&other.hwnd)
+                                        .copied()
+                                        .unwrap_or(other.target_rect);
+                                    rects_overlap(landed, other_rect)
+                                });
+                        let overlaps_other_occ = if self.participants[idx].role.allows_overlap() {
+                            false
+                        } else {
+                            runtime.all_relative_occupied_regions().iter().any(|r| {
+                                r.owner_id != self.participants[idx].id
+                                    && !r.allow_overlap
+                                    && rects_overlap(landed, r.rect)
+                            })
+                        };
+                        within_bounds && !overlaps_sibling && !overlaps_other_occ
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if !geometry_ok {
                     let mut observed = HashMap::new();
                     for m in &self.mutated_participants {
                         if let Some(r) = observe_rect(m.hwnd) {
@@ -824,6 +885,9 @@ impl ActiveGroupTransaction {
                         verify_identity,
                         now,
                     );
+                }
+                if !rect_within_tolerance(landed, expected_target, 1) {
+                    self.participants[idx].target_rect = landed;
                 }
 
                 self.pending_in_wave.remove(&hwnd);

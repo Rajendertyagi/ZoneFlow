@@ -1007,6 +1007,24 @@ where
 /// missed drag-end recovery).
 ///
 /// Strictly gated on fresh 5-field identity verification and live visible/non-iconic/non-zoomed
+/// Outcome of processing a relative-binding `MoveSizeEnd` completion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelativeDragOutcome {
+    /// No active relative binding matched or 5-field identity verification failed.
+    None,
+    /// Anchor envelope or companion geometry was staged, or snap-back relayout is needed.
+    Relayout,
+    /// Relative companion was dragged away past `drag_undock_threshold_px` with `drag_to_undock`
+    /// enabled and cleanly undocked (binding + ownership released, topmost clear queued if needed,
+    /// `auto_reattach_suppressed` latched, manual identity cleared).
+    Undocked {
+        slot_id: String,
+        floating_rect: Rect,
+        save_floating_rect: bool,
+    },
+}
+
+/// Stage a relative anchor envelope or companion geometry update after a user `MoveSizeEnd`
 /// observation; proposed geometries remain staged in `pending_relative_geometry_saves` /
 /// `pending_make_room_envelopes` until the verifying group transaction reaches `Committed`.
 #[allow(clippy::too_many_arguments)]
@@ -1016,11 +1034,49 @@ pub fn stage_relative_drag_completion<FObs, FId, FMon, FHwndMon>(
     primary_effective_work_area: Rect,
     hwnd: isize,
     binding_epoch: u64,
+    observe: FObs,
+    verify_identity: FId,
+    enumerate_monitors: FMon,
+    monitor_for_hwnd: FHwndMon,
+) -> bool
+where
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+    FMon: FnMut() -> Vec<crate::core::dock::MonitorInfo>,
+    FHwndMon: FnMut(isize) -> Option<String>,
+{
+    matches!(
+        stage_relative_drag_completion_with_undock(
+            runtime,
+            None,
+            dock_cfg,
+            primary_effective_work_area,
+            hwnd,
+            binding_epoch,
+            observe,
+            verify_identity,
+            enumerate_monitors,
+            monitor_for_hwnd,
+        ),
+        RelativeDragOutcome::Relayout
+    )
+}
+
+/// Full relative `MoveSizeEnd` handler supporting both `drag_to_undock` (with `remember_floating_rect`
+/// and `always_on_top` clear-on-undock) and `learn_size_on_drag` / `MakeRoom` envelope staging.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_relative_drag_completion_with_undock<FObs, FId, FMon, FHwndMon>(
+    runtime: &mut DockRuntime,
+    ownership: Option<&mut DockOwnershipRegistry>,
+    dock_cfg: &DockConfig,
+    primary_effective_work_area: Rect,
+    hwnd: isize,
+    binding_epoch: u64,
     mut observe: FObs,
     mut verify_identity: FId,
     mut enumerate_monitors: FMon,
     mut monitor_for_hwnd: FHwndMon,
-) -> bool
+) -> RelativeDragOutcome
 where
     FObs: FnMut(isize) -> Option<ObservedWindowState>,
     FId: FnMut(&WindowIdentity) -> IdentityVerification,
@@ -1033,10 +1089,10 @@ where
         .find(|(_, b)| b.hwnd == hwnd && (binding_epoch == 0 || b.identity_epoch == binding_epoch))
         .map(|(_, b)| b.clone());
     let Some(matched_binding) = matched else {
-        return false;
+        return RelativeDragOutcome::None;
     };
     if verify_identity(&matched_binding.identity) != IdentityVerification::Match {
-        return false;
+        return RelativeDragOutcome::None;
     }
     let mut staged_or_relayout = false;
 
@@ -1081,21 +1137,87 @@ where
         }
     }
 
-    if let crate::core::dock::DockOwnerKey::Slot(slot_id) = matched_binding.owner_key {
+    if let crate::core::dock::DockOwnerKey::Slot(ref slot_id_ref) = matched_binding.owner_key {
+        let slot_id = slot_id_ref.clone();
         let slot_cfg = dock_cfg.slots.iter().find(|s| s.id == slot_id).cloned();
         if let Some(slot_cfg) = slot_cfg {
-            if slot_cfg.learn_size_on_drag {
-                if let crate::core::config::DockPlacement::Relative {
-                    ref anchor,
-                    geometry,
-                    ref destination,
-                    min_width_px,
-                    min_height_px,
-                    ..
-                } = slot_cfg.placement
-                {
-                    if let Some(obs) = observe(hwnd) {
-                        if !obs.is_iconic && obs.is_visible && !obs.is_zoomed {
+            if let Some(obs) = observe(hwnd) {
+                if !obs.is_iconic && obs.is_visible && !obs.is_zoomed {
+                    // Check drag-away threshold against committed rect before treating as resize.
+                    let drag_threshold = dock_cfg.drag_undock_threshold_px.max(1);
+                    let dragged_away = runtime
+                        .relative_occupancy
+                        .get(&slot_id)
+                        .and_then(|o| o.committed_rect)
+                        .is_some_and(|committed| {
+                            let left_delta = (obs.visible.x - committed.x).abs();
+                            let right_delta = ((obs.visible.x + obs.visible.w)
+                                - (committed.x + committed.w))
+                                .abs();
+                            let top_delta = (obs.visible.y - committed.y).abs();
+                            let bottom_delta = ((obs.visible.y + obs.visible.h)
+                                - (committed.y + committed.h))
+                                .abs();
+                            (left_delta > drag_threshold && right_delta > drag_threshold)
+                                || (top_delta > drag_threshold && bottom_delta > drag_threshold)
+                        });
+                    if dragged_away {
+                        if !slot_cfg.drag_to_undock {
+                            return RelativeDragOutcome::Relayout;
+                        }
+                        if let Some(own) = ownership {
+                            let orig =
+                                runtime.take_original_state(hwnd, matched_binding.identity_epoch);
+                            if slot_cfg.always_on_top && orig.is_none_or(|o| !o.was_topmost) {
+                                runtime.pending_topmost_clears.push(hwnd);
+                            }
+                            runtime.relative_bindings.remove(&slot_id);
+                            runtime.relative_occupancy.remove(&slot_id);
+                            runtime.visibility_tokens.remove(&slot_id);
+                            runtime.pending_relative_geometry_saves.remove(&slot_id);
+                            runtime
+                                .manual_relative_companion_identities
+                                .remove(&slot_id);
+                            runtime.active_relative_movesize_hwnds.remove(&hwnd);
+                            let held_by_newer = runtime.slots.values().any(|s| {
+                                s.attached_hwnd() == Some(hwnd)
+                                    && s.identity_epoch != matched_binding.identity_epoch
+                            }) || runtime.relative_bindings.values().any(|b| {
+                                b.hwnd == hwnd && b.identity_epoch != matched_binding.identity_epoch
+                            });
+                            if !held_by_newer {
+                                own.release_owner(&matched_binding.owner_key);
+                            }
+                            let slot_rt =
+                                runtime.slots.entry(slot_id.clone()).or_insert_with(|| {
+                                    super::ManagedSlotRuntime::new(
+                                        slot_id.clone(),
+                                        slot_cfg.side,
+                                        slot_cfg.reserve_space,
+                                    )
+                                });
+                            slot_rt.auto_reattach_suppressed = true;
+                            slot_rt.status = DockSlotStatus::Watching;
+                            slot_rt.last_error = None;
+                            runtime.mark_native_sync_dirty();
+                            return RelativeDragOutcome::Undocked {
+                                slot_id,
+                                floating_rect: obs.visible,
+                                save_floating_rect: slot_cfg.remember_floating_rect,
+                            };
+                        }
+                    }
+
+                    if slot_cfg.learn_size_on_drag {
+                        if let crate::core::config::DockPlacement::Relative {
+                            ref anchor,
+                            geometry,
+                            ref destination,
+                            min_width_px,
+                            min_height_px,
+                            ..
+                        } = slot_cfg.placement
+                        {
                             let inverted = match anchor {
                                 crate::core::config::DockAnchorRef::App { anchor_id } => {
                                     let mode = dock_cfg
@@ -1234,7 +1356,11 @@ where
         }
     }
 
-    staged_or_relayout
+    if staged_or_relayout {
+        RelativeDragOutcome::Relayout
+    } else {
+        RelativeDragOutcome::None
+    }
 }
 
 /// Evaluate delayed minimize/restore verification polls (`40 ms` poll, `600 ms` deadline, §5.3).
