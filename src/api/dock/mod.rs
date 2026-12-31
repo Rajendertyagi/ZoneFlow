@@ -826,6 +826,15 @@ impl DockRuntime {
         self.apply_epoch
     }
 
+    /// Returns `apply_epoch` ONLY while at least one slot or anchor still has a pending Apply
+    /// awaiting verified settlement; returns `0` in steady state.
+    pub fn active_apply_epoch(&self) -> u64 {
+        if !self.pending_apply_slots.is_empty() || !self.pending_apply_anchors.is_empty() {
+            self.apply_epoch
+        } else {
+            0
+        }
+    }
     /// Update `originating_tx_id` for a pending Apply slot or removal ONLY when
     /// it belongs to the same `apply_epoch` (preserving Apply settlement across
     /// automatic relayouts without letting an older epoch overwrite a newer one).

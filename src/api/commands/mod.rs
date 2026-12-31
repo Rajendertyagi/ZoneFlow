@@ -874,7 +874,7 @@ fn handle_dock_geometry_cmd(
         });
         if relative_moved {
             let cfg = inner.matching_dock_config();
-            let apply_epoch = inner.dock_runtime.apply_epoch;
+            let apply_epoch = inner.dock_runtime.active_apply_epoch();
             reconcile_relative_groups_prod(
                 inner,
                 &ctx.notifier,
@@ -2321,7 +2321,7 @@ fn handle_dock_lifecycle_cmd(
                         .find(|s| s.id == slot_id)
                         .is_some_and(|s| !s.is_screen_edge());
                     if is_relative {
-                        let apply_epoch = inner.dock_runtime.apply_epoch;
+                        let apply_epoch = inner.dock_runtime.active_apply_epoch();
                         reconcile_relative_groups_prod(
                             inner,
                             &ctx.notifier,
@@ -2354,7 +2354,7 @@ fn handle_dock_lifecycle_cmd(
                 if auto_snap_eligible {
                     ctx.notifier.auto_snap_result(hwnd, false);
                 }
-                let apply_epoch = inner.dock_runtime.apply_epoch;
+                let apply_epoch = inner.dock_runtime.active_apply_epoch();
                 reconcile_relative_groups_prod(
                     inner,
                     &ctx.notifier,
@@ -2381,7 +2381,7 @@ fn handle_dock_lifecycle_cmd(
                 && (!cfg.app_anchors.is_empty()
                     || cfg.slots.iter().any(|s| s.enabled && !s.is_screen_edge()))
             {
-                let apply_epoch = inner.dock_runtime.apply_epoch;
+                let apply_epoch = inner.dock_runtime.active_apply_epoch();
                 reconcile_relative_groups_prod(
                     inner,
                     &ctx.notifier,
@@ -2524,7 +2524,7 @@ fn handle_dock_reconcile_cmd(
             && (!cfg.app_anchors.is_empty()
                 || cfg.slots.iter().any(|s| s.enabled && !s.is_screen_edge()))
         {
-            let apply_epoch = inner.dock_runtime.apply_epoch;
+            let apply_epoch = inner.dock_runtime.active_apply_epoch();
             reconcile_relative_groups_prod(
                 inner,
                 &ctx.notifier,

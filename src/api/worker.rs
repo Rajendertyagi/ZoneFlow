@@ -404,13 +404,7 @@ impl DockWorkerOps for ProdDockWorkerOps {
         now: Instant,
     ) {
         let next_dock = inner.matching_dock_config();
-        let has_pending_apply = !inner.dock_runtime.pending_apply_slots.is_empty()
-            || !inner.dock_runtime.pending_apply_anchors.is_empty();
-        let epoch = if has_pending_apply {
-            inner.dock_runtime.apply_epoch
-        } else {
-            0
-        };
+        let epoch = inner.dock_runtime.active_apply_epoch();
         super::commands::reconcile_relative_groups_prod(
             inner, notifier, shutdown, &next_dock, epoch, now,
         );
@@ -433,13 +427,7 @@ impl DockWorkerOps for ProdDockWorkerOps {
         now: Instant,
     ) {
         let next_dock = inner.matching_dock_config();
-        let has_pending_apply = !inner.dock_runtime.pending_apply_slots.is_empty()
-            || !inner.dock_runtime.pending_apply_anchors.is_empty();
-        let epoch = if has_pending_apply {
-            inner.dock_runtime.apply_epoch
-        } else {
-            0
-        };
+        let epoch = inner.dock_runtime.active_apply_epoch();
         super::commands::reconcile_relative_groups_prod_with_monitors(
             inner, notifier, shutdown, &next_dock, epoch, monitors, now,
         );

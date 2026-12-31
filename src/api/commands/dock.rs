@@ -569,16 +569,7 @@ pub(super) fn dock_retry_slot(
         if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
             rt.startup_match_deadline = Some(now + crate::api::dock::STARTUP_MATCH_DEADLINE);
         }
-        let apply_epoch = if inner
-            .dock_runtime
-            .pending_apply_slots
-            .contains_key(&slot_id)
-            || !inner.dock_runtime.pending_apply_anchors.is_empty()
-        {
-            inner.dock_runtime.apply_epoch
-        } else {
-            0
-        };
+        let apply_epoch = inner.dock_runtime.active_apply_epoch();
         super::reconcile_relative_groups_prod(
             inner,
             &ctx.notifier,
@@ -745,12 +736,13 @@ pub(super) fn dock_release_slot(
             dispatch_dock_move_prod(inner, &mv);
         } else {
             // Window already gone/unowned: immediately reconcile remaining group members.
+            let apply_epoch = inner.dock_runtime.active_apply_epoch();
             super::reconcile_relative_groups_prod(
                 inner,
                 &ctx.notifier,
                 &ctx.shutdown,
                 &match_cfg,
-                0,
+                apply_epoch,
                 now,
             );
         }
@@ -1039,16 +1031,10 @@ pub(super) fn dock_attach_window(
         rt.ambiguous_slot_config = None;
         rt.pending_manual_attach = None;
         rt.last_error = None;
-        let apply_epoch = if staged_from_ambiguity
-            || inner
-                .dock_runtime
-                .pending_apply_slots
-                .contains_key(&slot_id)
-            || !inner.dock_runtime.pending_apply_anchors.is_empty()
-        {
+        let apply_epoch = if staged_from_ambiguity {
             inner.dock_runtime.apply_epoch
         } else {
-            0
+            inner.dock_runtime.active_apply_epoch()
         };
         super::reconcile_relative_groups_prod(
             inner,
@@ -1379,16 +1365,7 @@ pub(super) fn dock_attach_anchor(
     inner.dock_runtime.anchor_last_errors.remove(&anchor_id);
 
     let now = Instant::now();
-    let apply_epoch = if inner
-        .dock_runtime
-        .pending_apply_anchors
-        .contains_key(&anchor_id)
-        || !inner.dock_runtime.pending_apply_slots.is_empty()
-    {
-        inner.dock_runtime.apply_epoch
-    } else {
-        0
-    };
+    let apply_epoch = inner.dock_runtime.active_apply_epoch();
     super::reconcile_relative_groups_prod(
         inner,
         &ctx.notifier,
