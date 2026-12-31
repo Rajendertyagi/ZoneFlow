@@ -407,6 +407,9 @@ pub struct ActiveGroupTransaction {
     /// Stage 1 ScreenEdge reservations/exclusions active when the group transaction started,
     /// checked during `allow_min_size_expand` acceptance so expansion never invades ScreenEdge strips.
     pub screen_edge_occupied_regions: Vec<crate::core::dock::OccupiedRegion>,
+    /// Primary monitor raw work area at transaction start so `record_settled` can evaluate
+    /// live ScreenEdge reservations that changed while this transaction was in flight.
+    pub primary_raw_work_area: Option<Rect>,
 }
 
 impl ActiveGroupTransaction {
@@ -567,6 +570,7 @@ impl ActiveGroupTransaction {
             proposed_relative_geometry_saves: HashMap::new(),
             allow_min_size_expand_bounds: HashMap::new(),
             screen_edge_occupied_regions: Vec::new(),
+            primary_raw_work_area: None,
         };
         let dispatched = tx.dispatch_wave_unchecked(runtime, 0, now);
         Ok((tx, dispatched))
@@ -591,6 +595,13 @@ impl ActiveGroupTransaction {
     ) -> Self {
         self.allow_min_size_expand_bounds = bounds;
         self.screen_edge_occupied_regions = screen_edge_occupied;
+        self
+    }
+
+    /// Record the primary monitor raw work area so `record_settled` can re-evaluate live
+    /// ScreenEdge reservations that changed while this group transaction was in flight.
+    pub fn with_primary_raw_work_area(mut self, primary_raw_work_area: Option<Rect>) -> Self {
+        self.primary_raw_work_area = primary_raw_work_area;
         self
     }
 
@@ -861,16 +872,40 @@ impl ActiveGroupTransaction {
                                     rects_overlap(landed, other_rect)
                                 });
                         let self_allows = self.participants[idx].role.allows_overlap();
+                        let live_screen_edge = runtime
+                            .current_screen_edge_occupied_regions(self.primary_raw_work_area);
+                        let overlaps_screen_edge = live_screen_edge
+                            .iter()
+                            .any(|r| rects_overlap(landed, r.rect))
+                            || (self.primary_raw_work_area.is_none()
+                                && self
+                                    .screen_edge_occupied_regions
+                                    .iter()
+                                    .any(|r| rects_overlap(landed, r.rect)));
+                        let overlaps_observe_anchor = if !self_allows {
+                            self.observe_anchor_id.as_ref().is_some_and(|anchor_id| {
+                                let anchor_hwnd = runtime
+                                    .pending_observe_bindings
+                                    .get(anchor_id)
+                                    .or_else(|| runtime.relative_bindings.get(anchor_id))
+                                    .map(|b| b.hwnd);
+                                let anchor_rect =
+                                    anchor_hwnd.and_then(&mut observe_rect).or_else(|| {
+                                        runtime.anchor_observed_rects.get(anchor_id).copied()
+                                    });
+                                anchor_rect.is_some_and(|r| rects_overlap(landed, r))
+                            })
+                        } else {
+                            false
+                        };
                         let overlaps_other_occ =
                             runtime.all_relative_occupied_regions().iter().any(|r| {
                                 r.owner_id != self.participants[idx].id
                                     && !self.participants.iter().any(|p| p.id == r.owner_id)
                                     && !(self_allows && r.allow_overlap)
                                     && rects_overlap(landed, r.rect)
-                            }) || self
-                                .screen_edge_occupied_regions
-                                .iter()
-                                .any(|r| rects_overlap(landed, r.rect));
+                            }) || overlaps_screen_edge
+                                || overlaps_observe_anchor;
                         within_bounds && !overlaps_sibling && !overlaps_other_occ
                     } else {
                         false
@@ -1018,6 +1053,10 @@ impl ActiveGroupTransaction {
                                 .insert(anchor_id.clone(), env_rect);
                         }
                         if let GroupParticipantRole::Companion { slot_id, .. } = &p.role {
+                            if let Some(slot_rt) = runtime.slots.get_mut(slot_id) {
+                                slot_rt.startup_match_deadline = None;
+                                slot_rt.last_error = None;
+                            }
                             if let Some(learned_geom) =
                                 self.proposed_relative_geometry_saves.remove(slot_id)
                             {

@@ -1345,7 +1345,7 @@ pub(crate) fn scan_existing_windows_for_dock_detailed(
         && !shutdown.is_shutting_down()
         && !inner.dock_runtime.is_shutting_down()
     {
-        let apply_epoch = inner.dock_runtime.apply_epoch;
+        let apply_epoch = inner.dock_runtime.active_apply_epoch();
         reconcile_relative_groups_prod(inner, notifier, shutdown, dock_cfg, apply_epoch, now);
         for sid in relative_slot_ids {
             let claimed = inner.dock_runtime.relative_bindings.contains_key(&sid)
@@ -2040,12 +2040,21 @@ pub(crate) fn reconcile_live_docks_for_config(
                         .active_group_transactions
                         .values()
                         .any(|tx| tx.participants.iter().any(|p| p.id == slot_cfg.id));
-                let is_ambiguous = inner
-                    .dock_runtime
-                    .slots
-                    .get(&slot_cfg.id)
-                    .is_some_and(|rt| rt.status == crate::api::dock::DockSlotStatus::Ambiguous);
-                if !bound_or_active && !is_ambiguous {
+                if bound_or_active {
+                    continue;
+                }
+                let scan_outcome = scan_existing_windows_for_dock_detailed(
+                    inner,
+                    notifier,
+                    shutdown,
+                    next_dock,
+                    Some(&slot_cfg.id),
+                    now,
+                    true,
+                )
+                .remove(&slot_cfg.id)
+                .unwrap_or(DockScanSlotOutcome::NoMatch);
+                if scan_outcome == DockScanSlotOutcome::NoMatch {
                     match crate::platform::win32::launch_dock_target(&slot_cfg.target) {
                         Ok(()) => {
                             let rt = inner

@@ -36,7 +36,7 @@ use crate::core::config::{
 };
 use crate::core::dock::{
     invert_make_room_thickness, solve_make_room_group, solve_relative_slot, DockOwnershipRegistry,
-    DockSide, MakeRoomCompanionInput, MakeRoomGroupInput, MakeRoomGroupSolution, MonitorInfo,
+    MakeRoomCompanionInput, MakeRoomGroupInput, MakeRoomGroupSolution, MonitorInfo,
     ObservedWindowState, OccupiedRegion, PendingMove, PendingMoveQueue, RelativeInvertError,
     RelativeSlotInput, RelativeSolveEnv, RelativeSolveError, ResolvedAnchorKind,
     SuspendedResumeOutcome,
@@ -337,78 +337,7 @@ where
         .find(|m| m.is_primary)
         .map(|m| m.work_area)
         .or(primary_effective_work_area);
-    let edge_strip_rect = |side: DockSide, extent_px: i32| -> Option<Rect> {
-        let wa = primary_raw_work_area?;
-        let ext = extent_px.max(0);
-        if ext == 0 {
-            return None;
-        }
-        Some(match side {
-            DockSide::Left => Rect {
-                x: wa.x,
-                y: wa.y,
-                w: ext,
-                h: wa.h,
-            },
-            DockSide::Right => Rect {
-                x: wa.x.saturating_add(wa.w).saturating_sub(ext),
-                y: wa.y,
-                w: ext,
-                h: wa.h,
-            },
-            DockSide::Top => Rect {
-                x: wa.x,
-                y: wa.y,
-                w: wa.w,
-                h: ext,
-            },
-            DockSide::Bottom => Rect {
-                x: wa.x,
-                y: wa.y.saturating_add(wa.h).saturating_sub(ext),
-                w: wa.w,
-                h: ext,
-            },
-        })
-    };
-
-    let screen_edge_occupied: Vec<OccupiedRegion> = runtime
-        .committed_reservations
-        .iter()
-        .filter_map(|r| {
-            let rect = runtime
-                .slots
-                .get(&r.slot_id)
-                .and_then(|s| s.last_landed_rect)
-                .or_else(|| edge_strip_rect(r.side, r.extent_px))?;
-            Some(OccupiedRegion {
-                owner_id: r.slot_id.clone(),
-                rect,
-                allow_overlap: false,
-            })
-        })
-        .chain(
-            runtime
-                .in_flight_by_gen
-                .values()
-                .flat_map(|list| list.iter())
-                .filter_map(|r| {
-                    let rect = edge_strip_rect(r.side, r.extent_px)?;
-                    Some(OccupiedRegion {
-                        owner_id: r.slot_id.clone(),
-                        rect,
-                        allow_overlap: false,
-                    })
-                }),
-        )
-        .chain(runtime.occupied_exclusions.iter().filter_map(|(sid, ex)| {
-            let rect = edge_strip_rect(ex.side, ex.extent_px)?;
-            Some(OccupiedRegion {
-                owner_id: sid.clone(),
-                rect,
-                allow_overlap: false,
-            })
-        }))
-        .collect();
+    let screen_edge_occupied = runtime.current_screen_edge_occupied_regions(primary_raw_work_area);
 
     let mut app_groups: BTreeMap<String, Vec<&DockSlotConfig>> = BTreeMap::new();
     let mut monitor_slots: Vec<&DockSlotConfig> = Vec::new();
@@ -439,9 +368,7 @@ where
             let has_manual = runtime
                 .manual_relative_companion_identities
                 .contains_key(&slot.id);
-            let in_startup_window = slot_rt
-                .and_then(|rt| rt.startup_match_deadline)
-                .is_some_and(|deadline| now < deadline);
+            let in_startup_window = slot_rt.is_some_and(|rt| rt.startup_match_deadline.is_some());
             let is_pending_apply = apply_epoch > 0
                 && runtime
                     .pending_apply_slots
@@ -516,6 +443,7 @@ where
         }
 
         let mut any_companion_restoring = false;
+        let mut any_companion_bound_alive = false;
         let mut resolved_companions: Vec<(&DockSlotConfig, ResolvedRelativeWindow)> = Vec::new();
         for slot_cfg in group_slots {
             let prev_restoring = runtime
@@ -541,6 +469,15 @@ where
                         .unwrap_or_else(|| runtime.next_identity_epoch());
                 }
                 resolved_companions.push((slot_cfg, win));
+            } else if let Some(binding) = runtime.relative_bindings.get(&slot_cfg.id) {
+                // Temporarily hidden, minimized, yielded, or unverifiable (`QueryFailure`)
+                // bound companions are NOT released and must NOT trigger MakeRoom anchor restore.
+                if !matches!(
+                    verify_identity(&binding.identity),
+                    IdentityVerification::ConfirmedGoneOrReplaced
+                ) {
+                    any_companion_bound_alive = true;
+                }
             }
         }
         if any_companion_restoring {
@@ -548,7 +485,8 @@ where
             continue;
         }
         if resolved_companions.is_empty() {
-            if anchor_cfg.mode == AppAnchorMode::MakeRoom
+            if !any_companion_bound_alive
+                && anchor_cfg.mode == AppAnchorMode::MakeRoom
                 && runtime.relative_bindings.contains_key(&anchor_id)
                 && !runtime
                     .active_relative_movesize_hwnds
@@ -970,7 +908,8 @@ where
                 runtime.active_group_transactions.insert(
                     anchor_id,
                     tx.with_proposed_relative_geometry_saves(tx_proposed_geometries)
-                        .with_allow_min_size_expand(tx_expand_bounds, screen_edge_occupied.clone()),
+                        .with_allow_min_size_expand(tx_expand_bounds, screen_edge_occupied.clone())
+                        .with_primary_raw_work_area(primary_raw_work_area),
                 );
                 dispatched_moves.extend(moves);
             }
@@ -1177,7 +1116,8 @@ where
             runtime.active_group_transactions.insert(
                 group_id,
                 tx.with_proposed_relative_geometry_saves(monitor_tx_geoms)
-                    .with_allow_min_size_expand(mon_expand_bounds, screen_edge_occupied.clone()),
+                    .with_allow_min_size_expand(mon_expand_bounds, screen_edge_occupied.clone())
+                    .with_primary_raw_work_area(primary_raw_work_area),
             );
             dispatched_moves.extend(moves);
         }

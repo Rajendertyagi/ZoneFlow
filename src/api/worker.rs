@@ -1632,12 +1632,37 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     }
 
     if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
+        let already_bound_relative: Vec<String> = inner
+            .dock_runtime
+            .slots
+            .values()
+            .filter(|s| {
+                s.startup_match_deadline.is_some()
+                    && inner
+                        .dock_runtime
+                        .relative_bindings
+                        .contains_key(&s.slot_id)
+            })
+            .map(|s| s.slot_id.clone())
+            .collect();
+        for sid in already_bound_relative {
+            if let Some(slot) = inner.dock_runtime.slots.get_mut(&sid) {
+                slot.startup_match_deadline = None;
+                state_changed = true;
+            }
+            inner.dock_runtime.mark_native_sync_dirty();
+        }
         let expired_sids: Vec<String> = inner
             .dock_runtime
             .slots
             .values()
             .filter(|s| {
-                s.attached_hwnd().is_none() && s.startup_match_deadline.is_some_and(|d| now >= d)
+                s.attached_hwnd().is_none()
+                    && !inner
+                        .dock_runtime
+                        .relative_bindings
+                        .contains_key(&s.slot_id)
+                    && s.startup_match_deadline.is_some_and(|d| now >= d)
             })
             .map(|s| s.slot_id.clone())
             .collect();
@@ -1647,11 +1672,17 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 inner.dock_runtime.begin_shutdown();
                 break;
             }
-            if inner
+            let active_in_group_tx = inner
                 .dock_runtime
-                .busy_claims
-                .iter()
-                .any(|b| b.slot_id == *sid)
+                .active_group_transactions
+                .values()
+                .any(|tx| tx.participants.iter().any(|p| p.id == *sid));
+            if active_in_group_tx
+                || inner
+                    .dock_runtime
+                    .busy_claims
+                    .iter()
+                    .any(|b| b.slot_id == *sid)
             {
                 pre_claimed.insert(sid.clone());
                 continue;
@@ -1834,12 +1865,13 @@ fn initialize_dock_startup_with<O: DockWorkerOps>(
                     .active_group_transactions
                     .values()
                     .any(|tx| tx.participants.iter().any(|p| p.id == slot_cfg.id));
-            let is_ambiguous = inner
-                .dock_runtime
-                .slots
-                .get(&slot_cfg.id)
-                .is_some_and(|rt| rt.status == super::dock::DockSlotStatus::Ambiguous);
-            if !bound_or_active && !is_ambiguous {
+            if bound_or_active {
+                continue;
+            }
+            // Verify zero matching windows exist before launching so blocked/ambiguous/
+            // anchor-missing Relative slots never launch duplicate applications.
+            let scan_outcome = ops.scan_startup_slot(inner, notifier, shutdown, &slot_cfg.id, now);
+            if scan_outcome == super::commands::DockScanSlotOutcome::NoMatch {
                 match ops.launch_dock_slot(slot_cfg) {
                     Ok(()) => {
                         if let Some(slot) = inner.dock_runtime.slots.get_mut(&slot_cfg.id) {
@@ -10280,9 +10312,11 @@ mod tests {
                 slot_id: &str,
                 _now: Instant,
             ) -> super::super::commands::DockScanSlotOutcome {
-                panic!(
-                    "ScreenEdge scan_startup_slot must not be called for Relative slot '{slot_id}'"
-                );
+                if self.running_slots.contains(slot_id) {
+                    super::super::commands::DockScanSlotOutcome::ExistingBlocked
+                } else {
+                    super::super::commands::DockScanSlotOutcome::NoMatch
+                }
             }
 
             fn launch_dock_slot(&mut self, slot: &DockSlotConfig) -> Result<(), String> {
@@ -10463,6 +10497,325 @@ mod tests {
                 .values()
                 .any(|tx| tx.participants.iter().any(|p| p.id == "rel-manual")),
             "Relative slot with startup flags=false and auto_reattach=false must NOT attach at startup"
+        );
+    }
+
+    #[test]
+    fn m3a_reaudit_p1_relative_startup_deadline_clears_on_bound_and_runs_final_scan() {
+        use crate::api::dock::group_tx::{
+            reconcile_relative_groups_for_config, PreTxWindowState, ResolvedRelativeWindow,
+        };
+        use crate::core::config::{
+            DockAnchorRef, DockLength, DockPlacement, DockSlotConfig, DockTargetSpec,
+            EdgeAlignment, EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination,
+            RelativeGeometry,
+        };
+        use crate::core::dock::{DockOwnerKey, DockSide, MonitorInfo};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{IdentityVerification, WindowIdentity};
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let raw = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        let monitors = vec![MonitorInfo {
+            display_name: r"\\.\DISPLAY1".into(),
+            monitor_rect: raw,
+            work_area: raw,
+            is_primary: true,
+        }];
+        let mut cfg = default_config();
+        cfg.dock.enabled = true;
+        let slot_bound = DockSlotConfig {
+            id: "rel-bound".into(),
+            enabled: true,
+            auto_launch_on_startup: true,
+            auto_reattach: false,
+            target: DockTargetSpec {
+                exe_path: "bound.exe".into(),
+                ..DockTargetSpec::default()
+            },
+            placement: DockPlacement::Relative {
+                anchor: DockAnchorRef::Monitor {
+                    selector: MonitorSelector::Primary,
+                },
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Left,
+                    relation: EdgeRelation::Inside,
+                    thickness: DockLength::Px(260),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Start,
+                    along_offset: Default::default(),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::default(),
+                on_anchor_maximize: Default::default(),
+                hide_with_target: Default::default(),
+                min_width_px: 100,
+                min_height_px: 100,
+            },
+            ..DockSlotConfig::default()
+        };
+        let slot_final = DockSlotConfig {
+            id: "rel-final".into(),
+            target: DockTargetSpec {
+                exe_path: "final.exe".into(),
+                ..DockTargetSpec::default()
+            },
+            placement: DockPlacement::Relative {
+                anchor: DockAnchorRef::Monitor {
+                    selector: MonitorSelector::Primary,
+                },
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Right,
+                    relation: EdgeRelation::Inside,
+                    thickness: DockLength::Px(260),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Start,
+                    along_offset: Default::default(),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::default(),
+                on_anchor_maximize: Default::default(),
+                hide_with_target: Default::default(),
+                min_width_px: 100,
+                min_height_px: 100,
+            },
+            ..slot_bound.clone()
+        };
+        cfg.dock.slots.push(slot_bound.clone());
+        cfg.dock.slots.push(slot_final.clone());
+        let mut inner = Inner::new(cfg.clone());
+
+        // Part A: Already-bound Relative slot with an expired startup_match_deadline must clear
+        //         the deadline without ever transitioning to LaunchTimedOut.
+        let _ = inner.dock_runtime.ensure_slot_and_request(&slot_bound, raw);
+        inner
+            .dock_runtime
+            .slots
+            .get_mut("rel-bound")
+            .unwrap()
+            .startup_match_deadline = Some(t0);
+        inner.dock_runtime.relative_bindings.insert(
+            "rel-bound".into(),
+            crate::api::dock::RelativeBinding {
+                owner_key: DockOwnerKey::Slot("rel-bound".into()),
+                hwnd: 9911,
+                identity_epoch: 1,
+                identity: WindowIdentity {
+                    hwnd: 9911,
+                    pid: 111,
+                    process_creation_time: 100,
+                    exe_path_normalized: "bound.exe".into(),
+                    class_name: "BoundClass".into(),
+                },
+            },
+        );
+        let t_expired = t0 + Duration::from_secs(12);
+        let changed = crate::api::dock::events::step_startup_deadlines(
+            &mut inner.dock_runtime,
+            t_expired,
+            |_, _| false,
+        );
+        assert!(changed);
+        let bound_rt = &inner.dock_runtime.slots["rel-bound"];
+        assert!(
+            bound_rt.startup_match_deadline.is_none(),
+            "expired deadline on already-bound Relative slot must be cleared"
+        );
+        assert_ne!(
+            bound_rt.status,
+            crate::api::dock::DockSlotStatus::LaunchTimedOut,
+            "already-bound Relative slot must never be marked LaunchTimedOut"
+        );
+
+        // Part B: Unbound Relative slot whose deadline has just reached `now >= deadline`
+        //         must still be eligible during the final pre-timeout scan.
+        let _ = inner.dock_runtime.ensure_slot_and_request(&slot_final, raw);
+        inner
+            .dock_runtime
+            .slots
+            .get_mut("rel-final")
+            .unwrap()
+            .startup_match_deadline = Some(t0);
+        inner.dock_runtime.set_startup_scan_active(false);
+        let moves = reconcile_relative_groups_for_config(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            &cfg.dock,
+            0,
+            &monitors,
+            Some(raw),
+            |_| None,
+            |s| {
+                if s.id == "rel-final" {
+                    Some(ResolvedRelativeWindow {
+                        identity: WindowIdentity {
+                            hwnd: 9912,
+                            pid: 112,
+                            process_creation_time: 200,
+                            exe_path_normalized: "final.exe".into(),
+                            class_name: "FinalClass".into(),
+                        },
+                        identity_epoch: 0,
+                        current_rect: Rect {
+                            x: 1200,
+                            y: 0,
+                            w: 400,
+                            h: 600,
+                        },
+                        pre_tx_state: PreTxWindowState::default(),
+                        original_state: None,
+                        origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                    })
+                } else {
+                    None
+                }
+            },
+            |_| IdentityVerification::Match,
+            t_expired,
+        );
+        assert!(
+            !moves.is_empty(),
+            "Relative slot must still be eligible for its final pre-timeout startup scan at now >= deadline"
+        );
+    }
+
+    #[test]
+    fn m3a_reaudit_p1_relative_startup_does_not_duplicate_launch_blocked_existing_window() {
+        use crate::core::config::{
+            DockAnchorRef, DockLength, DockPlacement, DockSlotConfig, DockTargetSpec,
+            EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination, RelativeGeometry,
+        };
+        use crate::core::dock::DockSide;
+        use crate::core::engine_core::Rect;
+        use std::sync::OnceLock;
+
+        struct BlockedRelStartupOps {
+            launched_slots: Vec<String>,
+        }
+
+        impl DockWorkerOps for BlockedRelStartupOps {
+            fn observe(&self, _hwnd: isize) -> Option<crate::core::dock::ObservedWindowState> {
+                None
+            }
+            fn verify_identity(
+                &self,
+                _id: &crate::platform::win32::WindowIdentity,
+            ) -> crate::platform::win32::IdentityVerification {
+                crate::platform::win32::IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &crate::core::dock::PendingMove,
+                _original_state: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                _hwnd: isize,
+                _next_outer: Rect,
+                _expected_topmost: Option<bool>,
+                _kind: crate::core::dock::MoveKind,
+                _original_state: Option<&crate::platform::win32::OriginalWindowState>,
+            ) {
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
+            fn scan_startup_slot(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                _slot_id: &str,
+                _now: Instant,
+            ) -> super::super::commands::DockScanSlotOutcome {
+                // Matching window already exists, but docking is blocked (e.g. anchor missing).
+                super::super::commands::DockScanSlotOutcome::ExistingBlocked
+            }
+            fn launch_dock_slot(&mut self, slot: &DockSlotConfig) -> Result<(), String> {
+                self.launched_slots.push(slot.id.clone());
+                Ok(())
+            }
+            fn reconcile_relative_groups(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _shutdown: &ShutdownHandle,
+                _now: Instant,
+            ) {
+                // Anchor not running -> cannot bind, leaving slot unbound and non-Ambiguous.
+            }
+        }
+
+        let mut cfg = default_config();
+        cfg.dock.enabled = true;
+        cfg.dock.slots.push(DockSlotConfig {
+            id: "rel-blocked".into(),
+            enabled: true,
+            auto_launch_on_startup: true,
+            auto_reattach: false,
+            target: DockTargetSpec {
+                exe_path: "already_running.exe".into(),
+                ..DockTargetSpec::default()
+            },
+            placement: DockPlacement::Relative {
+                anchor: DockAnchorRef::App {
+                    anchor_id: "missing-anchor".into(),
+                },
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Right,
+                    relation: EdgeRelation::Outside,
+                    thickness: DockLength::Px(260),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Start,
+                    along_offset: Default::default(),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::default(),
+                on_anchor_maximize: Default::default(),
+                hide_with_target: Default::default(),
+                min_width_px: 100,
+                min_height_px: 100,
+            },
+            ..DockSlotConfig::default()
+        });
+        let mut inner = Inner::new(cfg.clone());
+        inner.dock_runtime.applied_dock_global.enabled = true;
+        for s in &cfg.dock.slots {
+            inner
+                .dock_runtime
+                .applied_dock_slots
+                .insert(s.id.clone(), s.clone());
+        }
+        let mut ops = BlockedRelStartupOps {
+            launched_slots: Vec::new(),
+        };
+        let queue = Arc::new(NativeQueue::new());
+        let hwnd_lock = Arc::new(OnceLock::new());
+        let notifier = NativeNotifier::new(queue.clone(), hwnd_lock.clone());
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            hwnd_lock,
+            tokio::sync::watch::Sender::new(false),
+        );
+
+        initialize_dock_startup_with(&mut inner, &notifier, &shutdown, Instant::now(), &mut ops);
+
+        assert!(
+            ops.launched_slots.is_empty(),
+            "startup must NOT launch a duplicate app when a matching window already exists but docking is blocked"
         );
     }
 }

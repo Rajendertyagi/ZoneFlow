@@ -1050,7 +1050,9 @@ mod tests {
                 is_elevated: false,
                 is_minimized: false,
                 already_docked_slot_id: None,
+                already_managed_anchor_id: None,
                 matches_slot_target: false,
+                matches_anchor_target: false,
             };
             super::dispatch_dock_live_window_action(
                 picker.clone(),

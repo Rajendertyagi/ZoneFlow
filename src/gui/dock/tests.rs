@@ -108,7 +108,9 @@ fn dock_view_renders_slots_advanced_drawer_and_ambiguous_candidates(
                     is_elevated: false,
                     is_minimized: false,
                     already_docked_slot_id: None,
+                    already_managed_anchor_id: None,
                     matches_slot_target: true,
+                    matches_anchor_target: false,
                 }],
                 ..DockSlotRuntimeDto::default()
             }],

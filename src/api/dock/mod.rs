@@ -835,6 +835,84 @@ impl DockRuntime {
             0
         }
     }
+
+    /// Compute the current live ScreenEdge occupied regions from committed reservations,
+    /// in-flight relayout reservations, and quarantined exclusions on `primary_raw_work_area`.
+    pub fn current_screen_edge_occupied_regions(
+        &self,
+        primary_raw_work_area: Option<Rect>,
+    ) -> Vec<crate::core::dock::OccupiedRegion> {
+        let edge_strip_rect = |side: DockSide, extent_px: i32| -> Option<Rect> {
+            let wa = primary_raw_work_area?;
+            let ext = extent_px.max(0);
+            if ext == 0 {
+                return None;
+            }
+            Some(match side {
+                DockSide::Left => Rect {
+                    x: wa.x,
+                    y: wa.y,
+                    w: ext,
+                    h: wa.h,
+                },
+                DockSide::Right => Rect {
+                    x: wa.x.saturating_add(wa.w).saturating_sub(ext),
+                    y: wa.y,
+                    w: ext,
+                    h: wa.h,
+                },
+                DockSide::Top => Rect {
+                    x: wa.x,
+                    y: wa.y,
+                    w: wa.w,
+                    h: ext,
+                },
+                DockSide::Bottom => Rect {
+                    x: wa.x,
+                    y: wa.y.saturating_add(wa.h).saturating_sub(ext),
+                    w: wa.w,
+                    h: ext,
+                },
+            })
+        };
+
+        self.committed_reservations
+            .iter()
+            .filter_map(|r| {
+                let rect = self
+                    .slots
+                    .get(&r.slot_id)
+                    .and_then(|s| s.last_landed_rect)
+                    .or_else(|| edge_strip_rect(r.side, r.extent_px))?;
+                Some(crate::core::dock::OccupiedRegion {
+                    owner_id: r.slot_id.clone(),
+                    rect,
+                    allow_overlap: false,
+                })
+            })
+            .chain(
+                self.in_flight_by_gen
+                    .values()
+                    .flat_map(|list| list.iter())
+                    .filter_map(|r| {
+                        let rect = edge_strip_rect(r.side, r.extent_px)?;
+                        Some(crate::core::dock::OccupiedRegion {
+                            owner_id: r.slot_id.clone(),
+                            rect,
+                            allow_overlap: false,
+                        })
+                    }),
+            )
+            .chain(self.occupied_exclusions.iter().filter_map(|(sid, ex)| {
+                let rect = edge_strip_rect(ex.side, ex.extent_px)?;
+                Some(crate::core::dock::OccupiedRegion {
+                    owner_id: sid.clone(),
+                    rect,
+                    allow_overlap: false,
+                })
+            }))
+            .collect()
+    }
     /// Update `originating_tx_id` for a pending Apply slot or removal ONLY when
     /// it belongs to the same `apply_epoch` (preserving Apply settlement across
     /// automatic relayouts without letting an older epoch overwrite a newer one).

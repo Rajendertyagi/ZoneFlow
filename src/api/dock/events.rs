@@ -2659,18 +2659,42 @@ where
     if runtime.is_shutting_down() {
         return false;
     }
+    let mut changed = false;
+    // Clear stale startup deadlines for Relative slots already bound in `relative_bindings`
+    // so they are never falsely transitioned to `LaunchTimedOut`.
+    let already_bound_relative: Vec<String> = runtime
+        .slots
+        .values()
+        .filter(|s| {
+            s.startup_match_deadline.is_some() && runtime.relative_bindings.contains_key(&s.slot_id)
+        })
+        .map(|s| s.slot_id.clone())
+        .collect();
+    for sid in already_bound_relative {
+        if let Some(slot) = runtime.slots.get_mut(&sid) {
+            slot.startup_match_deadline = None;
+            changed = true;
+        }
+        runtime.mark_native_sync_dirty();
+    }
+
     let expired: Vec<String> = runtime
         .slots
         .values()
         .filter(|s| {
-            s.attached_hwnd().is_none() && s.startup_match_deadline.is_some_and(|d| now >= d)
+            s.attached_hwnd().is_none()
+                && !runtime.relative_bindings.contains_key(&s.slot_id)
+                && s.startup_match_deadline.is_some_and(|d| now >= d)
         })
         .map(|s| s.slot_id.clone())
         .collect();
 
-    let mut changed = false;
     for sid in expired {
-        if pre_timeout_scan(runtime, &sid) {
+        let active_in_group_tx = runtime
+            .active_group_transactions
+            .values()
+            .any(|tx| tx.participants.iter().any(|p| p.id == sid));
+        if active_in_group_tx || pre_timeout_scan(runtime, &sid) {
             // Clear the expired startup deadline even when `pre_timeout_scan`
             // queued a bounded `PendingBusyClaim` (`BusyRetry`) instead of an
             // immediate bind, so the expired deadline never causes a 0 ms hot
