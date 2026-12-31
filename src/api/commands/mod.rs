@@ -698,7 +698,7 @@ fn handle_dock_geometry_cmd(
                 && !inner
                     .dock_runtime
                     .active_relative_movesize_hwnds
-                    .contains(&hwnd)
+                    .contains_key(&hwnd)
                 && inner.dock_runtime.queue.active(hwnd).is_none()
                 && !inner.dock_runtime.queue.is_quarantined(hwnd)
         });
@@ -1872,12 +1872,22 @@ fn handle_dock_lifecycle_cmd(
     }
     // Dispatch any newly enqueued visibility-follow moves (`MinimizeFollow` / `RestoreFollow`)
     // produced by anchor or companion visibility events (`hide_with_target`), strictly gated on
-    // pause/shutdown state and fresh 5-field identity verification.
-    let pending_vis_moves = std::mem::take(&mut inner.dock_runtime.pending_visibility_dispatches);
-    if !ctx.shutdown.is_shutting_down()
-        && !inner.dock_runtime.is_shutting_down()
-        && !inner.dock_runtime.is_dispatch_paused()
-    {
+    // pause/shutdown state and fresh 5-field identity verification. If pause became active in
+    // the same batch, preserve dispatch intent via `defer_undispatched_visibility_moves_on_pause`.
+    if ctx.shutdown.is_shutting_down() || inner.dock_runtime.is_shutting_down() {
+        for mv in std::mem::take(&mut inner.dock_runtime.pending_visibility_dispatches) {
+            inner.dock_runtime.queue.clear_for_tx(mv.hwnd, mv.tx_id);
+        }
+    } else if inner.dock_runtime.is_dispatch_paused() {
+        if inner
+            .dock_runtime
+            .defer_undispatched_visibility_moves_on_pause()
+        {
+            inner.dock_runtime.mark_sse_state_dirty();
+        }
+    } else {
+        let pending_vis_moves =
+            std::mem::take(&mut inner.dock_runtime.pending_visibility_dispatches);
         for mv in pending_vis_moves {
             let verified = inner
                 .dock_runtime

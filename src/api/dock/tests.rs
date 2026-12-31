@@ -11681,7 +11681,7 @@ fn m2_reaudit2_p1_relative_movesize_start_suspends_relayout_until_end() {
         |_| None,
         |_| IdentityVerification::Match,
     );
-    assert!(runtime.active_relative_movesize_hwnds.contains(&9831));
+    assert!(runtime.active_relative_movesize_hwnds.contains_key(&9831));
 
     let mid_drag_moves = reconcile_relative_groups_for_config_with_native_gate(
         &mut runtime,
@@ -11729,7 +11729,7 @@ fn m2_reaudit2_p1_relative_movesize_start_suspends_relayout_until_end() {
         |_| None,
         |_| IdentityVerification::Match,
     );
-    assert!(!runtime.active_relative_movesize_hwnds.contains(&9831));
+    assert!(!runtime.active_relative_movesize_hwnds.contains_key(&9831));
     let post_drag_moves = reconcile_relative_groups_for_config_with_native_gate(
         &mut runtime,
         &mut ownership,
@@ -11867,4 +11867,671 @@ fn m2_reaudit2_p1_anchor_maximize_policy_yields_when_maximized() {
         moves.is_empty(),
         "MakeRoom group with YieldWhileMaximized must yield while anchor is maximized"
     );
+}
+
+#[test]
+fn m2_reaudit3_p1_mixed_pause_batch_preserves_visibility_dispatch_intent() {
+    use crate::api::dock::events::{
+        handle_dock_lifecycle_batch, reconcile_deferred_anchor_visibility,
+    };
+    use crate::api::dock::group_tx::visibility::{VisibilityFollowState, VisibilityFollowToken};
+    use crate::api::dock::{DeferredAnchorVisibility, RelativeBinding};
+    use crate::core::config::{
+        AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockConfig,
+        DockLength, DockOffset, DockPlacement, DockSlotConfig, EdgeAlignment, EdgeRelation,
+        EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::DockLifecycleEvent;
+    use crate::core::dock::{DockOwnerKey, MoveKind};
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    let cfg = DockConfig {
+        enabled: true,
+        restore_on_exit: true,
+        app_anchors: vec![AppAnchorConfig {
+            id: "anc-mix".into(),
+            mode: AppAnchorMode::Observe,
+            ..Default::default()
+        }],
+        slots: vec![DockSlotConfig {
+            id: "comp-mix".into(),
+            enabled: true,
+            placement: DockPlacement::Relative {
+                anchor: DockAnchorRef::App {
+                    anchor_id: "anc-mix".into(),
+                },
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Right,
+                    relation: EdgeRelation::Outside,
+                    thickness: DockLength::Px(300),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Center,
+                    along_offset: DockOffset::Px(0),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 120,
+                min_height_px: 120,
+                hide_with_target: true,
+                on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let e_anc = runtime.next_identity_epoch();
+    let e_comp = runtime.next_identity_epoch();
+    runtime.relative_bindings.insert(
+        "anc-mix".into(),
+        RelativeBinding {
+            owner_key: DockOwnerKey::AnchorGroup("anc-mix".into()),
+            hwnd: 9910,
+            identity_epoch: e_anc,
+            identity: test_identity(9910, 5910),
+        },
+    );
+    runtime.relative_bindings.insert(
+        "comp-mix".into(),
+        RelativeBinding {
+            owner_key: DockOwnerKey::Slot("comp-mix".into()),
+            hwnd: 9911,
+            identity_epoch: e_comp,
+            identity: test_identity(9911, 5911),
+        },
+    );
+
+    // Case 1: Mixed batch `[Anchor MinimizeStart, SessionLock]`.
+    // The minimize move queued before SessionLock must NOT be dropped silently or left
+    // stranded in PendingMoveQueue; it must be reverted and preserved in deferred_anchor_visibility.
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        &[
+            DockLifecycleEvent::MinimizeStart {
+                hwnd: 9910,
+                binding_epoch: e_anc,
+            },
+            DockLifecycleEvent::SessionLock,
+        ],
+        t0,
+        |h| {
+            Some(ObservedWindowState {
+                visible: Rect {
+                    x: if h == 9910 { 0 } else { 1000 },
+                    y: 0,
+                    w: if h == 9910 { 1000 } else { 300 },
+                    h: 900,
+                },
+                is_visible: true,
+                is_iconic: false,
+                is_zoomed: false,
+                is_topmost: false,
+            })
+        },
+        |_| IdentityVerification::Match,
+    );
+
+    assert!(runtime.is_dispatch_paused());
+    assert!(
+        runtime.pending_visibility_dispatches.is_empty(),
+        "undispatched visibility moves must be deferred when SessionLock arrives in the same batch"
+    );
+    assert!(
+        runtime.queue.active(9911).is_none(),
+        "undispatched MinimizeFollow must not remain stranded in PendingMoveQueue across pause"
+    );
+    assert!(
+        !runtime.visibility_tokens.contains_key("comp-mix"),
+        "undispatched Minimizing token must be reverted cleanly on pause"
+    );
+    assert_eq!(
+        runtime.deferred_anchor_visibility.get("anc-mix").copied(),
+        Some(DeferredAnchorVisibility::Hidden)
+    );
+
+    // Unlock + settle -> deferred Hidden intent reconciles cleanly and dispatches MinimizeFollow!
+    runtime.on_session_unlock(t0 + Duration::from_millis(10));
+    assert!(runtime
+        .poll_topology_settle(t0 + Duration::from_millis(400))
+        .is_some());
+    let resumed_min = reconcile_deferred_anchor_visibility(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        t0 + Duration::from_millis(400),
+        |h| {
+            Some(ObservedWindowState {
+                visible: Rect {
+                    x: if h == 9910 { 0 } else { 1000 },
+                    y: 0,
+                    w: if h == 9910 { 1000 } else { 300 },
+                    h: 900,
+                },
+                is_visible: true,
+                is_iconic: h == 9910,
+                is_zoomed: false,
+                is_topmost: false,
+            })
+        },
+        |_| IdentityVerification::Match,
+    );
+    assert_eq!(resumed_min.len(), 1);
+    assert_eq!(resumed_min[0].kind, MoveKind::MinimizeFollow);
+
+    // Case 2: Settle companion as MinimizedByZoneFlow, then mixed batch `[Anchor MinimizeEnd, PowerSuspend]`.
+    runtime.queue.clear_for_tx(9911, resumed_min[0].tx_id);
+    runtime.visibility_tokens.insert(
+        "comp-mix".into(),
+        VisibilityFollowToken {
+            hwnd: 9911,
+            identity_epoch: e_comp,
+            anchor_id: "anc-mix".into(),
+            anchor_visibility_gen: 2,
+            follow_tx_id: resumed_min[0].tx_id,
+            state: VisibilityFollowState::MinimizedByZoneFlow,
+        },
+    );
+
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        &[
+            DockLifecycleEvent::MinimizeEnd {
+                hwnd: 9910,
+                binding_epoch: e_anc,
+            },
+            DockLifecycleEvent::PowerSuspend,
+        ],
+        t0 + Duration::from_millis(500),
+        |h| {
+            Some(ObservedWindowState {
+                visible: Rect {
+                    x: if h == 9910 { 0 } else { 1000 },
+                    y: 0,
+                    w: if h == 9910 { 1000 } else { 300 },
+                    h: 900,
+                },
+                is_visible: true,
+                is_iconic: h == 9911,
+                is_zoomed: false,
+                is_topmost: false,
+            })
+        },
+        |_| IdentityVerification::Match,
+    );
+
+    assert!(runtime.pending_visibility_dispatches.is_empty());
+    assert!(runtime.queue.active(9911).is_none());
+    assert_eq!(
+        runtime.visibility_tokens.get("comp-mix").map(|t| t.state),
+        Some(VisibilityFollowState::MinimizedByZoneFlow),
+        "undispatched RestoreFollow must revert token back to MinimizedByZoneFlow on pause"
+    );
+    assert_eq!(
+        runtime.deferred_anchor_visibility.get("anc-mix").copied(),
+        Some(DeferredAnchorVisibility::Shown)
+    );
+
+    // Resume + settle -> deferred Shown intent dispatches RestoreFollow!
+    runtime.on_power_resume_automatic(t0 + Duration::from_millis(600));
+    assert!(runtime
+        .poll_topology_settle(t0 + Duration::from_millis(1000))
+        .is_some());
+    let resumed_rest = reconcile_deferred_anchor_visibility(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        t0 + Duration::from_millis(1000),
+        |h| {
+            Some(ObservedWindowState {
+                visible: Rect {
+                    x: if h == 9910 { 0 } else { 1000 },
+                    y: 0,
+                    w: if h == 9910 { 1000 } else { 300 },
+                    h: 900,
+                },
+                is_visible: true,
+                is_iconic: h == 9911,
+                is_zoomed: false,
+                is_topmost: false,
+            })
+        },
+        |_| IdentityVerification::Match,
+    );
+    assert_eq!(resumed_rest.len(), 1);
+    assert_eq!(resumed_rest[0].kind, MoveKind::RestoreFollow);
+}
+
+#[test]
+fn m2_reaudit3_p1_rapid_hide_show_hide_during_restoring_compensates_once() {
+    use crate::api::dock::group_tx::visibility::{
+        on_anchor_visible_return, on_visibility_move_settled, plan_minimize_follow,
+        VisibilityFollowAction, VisibilityFollowState,
+    };
+    use crate::core::dock::MoveKind;
+
+    let mut runtime = DockRuntime::new();
+    let t0 = Instant::now();
+    let rect = Rect {
+        x: 1000,
+        y: 0,
+        w: 300,
+        h: 900,
+    };
+    let ep = runtime.next_identity_epoch();
+
+    // 1. Hide -> MinimizeFollow -> settle to MinimizedByZoneFlow.
+    let min_mv = match plan_minimize_follow(
+        &mut runtime,
+        "comp-rev",
+        "anc-rev",
+        1,
+        9921,
+        ep,
+        rect,
+        false,
+        true,
+        t0,
+    ) {
+        VisibilityFollowAction::DispatchMinimize(mv) => mv,
+        other => panic!("expected DispatchMinimize, got {other:?}"),
+    };
+    runtime.queue.clear_for_tx(9921, min_mv.tx_id);
+    let _ = on_visibility_move_settled(
+        &mut runtime,
+        "comp-rev",
+        9921,
+        ep,
+        min_mv.tx_id,
+        ObservedWindowState {
+            visible: rect,
+            is_visible: true,
+            is_iconic: true,
+            is_zoomed: false,
+            is_topmost: false,
+        },
+        rect,
+        None,
+        t0 + Duration::from_millis(50),
+    );
+    assert_eq!(
+        runtime.visibility_tokens.get("comp-rev").map(|t| t.state),
+        Some(VisibilityFollowState::MinimizedByZoneFlow)
+    );
+
+    // 2. Show -> RestoreFollow in flight (`Restoring`).
+    let rest_mv = match on_anchor_visible_return(
+        &mut runtime,
+        "comp-rev",
+        2,
+        9921,
+        ep,
+        rect,
+        rect,
+        true,
+        None,
+        t0 + Duration::from_millis(100),
+    ) {
+        VisibilityFollowAction::DispatchRestore(mv) => mv,
+        other => panic!("expected DispatchRestore, got {other:?}"),
+    };
+    assert_eq!(
+        runtime.visibility_tokens.get("comp-rev").map(|t| t.state),
+        Some(VisibilityFollowState::Restoring)
+    );
+
+    // 3. Rapid second hide BEFORE RestoreFollow settles (even while companion is still iconic!).
+    let cancel_act = plan_minimize_follow(
+        &mut runtime,
+        "comp-rev",
+        "anc-rev",
+        3,
+        9921,
+        ep,
+        rect,
+        true, // companion still iconic because ShowWindowAsync hasn't completed yet
+        true,
+        t0 + Duration::from_millis(120),
+    );
+    assert_eq!(
+        cancel_act,
+        VisibilityFollowAction::StateUpdated(VisibilityFollowState::CancellingRestore {
+            cancelled_tx_id: rest_mv.tx_id,
+        }),
+        "hide during Restoring must transition to CancellingRestore even while companion is still iconic"
+    );
+
+    // Duplicate hide while already CancellingRestore is idempotent (Ignored).
+    assert_eq!(
+        plan_minimize_follow(
+            &mut runtime,
+            "comp-rev",
+            "anc-rev",
+            4,
+            9921,
+            ep,
+            rect,
+            false,
+            true,
+            t0 + Duration::from_millis(130),
+        ),
+        VisibilityFollowAction::Ignored
+    );
+
+    // 4. Delayed RestoreFollow lands (`!observed.is_iconic`) -> MUST issue ONE bounded
+    // compensating MinimizeFollow so companion is never left visible while anchor is hidden!
+    runtime.queue.clear_for_tx(9921, rest_mv.tx_id);
+    let comp_act = on_visibility_move_settled(
+        &mut runtime,
+        "comp-rev",
+        9921,
+        ep,
+        rest_mv.tx_id,
+        ObservedWindowState {
+            visible: rect,
+            is_visible: true,
+            is_iconic: false,
+            is_zoomed: false,
+            is_topmost: false,
+        },
+        rect,
+        None,
+        t0 + Duration::from_millis(160),
+    );
+    let comp_mv = match comp_act {
+        VisibilityFollowAction::DispatchMinimize(mv) => mv,
+        other => panic!("expected compensating DispatchMinimize, got {other:?}"),
+    };
+    assert_eq!(comp_mv.kind, MoveKind::MinimizeFollow);
+    assert_eq!(
+        runtime.visibility_tokens.get("comp-rev").map(|t| t.state),
+        Some(VisibilityFollowState::Minimizing)
+    );
+
+    // 5. Compensating MinimizeFollow settles -> MinimizedByZoneFlow.
+    runtime.queue.clear_for_tx(9921, comp_mv.tx_id);
+    let final_act = on_visibility_move_settled(
+        &mut runtime,
+        "comp-rev",
+        9921,
+        ep,
+        comp_mv.tx_id,
+        ObservedWindowState {
+            visible: rect,
+            is_visible: true,
+            is_iconic: true,
+            is_zoomed: false,
+            is_topmost: false,
+        },
+        rect,
+        None,
+        t0 + Duration::from_millis(220),
+    );
+    assert_eq!(
+        final_act,
+        VisibilityFollowAction::StateUpdated(VisibilityFollowState::MinimizedByZoneFlow)
+    );
+}
+
+#[test]
+fn m2_reaudit3_p1_missed_relative_drag_end_recovers_via_bounded_probe_and_destruction() {
+    use crate::api::dock::coordinator::handle_identity_verification;
+    use crate::api::dock::events::{handle_dock_lifecycle_batch, step_drag_recovery_probes};
+    use crate::api::dock::group_tx::{
+        reconcile_relative_groups_for_config_with_native_gate, PreTxWindowState,
+        ResolvedRelativeWindow,
+    };
+    use crate::api::dock::{RelativeBinding, DRAG_PROBE_INTERVAL, UIPI_STATIC_FALLBACK_WINDOW};
+    use crate::core::config::{
+        AnchorMaximizePolicy, DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement,
+        DockSlotConfig, EdgeAlignment, EdgeRelation, EdgeSpan, MonitorSelector,
+        RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::DockLifecycleEvent;
+    use crate::core::dock::{DockOwnerKey, MonitorInfo};
+    use crate::platform::win32::MoveSizeProbe;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    let cfg = DockConfig {
+        enabled: true,
+        restore_on_exit: true,
+        slots: vec![DockSlotConfig {
+            id: "rel-rec".into(),
+            enabled: true,
+            placement: DockPlacement::Relative {
+                anchor: DockAnchorRef::Monitor {
+                    selector: MonitorSelector::Primary,
+                },
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Right,
+                    relation: EdgeRelation::Inside,
+                    thickness: DockLength::Px(320),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Center,
+                    along_offset: DockOffset::Px(0),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 120,
+                min_height_px: 120,
+                hide_with_target: false,
+                on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        is_primary: true,
+        work_area: RAW_1080P,
+        monitor_rect: RAW_1080P,
+    }];
+
+    let ep = runtime.next_identity_epoch();
+    runtime.relative_bindings.insert(
+        "rel-rec".into(),
+        RelativeBinding {
+            owner_key: DockOwnerKey::Slot("rel-rec".into()),
+            hwnd: 9931,
+            identity_epoch: ep,
+            identity: test_identity(9931, 5931),
+        },
+    );
+
+    // 1. MoveSizeStart enters drag suspension AND schedules bounded drag-recovery probe.
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MoveSizeStart {
+            hwnd: 9931,
+            binding_epoch: ep,
+        }],
+        t0,
+        |_| {
+            Some(ObservedWindowState {
+                visible: Rect {
+                    x: 400,
+                    y: 200,
+                    w: 320,
+                    h: 500,
+                },
+                is_visible: true,
+                is_iconic: false,
+                is_zoomed: false,
+                is_topmost: false,
+            })
+        },
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.active_relative_movesize_hwnds.contains_key(&9931));
+    assert_eq!(
+        runtime.next_verify_at(),
+        Some(t0 + DRAG_PROBE_INTERVAL),
+        "bounded drag-recovery probe must be scheduled while relative MoveSize is active"
+    );
+
+    // 2. Missed MoveSizeEnd: 1st Inactive probe arms 2nd probe; 2nd Inactive clears drag hold!
+    let (_, ch1) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        t0 + DRAG_PROBE_INTERVAL,
+        |_| MoveSizeProbe::Inactive,
+        |_| None,
+        || false,
+    );
+    assert!(!ch1);
+    assert!(runtime.active_relative_movesize_hwnds.contains_key(&9931));
+
+    let (_, ch2) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        t0 + DRAG_PROBE_INTERVAL * 2,
+        |_| MoveSizeProbe::Inactive,
+        |_| None,
+        || false,
+    );
+    assert!(ch2);
+    assert!(!runtime.active_relative_movesize_hwnds.contains_key(&9931));
+    assert_eq!(
+        runtime.next_verify_at(),
+        None,
+        "zero idle polling once relative drag recovers"
+    );
+
+    // Relative reconciliation is re-enabled immediately after recovery!
+    let moves = reconcile_relative_groups_for_config_with_native_gate(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_| None,
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9931, 5931),
+                identity_epoch: ep,
+                current_rect: Rect {
+                    x: 400,
+                    y: 200,
+                    w: 320,
+                    h: 500,
+                },
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+            })
+        },
+        |_| IdentityVerification::Match,
+        |_| true,
+        t0 + DRAG_PROBE_INTERVAL * 3,
+    );
+    assert_eq!(moves.len(), 1);
+    runtime.queue.clear_for_tx(9931, moves[0].tx_id);
+
+    // 3. UIPI fallback: MoveSizeProbe::Unavailable recovers after UIPI_STATIC_FALLBACK_WINDOW + LButton up.
+    let t_uipi = t0 + Duration::from_secs(5);
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MoveSizeStart {
+            hwnd: 9931,
+            binding_epoch: ep,
+        }],
+        t_uipi,
+        |_| {
+            Some(ObservedWindowState {
+                visible: Rect {
+                    x: 500,
+                    y: 100,
+                    w: 320,
+                    h: 500,
+                },
+                is_visible: true,
+                is_iconic: false,
+                is_zoomed: false,
+                is_topmost: false,
+            })
+        },
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.active_relative_movesize_hwnds.contains_key(&9931));
+    let (_, ch_uipi) = step_drag_recovery_probes(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        t_uipi + UIPI_STATIC_FALLBACK_WINDOW,
+        |_| MoveSizeProbe::Unavailable,
+        |_| {
+            Some(ObservedWindowState {
+                visible: Rect {
+                    x: 500,
+                    y: 100,
+                    w: 320,
+                    h: 500,
+                },
+                is_visible: true,
+                is_iconic: false,
+                is_zoomed: false,
+                is_topmost: false,
+            })
+        },
+        || false,
+    );
+    assert!(ch_uipi);
+    assert!(!runtime.active_relative_movesize_hwnds.contains_key(&9931));
+
+    // 4. Window destruction (`ConfirmedGoneOrReplaced`) clears active_relative_movesize_hwnds immediately!
+    let t_dest = t0 + Duration::from_secs(10);
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MoveSizeStart {
+            hwnd: 9931,
+            binding_epoch: ep,
+        }],
+        t_dest,
+        |_| None,
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.active_relative_movesize_hwnds.contains_key(&9931));
+    let cleared = handle_identity_verification(
+        &mut runtime,
+        &mut ownership,
+        RAW_1080P,
+        9931,
+        ep,
+        IdentityVerification::ConfirmedGoneOrReplaced,
+    );
+    assert!(cleared);
+    assert!(
+        !runtime.active_relative_movesize_hwnds.contains_key(&9931),
+        "window destruction must immediately clear relative drag suspension"
+    );
+    assert_eq!(runtime.next_verify_at(), None);
 }

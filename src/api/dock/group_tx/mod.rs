@@ -514,11 +514,11 @@ where
         // the anchor or any companion in this group.
         let group_in_movesize = runtime
             .active_relative_movesize_hwnds
-            .contains(&anchor_win.identity.hwnd)
+            .contains_key(&anchor_win.identity.hwnd)
             || resolved_companions.iter().any(|(_, w)| {
                 runtime
                     .active_relative_movesize_hwnds
-                    .contains(&w.identity.hwnd)
+                    .contains_key(&w.identity.hwnd)
             });
         if group_in_movesize {
             deferred_anchor_ids.insert(anchor_id);
@@ -932,7 +932,7 @@ where
         };
         if runtime
             .active_relative_movesize_hwnds
-            .contains(&win.identity.hwnd)
+            .contains_key(&win.identity.hwnd)
         {
             continue;
         }

@@ -762,6 +762,11 @@ fn handle_identity_verification_with_tx_meta(
                     let _ = runtime.settle_pending_apply_anchor_removal(rid, apply_epoch, tx_id);
                 }
             }
+            if !cleared_relative_ids.is_empty()
+                && !runtime.relative_bindings.values().any(|b| b.hwnd == hwnd)
+            {
+                runtime.active_relative_movesize_hwnds.remove(&hwnd);
+            }
             if slot_cleared || !cleared_relative_ids.is_empty() {
                 runtime.mark_native_sync_dirty();
                 let held_by_newer = runtime

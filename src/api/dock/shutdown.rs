@@ -243,11 +243,21 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
         // If a MinimizeFollow is still in-flight, transition to CancellingMinimize so
         // `step_verifications` + `on_visibility_move_settled` deterministically settles
         // it and enqueues ONE serialized compensating `RestoreFollow` through `PendingMoveQueue`.
+        // Conversely, if a RestoreFollow was marked CancellingRestore, flip back to Restoring
+        // so shutdown never re-minimizes a companion.
         if tok.state == super::group_tx::visibility::VisibilityFollowState::Minimizing {
             if let Some(t) = runtime.visibility_tokens.get_mut(&slot_id) {
                 t.state = super::group_tx::visibility::VisibilityFollowState::CancellingMinimize {
                     cancelled_tx_id: tok.follow_tx_id,
                 };
+            }
+        } else if let super::group_tx::visibility::VisibilityFollowState::CancellingRestore {
+            cancelled_tx_id,
+        } = tok.state
+        {
+            if let Some(t) = runtime.visibility_tokens.get_mut(&slot_id) {
+                t.follow_tx_id = cancelled_tx_id;
+                t.state = super::group_tx::visibility::VisibilityFollowState::Restoring;
             }
         }
 

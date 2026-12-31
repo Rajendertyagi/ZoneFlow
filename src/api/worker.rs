@@ -1444,6 +1444,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     // busy-claim retries, and startup deadlines — all gated on live shutdown (§5.3, §6.2, §7.2).
     if !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
         let applied_cfg = inner.effective_runtime_dock_config();
+        let relative_drag_count_before = inner.dock_runtime.active_relative_movesize_hwnds.len();
         let (drag_outcomes, drag_changed) = super::dock::events::step_drag_recovery_probes(
             &mut inner.dock_runtime,
             &mut inner.dock_ownership,
@@ -1454,6 +1455,8 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
             |h| ops.observe(h),
             || ops.is_lbutton_down(),
         );
+        let relative_drag_recovered =
+            inner.dock_runtime.active_relative_movesize_hwnds.len() < relative_drag_count_before;
         if drag_changed {
             state_changed = true;
         }
@@ -1488,6 +1491,14 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
         }
         if need_replan && !shutdown.is_shutting_down() && !inner.dock_runtime.is_shutting_down() {
             replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
+            reservations_changed = true;
+        }
+        if relative_drag_recovered
+            && !shutdown.is_shutting_down()
+            && !inner.dock_runtime.is_shutting_down()
+            && !inner.dock_runtime.is_dispatch_paused()
+        {
+            ops.reconcile_relative_groups(inner, notifier, shutdown, now);
             reservations_changed = true;
         }
     }

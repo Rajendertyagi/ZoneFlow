@@ -12,6 +12,7 @@ pub enum VisibilityFollowState {
     CancellingMinimize { cancelled_tx_id: u64 },
     MinimizedByZoneFlow,
     Restoring,
+    CancellingRestore { cancelled_tx_id: u64 },
 }
 
 /// Structured token tracking ZoneFlow-induced minimization for a companion slot.
@@ -61,9 +62,6 @@ pub fn plan_minimize_follow(
     observed_is_visible: bool,
     now: Instant,
 ) -> VisibilityFollowAction {
-    if observed_is_iconic || !observed_is_visible {
-        return VisibilityFollowAction::Ignored;
-    }
     if runtime.queue.is_quarantined(hwnd) {
         return VisibilityFollowAction::Ignored;
     }
@@ -74,15 +72,18 @@ pub fn plan_minimize_follow(
     {
         return VisibilityFollowAction::Ignored;
     }
-    // Idempotency: never overwrite an active visibility transaction token for the same
-    // `(hwnd, identity_epoch)`. Duplicate anchor hide events are absorbed cleanly, and a
-    // hide arriving during `CancellingMinimize` re-arms the same in-flight `tx_id`.
+    // Idempotency & rapid reversal: never overwrite an active visibility transaction token for
+    // the same `(hwnd, identity_epoch)`. Check active tokens BEFORE `observed_is_iconic` so a
+    // hide arriving while `RestoreFollow` is still in flight (when the companion may still be
+    // iconic or just finished restoring) transitions to `CancellingRestore` deterministically.
     if let Some(existing) = runtime.visibility_tokens.get(slot_id).cloned() {
         if existing.hwnd == hwnd && existing.identity_epoch == identity_epoch {
             return match existing.state {
                 VisibilityFollowState::Minimizing
                 | VisibilityFollowState::MinimizedByZoneFlow
-                | VisibilityFollowState::Restoring => VisibilityFollowAction::Ignored,
+                | VisibilityFollowState::CancellingRestore { .. } => {
+                    VisibilityFollowAction::Ignored
+                }
                 VisibilityFollowState::CancellingMinimize { cancelled_tx_id } => {
                     if let Some(tok) = runtime.visibility_tokens.get_mut(slot_id) {
                         tok.anchor_visibility_gen = anchor_visibility_gen;
@@ -91,8 +92,21 @@ pub fn plan_minimize_follow(
                     }
                     VisibilityFollowAction::StateUpdated(VisibilityFollowState::Minimizing)
                 }
+                VisibilityFollowState::Restoring => {
+                    let cancelled = VisibilityFollowState::CancellingRestore {
+                        cancelled_tx_id: existing.follow_tx_id,
+                    };
+                    if let Some(tok) = runtime.visibility_tokens.get_mut(slot_id) {
+                        tok.anchor_visibility_gen = anchor_visibility_gen;
+                        tok.state = cancelled;
+                    }
+                    VisibilityFollowAction::StateUpdated(cancelled)
+                }
             };
         }
+    }
+    if observed_is_iconic || !observed_is_visible {
+        return VisibilityFollowAction::Ignored;
     }
     let tx_id = runtime.next_tx_id();
     let mv = PendingMove::new(
@@ -194,6 +208,14 @@ pub fn on_anchor_visible_return(
                 VisibilityFollowAction::StateUpdated(VisibilityFollowState::Restoring)
             }
         }
+        VisibilityFollowState::CancellingRestore { cancelled_tx_id } => {
+            if let Some(tok) = runtime.visibility_tokens.get_mut(slot_id) {
+                tok.anchor_visibility_gen = new_anchor_visibility_gen;
+                tok.follow_tx_id = cancelled_tx_id;
+                tok.state = VisibilityFollowState::Restoring;
+            }
+            VisibilityFollowAction::StateUpdated(VisibilityFollowState::Restoring)
+        }
         VisibilityFollowState::CancellingMinimize { .. } | VisibilityFollowState::Restoring => {
             VisibilityFollowAction::Ignored
         }
@@ -282,6 +304,42 @@ pub fn on_visibility_move_settled(
                 VisibilityFollowAction::Ignored
             }
         }
+        VisibilityFollowState::CancellingRestore { cancelled_tx_id } => {
+            if cancelled_tx_id != tx_id {
+                return VisibilityFollowAction::Ignored;
+            }
+            if !observed.is_iconic {
+                // Delayed OS restore landed after anchor hid again: issue ONE bounded
+                // compensating `MinimizeFollow` through `PendingMoveQueue`.
+                let min_tx_id = runtime.next_tx_id();
+                let mv = PendingMove::new(
+                    min_tx_id,
+                    hwnd,
+                    observed.visible,
+                    observed.visible,
+                    observed.visible,
+                    now,
+                    crate::core::dock::DEFAULT_MOVE_MAX_ATTEMPTS,
+                )
+                .with_kind(MoveKind::MinimizeFollow)
+                .with_expected_state(None, Some(true), None)
+                .with_identity_epoch(identity_epoch);
+                if let Some(tok) = runtime.visibility_tokens.get_mut(slot_id) {
+                    tok.follow_tx_id = min_tx_id;
+                    tok.state = VisibilityFollowState::Minimizing;
+                }
+                if let Some(dispatched) = runtime.queue.enqueue(mv) {
+                    VisibilityFollowAction::DispatchMinimize(dispatched.clone())
+                } else {
+                    VisibilityFollowAction::StateUpdated(VisibilityFollowState::Minimizing)
+                }
+            } else {
+                if let Some(tok) = runtime.visibility_tokens.get_mut(slot_id) {
+                    tok.state = VisibilityFollowState::MinimizedByZoneFlow;
+                }
+                VisibilityFollowAction::StateUpdated(VisibilityFollowState::MinimizedByZoneFlow)
+            }
+        }
         VisibilityFollowState::MinimizedByZoneFlow => VisibilityFollowAction::Ignored,
     }
 }
@@ -348,6 +406,23 @@ pub fn on_companion_visibility_winevent(
                 if !observed.is_iconic {
                     runtime.visibility_tokens.remove(slot_id);
                     return VisibilityFollowAction::Cleared;
+                }
+                return VisibilityFollowAction::Ignored;
+            }
+            VisibilityFollowState::CancellingRestore { cancelled_tx_id } => {
+                // Programmatic restore landed after anchor hid again: compensate once!
+                if !observed.is_iconic {
+                    return on_visibility_move_settled(
+                        runtime,
+                        slot_id,
+                        hwnd,
+                        identity_epoch,
+                        cancelled_tx_id,
+                        observed,
+                        desired_restore_rect,
+                        expected_topmost,
+                        now,
+                    );
                 }
                 return VisibilityFollowAction::Ignored;
             }

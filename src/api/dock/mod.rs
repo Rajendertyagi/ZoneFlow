@@ -154,6 +154,15 @@ pub struct PendingApplyRemoval {
     pub originating_tx_id: u64,
 }
 
+/// Bounded drag-end recovery probe state for an active relative-binding `MoveSizeStart..End`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelativeMoveSizeState {
+    pub movesize_inactive_streak: u8,
+    pub movesize_last_frame: Option<Rect>,
+    pub movesize_static_since: Option<Instant>,
+    pub next_movesize_probe_at: Instant,
+}
+
 /// Anchor visibility intent preserved across pause (session lock / power suspend / settle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeferredAnchorVisibility {
@@ -435,8 +444,9 @@ pub struct DockRuntime {
     /// (session lock / power suspend / topology settle), reconciled once dispatch resumes.
     pub deferred_anchor_visibility: HashMap<String, DeferredAnchorVisibility>,
     /// HWNDs of Stage 2 relative bindings currently inside a user `MoveSizeStart..MoveSizeEnd`
-    /// drag/resize, suspending automatic relative relayout until the drag finishes.
-    pub active_relative_movesize_hwnds: std::collections::HashSet<isize>,
+    /// drag/resize, with bounded drag-end recovery probe state, suspending automatic relative
+    /// relayout until the drag finishes or recovers.
+    pub active_relative_movesize_hwnds: HashMap<isize, RelativeMoveSizeState>,
     /// Proposed relative drag geometries staged until the verifying group transaction commits.
     pub pending_relative_geometry_saves: HashMap<String, crate::core::config::RelativeGeometry>,
     /// Verified relative drag geometries promoted on `GroupTxPhase::Committed`, drained by the
@@ -962,9 +972,62 @@ impl DockRuntime {
         self.system_suspended || self.session_locked || self.topology_settling.is_some()
     }
 
+    /// Preserve dispatch intent for any newly enqueued visibility-follow moves that have not
+    /// been dispatched yet when dispatch transitions to paused (`SessionLock`, `PowerSuspend`,
+    /// or `TopologySettling`). Reverts the undispatched queue entry and token state cleanly,
+    /// and records `DeferredAnchorVisibility` so `reconcile_deferred_anchor_visibility`
+    /// re-verifies fresh 5-field identity and dispatches once pause clears.
+    pub fn defer_undispatched_visibility_moves_on_pause(&mut self) -> bool {
+        if self.pending_visibility_dispatches.is_empty() {
+            return false;
+        }
+        let undispatched = std::mem::take(&mut self.pending_visibility_dispatches);
+        let mut deferred_any = false;
+        for mv in undispatched {
+            let matching_slot = self
+                .visibility_tokens
+                .iter()
+                .find(|(_, tok)| {
+                    tok.hwnd == mv.hwnd
+                        && tok.identity_epoch == mv.identity_epoch
+                        && tok.follow_tx_id == mv.tx_id
+                })
+                .map(|(sid, tok)| (sid.clone(), tok.clone()));
+
+            if let Some((slot_id, tok)) = matching_slot {
+                let intent = match mv.kind {
+                    crate::core::dock::MoveKind::MinimizeFollow => DeferredAnchorVisibility::Hidden,
+                    crate::core::dock::MoveKind::RestoreFollow => DeferredAnchorVisibility::Shown,
+                    _ => continue,
+                };
+                self.deferred_anchor_visibility
+                    .insert(tok.anchor_id.clone(), intent);
+                self.queue.clear_for_tx(mv.hwnd, mv.tx_id);
+                match tok.state {
+                    VisibilityFollowState::Minimizing
+                    | VisibilityFollowState::CancellingMinimize { .. } => {
+                        self.visibility_tokens.remove(&slot_id);
+                    }
+                    VisibilityFollowState::Restoring
+                    | VisibilityFollowState::CancellingRestore { .. } => {
+                        if let Some(t) = self.visibility_tokens.get_mut(&slot_id) {
+                            t.state = VisibilityFollowState::MinimizedByZoneFlow;
+                        }
+                    }
+                    VisibilityFollowState::MinimizedByZoneFlow => {}
+                }
+                deferred_any = true;
+            } else {
+                self.queue.clear_for_tx(mv.hwnd, mv.tx_id);
+            }
+        }
+        deferred_any
+    }
+
     /// Handle `PBT_APMSUSPEND`: pauses dispatch without dropping ownership or committed state.
     pub fn on_power_suspend(&mut self) {
         self.system_suspended = true;
+        self.defer_undispatched_visibility_moves_on_pause();
     }
 
     /// Handle `PBT_APMRESUMEAUTOMATIC`: clears `system_suspended` ONLY (NEVER clears
@@ -989,6 +1052,7 @@ impl DockRuntime {
     /// Handle `WTS_SESSION_LOCK`: sets `session_locked = true` independently of suspend.
     pub fn on_session_lock(&mut self) {
         self.session_locked = true;
+        self.defer_undispatched_visibility_moves_on_pause();
     }
 
     /// Handle `WTS_SESSION_UNLOCK`: clears `session_locked` and arms topology debounce.
@@ -1003,6 +1067,7 @@ impl DockRuntime {
     /// Arm/reset the bounded one-shot `300 ms` topology settle debounce.
     pub fn on_topology_event(&mut self, reason: TopologySettleReason, now: Instant) {
         self.topology_settling = Some(TopologySettleState::arm(now, reason));
+        self.defer_undispatched_visibility_moves_on_pause();
     }
 
     /// Record non-fatal `WTSRegisterSessionNotification` registration failure without
@@ -1490,6 +1555,9 @@ impl DockRuntime {
                 consider(Some(pv.next_poll_at.min(pv.deadline)));
             }
             consider(slot.startup_match_deadline);
+        }
+        for rel_drag in self.active_relative_movesize_hwnds.values() {
+            consider(Some(rel_drag.next_movesize_probe_at));
         }
         for busy in &self.busy_claims {
             consider(Some(busy.next_retry_at.min(busy.deadline)));

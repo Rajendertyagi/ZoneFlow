@@ -413,7 +413,16 @@ where
                             }
                         }
                         TrackedTargetRef::RelativeBinding { .. } => {
-                            runtime.active_relative_movesize_hwnds.insert(hwnd);
+                            let last_frame = observe(hwnd).map(|o| o.visible);
+                            runtime.active_relative_movesize_hwnds.insert(
+                                hwnd,
+                                super::RelativeMoveSizeState {
+                                    movesize_inactive_streak: 0,
+                                    movesize_last_frame: last_frame,
+                                    movesize_static_since: Some(now),
+                                    next_movesize_probe_at: now + DRAG_PROBE_INTERVAL,
+                                },
+                            );
                         }
                     }
                 }
@@ -886,6 +895,86 @@ where
                         state_changed = true;
                         outcomes.push(outcome);
                     }
+                }
+            }
+        }
+    }
+
+    // Bounded drag-end recovery for Stage 2 relative bindings so a missed `MoveSizeEnd`
+    // or destroyed window can never leave relative docking permanently suspended.
+    let due_relative_hwnds: Vec<isize> = runtime
+        .active_relative_movesize_hwnds
+        .iter()
+        .filter(|(_, s)| now >= s.next_movesize_probe_at)
+        .map(|(&h, _)| h)
+        .collect();
+
+    for hwnd in due_relative_hwnds {
+        if !runtime.relative_bindings.values().any(|b| b.hwnd == hwnd) {
+            runtime.active_relative_movesize_hwnds.remove(&hwnd);
+            state_changed = true;
+            continue;
+        }
+        match probe_movesize(hwnd) {
+            MoveSizeProbe::Active => {
+                if let Some(st) = runtime.active_relative_movesize_hwnds.get_mut(&hwnd) {
+                    st.movesize_inactive_streak = 0;
+                    st.next_movesize_probe_at = now + DRAG_PROBE_INTERVAL;
+                }
+            }
+            MoveSizeProbe::Inactive => {
+                let confirmed =
+                    if let Some(st) = runtime.active_relative_movesize_hwnds.get_mut(&hwnd) {
+                        st.movesize_inactive_streak = st.movesize_inactive_streak.saturating_add(1);
+                        if st.movesize_inactive_streak >= 2 {
+                            true
+                        } else {
+                            st.next_movesize_probe_at = now + DRAG_PROBE_INTERVAL;
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                if confirmed {
+                    runtime.active_relative_movesize_hwnds.remove(&hwnd);
+                    state_changed = true;
+                }
+            }
+            MoveSizeProbe::Unavailable => {
+                let observed_rect = observe(hwnd).map(|o| o.visible);
+                let uipi_done =
+                    if let Some(st) = runtime.active_relative_movesize_hwnds.get_mut(&hwnd) {
+                        if let Some(rect) = observed_rect {
+                            let unchanged = st.movesize_last_frame.is_some_and(|prev| {
+                                rect_within_tolerance(prev, rect, GEOMETRY_TOLERANCE_PX)
+                            });
+                            if !unchanged {
+                                st.movesize_last_frame = Some(rect);
+                                st.movesize_static_since = Some(now);
+                                st.next_movesize_probe_at = now + DRAG_PROBE_INTERVAL;
+                                false
+                            } else {
+                                let static_since = st.movesize_static_since.get_or_insert(now);
+                                if now.saturating_duration_since(*static_since)
+                                    >= UIPI_STATIC_FALLBACK_WINDOW
+                                    && !is_lbutton_down()
+                                {
+                                    true
+                                } else {
+                                    st.next_movesize_probe_at = now + DRAG_PROBE_INTERVAL;
+                                    false
+                                }
+                            }
+                        } else {
+                            // Window can no longer be observed (destroyed/invalid): clear drag hold.
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                if uipi_done {
+                    runtime.active_relative_movesize_hwnds.remove(&hwnd);
+                    state_changed = true;
                 }
             }
         }
