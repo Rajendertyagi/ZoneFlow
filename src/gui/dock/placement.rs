@@ -577,6 +577,39 @@ pub(super) fn render_placement_section(
                         Tag::warning(),
                         cx.theme().warning_foreground,
                     ));
+                    let id_c = slot_id.clone();
+                    let fallback_sel = state
+                        .monitors
+                        .iter()
+                        .find(|m| m.is_primary)
+                        .or_else(|| state.monitors.first())
+                        .map(|m| MonitorSelector::Fixed {
+                            display_name: m.display_name.clone(),
+                        })
+                        .unwrap_or(MonitorSelector::Primary);
+                    let mut next = slot.placement.clone();
+                    if let DockPlacement::Relative { anchor, .. } = &mut next {
+                        *anchor = DockAnchorRef::Monitor {
+                            selector: fallback_sel,
+                        };
+                    }
+                    mon_btns.push(
+                        Button::new(format!("dock-mon-reselect-{slot_id}"))
+                            .label("Reselect")
+                            .small()
+                            .on_click(move |_, _, cx| {
+                                dispatch_slot_patch(
+                                    id_c.clone(),
+                                    Some(draft_rev),
+                                    DockSlotPatchDto {
+                                        placement: Some(next.clone()),
+                                        ..DockSlotPatchDto::default()
+                                    },
+                                    cx,
+                                );
+                            })
+                            .into_any_element(),
+                    );
                 }
             }
             rows.push(

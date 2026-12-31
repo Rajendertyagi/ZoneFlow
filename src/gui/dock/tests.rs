@@ -859,3 +859,255 @@ fn m3b_audit_anchor_ambiguity_incompat_min_size_and_pause_banners(
         assert_eq!(inputs.min_target_height_px.read(cx).value(), "380");
     });
 }
+
+#[test]
+fn monitors_refetch_tracks_topology_advancement_during_inflight_fetch() {
+    use crate::gui::dock::MonitorsListResponseDto;
+
+    let mut st = DockViewState::new();
+    // Simulate in-flight fetch started for topology_gen = 1, while topology advances to 2.
+    st.monitors_loading = true;
+    st.monitors_requested_gen = Some(2);
+    assert!(!st.should_fetch_monitors(2));
+
+    // Old gen 1 response arrives and completes.
+    st.monitors_loading = false;
+    assert!(st.apply_monitors_response(MonitorsListResponseDto {
+        topology_gen: 1,
+        monitors: Vec::new(),
+    }));
+    // Completion must detect pending follow-up fetch for gen 2.
+    assert_eq!(st.pending_monitors_refetch_gen(1), Some(2));
+    assert!(st.should_fetch_monitors(2));
+
+    // Once gen 2 arrives, no further refetch is scheduled.
+    assert!(st.apply_monitors_response(MonitorsListResponseDto {
+        topology_gen: 2,
+        monitors: Vec::new(),
+    }));
+    assert_eq!(st.pending_monitors_refetch_gen(2), None);
+    assert!(!st.should_fetch_monitors(2));
+
+    // Loop guard: if in-flight fetch was already for gen 3 and backend returned gen 2,
+    // do not spin in an infinite refetch loop.
+    st.monitors_requested_gen = Some(3);
+    assert_eq!(st.pending_monitors_refetch_gen(3), None);
+}
+
+#[test]
+fn preview_scene_resolves_on_attach_monitor_using_runtime_resolved_monitor() {
+    use crate::api::dto::RectDto;
+    use crate::core::config::{
+        AnchorMaximizePolicy, DockAnchorRef, DockLength, DockOffset, DockPlacement, EdgeAlignment,
+        EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination, RelativeGeometry,
+    };
+    use crate::gui::dock::preview::{build_preview_scene, PreviewRectKind};
+    use crate::gui::dock::CachedMonitorDto;
+
+    let monitors = vec![
+        CachedMonitorDto {
+            display_name: r"\\.\DISPLAY1".into(),
+            friendly_name: Some("Primary".into()),
+            monitor_rect: RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            work_area: RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            is_primary: true,
+        },
+        CachedMonitorDto {
+            display_name: r"\\.\DISPLAY2".into(),
+            friendly_name: Some("Secondary".into()),
+            monitor_rect: RectDto {
+                x: 1920,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            work_area: RectDto {
+                x: 1920,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            is_primary: false,
+        },
+    ];
+
+    let mut cfg = AppConfig::default();
+    cfg.dock = DockConfig {
+        slots: vec![DockSlotConfig {
+            id: "s-on-attach".into(),
+            name: "OnAttach Slot".into(),
+            placement: DockPlacement::Relative {
+                anchor: DockAnchorRef::Monitor {
+                    selector: MonitorSelector::OnAttach,
+                },
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Right,
+                    relation: EdgeRelation::Inside,
+                    thickness: DockLength::Px(400),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Center,
+                    along_offset: DockOffset::Px(0),
+                    gap: DockLength::Px(0),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 200,
+                min_height_px: 200,
+                hide_with_target: false,
+                on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+            },
+            ..DockSlotConfig::default()
+        }],
+        ..DockConfig::default()
+    };
+
+    let inner = crate::api::state::Inner::new(cfg);
+    let mut snap = inner.state_snapshot(
+        RectDto {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
+        &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        false,
+    );
+
+    // Without resolved_monitor, OnAttach is unbound and reports an error.
+    let unbound = build_preview_scene(&snap, &monitors);
+    assert!(
+        !unbound.errors.is_empty(),
+        "unbound OnAttach slot should report preview error"
+    );
+
+    // With runtime resolved_monitor = DISPLAY2, OnAttach resolves cleanly on DISPLAY2.
+    snap.dock.slots = vec![DockSlotRuntimeDto {
+        slot_id: "s-on-attach".into(),
+        resolved_monitor: Some(r"\\.\DISPLAY2".into()),
+        ..DockSlotRuntimeDto::default()
+    }];
+    let bound = build_preview_scene(&snap, &monitors);
+    assert!(
+        bound.errors.is_empty(),
+        "bound OnAttach slot should resolve without error, got: {:?}",
+        bound.errors
+    );
+    let item = bound
+        .items
+        .iter()
+        .find(|i| i.kind == PreviewRectKind::MonitorRelative && i.label == "OnAttach Slot")
+        .expect("resolved OnAttach preview item");
+    assert!(
+        item.rect.x >= 1920,
+        "resolved OnAttach rect should be placed on DISPLAY2 (x >= 1920), got {:?}",
+        item.rect
+    );
+}
+
+#[gpui_kit::test]
+fn dock_view_renders_reselect_action_for_disconnected_fixed_monitor(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::api::dto::RectDto;
+    use crate::core::config::{
+        AnchorMaximizePolicy, DockAnchorRef, DockLength, DockOffset, DockPlacement, EdgeAlignment,
+        EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination, RelativeGeometry,
+    };
+    use crate::gui::dock::CachedMonitorDto;
+
+    let (_host, window) = cx.add_window_view(|window, cx| {
+        gpui_kit::init(cx);
+        let app_store = cx.new(|_| AppStore::new());
+        let editor_store = cx.new(|_| EditorStore::new());
+        let picker = cx.new(|cx| {
+            PickerState::new(
+                window,
+                cx,
+                PickerStores {
+                    app_store: app_store.clone(),
+                    editor_store: editor_store.clone(),
+                },
+            )
+        });
+        let dock = cx.new(|_| {
+            let mut st = DockViewState::new();
+            st.monitors = vec![CachedMonitorDto {
+                display_name: r"\\.\DISPLAY1".into(),
+                friendly_name: Some("Primary".into()),
+                monitor_rect: RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                },
+                work_area: RectDto {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                is_primary: true,
+            }];
+            st
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.dock = DockConfig {
+            slots: vec![DockSlotConfig {
+                id: "s-disconnected".into(),
+                name: "Disconnected Slot".into(),
+                placement: DockPlacement::Relative {
+                    anchor: DockAnchorRef::Monitor {
+                        selector: MonitorSelector::Fixed {
+                            display_name: r"\\.\DISPLAY9".into(),
+                        },
+                    },
+                    geometry: RelativeGeometry::Edge {
+                        side: DockSide::Right,
+                        relation: EdgeRelation::Inside,
+                        thickness: DockLength::Px(320),
+                        span: EdgeSpan::Stretch,
+                        alignment: EdgeAlignment::Center,
+                        along_offset: DockOffset::Px(0),
+                        gap: DockLength::Px(0),
+                    },
+                    destination: RelativeDestination::AnchorMonitor,
+                    min_width_px: 200,
+                    min_height_px: 200,
+                    hide_with_target: false,
+                    on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+                },
+                ..DockSlotConfig::default()
+            }],
+            ..DockConfig::default()
+        };
+        let inner = crate::api::state::Inner::new(cfg);
+        let snap = inner.state_snapshot(
+            RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            false,
+        );
+        DockTestHost {
+            dock,
+            picker,
+            editor_store,
+            snapshot: snap,
+        }
+    });
+
+    window.update(|window, cx| window.render_frame(cx));
+}

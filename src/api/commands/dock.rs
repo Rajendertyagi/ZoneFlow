@@ -1538,7 +1538,7 @@ pub(super) fn monitors_list(inner: &mut Inner) -> Result<Value, ApiError> {
     Ok(payload)
 }
 
-fn generate_unique_anchor_id(inner: &Inner) -> String {
+fn all_used_anchor_ids(inner: &Inner) -> HashSet<String> {
     let mut used: HashSet<String> = inner
         .draft
         .dock
@@ -1549,6 +1549,46 @@ fn generate_unique_anchor_id(inner: &Inner) -> String {
     if let Ok(saved) = inner.saved_baseline_config() {
         used.extend(saved.dock.app_anchors.into_iter().map(|a| a.id));
     }
+    used.extend(inner.dock_runtime.applied_dock_anchors.keys().cloned());
+    used.extend(
+        inner
+            .dock_runtime
+            .applied_dock_global
+            .app_anchors
+            .iter()
+            .map(|a| a.id.clone()),
+    );
+    used.extend(inner.dock_runtime.pending_apply_anchors.keys().cloned());
+    used.extend(
+        inner
+            .dock_runtime
+            .pending_apply_anchor_removals
+            .keys()
+            .cloned(),
+    );
+    used.extend(
+        inner
+            .dock_runtime
+            .relative_bindings
+            .iter()
+            .filter(|(_, binding)| binding.owner_key.is_anchor_group())
+            .map(|(id, _)| id.clone()),
+    );
+    used.extend(
+        inner
+            .dock_runtime
+            .anchor_ambiguous_candidates
+            .keys()
+            .cloned(),
+    );
+    used.extend(inner.dock_runtime.anchor_resolved_monitors.keys().cloned());
+    used.extend(inner.dock_runtime.anchor_observed_rects.keys().cloned());
+    used.extend(inner.dock_runtime.anchor_last_errors.keys().cloned());
+    used
+}
+
+fn generate_unique_anchor_id(inner: &Inner) -> String {
+    let used = all_used_anchor_ids(inner);
     let mut n = 1usize;
     loop {
         let candidate = format!("anchor-{n}");
@@ -1567,13 +1607,7 @@ pub(super) fn dock_anchor_create(
     anchor.validate();
     if anchor.id.is_empty() {
         anchor.id = generate_unique_anchor_id(inner);
-    } else if inner
-        .draft
-        .dock
-        .app_anchors
-        .iter()
-        .any(|a| a.id == anchor.id)
-    {
+    } else if all_used_anchor_ids(inner).contains(&anchor.id) {
         return Err(bad_request(format!(
             "app anchor id '{}' already exists",
             anchor.id

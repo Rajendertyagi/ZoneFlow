@@ -107,6 +107,7 @@ pub struct DockViewState {
     pub(crate) monitors: Vec<CachedMonitorDto>,
     pub(crate) monitors_fetched_gen: Option<u64>,
     pub(crate) monitors_failed_gen: Option<u64>,
+    pub(crate) monitors_requested_gen: Option<u64>,
     pub(crate) monitors_loading: bool,
     pub(crate) pending_anchor_delete: Option<(String, Option<String>)>,
 }
@@ -126,6 +127,7 @@ impl DockViewState {
             monitors: Vec::new(),
             monitors_fetched_gen: None,
             monitors_failed_gen: None,
+            monitors_requested_gen: None,
             monitors_loading: false,
             pending_anchor_delete: None,
         }
@@ -135,8 +137,25 @@ impl DockViewState {
     /// `View::Dock` navigation or `topology_gen` change.
     pub(crate) fn should_fetch_monitors(&self, topology_gen: u64) -> bool {
         !self.monitors_loading
-            && self.monitors_fetched_gen != Some(topology_gen)
+            && self
+                .monitors_fetched_gen
+                .is_none_or(|cur| cur < topology_gen)
             && self.monitors_failed_gen != Some(topology_gen)
+    }
+
+    /// Returns the newest requested `topology_gen` that requires a follow-up fetch
+    /// after an in-flight `MonitorsList` request started for `in_flight_gen` finishes.
+    pub(crate) fn pending_monitors_refetch_gen(&self, in_flight_gen: u64) -> Option<u64> {
+        let req = self.monitors_requested_gen?;
+        if req <= in_flight_gen {
+            return None;
+        }
+        if self.monitors_fetched_gen.is_some_and(|cur| cur >= req)
+            || self.monitors_failed_gen == Some(req)
+        {
+            return None;
+        }
+        Some(req)
     }
 
     /// Apply a `MonitorsList` response, rejecting stale responses whose
@@ -155,7 +174,14 @@ impl DockViewState {
     }
 
     pub fn maybe_fetch_monitors(&mut self, topology_gen: u64, cx: &mut Context<Self>) {
-        if !self.should_fetch_monitors(topology_gen) {
+        // Always record the latest requested topology_gen even while a fetch is
+        // in flight so completion schedules a follow-up fetch if topology advanced.
+        self.monitors_requested_gen = Some(
+            self.monitors_requested_gen
+                .map_or(topology_gen, |cur| cur.max(topology_gen)),
+        );
+        let target_gen = self.monitors_requested_gen.unwrap_or(topology_gen);
+        if !self.should_fetch_monitors(target_gen) {
             return;
         }
         let Some(tx) = cx
@@ -183,12 +209,15 @@ impl DockViewState {
                             this.apply_monitors_response(parsed);
                         }
                         Err(_) => {
-                            this.monitors_failed_gen = Some(topology_gen);
+                            this.monitors_failed_gen = Some(target_gen);
                         }
                     },
                     _ => {
-                        this.monitors_failed_gen = Some(topology_gen);
+                        this.monitors_failed_gen = Some(target_gen);
                     }
+                }
+                if let Some(next_gen) = this.pending_monitors_refetch_gen(target_gen) {
+                    this.maybe_fetch_monitors(next_gen, cx);
                 }
                 cx.notify();
             });

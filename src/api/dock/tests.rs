@@ -15335,3 +15335,140 @@ fn m3a_full_audit_p2_pending_apply_slot_dto_preserves_ambiguous_and_relayout_in_
         "pending Apply slot in active group transaction must report RelayoutInFlight, not Disabled"
     );
 }
+
+#[test]
+fn dock_anchor_create_does_not_reuse_applied_or_pending_anchor_ids() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::dock::{PendingApplyAnchor, PendingApplyAnchorRemoval};
+    use crate::core::config::AppAnchorConfig;
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let cfg = crate::core::config::default_config();
+    let mut inner = crate::api::state::Inner::new(cfg);
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    // 1. Create anchor-1 in Draft, apply it into applied_dock_anchors, then delete from Draft.
+    let res = handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(AppAnchorConfig {
+                id: String::new(),
+                name: "Applied Anchor".into(),
+                ..AppAnchorConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("create anchor-1");
+    let first_id = res["anchor"]["id"].as_str().expect("first id").to_string();
+    assert_eq!(first_id, "anchor-1");
+
+    let applied_cfg = inner.draft.dock.app_anchors[0].clone();
+    inner
+        .dock_runtime
+        .applied_dock_anchors
+        .insert(first_id.clone(), applied_cfg);
+    inner.draft.dock.app_anchors.clear();
+
+    // Auto-generated ID must skip applied anchor-1.
+    let res2 = handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(AppAnchorConfig {
+                id: String::new(),
+                name: "Second Anchor".into(),
+                ..AppAnchorConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("create second anchor");
+    assert_eq!(res2["anchor"]["id"].as_str(), Some("anchor-2"));
+
+    // Caller-supplied ID colliding with applied anchor-1 must be rejected.
+    let err = handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(AppAnchorConfig {
+                id: "anchor-1".into(),
+                name: "Colliding Applied".into(),
+                ..AppAnchorConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect_err("must reject caller-supplied ID still present in applied_dock_anchors");
+    let err_str = format!("{err:?}");
+    assert!(
+        err_str.contains("already exists"),
+        "unexpected error: {err_str}"
+    );
+
+    // 2. Pending apply and pending removal IDs must also be protected from both auto and explicit reuse.
+    inner.dock_runtime.pending_apply_anchors.insert(
+        "anchor-3".into(),
+        PendingApplyAnchor {
+            apply_epoch: 1,
+            originating_tx_id: 1,
+            config: AppAnchorConfig {
+                id: "anchor-3".into(),
+                ..AppAnchorConfig::default()
+            },
+        },
+    );
+    inner.dock_runtime.pending_apply_anchor_removals.insert(
+        "anchor-4".into(),
+        PendingApplyAnchorRemoval {
+            apply_epoch: 1,
+            originating_tx_id: 1,
+        },
+    );
+
+    let res3 = handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(AppAnchorConfig {
+                id: String::new(),
+                name: "After Pending".into(),
+                ..AppAnchorConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect("create after pending");
+    assert_eq!(res3["anchor"]["id"].as_str(), Some("anchor-5"));
+
+    for blocked in ["anchor-3", "anchor-4"] {
+        let err = handle(
+            CommandPayload::DockAnchorCreate {
+                anchor: Box::new(AppAnchorConfig {
+                    id: blocked.into(),
+                    name: "Blocked".into(),
+                    ..AppAnchorConfig::default()
+                }),
+            },
+            &mut inner,
+            &mut ctx,
+        )
+        .expect_err("must reject pending anchor id");
+        assert!(format!("{err:?}").contains("already exists"));
+    }
+}

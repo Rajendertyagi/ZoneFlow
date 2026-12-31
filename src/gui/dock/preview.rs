@@ -301,13 +301,21 @@ pub(crate) fn build_preview_scene(
         };
 
         let (resolved_anchor, kind) = match anchor {
-            DockAnchorRef::Monitor { selector } => (
-                ResolvedAnchorKind::Monitor {
-                    selector: selector.clone(),
-                    on_attach_display_name: None,
-                },
-                PreviewRectKind::MonitorRelative,
-            ),
+            DockAnchorRef::Monitor { selector } => {
+                let on_attach_display_name = snap
+                    .dock
+                    .slots
+                    .iter()
+                    .find(|r| r.slot_id == slot.id)
+                    .and_then(|r| r.resolved_monitor.clone());
+                (
+                    ResolvedAnchorKind::Monitor {
+                        selector: selector.clone(),
+                        on_attach_display_name,
+                    },
+                    PreviewRectKind::MonitorRelative,
+                )
+            }
             DockAnchorRef::App { anchor_id } => {
                 let Some(cfg) = snap
                     .draft
