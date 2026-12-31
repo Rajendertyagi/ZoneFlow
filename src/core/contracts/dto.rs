@@ -431,6 +431,7 @@ pub struct DockSlotRuntimeDto {
 pub struct DockStateDto {
     pub applied_global: DockAppliedGlobalDto,
     pub applied_slots: std::collections::BTreeMap<String, crate::core::config::DockSlotConfig>,
+    pub applied_anchors: std::collections::BTreeMap<String, crate::core::config::AppAnchorConfig>,
     pub runtime_enabled_override: Option<bool>,
     pub runtime_slot_enabled_overrides: std::collections::BTreeMap<String, bool>,
     pub effective_runtime_enabled: bool,
@@ -438,6 +439,8 @@ pub struct DockStateDto {
     pub effective_work_area: RectDto,
     pub tiling_deferred_for_relayout: bool,
     pub work_area_constrained_by_quarantine: bool,
+    pub dpi_awareness_verified: bool,
+    pub wts_registration_degraded: bool,
     pub pending_apply_epoch: Option<u64>,
     pub slots: Vec<DockSlotRuntimeDto>,
 }
@@ -483,6 +486,7 @@ pub struct DockSlotPatchDto {
     pub auto_attach_on_startup: Option<bool>,
     pub auto_launch_on_startup: Option<bool>,
     pub target: Option<DockTargetPatchDto>,
+    pub placement: Option<crate::core::config::DockPlacement>,
 }
 
 impl DockSlotPatchDto {
@@ -496,5 +500,6 @@ impl DockSlotPatchDto {
             || self.max_size_px.is_some()
             || self.clear_saved_floating_rect
             || self.saved_floating_rect.is_some()
+            || self.placement.is_some()
     }
 }

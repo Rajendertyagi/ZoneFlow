@@ -170,6 +170,9 @@ pub(super) fn dock_slot_patch(
     if let Some(v) = patch.gap_px {
         slot.gap_px = v;
     }
+    if let Some(v) = patch.placement {
+        slot.placement = v;
+    }
     if let Some(v) = patch.reserve_space {
         slot.reserve_space = v;
     }
@@ -1294,14 +1297,25 @@ pub(super) fn dock_capture_current_position(
         occupied_regions,
     };
 
-    let resolved_anchor = match &anchor_ref {
+    let inverted = match &anchor_ref {
         crate::core::config::DockAnchorRef::Monitor { selector } => {
             let on_attach =
                 crate::platform::win32::monitors::monitor_display_name_for_hwnd(identity.hwnd);
-            crate::core::dock::ResolvedAnchorKind::Monitor {
+            let resolved_anchor = crate::core::dock::ResolvedAnchorKind::Monitor {
                 selector: selector.clone(),
                 on_attach_display_name: on_attach,
-            }
+            };
+            crate::core::dock::invert_relative_geometry(
+                &slot_id,
+                observed_rect,
+                current_geometry,
+                &resolved_anchor,
+                &destination,
+                min_width_px,
+                min_height_px,
+                &env,
+            )
+            .map_err(|e| bad_request(format!("position not representable: {e}")))?
         }
         crate::core::config::DockAnchorRef::App { anchor_id } => {
             let Some(anchor_cfg) = inner
@@ -1326,24 +1340,65 @@ pub(super) fn dock_capture_current_position(
                     "app anchor '{anchor_id}' window is missing or ambiguous"
                 )));
             };
-            crate::core::dock::ResolvedAnchorKind::AppObserve {
-                anchor_id: anchor_id.clone(),
-                anchor_rect: anchor_win.current_rect,
+            match anchor_cfg.mode {
+                crate::core::config::AppAnchorMode::MakeRoom => {
+                    let crate::core::config::RelativeGeometry::Edge {
+                        side,
+                        relation: crate::core::config::EdgeRelation::Inside,
+                        thickness,
+                        span: crate::core::config::EdgeSpan::Stretch,
+                        alignment,
+                        along_offset,
+                        gap,
+                    } = current_geometry
+                    else {
+                        return Err(bad_request(
+                            "MakeRoom capture requires Edge Inside Stretch geometry",
+                        ));
+                    };
+                    let accepted_envelope = inner
+                        .dock_runtime
+                        .make_room_accepted_envelopes
+                        .get(anchor_id)
+                        .copied()
+                        .unwrap_or(anchor_win.current_rect);
+                    let new_thickness = crate::core::dock::invert_make_room_thickness(
+                        observed_rect,
+                        accepted_envelope,
+                        side,
+                        thickness,
+                    )
+                    .map_err(|e| bad_request(format!("position not representable: {e}")))?;
+                    crate::core::config::RelativeGeometry::Edge {
+                        side,
+                        relation: crate::core::config::EdgeRelation::Inside,
+                        thickness: new_thickness,
+                        span: crate::core::config::EdgeSpan::Stretch,
+                        alignment,
+                        along_offset,
+                        gap,
+                    }
+                }
+                crate::core::config::AppAnchorMode::Observe => {
+                    let resolved_anchor = crate::core::dock::ResolvedAnchorKind::AppObserve {
+                        anchor_id: anchor_id.clone(),
+                        anchor_rect: anchor_win.current_rect,
+                    };
+                    crate::core::dock::invert_relative_geometry(
+                        &slot_id,
+                        observed_rect,
+                        current_geometry,
+                        &resolved_anchor,
+                        &destination,
+                        min_width_px,
+                        min_height_px,
+                        &env,
+                    )
+                    .map_err(|e| bad_request(format!("position not representable: {e}")))?
+                }
             }
         }
     };
-
-    let inverted = crate::core::dock::invert_relative_geometry(
-        &slot_id,
-        observed_rect,
-        current_geometry,
-        &resolved_anchor,
-        &destination,
-        min_width_px,
-        min_height_px,
-        &env,
-    )
-    .map_err(|e| bad_request(format!("position not representable: {e}")))?;
 
     if let crate::core::config::DockPlacement::Relative {
         ref mut geometry, ..

@@ -391,14 +391,50 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                 .map(|o| o.visible)
                 .or_else(|| runtime.slots.get(&slot_id).and_then(|s| s.last_landed_rect))
                 .unwrap_or(raw_work_area);
-            match detach_slot_with_kind(
-                runtime,
-                &slot_id,
-                raw_work_area,
-                current_visible,
-                MoveKind::DetachRestore,
-                now,
-            ) {
+            let is_relative_binding = !runtime.slots.contains_key(&slot_id)
+                && runtime.relative_bindings.contains_key(&slot_id);
+            let enqueue_res = if is_relative_binding {
+                let orig = runtime
+                    .original_state(hwnd, identity_epoch)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        OriginalWindowState::from_visible_rect(current_visible, false, false, false)
+                    });
+                runtime.record_transaction_identity(
+                    hwnd,
+                    identity_epoch,
+                    slot_id.clone(),
+                    identity.clone(),
+                );
+                let tx_id = runtime.next_tx_id();
+                let mv = crate::core::dock::PendingMove::new(
+                    tx_id,
+                    hwnd,
+                    orig.visible_rect,
+                    orig.visible_rect,
+                    current_visible,
+                    now,
+                    crate::core::dock::DEFAULT_MOVE_MAX_ATTEMPTS,
+                )
+                .with_kind(MoveKind::DetachRestore)
+                .with_expected_state(
+                    Some(orig.was_zoomed),
+                    Some(orig.was_iconic),
+                    Some(orig.was_topmost),
+                )
+                .with_identity_epoch(identity_epoch);
+                Ok(runtime.queue.enqueue(mv).cloned())
+            } else {
+                detach_slot_with_kind(
+                    runtime,
+                    &slot_id,
+                    raw_work_area,
+                    current_visible,
+                    MoveKind::DetachRestore,
+                    now,
+                )
+            };
+            match enqueue_res {
                 Ok(Some(mv)) => {
                     let orig = runtime.original_state(mv.hwnd, mv.identity_epoch).copied();
                     ops.dispatch_restore(mv.hwnd, orig.as_ref(), mv.desired_visible);
@@ -509,8 +545,15 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
             }
             if let Some(done) = terminals.get(&hwnd).copied() {
                 match done {
-                    ShutdownTerminal::Restored => summary.restored += 1,
-                    ShutdownTerminal::ConfirmedGone => summary.confirmed_gone += 1,
+                    ShutdownTerminal::Restored => {
+                        runtime.relative_bindings.remove(&slot_id);
+                        ownership.release_hwnd(hwnd);
+                        summary.restored += 1;
+                    }
+                    ShutdownTerminal::ConfirmedGone => {
+                        runtime.relative_bindings.remove(&slot_id);
+                        summary.confirmed_gone += 1;
+                    }
                     ShutdownTerminal::Skipped => summary.skipped += 1,
                 }
                 break;

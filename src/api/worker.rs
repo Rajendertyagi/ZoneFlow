@@ -668,6 +668,13 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
 
     // Pause gate: while system_suspended or session_locked, never treat in-flight deadlines as
     // hung-app timeouts and never dispatch new moves.
+    if let Some(native_dpi) = notifier.native_dpi_status() {
+        let combined = inner.dpi_awareness.combine(native_dpi);
+        if combined != inner.dpi_awareness {
+            inner.dpi_awareness = combined;
+            inner.dock_runtime.mark_sse_state_dirty();
+        }
+    }
     if inner.dock_runtime.system_suspended || inner.dock_runtime.session_locked {
         let _ = inner.dock_runtime.suspend_expired_moves_during_pause(now);
         return;
@@ -1404,6 +1411,22 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
         }
     }
 
+    if let Some(ref monitors) = topology_monitors {
+        if !shutdown.is_shutting_down()
+            && !inner.dock_runtime.is_shutting_down()
+            && !inner.dock_runtime.is_dispatch_paused()
+        {
+            let eff_cfg = inner.effective_runtime_dock_config();
+            inner
+                .dock_runtime
+                .refresh_slot_requests_for_work_area(&eff_cfg, raw_area);
+            replan_remaining_healthy_slots(inner, shutdown, raw_area, now, ops);
+            inner.dock_runtime.refresh_tiling_deferred(raw_area);
+            reservations_changed = true;
+            state_changed = true;
+        }
+        let _ = monitors;
+    }
     if relative_reconcile_needed
         && !shutdown.is_shutting_down()
         && !inner.dock_runtime.is_shutting_down()

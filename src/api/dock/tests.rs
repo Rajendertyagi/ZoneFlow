@@ -9565,3 +9565,322 @@ fn m2c_command_emits_state_change_flags() {
     }
     .emits_state_change());
 }
+
+#[test]
+fn m2_reaudit_shutdown_restore_on_exit_restores_relative_binding() {
+    use crate::api::dock::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+    use crate::api::dock::RelativeBinding;
+    use crate::core::dock::DockOwnerKey;
+    use crate::platform::win32::OriginalWindowState;
+
+    let mut rt = DockRuntime::new();
+    rt.applied_dock_global.restore_on_exit = true;
+    let mut own = DockOwnershipRegistry::default();
+    let hwnd: isize = 0x7711;
+    let id = WindowIdentity {
+        hwnd,
+        pid: 901,
+        process_creation_time: 500,
+        exe_path_normalized: "c:\\app\\comp.exe".into(),
+        class_name: "CompWnd".into(),
+    };
+    let orig_rect = Rect {
+        x: 100,
+        y: 100,
+        w: 400,
+        h: 300,
+    };
+    let orig = OriginalWindowState {
+        placement: Default::default(),
+        visible_rect: orig_rect,
+        was_topmost: false,
+        was_zoomed: false,
+        was_iconic: false,
+    };
+    let epoch = 1u64;
+    rt.capture_original_state_once(hwnd, epoch, orig);
+    let owner_key = DockOwnerKey::Slot("rel-comp".into());
+    let _ = own.claim_tentative_owner(hwnd, owner_key.clone());
+    rt.relative_bindings.insert(
+        "rel-comp".into(),
+        RelativeBinding {
+            owner_key,
+            hwnd,
+            identity_epoch: epoch,
+            identity: id,
+        },
+    );
+
+    struct MockRestoreOps {
+        restored: Vec<isize>,
+        orig_rect: Rect,
+    }
+    impl ShutdownRestoreOps for MockRestoreOps {
+        fn observe(&self, hwnd: isize) -> Option<ObservedWindowState> {
+            let is_restored = self.restored.contains(&hwnd);
+            let rect = if is_restored {
+                self.orig_rect
+            } else {
+                Rect {
+                    x: 1500,
+                    y: 0,
+                    w: 320,
+                    h: 1040,
+                }
+            };
+            Some(ObservedWindowState {
+                visible: rect,
+                is_visible: true,
+                is_iconic: false,
+                is_zoomed: false,
+                is_topmost: false,
+            })
+        }
+        fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+            IdentityVerification::Match
+        }
+        fn dispatch_restore(
+            &mut self,
+            hwnd: isize,
+            _original: Option<&OriginalWindowState>,
+            _target: Rect,
+        ) {
+            self.restored.push(hwnd);
+        }
+        fn sleep(&mut self, _dur: Duration) {}
+    }
+
+    let mut ops = MockRestoreOps {
+        restored: Vec::new(),
+        orig_rect,
+    };
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    let summary = run_shutdown_dock_release_with(&mut rt, &mut own, raw, &mut ops);
+    assert_eq!(summary.restored, 1);
+    assert_eq!(ops.restored.as_slice(), &[hwnd]);
+    assert!(
+        !rt.relative_bindings.contains_key("rel-comp"),
+        "relative binding must be cleared after restore_on_exit"
+    );
+    assert!(
+        !own.is_dock_protected(hwnd),
+        "ownership must be released after relative binding restore_on_exit"
+    );
+}
+
+#[test]
+fn m2_reaudit_lifecycle_events_route_relative_binding_destroy_and_minimize() {
+    use crate::api::dock::events::handle_dock_lifecycle_batch;
+    use crate::api::dock::RelativeBinding;
+    use crate::core::contracts::commands::DockLifecycleEvent;
+    use crate::core::dock::DockOwnerKey;
+
+    let mut rt = DockRuntime::new();
+    let mut own = DockOwnershipRegistry::default();
+    let cfg = crate::core::config::DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let hwnd: isize = 0x7722;
+    let id = WindowIdentity {
+        hwnd,
+        pid: 902,
+        process_creation_time: 600,
+        exe_path_normalized: "c:\\app\\comp.exe".into(),
+        class_name: "CompWnd".into(),
+    };
+    let owner_key = DockOwnerKey::Slot("rel-1".into());
+    let _ = own.claim_tentative_owner(hwnd, owner_key.clone());
+    rt.relative_bindings.insert(
+        "rel-1".into(),
+        RelativeBinding {
+            owner_key,
+            hwnd,
+            identity_epoch: 1,
+            identity: id,
+        },
+    );
+
+    let now = Instant::now();
+    let raw = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+
+    // MinimizeStart on a relative binding must not panic and should cleanly resolve.
+    let (_ms, _shown, _relayout, _changed) = handle_dock_lifecycle_batch(
+        &mut rt,
+        &mut own,
+        &cfg,
+        raw,
+        &[DockLifecycleEvent::MinimizeStart {
+            hwnd,
+            binding_epoch: 1,
+        }],
+        now,
+        |_| None,
+        |_| IdentityVerification::Match,
+    );
+
+    // Destroyed on a relative binding with ConfirmedGoneOrReplaced must release it.
+    let (_ms, _shown, relayout, changed) = handle_dock_lifecycle_batch(
+        &mut rt,
+        &mut own,
+        &cfg,
+        raw,
+        &[DockLifecycleEvent::Destroyed {
+            hwnd,
+            binding_epoch: 1,
+        }],
+        now,
+        |_| None,
+        |_| IdentityVerification::ConfirmedGoneOrReplaced,
+    );
+    assert!(changed);
+    assert!(relayout);
+    assert!(
+        !rt.relative_bindings.contains_key("rel-1"),
+        "Destroyed relative binding must be cleaned up"
+    );
+    assert!(
+        !own.is_dock_protected(hwnd),
+        "Destroyed relative binding must release ownership"
+    );
+}
+
+#[test]
+fn m2_reaudit_slot_patch_placement_and_dock_state_dto_fields() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::core::config::{
+        AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockLength, DockOffset, DockPlacement,
+        DockSlotConfig, EdgeAlignment, EdgeRelation, EdgeSpan, MonitorSelector,
+        RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::core::contracts::dto::DockSlotPatchDto;
+    use crate::core::dock::DockSide;
+    use crate::platform::system::HotkeyFailures;
+
+    let mut cfg = crate::core::config::default_config();
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "slot-p".into(),
+        ..DockSlotConfig::default()
+    });
+    cfg.dock.app_anchors.push(AppAnchorConfig {
+        id: "ide".into(),
+        mode: AppAnchorMode::MakeRoom,
+        ..AppAnchorConfig::default()
+    });
+    let mut inner = crate::api::state::Inner::new(cfg);
+    inner.dock_runtime.on_wts_registration_failed();
+
+    let dto = inner.dock_state_dto();
+    assert!(dto.applied_anchors.contains_key("ide"));
+    assert!(dto.dpi_awareness_verified);
+    assert!(dto.wts_registration_degraded);
+
+    let new_placement = DockPlacement::Relative {
+        anchor: DockAnchorRef::Monitor {
+            selector: MonitorSelector::Primary,
+        },
+        geometry: RelativeGeometry::Edge {
+            side: DockSide::Right,
+            relation: EdgeRelation::Inside,
+            thickness: DockLength::Px(300),
+            span: EdgeSpan::Stretch,
+            alignment: EdgeAlignment::Center,
+            along_offset: DockOffset::Px(0),
+            gap: DockLength::Px(0),
+        },
+        destination: RelativeDestination::AnchorMonitor,
+        min_width_px: 160,
+        min_height_px: 160,
+        hide_with_target: false,
+        on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+    };
+    let patch = DockSlotPatchDto {
+        placement: Some(new_placement.clone()),
+        ..DockSlotPatchDto::default()
+    };
+    assert!(
+        patch.touches_geometry(),
+        "placement patch must trigger touches_geometry() stale_draft_rev guard"
+    );
+
+    let (notifier, shutdown) = wp6_test_notifier_and_shutdown();
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    // Stale draft_rev must be rejected.
+    let stale_err = handle(
+        CommandPayload::DockSlotPatch {
+            id: "slot-p".into(),
+            expected_draft_rev: Some(inner.draft_rev() + 99),
+            patch: Box::new(patch.clone()),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(stale_err.is_err());
+
+    // Matching draft_rev succeeds and updates placement.
+    let ok = handle(
+        CommandPayload::DockSlotPatch {
+            id: "slot-p".into(),
+            expected_draft_rev: Some(inner.draft_rev()),
+            patch: Box::new(patch),
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(ok.is_ok(), "placement patch should succeed: {ok:?}");
+    assert_eq!(inner.draft.dock.slots[0].placement, new_placement);
+}
+
+#[test]
+fn m2_reaudit_work_area_changed_paused_arms_topology_settle_without_dispatch() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::platform::system::HotkeyFailures;
+
+    let cfg = crate::core::config::default_config();
+    let mut inner = crate::api::state::Inner::new(cfg);
+    inner.dock_runtime.session_locked = true;
+    assert!(inner.dock_runtime.topology_settling.is_none());
+
+    let (notifier, shutdown) = wp6_test_notifier_and_shutdown();
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    let res = handle(
+        CommandPayload::DockWorkAreaChanged { gen: 1 },
+        &mut inner,
+        &mut ctx,
+    );
+    assert!(res.is_ok());
+    assert!(
+        inner.dock_runtime.topology_settling.is_some(),
+        "DockWorkAreaChanged while paused must arm topology_settling instead of dispatching"
+    );
+    assert!(
+        !inner.dock_runtime.queue.has_any_pending(),
+        "must not enqueue any moves while session_locked"
+    );
+}

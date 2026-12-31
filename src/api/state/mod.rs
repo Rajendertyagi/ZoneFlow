@@ -1598,6 +1598,9 @@ impl Inner {
                 drag_undock_threshold_px: applied_global.drag_undock_threshold_px,
             },
             applied_slots: self.dock_runtime.applied_dock_slots.clone(),
+            applied_anchors: self.dock_runtime.applied_dock_anchors.clone(),
+            dpi_awareness_verified: self.dpi_awareness.is_verified(),
+            wts_registration_degraded: self.dock_runtime.wts_session_notification_degraded,
             runtime_enabled_override: self.dock_runtime.runtime_enabled_override,
             runtime_slot_enabled_overrides: self
                 .dock_runtime

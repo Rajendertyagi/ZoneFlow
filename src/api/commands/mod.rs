@@ -637,6 +637,29 @@ fn handle_dock_geometry_cmd(
     if !needs_snapback.is_empty() || changed {
         trigger_dock_relayout_prod(inner, &ctx.shutdown);
     }
+    if !inner.dock_runtime.is_dispatch_paused() {
+        let relative_moved = updates.iter().any(|&(hwnd, epoch)| {
+            inner
+                .dock_runtime
+                .relative_bindings
+                .values()
+                .any(|b| b.hwnd == hwnd && (epoch == 0 || b.identity_epoch == epoch))
+                && inner.dock_runtime.queue.active(hwnd).is_none()
+                && !inner.dock_runtime.queue.is_quarantined(hwnd)
+        });
+        if relative_moved {
+            let cfg = inner.matching_dock_config();
+            let apply_epoch = inner.dock_runtime.apply_epoch;
+            reconcile_relative_groups_prod(
+                inner,
+                &ctx.notifier,
+                &ctx.shutdown,
+                &cfg,
+                apply_epoch,
+                now,
+            );
+        }
+    }
     ok()
 }
 
@@ -1846,6 +1869,23 @@ fn handle_dock_lifecycle_cmd(
     flush_pending_topmost_clears(inner);
     if relayout_needed {
         trigger_dock_relayout_prod(inner, &ctx.shutdown);
+        if !inner.dock_runtime.is_dispatch_paused() {
+            let cfg = inner.matching_dock_config();
+            if cfg.enabled
+                && (!cfg.app_anchors.is_empty()
+                    || cfg.slots.iter().any(|s| s.enabled && !s.is_screen_edge()))
+            {
+                let apply_epoch = inner.dock_runtime.apply_epoch;
+                reconcile_relative_groups_prod(
+                    inner,
+                    &ctx.notifier,
+                    &ctx.shutdown,
+                    &cfg,
+                    apply_epoch,
+                    now,
+                );
+            }
+        }
     }
     ok()
 }
@@ -1906,6 +1946,24 @@ fn handle_dock_work_area_changed(
     inner: &mut Inner,
     ctx: &mut CommandContext<'_>,
 ) -> Result<Value, ApiError> {
+    if inner.dock_runtime.system_suspended || inner.dock_runtime.session_locked {
+        inner.dock_runtime.on_topology_event(
+            crate::api::dock::TopologySettleReason::DisplayChange,
+            Instant::now(),
+        );
+        return ok();
+    }
+    let cfg = inner.matching_dock_config();
+    let has_relative = cfg.enabled
+        && (!cfg.app_anchors.is_empty()
+            || cfg.slots.iter().any(|s| s.enabled && !s.is_screen_edge()));
+    if has_relative {
+        inner.dock_runtime.on_topology_event(
+            crate::api::dock::TopologySettleReason::DisplayChange,
+            Instant::now(),
+        );
+        return ok();
+    }
     reconcile_work_area_change(inner, &ctx.shutdown);
     ctx.notifier.set_zones(inner.drag_zones());
     ok()

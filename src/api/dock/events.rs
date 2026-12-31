@@ -412,28 +412,38 @@ where
                 hwnd,
                 binding_epoch,
             } => {
-                if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
-                    let observed_rect = observe(hwnd)
-                        .map(|o| o.visible)
-                        .or_else(|| runtime.slots.get(&slot_id).and_then(|s| s.last_landed_rect))
-                        .unwrap_or(raw_work_area);
-                    if let Some(outcome) = finalize_user_movesize(
-                        runtime,
-                        ownership,
-                        dock_cfg,
-                        raw_work_area,
-                        &slot_id,
-                        observed_rect,
-                    ) {
-                        if matches!(
-                            outcome,
-                            UserMoveSizeOutcome::Undocked { .. }
-                                | UserMoveSizeOutcome::Resized { .. }
-                        ) {
+                if let Some(target_ref) = resolve_tracked_target_ref(runtime, hwnd, binding_epoch) {
+                    match target_ref {
+                        TrackedTargetRef::ScreenEdge(slot_id) => {
+                            let observed_rect = observe(hwnd)
+                                .map(|o| o.visible)
+                                .or_else(|| {
+                                    runtime.slots.get(&slot_id).and_then(|s| s.last_landed_rect)
+                                })
+                                .unwrap_or(raw_work_area);
+                            if let Some(outcome) = finalize_user_movesize(
+                                runtime,
+                                ownership,
+                                dock_cfg,
+                                raw_work_area,
+                                &slot_id,
+                                observed_rect,
+                            ) {
+                                if matches!(
+                                    outcome,
+                                    UserMoveSizeOutcome::Undocked { .. }
+                                        | UserMoveSizeOutcome::Resized { .. }
+                                ) {
+                                    relayout_needed = true;
+                                    state_changed = true;
+                                }
+                                movesize_outcomes.push(outcome);
+                            }
+                        }
+                        TrackedTargetRef::RelativeBinding { .. } => {
                             relayout_needed = true;
                             state_changed = true;
                         }
-                        movesize_outcomes.push(outcome);
                     }
                 }
             }
@@ -441,14 +451,36 @@ where
                 hwnd,
                 binding_epoch,
             } => {
-                if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
-                    if let Some(slot) = runtime.slots.get_mut(&slot_id) {
-                        // Last-event-wins delayed minimize verification (40ms poll, 600ms deadline).
-                        slot.pending_visibility = Some(PendingVisibilityTransition {
-                            expected_iconic: true,
-                            deadline: now + VISIBILITY_TRANSITION_DEADLINE,
-                            next_poll_at: now,
-                        });
+                if let Some(target_ref) = resolve_tracked_target_ref(runtime, hwnd, binding_epoch) {
+                    match target_ref {
+                        TrackedTargetRef::ScreenEdge(slot_id) => {
+                            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                                // Last-event-wins delayed minimize verification (40ms poll, 600ms deadline).
+                                slot.pending_visibility = Some(PendingVisibilityTransition {
+                                    expected_iconic: true,
+                                    deadline: now + VISIBILITY_TRANSITION_DEADLINE,
+                                    next_poll_at: now,
+                                });
+                            }
+                        }
+                        TrackedTargetRef::RelativeBinding { owner_key, .. } => {
+                            if let crate::core::dock::DockOwnerKey::Slot(ref sid) = owner_key {
+                                if let Some(obs) = observe(hwnd) {
+                                    let _ = super::group_tx::visibility::on_companion_visibility_winevent(
+                                        runtime,
+                                        sid,
+                                        hwnd,
+                                        binding_epoch,
+                                        obs,
+                                        obs.visible,
+                                        None,
+                                        now,
+                                    );
+                                }
+                            }
+                            relayout_needed = true;
+                            state_changed = true;
+                        }
                     }
                 }
             }
@@ -456,14 +488,36 @@ where
                 hwnd,
                 binding_epoch,
             } => {
-                if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
-                    if let Some(slot) = runtime.slots.get_mut(&slot_id) {
-                        // Last-event-wins delayed restore verification (40ms poll, 600ms deadline).
-                        slot.pending_visibility = Some(PendingVisibilityTransition {
-                            expected_iconic: false,
-                            deadline: now + VISIBILITY_TRANSITION_DEADLINE,
-                            next_poll_at: now,
-                        });
+                if let Some(target_ref) = resolve_tracked_target_ref(runtime, hwnd, binding_epoch) {
+                    match target_ref {
+                        TrackedTargetRef::ScreenEdge(slot_id) => {
+                            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                                // Last-event-wins delayed restore verification (40ms poll, 600ms deadline).
+                                slot.pending_visibility = Some(PendingVisibilityTransition {
+                                    expected_iconic: false,
+                                    deadline: now + VISIBILITY_TRANSITION_DEADLINE,
+                                    next_poll_at: now,
+                                });
+                            }
+                        }
+                        TrackedTargetRef::RelativeBinding { owner_key, .. } => {
+                            if let crate::core::dock::DockOwnerKey::Slot(ref sid) = owner_key {
+                                if let Some(obs) = observe(hwnd) {
+                                    let _ = super::group_tx::visibility::on_companion_visibility_winevent(
+                                        runtime,
+                                        sid,
+                                        hwnd,
+                                        binding_epoch,
+                                        obs,
+                                        obs.visible,
+                                        None,
+                                        now,
+                                    );
+                                }
+                            }
+                            relayout_needed = true;
+                            state_changed = true;
+                        }
                     }
                 }
             }
@@ -471,13 +525,20 @@ where
                 hwnd,
                 binding_epoch,
             } => {
-                let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) else {
+                let Some(target_ref) = resolve_tracked_target_ref(runtime, hwnd, binding_epoch)
+                else {
                     continue;
                 };
-                let identity = runtime
-                    .slots
-                    .get(&slot_id)
-                    .and_then(|s| s.attached_identity.clone());
+                let identity = match &target_ref {
+                    TrackedTargetRef::ScreenEdge(slot_id) => runtime
+                        .slots
+                        .get(slot_id)
+                        .and_then(|s| s.attached_identity.clone()),
+                    TrackedTargetRef::RelativeBinding { key, .. } => runtime
+                        .relative_bindings
+                        .get(key)
+                        .map(|b| b.identity.clone()),
+                };
                 let res = identity
                     .as_ref()
                     .map(&mut verify_identity)
