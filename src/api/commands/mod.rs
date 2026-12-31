@@ -695,6 +695,10 @@ fn handle_dock_geometry_cmd(
                 .relative_bindings
                 .values()
                 .any(|b| b.hwnd == hwnd && (epoch == 0 || b.identity_epoch == epoch))
+                && !inner
+                    .dock_runtime
+                    .active_relative_movesize_hwnds
+                    .contains(&hwnd)
                 && inner.dock_runtime.queue.active(hwnd).is_none()
                 && !inner.dock_runtime.queue.is_quarantined(hwnd)
         });
@@ -1925,99 +1929,113 @@ fn handle_dock_lifecycle_cmd(
     }
 
     // Route relative drag-end learning & coupled MakeRoom resizing through the
-    // existing pure inverse geometry helpers and persistence path.
-    for ev in events {
-        if let crate::core::contracts::commands::DockLifecycleEvent::MoveSizeEnd {
-            hwnd,
-            binding_epoch,
-        } = *ev
-        {
-            let matched = inner
-                .dock_runtime
-                .relative_bindings
-                .iter()
-                .find(|(_, b)| {
-                    b.hwnd == hwnd && (binding_epoch == 0 || b.identity_epoch == binding_epoch)
-                })
-                .map(|(k, b)| (k.clone(), b.owner_key.clone()));
-            if let Some((_k, crate::core::dock::DockOwnerKey::AnchorGroup(anchor_id))) =
-                matched.as_ref()
+    // existing pure inverse geometry helpers and persistence path, strictly gated on
+    // pause/shutdown state and fresh 5-field identity verification.
+    if !ctx.shutdown.is_shutting_down()
+        && !inner.dock_runtime.is_shutting_down()
+        && !inner.dock_runtime.is_dispatch_paused()
+    {
+        for ev in events {
+            if let crate::core::contracts::commands::DockLifecycleEvent::MoveSizeEnd {
+                hwnd,
+                binding_epoch,
+            } = *ev
             {
-                let is_make_room = dock_cfg
-                    .app_anchors
+                let matched = inner
+                    .dock_runtime
+                    .relative_bindings
                     .iter()
-                    .find(|a| a.id == *anchor_id)
-                    .is_some_and(|a| a.mode == crate::core::config::AppAnchorMode::MakeRoom);
-                if is_make_room {
-                    let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-                    if let Some(obs) = crate::platform::win32::observe_window_state(h) {
-                        if !obs.is_iconic && obs.is_visible && !obs.is_zoomed {
-                            let proposed_envelope = match (
-                                inner
-                                    .dock_runtime
-                                    .make_room_accepted_envelopes
-                                    .get(anchor_id)
-                                    .copied(),
-                                inner
-                                    .dock_runtime
-                                    .relative_occupancy
-                                    .get(anchor_id)
-                                    .and_then(|o| o.committed_rect),
-                            ) {
-                                (Some(prior_env), Some(committed_interior)) => {
-                                    let left_margin = committed_interior.x - prior_env.x;
-                                    let top_margin = committed_interior.y - prior_env.y;
-                                    let right_margin = (prior_env.x + prior_env.w)
-                                        - (committed_interior.x + committed_interior.w);
-                                    let bottom_margin = (prior_env.y + prior_env.h)
-                                        - (committed_interior.y + committed_interior.h);
-                                    crate::core::engine_core::Rect {
-                                        x: obs.visible.x - left_margin,
-                                        y: obs.visible.y - top_margin,
-                                        w: (obs.visible.w + left_margin + right_margin).max(1),
-                                        h: (obs.visible.h + top_margin + bottom_margin).max(1),
+                    .find(|(_, b)| {
+                        b.hwnd == hwnd && (binding_epoch == 0 || b.identity_epoch == binding_epoch)
+                    })
+                    .map(|(k, b)| (k.clone(), b.clone()));
+                let Some((_k, matched_binding)) = matched else {
+                    continue;
+                };
+                if crate::platform::win32::verify_window_identity_detailed(
+                    &matched_binding.identity,
+                ) != crate::platform::win32::IdentityVerification::Match
+                {
+                    continue;
+                }
+                if let crate::core::dock::DockOwnerKey::AnchorGroup(ref anchor_id) =
+                    matched_binding.owner_key
+                {
+                    let is_make_room = dock_cfg
+                        .app_anchors
+                        .iter()
+                        .find(|a| a.id == *anchor_id)
+                        .is_some_and(|a| a.mode == crate::core::config::AppAnchorMode::MakeRoom);
+                    if is_make_room {
+                        let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+                        if let Some(obs) = crate::platform::win32::observe_window_state(h) {
+                            if !obs.is_iconic && obs.is_visible && !obs.is_zoomed {
+                                let proposed_envelope = match (
+                                    inner
+                                        .dock_runtime
+                                        .make_room_accepted_envelopes
+                                        .get(anchor_id)
+                                        .copied(),
+                                    inner
+                                        .dock_runtime
+                                        .relative_occupancy
+                                        .get(anchor_id)
+                                        .and_then(|o| o.committed_rect),
+                                ) {
+                                    (Some(prior_env), Some(committed_interior)) => {
+                                        let left_margin = committed_interior.x - prior_env.x;
+                                        let top_margin = committed_interior.y - prior_env.y;
+                                        let right_margin = (prior_env.x + prior_env.w)
+                                            - (committed_interior.x + committed_interior.w);
+                                        let bottom_margin = (prior_env.y + prior_env.h)
+                                            - (committed_interior.y + committed_interior.h);
+                                        crate::core::engine_core::Rect {
+                                            x: obs.visible.x - left_margin,
+                                            y: obs.visible.y - top_margin,
+                                            w: (obs.visible.w + left_margin + right_margin).max(1),
+                                            h: (obs.visible.h + top_margin + bottom_margin).max(1),
+                                        }
                                     }
-                                }
-                                _ => obs.visible,
-                            };
-                            inner
-                                .dock_runtime
-                                .pending_make_room_envelopes
-                                .insert(anchor_id.clone(), proposed_envelope);
-                            relayout_needed = true;
+                                    _ => obs.visible,
+                                };
+                                inner
+                                    .dock_runtime
+                                    .pending_make_room_envelopes
+                                    .insert(anchor_id.clone(), proposed_envelope);
+                                relayout_needed = true;
+                            }
                         }
                     }
                 }
-            }
-            if let Some((_k, crate::core::dock::DockOwnerKey::Slot(slot_id))) = matched {
-                let slot_cfg = dock_cfg.slots.iter().find(|s| s.id == slot_id).cloned();
-                if let Some(slot_cfg) = slot_cfg {
-                    if slot_cfg.learn_size_on_drag {
-                        if let crate::core::config::DockPlacement::Relative {
-                            ref anchor,
-                            geometry,
-                            ref destination,
-                            min_width_px,
-                            min_height_px,
-                            ..
-                        } = slot_cfg.placement
-                        {
-                            let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-                            if let Some(obs) = crate::platform::win32::observe_window_state(h) {
-                                if !obs.is_iconic && obs.is_visible && !obs.is_zoomed {
-                                    let inverted = match anchor {
-                                        crate::core::config::DockAnchorRef::App { anchor_id } => {
-                                            let mode = dock_cfg
-                                                .app_anchors
-                                                .iter()
-                                                .find(|a| a.id == *anchor_id)
-                                                .map(|a| a.mode);
-                                            if mode
-                                                == Some(
+                if let crate::core::dock::DockOwnerKey::Slot(slot_id) = matched_binding.owner_key {
+                    let slot_cfg = dock_cfg.slots.iter().find(|s| s.id == slot_id).cloned();
+                    if let Some(slot_cfg) = slot_cfg {
+                        if slot_cfg.learn_size_on_drag {
+                            if let crate::core::config::DockPlacement::Relative {
+                                ref anchor,
+                                geometry,
+                                ref destination,
+                                min_width_px,
+                                min_height_px,
+                                ..
+                            } = slot_cfg.placement
+                            {
+                                let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+                                if let Some(obs) = crate::platform::win32::observe_window_state(h) {
+                                    if !obs.is_iconic && obs.is_visible && !obs.is_zoomed {
+                                        let inverted = match anchor {
+                                            crate::core::config::DockAnchorRef::App {
+                                                anchor_id,
+                                            } => {
+                                                let mode = dock_cfg
+                                                    .app_anchors
+                                                    .iter()
+                                                    .find(|a| a.id == *anchor_id)
+                                                    .map(|a| a.mode);
+                                                if mode == Some(
                                                     crate::core::config::AppAnchorMode::MakeRoom,
-                                                )
-                                            {
-                                                if let (
+                                                ) {
+                                                    if let (
                                                     crate::core::config::RelativeGeometry::Edge {
                                                         side,
                                                         relation:
@@ -2057,11 +2075,16 @@ fn handle_dock_lifecycle_cmd(
                                                 } else {
                                                     None
                                                 }
-                                            } else {
-                                                let anchor_rect = inner
+                                                } else {
+                                                    let anchor_rect = inner
                                                     .dock_runtime
                                                     .relative_bindings
                                                     .get(anchor_id)
+                                                    .filter(|ab| {
+                                                        crate::platform::win32::verify_window_identity_detailed(
+                                                            &ab.identity,
+                                                        ) == crate::platform::win32::IdentityVerification::Match
+                                                    })
                                                     .and_then(|ab| {
                                                         crate::platform::win32::observe_window_state(
                                                             windows::Win32::Foundation::HWND(
@@ -2070,7 +2093,7 @@ fn handle_dock_lifecycle_cmd(
                                                         )
                                                         .map(|o| o.visible)
                                                     });
-                                                anchor_rect.and_then(|rect| {
+                                                    anchor_rect.and_then(|rect| {
                                                     let monitors = if !inner
                                                         .dock_runtime
                                                         .cached_monitors
@@ -2109,37 +2132,37 @@ fn handle_dock_lifecycle_cmd(
                                                     )
                                                     .ok()
                                                 })
-                                            }
-                                        }
-                                        crate::core::config::DockAnchorRef::Monitor {
-                                            selector,
-                                        } => {
-                                            let monitors = if !inner
-                                                .dock_runtime
-                                                .cached_monitors
-                                                .is_empty()
-                                            {
-                                                inner.dock_runtime.cached_monitors.clone()
-                                            } else {
-                                                let fresh = crate::platform::win32::monitors::enumerate_monitors();
-                                                if !fresh.is_empty() {
-                                                    inner.dock_runtime.cached_monitors =
-                                                        fresh.clone();
                                                 }
-                                                fresh
-                                            };
-                                            let on_attach =
-                                                crate::platform::win32::monitors::monitor_display_name_for_hwnd(hwnd);
-                                            let env = crate::core::dock::RelativeSolveEnv {
-                                                monitors,
-                                                primary_effective_work_area: Some(
-                                                    inner.effective_work_area(),
-                                                ),
-                                                occupied_regions: inner
+                                            }
+                                            crate::core::config::DockAnchorRef::Monitor {
+                                                selector,
+                                            } => {
+                                                let monitors = if !inner
                                                     .dock_runtime
-                                                    .all_relative_occupied_regions(),
-                                            };
-                                            crate::core::dock::invert_relative_geometry(
+                                                    .cached_monitors
+                                                    .is_empty()
+                                                {
+                                                    inner.dock_runtime.cached_monitors.clone()
+                                                } else {
+                                                    let fresh = crate::platform::win32::monitors::enumerate_monitors();
+                                                    if !fresh.is_empty() {
+                                                        inner.dock_runtime.cached_monitors =
+                                                            fresh.clone();
+                                                    }
+                                                    fresh
+                                                };
+                                                let on_attach =
+                                                crate::platform::win32::monitors::monitor_display_name_for_hwnd(hwnd);
+                                                let env = crate::core::dock::RelativeSolveEnv {
+                                                    monitors,
+                                                    primary_effective_work_area: Some(
+                                                        inner.effective_work_area(),
+                                                    ),
+                                                    occupied_regions: inner
+                                                        .dock_runtime
+                                                        .all_relative_occupied_regions(),
+                                                };
+                                                crate::core::dock::invert_relative_geometry(
                                                 &slot_id,
                                                 obs.visible,
                                                 geometry,
@@ -2153,17 +2176,18 @@ fn handle_dock_lifecycle_cmd(
                                                 &env,
                                             )
                                             .ok()
+                                            }
+                                        };
+                                        if let Some(new_geom) = inverted {
+                                            // Stage learned relative geometry until the verifying
+                                            // group transaction reaches `GroupTxPhase::Committed`.
+                                            inner
+                                                .dock_runtime
+                                                .pending_relative_geometry_saves
+                                                .insert(slot_id.clone(), new_geom);
                                         }
-                                    };
-                                    if let Some(new_geom) = inverted {
-                                        // Stage learned relative geometry until the verifying
-                                        // group transaction reaches `GroupTxPhase::Committed`.
-                                        inner
-                                            .dock_runtime
-                                            .pending_relative_geometry_saves
-                                            .insert(slot_id.clone(), new_geom);
+                                        relayout_needed = true;
                                     }
-                                    relayout_needed = true;
                                 }
                             }
                         }

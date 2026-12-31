@@ -661,8 +661,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     use super::dock::group_tx::{
         advance_active_group_tx_on_failed, advance_active_group_tx_on_settled,
         handle_active_group_tx_on_identity_gone, on_visibility_identity_gone,
-        on_visibility_move_settled, reconcile_suspended_move_after_resume, IdentityCheckOutcome,
-        VisibilityFollowAction, VisibilityFollowState,
+        reconcile_suspended_move_after_resume, IdentityCheckOutcome,
     };
     use super::dock::relayout::{record_relayout_settlement, record_relayout_slot_failed};
 
@@ -700,6 +699,35 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
     }
     if inner.dock_runtime.is_dispatch_paused() {
         return;
+    }
+
+    // Reconcile any anchor visibility-follow intents preserved while dispatch was paused
+    // (session lock / power suspend / topology settle) using fresh 5-field identity and live
+    // post-resume window state before normal verification stepping.
+    if !inner.dock_runtime.deferred_anchor_visibility.is_empty() {
+        let dock_cfg = inner.effective_runtime_dock_config();
+        let raw_vis = topology_monitors
+            .as_deref()
+            .and_then(|ms| ms.iter().find(|m| m.is_primary).or_else(|| ms.first()))
+            .map(|m| m.work_area)
+            .unwrap_or_else(|| inner.raw_work_area());
+        let vis_moves = super::dock::events::reconcile_deferred_anchor_visibility(
+            &mut inner.dock_runtime,
+            &mut inner.dock_ownership,
+            &dock_cfg,
+            raw_vis,
+            now,
+            |h| ops.observe(h),
+            |id| ops.verify_identity(id),
+        );
+        for mv in vis_moves {
+            let orig = inner
+                .dock_runtime
+                .original_state(mv.hwnd, mv.identity_epoch)
+                .copied();
+            ops.dispatch_move(&mv, orig.as_ref());
+            state_changed = true;
+        }
     }
 
     // Post-resume reconciliation of any SuspendedPendingVerify moves before normal stepping:
@@ -993,7 +1021,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 ops.retry_move(hwnd, next_outer, topmost, kind, orig.as_ref());
             }
             DockDispatchAction::MoveSettled {
-                slot_id,
+                slot_id: _,
                 tx_id,
                 hwnd,
                 layout_generation,
@@ -1051,56 +1079,6 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                 }
 
                 // Route into any visibility-follow token tracking (hwnd, tx_id).
-                let vis_slot = slot_id.clone().or_else(|| {
-                    inner
-                        .dock_runtime
-                        .visibility_tokens
-                        .iter()
-                        .find(|(_, tok)| {
-                            tok.hwnd == hwnd
-                                && (tok.follow_tx_id == tx_id
-                                    || matches!(
-                                        tok.state,
-                                        VisibilityFollowState::CancellingMinimize {
-                                            cancelled_tx_id
-                                        } if cancelled_tx_id == tx_id
-                                    ))
-                        })
-                        .map(|(sid, _)| sid.clone())
-                });
-                if let Some(sid) = vis_slot {
-                    if let Some(tok) = inner.dock_runtime.visibility_tokens.get(&sid).cloned() {
-                        if let Some(obs) = ops.observe(hwnd) {
-                            let desired_restore = inner
-                                .dock_runtime
-                                .relative_occupancy
-                                .get(&sid)
-                                .and_then(|e| e.committed_rect)
-                                .unwrap_or(landed);
-                            if let VisibilityFollowAction::DispatchRestore(mv) =
-                                on_visibility_move_settled(
-                                    &mut inner.dock_runtime,
-                                    &sid,
-                                    hwnd,
-                                    tok.identity_epoch,
-                                    tx_id,
-                                    obs,
-                                    desired_restore,
-                                    None,
-                                    now,
-                                )
-                            {
-                                let orig = inner
-                                    .dock_runtime
-                                    .original_state(mv.hwnd, mv.identity_epoch)
-                                    .copied();
-                                ops.dispatch_move(&mv, orig.as_ref());
-                            }
-                            state_changed = true;
-                        }
-                    }
-                }
-
                 if !stale_generation && layout_generation > 0 {
                     let outcome = record_relayout_settlement(
                         &mut inner.dock_runtime,

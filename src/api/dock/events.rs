@@ -400,14 +400,21 @@ where
                 hwnd,
                 binding_epoch,
             } => {
-                if let Some(slot_id) = find_slot_id_for_binding(runtime, hwnd, binding_epoch) {
-                    if let Some(slot) = runtime.slots.get_mut(&slot_id) {
-                        slot.in_user_movesize = true;
-                        slot.movesize_inactive_streak = 0;
-                        slot.movesize_last_frame =
-                            observe(hwnd).map(|o| o.visible).or(slot.last_landed_rect);
-                        slot.movesize_static_since = Some(now);
-                        slot.next_movesize_probe_at = Some(now + DRAG_PROBE_INTERVAL);
+                if let Some(target_ref) = resolve_tracked_target_ref(runtime, hwnd, binding_epoch) {
+                    match target_ref {
+                        TrackedTargetRef::ScreenEdge(slot_id) => {
+                            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                                slot.in_user_movesize = true;
+                                slot.movesize_inactive_streak = 0;
+                                slot.movesize_last_frame =
+                                    observe(hwnd).map(|o| o.visible).or(slot.last_landed_rect);
+                                slot.movesize_static_since = Some(now);
+                                slot.next_movesize_probe_at = Some(now + DRAG_PROBE_INTERVAL);
+                            }
+                        }
+                        TrackedTargetRef::RelativeBinding { .. } => {
+                            runtime.active_relative_movesize_hwnds.insert(hwnd);
+                        }
                     }
                 }
             }
@@ -444,6 +451,7 @@ where
                             }
                         }
                         TrackedTargetRef::RelativeBinding { .. } => {
+                            runtime.active_relative_movesize_hwnds.remove(&hwnd);
                             relayout_needed = true;
                             state_changed = true;
                         }
@@ -1369,6 +1377,10 @@ where
             let has_waiting_companion = dock_cfg.slots.iter().any(|s| {
                 s.enabled
                     && !runtime.relative_bindings.contains_key(&s.id)
+                    && runtime
+                        .slots
+                        .get(&s.id)
+                        .is_none_or(|rt| !rt.auto_reattach_suppressed)
                     && matches!(
                         &s.placement,
                         crate::core::config::DockPlacement::Relative {
@@ -1489,29 +1501,38 @@ where
     FObs: FnMut(isize) -> Option<ObservedWindowState>,
     FId: FnMut(&WindowIdentity) -> IdentityVerification,
 {
-    if let Some(anchor_binding) = runtime.relative_bindings.get(anchor_id).cloned() {
-        let id_check = verify_identity(&anchor_binding.identity);
-        if id_check == IdentityVerification::ConfirmedGoneOrReplaced {
-            return handle_identity_verification(
-                runtime,
-                ownership,
-                raw_work_area,
-                anchor_hwnd,
-                if anchor_binding_epoch > 0 {
-                    anchor_binding_epoch
-                } else {
-                    anchor_binding.identity_epoch
-                },
-                id_check,
-            );
-        }
-        if id_check != IdentityVerification::Match {
-            return false;
-        }
+    let Some(anchor_binding) = runtime.relative_bindings.get(anchor_id).cloned() else {
+        return false;
+    };
+    let id_check = verify_identity(&anchor_binding.identity);
+    if id_check == IdentityVerification::ConfirmedGoneOrReplaced {
+        return handle_identity_verification(
+            runtime,
+            ownership,
+            raw_work_area,
+            anchor_hwnd,
+            if anchor_binding_epoch > 0 {
+                anchor_binding_epoch
+            } else {
+                anchor_binding.identity_epoch
+            },
+            id_check,
+        );
     }
-    if runtime.is_dispatch_paused() || runtime.is_shutting_down() {
+    if id_check != IdentityVerification::Match {
         return false;
     }
+    if runtime.is_shutting_down() {
+        return false;
+    }
+    if runtime.is_dispatch_paused() {
+        runtime.deferred_anchor_visibility.insert(
+            anchor_id.to_string(),
+            super::DeferredAnchorVisibility::Hidden,
+        );
+        return true;
+    }
+    runtime.deferred_anchor_visibility.remove(anchor_id);
     let next_gen = {
         let entry = runtime
             .anchor_visibility_gens
@@ -1612,29 +1633,38 @@ where
     FObs: FnMut(isize) -> Option<ObservedWindowState>,
     FId: FnMut(&WindowIdentity) -> IdentityVerification,
 {
-    if let Some(anchor_binding) = runtime.relative_bindings.get(anchor_id).cloned() {
-        let id_check = verify_identity(&anchor_binding.identity);
-        if id_check == IdentityVerification::ConfirmedGoneOrReplaced {
-            return handle_identity_verification(
-                runtime,
-                ownership,
-                raw_work_area,
-                anchor_hwnd,
-                if anchor_binding_epoch > 0 {
-                    anchor_binding_epoch
-                } else {
-                    anchor_binding.identity_epoch
-                },
-                id_check,
-            );
-        }
-        if id_check != IdentityVerification::Match {
-            return false;
-        }
+    let Some(anchor_binding) = runtime.relative_bindings.get(anchor_id).cloned() else {
+        return false;
+    };
+    let id_check = verify_identity(&anchor_binding.identity);
+    if id_check == IdentityVerification::ConfirmedGoneOrReplaced {
+        return handle_identity_verification(
+            runtime,
+            ownership,
+            raw_work_area,
+            anchor_hwnd,
+            if anchor_binding_epoch > 0 {
+                anchor_binding_epoch
+            } else {
+                anchor_binding.identity_epoch
+            },
+            id_check,
+        );
     }
-    if runtime.is_dispatch_paused() || runtime.is_shutting_down() {
+    if id_check != IdentityVerification::Match {
         return false;
     }
+    if runtime.is_shutting_down() {
+        return false;
+    }
+    if runtime.is_dispatch_paused() {
+        runtime.deferred_anchor_visibility.insert(
+            anchor_id.to_string(),
+            super::DeferredAnchorVisibility::Shown,
+        );
+        return true;
+    }
+    runtime.deferred_anchor_visibility.remove(anchor_id);
     let next_gen = {
         let entry = runtime
             .anchor_visibility_gens
@@ -1721,6 +1751,84 @@ where
         }
     }
     changed
+}
+
+/// Reconcile any anchor visibility-follow intents preserved while dispatch was paused
+/// (session lock / power suspend / topology settle). Verifies fresh 5-field identity and
+/// re-observes each anchor's live post-resume visibility state before planning moves so
+/// stale pause-time transitions never fight the anchor's actual current state.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_deferred_anchor_visibility<FObs, FId>(
+    runtime: &mut DockRuntime,
+    ownership: &mut DockOwnershipRegistry,
+    dock_cfg: &DockConfig,
+    raw_work_area: Rect,
+    now: Instant,
+    mut observe: FObs,
+    mut verify_identity: FId,
+) -> Vec<PendingMove>
+where
+    FObs: FnMut(isize) -> Option<ObservedWindowState>,
+    FId: FnMut(&WindowIdentity) -> IdentityVerification,
+{
+    if runtime.is_dispatch_paused()
+        || runtime.is_shutting_down()
+        || runtime.deferred_anchor_visibility.is_empty()
+    {
+        return Vec::new();
+    }
+    let pending = std::mem::take(&mut runtime.deferred_anchor_visibility);
+    for (anchor_id, intent) in pending {
+        let Some(anchor_binding) = runtime.relative_bindings.get(&anchor_id).cloned() else {
+            continue;
+        };
+        let id_check = verify_identity(&anchor_binding.identity);
+        if id_check == IdentityVerification::ConfirmedGoneOrReplaced {
+            let _ = handle_identity_verification(
+                runtime,
+                ownership,
+                raw_work_area,
+                anchor_binding.hwnd,
+                anchor_binding.identity_epoch,
+                id_check,
+            );
+            continue;
+        }
+        if id_check != IdentityVerification::Match {
+            continue;
+        }
+        let is_currently_hidden = observe(anchor_binding.hwnd)
+            .map(|o| o.is_iconic || !o.is_visible)
+            .unwrap_or(intent == super::DeferredAnchorVisibility::Hidden);
+        if is_currently_hidden {
+            let _ = handle_anchor_visibility_hidden(
+                runtime,
+                ownership,
+                dock_cfg,
+                raw_work_area,
+                &anchor_id,
+                anchor_binding.hwnd,
+                anchor_binding.identity_epoch,
+                now,
+                &mut observe,
+                &mut verify_identity,
+            );
+        } else {
+            let _ = handle_anchor_visibility_shown(
+                runtime,
+                ownership,
+                dock_cfg,
+                raw_work_area,
+                &anchor_id,
+                anchor_binding.hwnd,
+                anchor_binding.identity_epoch,
+                now,
+                &mut observe,
+                &mut verify_identity,
+            );
+        }
+    }
+    std::mem::take(&mut runtime.pending_visibility_dispatches)
 }
 
 /// Result of one authoritative validated dock-window attachment attempt.

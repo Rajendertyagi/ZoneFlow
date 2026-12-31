@@ -489,6 +489,7 @@ where
     FId: FnMut(&WindowIdentity) -> IdentityVerification,
 {
     let binding = runtime.relative_bindings.get(binding_id)?.clone();
+    runtime.active_relative_movesize_hwnds.remove(&binding.hwnd);
     // Observe-mode anchors are tracked for WinEvent notifications only — they are never
     // owned in `DockOwnershipRegistry` and must NEVER be moved or restored on removal.
     let is_unowned_observe_anchor = binding.owner_key.is_anchor_group()

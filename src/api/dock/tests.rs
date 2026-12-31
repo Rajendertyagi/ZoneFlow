@@ -10500,7 +10500,7 @@ fn m2_reaudit_p1_observe_anchor_removal_never_dispatches_move() {
     // Observe-mode anchor: tracked in relative_bindings as AnchorGroup, NOT owned by
     // DockOwnershipRegistry, and has NO captured OriginalWindowState (read-only).
     let e_obs = runtime.next_identity_epoch();
-    let obs_key = "anchor:anc-obs".to_string();
+    let obs_key = "anc-obs".to_string();
     runtime.relative_bindings.insert(
         obs_key.clone(),
         crate::api::dock::RelativeBinding {
@@ -10545,7 +10545,7 @@ fn m2_reaudit_p1_visibility_follow_respects_pause_and_fresh_identity() {
     let e_anc = runtime.next_identity_epoch();
     let e_comp = runtime.next_identity_epoch();
     runtime.relative_bindings.insert(
-        "anchor:anc-gate".into(),
+        "anc-gate".into(),
         crate::api::dock::RelativeBinding {
             owner_key: crate::core::dock::DockOwnerKey::AnchorGroup("anc-gate".into()),
             hwnd: 9601,
@@ -10677,7 +10677,7 @@ fn m2_reaudit_p1_hidden_and_shown_anchor_drive_visibility_follow_and_arm_show_ho
     let e_anc = runtime.next_identity_epoch();
     let e_comp = runtime.next_identity_epoch();
     runtime.relative_bindings.insert(
-        "anchor:anc-hide".into(),
+        "anc-hide".into(),
         crate::api::dock::RelativeBinding {
             owner_key: crate::core::dock::DockOwnerKey::AnchorGroup("anc-hide".into()),
             hwnd: 9701,
@@ -11254,4 +11254,617 @@ fn m2_reaudit_p1_shutdown_serializes_active_minimize_follow_through_queue() {
         "visibility token must be cleared only after serialized RestoreFollow verification"
     );
     assert!(runtime.queue.active_hwnds().is_empty());
+}
+
+#[test]
+fn m2_reaudit2_p1_visibility_intent_preserved_across_pause_and_reconciled_on_resume() {
+    use super::events::{handle_dock_lifecycle_batch, reconcile_deferred_anchor_visibility};
+    use crate::api::dock::DeferredAnchorVisibility;
+    use crate::core::config::{
+        DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        EdgeAlignment, EdgeRelation, EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::DockLifecycleEvent;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    let e_anc = runtime.next_identity_epoch();
+    let e_comp = runtime.next_identity_epoch();
+    runtime.relative_bindings.insert(
+        "anc-pause".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::AnchorGroup("anc-pause".into()),
+            hwnd: 9801,
+            identity_epoch: e_anc,
+            identity: test_identity(9801, 5801),
+        },
+    );
+    runtime.relative_bindings.insert(
+        "comp-pause".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::Slot("comp-pause".into()),
+            hwnd: 9802,
+            identity_epoch: e_comp,
+            identity: test_identity(9802, 5802),
+        },
+    );
+
+    let mut dock_cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    dock_cfg.slots.push(DockSlotConfig {
+        id: "comp-pause".into(),
+        name: "Companion".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anc-pause".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: true,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    let rect = Rect {
+        x: 100,
+        y: 100,
+        w: 300,
+        h: 400,
+    };
+
+    // 1. Anchor minimizes during session lock: no immediate dispatch, but intent is preserved.
+    runtime.on_session_lock();
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MinimizeStart {
+            hwnd: 9801,
+            binding_epoch: e_anc,
+        }],
+        t0,
+        |_| Some(ObservedWindowState::new(rect, false, false, false)),
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.pending_visibility_dispatches.is_empty());
+    assert_eq!(
+        runtime.deferred_anchor_visibility.get("anc-pause"),
+        Some(&DeferredAnchorVisibility::Hidden)
+    );
+
+    // 2. Resume after settle debounce -> deferred intent reconciles against live anchor state.
+    runtime.on_session_unlock(t0 + Duration::from_secs(1));
+    let _ = runtime.poll_topology_settle(t0 + Duration::from_secs(3));
+    assert!(!runtime.is_dispatch_paused());
+    let dispatched = reconcile_deferred_anchor_visibility(
+        &mut runtime,
+        &mut ownership,
+        &dock_cfg,
+        RAW_1080P,
+        t0 + Duration::from_secs(4),
+        |h| {
+            // Anchor (9801) is still iconic post-resume; companion (9802) is visible.
+            Some(ObservedWindowState::new(rect, false, h == 9801, false))
+        },
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.deferred_anchor_visibility.is_empty());
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].hwnd, 9802);
+    assert_eq!(dispatched[0].kind, MoveKind::MinimizeFollow);
+}
+
+#[test]
+fn m2_reaudit2_p1_duplicate_visibility_events_are_idempotent_and_preserve_active_token() {
+    use super::group_tx::visibility::{
+        on_anchor_visible_return, plan_minimize_follow, VisibilityFollowAction,
+        VisibilityFollowState,
+    };
+
+    let mut runtime = DockRuntime::new();
+    let t0 = Instant::now();
+    let e_comp = runtime.next_identity_epoch();
+    let rect = Rect {
+        x: 200,
+        y: 100,
+        w: 300,
+        h: 400,
+    };
+
+    let a1 = plan_minimize_follow(
+        &mut runtime,
+        "comp-idem",
+        "anc-idem",
+        1,
+        9811,
+        e_comp,
+        rect,
+        false,
+        true,
+        t0,
+    );
+    let tx1 = match a1 {
+        VisibilityFollowAction::DispatchMinimize(mv) => mv.tx_id,
+        other => panic!("expected DispatchMinimize, got {other:?}"),
+    };
+
+    // Duplicate anchor hide while MinimizeFollow is still in flight (observed_is_iconic still false).
+    let a2 = plan_minimize_follow(
+        &mut runtime,
+        "comp-idem",
+        "anc-idem",
+        2,
+        9811,
+        e_comp,
+        rect,
+        false,
+        true,
+        t0 + Duration::from_millis(10),
+    );
+    assert_eq!(a2, VisibilityFollowAction::Ignored);
+    let tok = runtime.visibility_tokens.get("comp-idem").unwrap();
+    assert_eq!(tok.follow_tx_id, tx1);
+    assert_eq!(tok.state, VisibilityFollowState::Minimizing);
+
+    // Anchor returns -> CancellingMinimize { cancelled_tx_id: tx1 }, then hides again -> re-arms tx1.
+    let a3 = on_anchor_visible_return(
+        &mut runtime,
+        "comp-idem",
+        3,
+        9811,
+        e_comp,
+        rect,
+        rect,
+        false,
+        None,
+        t0 + Duration::from_millis(20),
+    );
+    assert_eq!(
+        a3,
+        VisibilityFollowAction::StateUpdated(VisibilityFollowState::CancellingMinimize {
+            cancelled_tx_id: tx1,
+        })
+    );
+    let a4 = plan_minimize_follow(
+        &mut runtime,
+        "comp-idem",
+        "anc-idem",
+        4,
+        9811,
+        e_comp,
+        rect,
+        false,
+        true,
+        t0 + Duration::from_millis(30),
+    );
+    assert_eq!(
+        a4,
+        VisibilityFollowAction::StateUpdated(VisibilityFollowState::Minimizing)
+    );
+    let tok2 = runtime.visibility_tokens.get("comp-idem").unwrap();
+    assert_eq!(tok2.follow_tx_id, tx1);
+}
+
+#[test]
+fn m2_reaudit2_p1_learned_geometry_bound_to_exact_group_transaction() {
+    use super::group_tx::{
+        reconcile_relative_groups_for_config_with_native_gate, PreTxWindowState,
+        ResolvedRelativeWindow,
+    };
+    use crate::core::config::{
+        DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        EdgeAlignment, EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination,
+        RelativeGeometry,
+    };
+    use crate::core::dock::MonitorInfo;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        is_primary: true,
+        work_area: RAW_1080P,
+        monitor_rect: RAW_1080P,
+    }];
+
+    let geom_initial = RelativeGeometry::Edge {
+        side: DockSide::Right,
+        relation: EdgeRelation::Inside,
+        thickness: DockLength::Px(300),
+        span: EdgeSpan::Stretch,
+        alignment: EdgeAlignment::Center,
+        along_offset: DockOffset::Px(0),
+        gap: DockLength::Px(0),
+    };
+    let geom_tx_a = RelativeGeometry::Edge {
+        side: DockSide::Right,
+        relation: EdgeRelation::Inside,
+        thickness: DockLength::Px(380),
+        span: EdgeSpan::Stretch,
+        alignment: EdgeAlignment::Center,
+        along_offset: DockOffset::Px(0),
+        gap: DockLength::Px(0),
+    };
+    let geom_newer_unverified = RelativeGeometry::Edge {
+        side: DockSide::Right,
+        relation: EdgeRelation::Inside,
+        thickness: DockLength::Px(460),
+        span: EdgeSpan::Stretch,
+        alignment: EdgeAlignment::Center,
+        along_offset: DockOffset::Px(0),
+        gap: DockLength::Px(0),
+    };
+
+    let mut cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    cfg.slots.push(DockSlotConfig {
+        id: "mon-tx-bind".into(),
+        name: "Monitor Relative".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor {
+                selector: MonitorSelector::Primary,
+            },
+            geometry: geom_initial,
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    // Stage geom_tx_a and start Tx A.
+    runtime
+        .pending_relative_geometry_saves
+        .insert("mon-tx-bind".into(), geom_tx_a);
+    let moves = reconcile_relative_groups_for_config_with_native_gate(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_| None,
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9821, 5821),
+                identity_epoch: 0,
+                current_rect: Rect {
+                    x: 100,
+                    y: 100,
+                    w: 300,
+                    h: 400,
+                },
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+            })
+        },
+        |_| IdentityVerification::Match,
+        |_| true,
+        t0,
+    );
+    assert_eq!(moves.len(), 1);
+    assert!(
+        !runtime
+            .pending_relative_geometry_saves
+            .contains_key("mon-tx-bind"),
+        "Tx A must claim its staged geometry at start time"
+    );
+
+    // While Tx A is still in-flight, a newer drag stages geom_newer_unverified.
+    runtime
+        .pending_relative_geometry_saves
+        .insert("mon-tx-bind".into(), geom_newer_unverified);
+
+    // Settle Tx A through production advance_active_group_tx_on_settled -> MUST commit geom_tx_a
+    // and leave geom_newer_unverified untouched!
+    let _ = super::group_tx::advance_active_group_tx_on_settled(
+        &mut runtime,
+        &mut ownership,
+        9821,
+        moves[0].tx_id,
+        moves[0].desired_visible,
+        false,
+        |_| IdentityVerification::Match,
+        |_| None,
+        t0 + Duration::from_millis(20),
+    );
+    assert_eq!(
+        runtime.committed_relative_geometry_saves,
+        vec![("mon-tx-bind".to_string(), geom_tx_a)]
+    );
+    assert_eq!(
+        runtime.pending_relative_geometry_saves.get("mon-tx-bind"),
+        Some(&geom_newer_unverified),
+        "older transaction commit must never consume or commit newer unverified geometry"
+    );
+}
+
+#[test]
+fn m2_reaudit2_p1_relative_movesize_start_suspends_relayout_until_end() {
+    use super::events::handle_dock_lifecycle_batch;
+    use super::group_tx::{
+        reconcile_relative_groups_for_config_with_native_gate, PreTxWindowState,
+        ResolvedRelativeWindow,
+    };
+    use crate::core::config::{
+        DockAnchorRef, DockConfig, DockLength, DockOffset, DockPlacement, DockSlotConfig,
+        EdgeAlignment, EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination,
+        RelativeGeometry,
+    };
+    use crate::core::contracts::commands::DockLifecycleEvent;
+    use crate::core::dock::MonitorInfo;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        is_primary: true,
+        work_area: RAW_1080P,
+        monitor_rect: RAW_1080P,
+    }];
+    let e_comp = runtime.next_identity_epoch();
+    runtime.relative_bindings.insert(
+        "mon-drag".into(),
+        crate::api::dock::RelativeBinding {
+            owner_key: crate::core::dock::DockOwnerKey::Slot("mon-drag".into()),
+            hwnd: 9831,
+            identity_epoch: e_comp,
+            identity: test_identity(9831, 5831),
+        },
+    );
+    let mut cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    cfg.slots.push(DockSlotConfig {
+        id: "mon-drag".into(),
+        name: "Monitor Drag".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor {
+                selector: MonitorSelector::Primary,
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(320),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    // MoveSizeStart suspends relative reconciliation.
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MoveSizeStart {
+            hwnd: 9831,
+            binding_epoch: e_comp,
+        }],
+        t0,
+        |_| None,
+        |_| IdentityVerification::Match,
+    );
+    assert!(runtime.active_relative_movesize_hwnds.contains(&9831));
+
+    let mid_drag_moves = reconcile_relative_groups_for_config_with_native_gate(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_| None,
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9831, 5831),
+                identity_epoch: e_comp,
+                current_rect: Rect {
+                    x: 400,
+                    y: 200,
+                    w: 320,
+                    h: 500,
+                },
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+            })
+        },
+        |_| IdentityVerification::Match,
+        |_| true,
+        t0 + Duration::from_millis(10),
+    );
+    assert!(
+        mid_drag_moves.is_empty(),
+        "automatic relative relayout must be suspended while MoveSizeStart is active"
+    );
+
+    // MoveSizeEnd clears active_relative_movesize_hwnds and re-enables reconciliation.
+    let _ = handle_dock_lifecycle_batch(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        RAW_1080P,
+        &[DockLifecycleEvent::MoveSizeEnd {
+            hwnd: 9831,
+            binding_epoch: e_comp,
+        }],
+        t0 + Duration::from_millis(20),
+        |_| None,
+        |_| IdentityVerification::Match,
+    );
+    assert!(!runtime.active_relative_movesize_hwnds.contains(&9831));
+    let post_drag_moves = reconcile_relative_groups_for_config_with_native_gate(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_| None,
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9831, 5831),
+                identity_epoch: e_comp,
+                current_rect: Rect {
+                    x: 400,
+                    y: 200,
+                    w: 320,
+                    h: 500,
+                },
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+            })
+        },
+        |_| IdentityVerification::Match,
+        |_| true,
+        t0 + Duration::from_millis(30),
+    );
+    assert_eq!(post_drag_moves.len(), 1);
+}
+
+#[test]
+fn m2_reaudit2_p1_anchor_maximize_policy_yields_when_maximized() {
+    use super::group_tx::{
+        reconcile_relative_groups_for_config_with_native_gate, PreTxWindowState,
+        ResolvedRelativeWindow,
+    };
+    use crate::core::config::{
+        AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, DockAnchorRef, DockConfig,
+        DockLength, DockOffset, DockPlacement, DockSlotConfig, EdgeAlignment, EdgeRelation,
+        EdgeSpan, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::dock::MonitorInfo;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+    let monitors = vec![MonitorInfo {
+        display_name: r"\\.\DISPLAY1".into(),
+        is_primary: true,
+        work_area: RAW_1080P,
+        monitor_rect: RAW_1080P,
+    }];
+
+    let mut cfg = DockConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    cfg.app_anchors.push(AppAnchorConfig {
+        id: "anc-max".into(),
+        name: "Anchor".into(),
+        mode: AppAnchorMode::MakeRoom,
+        split_precedence: Default::default(),
+        min_target_width_px: 320,
+        min_target_height_px: 240,
+        matcher: Default::default(),
+    });
+    cfg.slots.push(DockSlotConfig {
+        id: "comp-max".into(),
+        name: "Companion".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anc-max".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    // Anchor is maximized (`is_zoomed == true`) -> YieldWhileMaximized must not dispatch moves.
+    let moves = reconcile_relative_groups_for_config_with_native_gate(
+        &mut runtime,
+        &mut ownership,
+        &cfg,
+        0,
+        &monitors,
+        Some(RAW_1080P),
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9841, 5841),
+                identity_epoch: 0,
+                current_rect: RAW_1080P,
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                pre_tx_state: PreTxWindowState {
+                    is_zoomed: true,
+                    is_iconic: false,
+                    is_topmost: false,
+                },
+                original_state: None,
+            })
+        },
+        |_| {
+            Some(ResolvedRelativeWindow {
+                identity: test_identity(9842, 5842),
+                identity_epoch: 0,
+                current_rect: Rect {
+                    x: 1500,
+                    y: 0,
+                    w: 300,
+                    h: 900,
+                },
+                origin_monitor: Some(r"\\.\DISPLAY1".into()),
+                pre_tx_state: PreTxWindowState::default(),
+                original_state: None,
+            })
+        },
+        |_| IdentityVerification::Match,
+        |_| true,
+        t0,
+    );
+    assert!(
+        moves.is_empty(),
+        "MakeRoom group with YieldWhileMaximized must yield while anchor is maximized"
+    );
 }

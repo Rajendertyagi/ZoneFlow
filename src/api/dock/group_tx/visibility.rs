@@ -64,12 +64,35 @@ pub fn plan_minimize_follow(
     if observed_is_iconic || !observed_is_visible {
         return VisibilityFollowAction::Ignored;
     }
+    if runtime.queue.is_quarantined(hwnd) {
+        return VisibilityFollowAction::Ignored;
+    }
     if runtime
         .manual_visibility_overrides
         .get(slot_id)
         .is_some_and(|&gen| gen == anchor_visibility_gen)
     {
         return VisibilityFollowAction::Ignored;
+    }
+    // Idempotency: never overwrite an active visibility transaction token for the same
+    // `(hwnd, identity_epoch)`. Duplicate anchor hide events are absorbed cleanly, and a
+    // hide arriving during `CancellingMinimize` re-arms the same in-flight `tx_id`.
+    if let Some(existing) = runtime.visibility_tokens.get(slot_id).cloned() {
+        if existing.hwnd == hwnd && existing.identity_epoch == identity_epoch {
+            return match existing.state {
+                VisibilityFollowState::Minimizing
+                | VisibilityFollowState::MinimizedByZoneFlow
+                | VisibilityFollowState::Restoring => VisibilityFollowAction::Ignored,
+                VisibilityFollowState::CancellingMinimize { cancelled_tx_id } => {
+                    if let Some(tok) = runtime.visibility_tokens.get_mut(slot_id) {
+                        tok.anchor_visibility_gen = anchor_visibility_gen;
+                        tok.follow_tx_id = cancelled_tx_id;
+                        tok.state = VisibilityFollowState::Minimizing;
+                    }
+                    VisibilityFollowAction::StateUpdated(VisibilityFollowState::Minimizing)
+                }
+            };
+        }
     }
     let tx_id = runtime.next_tx_id();
     let mv = PendingMove::new(

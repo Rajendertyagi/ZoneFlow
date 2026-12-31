@@ -417,6 +417,14 @@ where
         if !slot.enabled {
             continue;
         }
+        if apply_epoch == 0
+            && runtime
+                .slots
+                .get(&slot.id)
+                .is_some_and(|rt| rt.auto_reattach_suppressed)
+        {
+            continue;
+        }
         if let DockPlacement::Relative { anchor, .. } = &slot.placement {
             match anchor {
                 DockAnchorRef::App { anchor_id } => {
@@ -502,6 +510,56 @@ where
         if resolved_companions.is_empty() {
             continue;
         }
+        // Suspend automatic relative relayout while the user is actively dragging/resizing
+        // the anchor or any companion in this group.
+        let group_in_movesize = runtime
+            .active_relative_movesize_hwnds
+            .contains(&anchor_win.identity.hwnd)
+            || resolved_companions.iter().any(|(_, w)| {
+                runtime
+                    .active_relative_movesize_hwnds
+                    .contains(&w.identity.hwnd)
+            });
+        if group_in_movesize {
+            deferred_anchor_ids.insert(anchor_id);
+            continue;
+        }
+        // Honor `on_anchor_maximize` (`YieldWhileMaximized` vs `KeepDocked`) when the anchor
+        // is currently maximized (`is_zoomed == true`).
+        if anchor_win.pre_tx_state.is_zoomed {
+            match anchor_cfg.mode {
+                AppAnchorMode::MakeRoom => {
+                    let any_yield = resolved_companions.iter().any(|(s, _)| {
+                        matches!(
+                            s.placement,
+                            DockPlacement::Relative {
+                                on_anchor_maximize:
+                                    crate::core::config::AnchorMaximizePolicy::YieldWhileMaximized,
+                                ..
+                            }
+                        )
+                    });
+                    if any_yield {
+                        continue;
+                    }
+                }
+                AppAnchorMode::Observe => {
+                    resolved_companions.retain(|(s, _)| {
+                        matches!(
+                            s.placement,
+                            DockPlacement::Relative {
+                                on_anchor_maximize:
+                                    crate::core::config::AnchorMaximizePolicy::KeepDocked,
+                                ..
+                            }
+                        )
+                    });
+                    if resolved_companions.is_empty() {
+                        continue;
+                    }
+                }
+            }
+        }
         let group_member_ids: HashSet<&str> = std::iter::once(anchor_id.as_str())
             .chain(resolved_companions.iter().map(|(s, _)| s.id.as_str()))
             .collect();
@@ -520,9 +578,22 @@ where
         };
 
         let mut participants: Vec<GroupParticipantSpec> = Vec::new();
+        let mut tx_proposed_geometries: std::collections::HashMap<
+            String,
+            crate::core::config::RelativeGeometry,
+        > = std::collections::HashMap::new();
         let (prior_env, proposed_env) = match anchor_cfg.mode {
             AppAnchorMode::MakeRoom => {
-                let build_comp_inputs = |use_pending: bool, rt: &DockRuntime| {
+                let mut staged_geoms: std::collections::HashMap<
+                    String,
+                    crate::core::config::RelativeGeometry,
+                > = std::collections::HashMap::new();
+                for (s, _) in &resolved_companions {
+                    if let Some(g) = runtime.pending_relative_geometry_saves.remove(&s.id) {
+                        staged_geoms.insert(s.id.clone(), g);
+                    }
+                }
+                let build_comp_inputs = |use_pending: bool| {
                     resolved_companions
                         .iter()
                         .filter_map(|(s, _)| match &s.placement {
@@ -534,10 +605,7 @@ where
                                 ..
                             } => {
                                 let eff_geom = if use_pending {
-                                    rt.pending_relative_geometry_saves
-                                        .get(&s.id)
-                                        .copied()
-                                        .unwrap_or(*geometry)
+                                    staged_geoms.get(&s.id).copied().unwrap_or(*geometry)
                                 } else {
                                     *geometry
                                 };
@@ -558,9 +626,7 @@ where
                     .get(&anchor_id)
                     .copied();
                 let pending_env = runtime.pending_make_room_envelopes.remove(&anchor_id);
-                let has_pending_geom = resolved_companions
-                    .iter()
-                    .any(|(s, _)| runtime.pending_relative_geometry_saves.contains_key(&s.id));
+                let has_pending_geom = !staged_geoms.is_empty();
                 let proposed_envelope = pending_env
                     .or(prior_accepted)
                     .unwrap_or(anchor_win.current_rect);
@@ -571,15 +637,15 @@ where
                         split_precedence: anchor_cfg.split_precedence,
                         min_target_width_px: anchor_cfg.min_target_width_px,
                         min_target_height_px: anchor_cfg.min_target_height_px,
-                        companions: build_comp_inputs(true, runtime),
+                        companions: build_comp_inputs(true),
                     },
                     &env,
                 ) {
-                    Ok(sol) => (proposed_envelope, sol),
+                    Ok(sol) => {
+                        tx_proposed_geometries = staged_geoms;
+                        (proposed_envelope, sol)
+                    }
                     Err(_) if pending_env.is_some() || has_pending_geom => {
-                        for (s, _) in &resolved_companions {
-                            runtime.pending_relative_geometry_saves.remove(&s.id);
-                        }
                         let fallback_env = prior_accepted.unwrap_or(anchor_win.current_rect);
                         let Ok(sol) = solve_make_room_group(
                             &MakeRoomGroupInput {
@@ -588,7 +654,7 @@ where
                                 split_precedence: anchor_cfg.split_precedence,
                                 min_target_width_px: anchor_cfg.min_target_width_px,
                                 min_target_height_px: anchor_cfg.min_target_height_px,
-                                companions: build_comp_inputs(false, runtime),
+                                companions: build_comp_inputs(false),
                             },
                             &env,
                         ) else {
@@ -678,10 +744,7 @@ where
                     else {
                         continue;
                     };
-                    let pending_geom = runtime
-                        .pending_relative_geometry_saves
-                        .get(&slot_cfg.id)
-                        .copied();
+                    let pending_geom = runtime.pending_relative_geometry_saves.remove(&slot_cfg.id);
                     let eff_geom = pending_geom.unwrap_or(*geometry);
                     let sol = match solve_relative_slot(
                         &RelativeSlotInput {
@@ -697,9 +760,13 @@ where
                         },
                         &group_env,
                     ) {
-                        Ok(sol) => sol,
+                        Ok(sol) => {
+                            if let Some(g) = pending_geom {
+                                tx_proposed_geometries.insert(slot_cfg.id.clone(), g);
+                            }
+                            sol
+                        }
                         Err(_) if pending_geom.is_some() => {
-                            runtime.pending_relative_geometry_saves.remove(&slot_cfg.id);
                             let Ok(sol) = solve_relative_slot(
                                 &RelativeSlotInput {
                                     slot_id: slot_cfg.id.clone(),
@@ -795,14 +862,14 @@ where
             now,
         ) {
             Ok((tx, moves)) => {
-                runtime.active_group_transactions.insert(anchor_id, tx);
+                runtime.active_group_transactions.insert(
+                    anchor_id,
+                    tx.with_proposed_relative_geometry_saves(tx_proposed_geometries),
+                );
                 dispatched_moves.extend(moves);
             }
             Err(_) => {
                 runtime.pending_observe_bindings.remove(&anchor_id);
-                for (s, _) in &resolved_companions {
-                    runtime.pending_relative_geometry_saves.remove(&s.id);
-                }
                 failed_anchor_ids.insert(anchor_id.clone());
                 if apply_epoch > 0 {
                     runtime.fail_pending_apply_anchor(&anchor_id, apply_epoch, 0);
@@ -863,6 +930,12 @@ where
         let Some(mut win) = resolve_slot_window(slot_cfg) else {
             continue;
         };
+        if runtime
+            .active_relative_movesize_hwnds
+            .contains(&win.identity.hwnd)
+        {
+            continue;
+        }
         if win.identity_epoch == 0 {
             win.identity_epoch = runtime
                 .relative_bindings
@@ -883,11 +956,9 @@ where
             primary_effective_work_area,
             occupied_regions: all_occupied,
         };
-        let pending_geom = runtime
-            .pending_relative_geometry_saves
-            .get(&slot_cfg.id)
-            .copied();
+        let pending_geom = runtime.pending_relative_geometry_saves.remove(&slot_cfg.id);
         let eff_geom = pending_geom.unwrap_or(*geometry);
+        let mut monitor_tx_geoms = std::collections::HashMap::new();
         let sol = match solve_relative_slot(
             &RelativeSlotInput {
                 slot_id: slot_cfg.id.clone(),
@@ -902,9 +973,13 @@ where
             },
             &env,
         ) {
-            Ok(sol) => sol,
+            Ok(sol) => {
+                if let Some(g) = pending_geom {
+                    monitor_tx_geoms.insert(slot_cfg.id.clone(), g);
+                }
+                sol
+            }
             Err(_) if pending_geom.is_some() => {
-                runtime.pending_relative_geometry_saves.remove(&slot_cfg.id);
                 let Ok(sol) = solve_relative_slot(
                     &RelativeSlotInput {
                         slot_id: slot_cfg.id.clone(),
@@ -971,7 +1046,10 @@ where
             &mut try_claim_native,
             now,
         ) {
-            runtime.active_group_transactions.insert(group_id, tx);
+            runtime.active_group_transactions.insert(
+                group_id,
+                tx.with_proposed_relative_geometry_saves(monitor_tx_geoms),
+            );
             dispatched_moves.extend(moves);
         }
     }

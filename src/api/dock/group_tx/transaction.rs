@@ -394,6 +394,11 @@ pub struct ActiveGroupTransaction {
     /// True when topology/Apply generation advanced while sibling moves were still in-flight,
     /// so draining completes with `AbortedStaleGeneration` instead of dispatching rollback moves.
     pub stale_generation_aborted: bool,
+    /// Learned relative geometries bound specifically to THIS transaction's solved participants
+    /// (promoted to `runtime.committed_relative_geometry_saves` ONLY when this exact transaction
+    /// reaches `GroupTxPhase::Committed`, and discarded on rollback/abort without touching newer
+    /// staged entries in `runtime.pending_relative_geometry_saves`).
+    pub proposed_relative_geometry_saves: HashMap<String, crate::core::config::RelativeGeometry>,
 }
 
 impl ActiveGroupTransaction {
@@ -551,9 +556,20 @@ impl ActiveGroupTransaction {
             observe_anchor_id,
             observe_anchor_tx_id: 0,
             stale_generation_aborted: false,
+            proposed_relative_geometry_saves: HashMap::new(),
         };
         let dispatched = tx.dispatch_wave_unchecked(runtime, 0, now);
         Ok((tx, dispatched))
+    }
+
+    /// Bind learned relative geometries solved for this transaction so only this transaction
+    /// can promote them upon `GroupTxPhase::Committed`.
+    pub fn with_proposed_relative_geometry_saves(
+        mut self,
+        saves: HashMap<String, crate::core::config::RelativeGeometry>,
+    ) -> Self {
+        self.proposed_relative_geometry_saves = saves;
+        self
     }
 
     fn is_generation_current(&self, runtime: &DockRuntime) -> bool {
@@ -927,7 +943,7 @@ impl ActiveGroupTransaction {
                         }
                         if let GroupParticipantRole::Companion { slot_id, .. } = &p.role {
                             if let Some(learned_geom) =
-                                runtime.pending_relative_geometry_saves.remove(slot_id)
+                                self.proposed_relative_geometry_saves.remove(slot_id)
                             {
                                 runtime
                                     .committed_relative_geometry_saves
@@ -1315,11 +1331,7 @@ impl ActiveGroupTransaction {
                 }
             }
         }
-        for p in &self.participants {
-            if let GroupParticipantRole::Companion { slot_id, .. } = &p.role {
-                runtime.pending_relative_geometry_saves.remove(slot_id);
-            }
-        }
+        self.proposed_relative_geometry_saves.clear();
 
         if let Some(ref anchor_id) = self.observe_anchor_id {
             runtime.pending_observe_bindings.remove(anchor_id);

@@ -154,6 +154,13 @@ pub struct PendingApplyRemoval {
     pub originating_tx_id: u64,
 }
 
+/// Anchor visibility intent preserved across pause (session lock / power suspend / settle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferredAnchorVisibility {
+    Hidden,
+    Shown,
+}
+
 /// Authoritative per-slot runtime tracking inside [`DockRuntime`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ManagedSlotRuntime {
@@ -424,6 +431,12 @@ pub struct DockRuntime {
     /// Newly enqueued visibility-follow moves (`MinimizeFollow` / `RestoreFollow`) waiting
     /// to be dispatched by `handle_dock_lifecycle_cmd` on the current worker tick.
     pub pending_visibility_dispatches: Vec<crate::core::dock::PendingMove>,
+    /// Last-event-wins anchor visibility intent received while dispatch was paused
+    /// (session lock / power suspend / topology settle), reconciled once dispatch resumes.
+    pub deferred_anchor_visibility: HashMap<String, DeferredAnchorVisibility>,
+    /// HWNDs of Stage 2 relative bindings currently inside a user `MoveSizeStart..MoveSizeEnd`
+    /// drag/resize, suspending automatic relative relayout until the drag finishes.
+    pub active_relative_movesize_hwnds: std::collections::HashSet<isize>,
     /// Proposed relative drag geometries staged until the verifying group transaction commits.
     pub pending_relative_geometry_saves: HashMap<String, crate::core::config::RelativeGeometry>,
     /// Verified relative drag geometries promoted on `GroupTxPhase::Committed`, drained by the
@@ -727,6 +740,8 @@ impl DockRuntime {
         self.pending_apply_anchor_removals.clear();
         self.ready_apply_txs.clear();
         self.pending_visibility_dispatches.clear();
+        self.deferred_anchor_visibility.clear();
+        self.active_relative_movesize_hwnds.clear();
         self.pending_relative_geometry_saves.clear();
         self.committed_relative_geometry_saves.clear();
         self.pending_make_room_envelopes.clear();
