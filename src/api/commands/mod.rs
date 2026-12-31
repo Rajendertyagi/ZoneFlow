@@ -1613,15 +1613,32 @@ pub(crate) fn reconcile_live_docks_for_config(
             )
             .map(|o| o.visible)
             .unwrap_or(raw);
-            if let Some(mv) = crate::api::dock::coordinator::detach_relative_binding(
-                &mut inner.dock_runtime,
-                &mut inner.dock_ownership,
-                &sid,
-                current,
-                if stage_epoch { epoch } else { 0 },
-                crate::platform::win32::verify_window_identity_detailed,
-                now,
-            ) {
+            let restore_override = inner
+                .dock_runtime
+                .applied_dock_slots
+                .get(&sid)
+                .or_else(|| next_dock.slots.iter().find(|s| s.id == sid))
+                .or_else(|| inner.draft.dock.slots.iter().find(|s| s.id == sid))
+                .filter(|c| c.remember_floating_rect)
+                .and_then(|c| c.saved_floating_rect.as_ref())
+                .map(|r| crate::core::engine_core::Rect {
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                });
+            if let Some(mv) =
+                crate::api::dock::coordinator::detach_relative_binding_with_restore_rect(
+                    &mut inner.dock_runtime,
+                    &mut inner.dock_ownership,
+                    &sid,
+                    current,
+                    restore_override,
+                    if stage_epoch { epoch } else { 0 },
+                    crate::platform::win32::verify_window_identity_detailed,
+                    now,
+                )
+            {
                 dispatch_dock_move_prod(inner, &mv);
             }
         } else {
@@ -1821,15 +1838,31 @@ pub(crate) fn reconcile_live_docks_for_config(
                 )
                 .map(|o| o.visible)
                 .unwrap_or(raw);
-                if let Some(mv) = crate::api::dock::coordinator::detach_relative_binding(
-                    &mut inner.dock_runtime,
-                    &mut inner.dock_ownership,
-                    &slot_cfg.id,
-                    current,
-                    0,
-                    crate::platform::win32::verify_window_identity_detailed,
-                    now,
-                ) {
+                let restore_override = inner
+                    .dock_runtime
+                    .applied_dock_slots
+                    .get(&slot_cfg.id)
+                    .or(Some(slot_cfg))
+                    .filter(|c| c.remember_floating_rect)
+                    .and_then(|c| c.saved_floating_rect.as_ref())
+                    .map(|r| crate::core::engine_core::Rect {
+                        x: r.x,
+                        y: r.y,
+                        w: r.w,
+                        h: r.h,
+                    });
+                if let Some(mv) =
+                    crate::api::dock::coordinator::detach_relative_binding_with_restore_rect(
+                        &mut inner.dock_runtime,
+                        &mut inner.dock_ownership,
+                        &slot_cfg.id,
+                        current,
+                        restore_override,
+                        0,
+                        crate::platform::win32::verify_window_identity_detailed,
+                        now,
+                    )
+                {
                     dispatch_dock_move_prod(inner, &mv);
                 }
             }

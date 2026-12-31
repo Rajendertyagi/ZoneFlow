@@ -1535,6 +1535,7 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                             }
                             notifier.sync_dock_protected(inner.dock_ownership.protected_hwnds());
                             inner.dock_runtime.mark_sse_state_dirty();
+                            notifier.rebuild_menu(inner.tray_menu_state());
                         }
                     }
                     relative_drag_recovered = true;

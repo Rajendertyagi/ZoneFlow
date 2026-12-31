@@ -13726,3 +13726,116 @@ fn m3a_slot_reorder_expected_draft_rev_and_toggle_all_clears_anchor_removals() {
         "toggling docks on must clear stale pending_apply_anchor_removals"
     );
 }
+
+#[test]
+fn m3a_audit_relative_retry_rejects_quarantined_binding() {
+    use crate::api::commands::{handle, CommandContext};
+    use crate::api::state::Inner;
+    use crate::core::config::{
+        default_config, DockAnchorRef, DockLength, DockPlacement, DockSlotConfig, EdgeAlignment,
+        EdgeRelation, EdgeSpan, MonitorSelector, RelativeDestination, RelativeGeometry,
+    };
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::core::dock::{DockOwnerKey, DockSide, MoveCompletion, PendingMove};
+    use crate::platform::native::{NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle};
+    use crate::platform::system::HotkeyFailures;
+    use std::sync::{Arc, OnceLock};
+
+    let mut cfg = default_config();
+    cfg.dock.enabled = true;
+    let rel_slot = DockSlotConfig {
+        id: "rel-q".into(),
+        enabled: true,
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::Monitor {
+                selector: MonitorSelector::Primary,
+            },
+            geometry: RelativeGeometry::Edge {
+                side: DockSide::Right,
+                relation: EdgeRelation::Inside,
+                thickness: DockLength::Px(300),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Start,
+                along_offset: Default::default(),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::default(),
+            on_anchor_maximize: Default::default(),
+            hide_with_target: Default::default(),
+            min_width_px: 100,
+            min_height_px: 100,
+        },
+        ..Default::default()
+    };
+    cfg.dock.slots.push(rel_slot.clone());
+    let mut inner = Inner::new(cfg);
+    inner.dock_runtime.applied_dock_global.enabled = true;
+    inner
+        .dock_runtime
+        .applied_dock_slots
+        .insert("rel-q".into(), rel_slot);
+
+    let now = Instant::now();
+    let hwnd = 9901isize;
+    let id = WindowIdentity {
+        hwnd,
+        pid: 9901,
+        process_creation_time: 100,
+        exe_path_normalized: "c:\\app\\tool.exe".into(),
+        class_name: "ToolWnd".into(),
+    };
+    inner.dock_runtime.relative_bindings.insert(
+        "rel-q".into(),
+        super::RelativeBinding {
+            owner_key: DockOwnerKey::Slot("rel-q".into()),
+            hwnd,
+            identity: id,
+            identity_epoch: 7,
+        },
+    );
+    // Quarantine the bound HWND in PendingMoveQueue.
+    let target_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 300,
+        h: 400,
+    };
+    let mv = PendingMove::new(1, hwnd, target_rect, target_rect, target_rect, now, 7);
+    let _ = inner.dock_runtime.queue.enqueue(mv);
+    let _ =
+        inner
+            .dock_runtime
+            .queue
+            .finish_active(hwnd, 1, MoveCompletion::TimedOut, target_rect, now);
+    assert!(inner.dock_runtime.queue.is_quarantined(hwnd));
+
+    let queue = Arc::new(NativeQueue::new());
+    let hwnd_lock = Arc::new(OnceLock::new());
+    let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+    let shutdown = ShutdownHandle::new(
+        queue,
+        SharedEvent::new_test(),
+        hwnd_lock,
+        tokio::sync::watch::Sender::new(false),
+    );
+    let mut running_cache = None;
+    let mut ctx = CommandContext {
+        notifier,
+        shutdown,
+        running_cache: &mut running_cache,
+        hotkey_failures: HotkeyFailures::default(),
+    };
+
+    let err = handle(
+        CommandPayload::DockRetrySlot {
+            slot_id: "rel-q".into(),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect_err("DockRetrySlot must reject quarantined Relative binding");
+    assert!(
+        err.to_string().contains("quarantined"),
+        "expected quarantine error, got: {err}"
+    );
+}

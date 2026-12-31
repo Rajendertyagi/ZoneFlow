@@ -536,6 +536,13 @@ pub(super) fn dock_retry_slot(
             ));
         }
     }
+    if let Some(rb) = inner.dock_runtime.relative_bindings.get(&slot_id) {
+        if inner.dock_runtime.queue.is_quarantined(rb.hwnd) {
+            return Err(bad_request(
+                "Dock slot is quarantined while awaiting unresponsive window settlement",
+            ));
+        }
+    }
     let raw = inner.raw_work_area();
     let _ = inner.dock_runtime.ensure_slot_and_request(&slot_cfg, raw);
     if let Some(rt) = inner.dock_runtime.slots.get_mut(&slot_id) {
@@ -918,6 +925,50 @@ pub(super) fn dock_attach_window(
         }
     }
 
+    if !slot_cfg.is_screen_edge() {
+        // Check existing Relative binding / quarantine / ownership BEFORE staging
+        // `pending_apply_slots` so rejected attaches never leak a pending Apply epoch.
+        if let Some(rb) = inner.dock_runtime.relative_bindings.get(&slot_id).cloned() {
+            if inner.dock_runtime.queue.is_quarantined(rb.hwnd) {
+                return Err(bad_request(
+                    "Dock slot is quarantined while awaiting unresponsive window settlement",
+                ));
+            }
+            if rb.hwnd == identity.hwnd {
+                inner
+                    .dock_runtime
+                    .manual_relative_companion_identities
+                    .insert(slot_id.clone(), (slot_cfg.target.clone(), identity));
+                if let Some(rt_mut) = inner.dock_runtime.slots.get_mut(&slot_id) {
+                    rt_mut.pending_manual_attach = None;
+                    rt_mut.ambiguous_candidates.clear();
+                    rt_mut.ambiguous_slot_config = None;
+                    rt_mut.last_error = None;
+                }
+                inner.dock_runtime.mark_sse_state_dirty();
+                return ok();
+            }
+            return Err(bad_request("Dock slot already has an attached window"));
+        }
+        if let Some(owner_slot) = inner.dock_ownership.owner(identity.hwnd).slot_id() {
+            if owner_slot != slot_id {
+                return Err(bad_request(
+                    "Selected window is already managed by another dock slot",
+                ));
+            }
+        }
+        if inner
+            .dock_ownership
+            .owner(identity.hwnd)
+            .anchor_id()
+            .is_some()
+        {
+            return Err(bad_request(
+                "Selected window is already managed as a MakeRoom App Anchor",
+            ));
+        }
+    }
+
     let raw = inner.raw_work_area();
     let now = Instant::now();
 
@@ -947,23 +998,6 @@ pub(super) fn dock_attach_window(
         // Relative companion manual attach / ambiguity resolution:
         // Retain verified 5-field identity in runtime-only memory and reconcile via the
         // authoritative group transaction engine.
-        if let Some(owner_slot) = inner.dock_ownership.owner(identity.hwnd).slot_id() {
-            if owner_slot != slot_id {
-                return Err(bad_request(
-                    "Selected window is already managed by another dock slot",
-                ));
-            }
-        }
-        if inner
-            .dock_ownership
-            .owner(identity.hwnd)
-            .anchor_id()
-            .is_some()
-        {
-            return Err(bad_request(
-                "Selected window is already managed as a MakeRoom App Anchor",
-            ));
-        }
         inner
             .dock_runtime
             .manual_relative_companion_identities
@@ -1265,6 +1299,33 @@ pub(super) fn dock_attach_anchor(
         return Err(bad_request(
             "Selected window does not match this app anchor's configured matcher",
         ));
+    }
+
+    if let Some(rb) = inner
+        .dock_runtime
+        .relative_bindings
+        .get(&anchor_id)
+        .cloned()
+    {
+        if inner.dock_runtime.queue.is_quarantined(rb.hwnd) {
+            return Err(bad_request(
+                "App anchor is quarantined while awaiting unresponsive window settlement",
+            ));
+        }
+        if rb.hwnd == identity.hwnd {
+            inner
+                .dock_runtime
+                .manual_anchor_identities
+                .insert(anchor_id.clone(), (anchor_cfg.matcher.clone(), identity));
+            inner
+                .dock_runtime
+                .anchor_ambiguous_candidates
+                .remove(&anchor_id);
+            inner.dock_runtime.anchor_last_errors.remove(&anchor_id);
+            inner.dock_runtime.mark_sse_state_dirty();
+            return ok();
+        }
+        return Err(bad_request("App anchor already has a bound window"));
     }
 
     if let Some(owner_slot) = inner.dock_ownership.owner(identity.hwnd).slot_id() {
@@ -1771,7 +1832,7 @@ pub(super) fn dock_capture_current_position(
                         .dock
                         .slots
                         .iter()
-                        .filter(|s| s.enabled)
+                        .filter(|s| s.enabled || s.id == slot_id)
                         .filter_map(|s| match &s.placement {
                             crate::core::config::DockPlacement::Relative {
                                 anchor: crate::core::config::DockAnchorRef::App { anchor_id: aid },
