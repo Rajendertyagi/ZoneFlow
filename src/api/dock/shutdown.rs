@@ -593,7 +593,11 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                 .map(|o| o.visible)
                 .or_else(|| runtime.slots.get(&slot_id).and_then(|s| s.last_landed_rect))
                 .unwrap_or(raw_work_area);
-            let is_relative_binding = !runtime.slots.contains_key(&slot_id)
+            let is_relative_binding = runtime
+                .slots
+                .get(&slot_id)
+                .and_then(|s| s.attached_hwnd())
+                .is_none()
                 && runtime.relative_bindings.contains_key(&slot_id);
             let enqueue_res = if is_relative_binding {
                 let orig = runtime

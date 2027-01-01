@@ -13,22 +13,27 @@ use screenlayout::api::dto::StateSnapshot;
 use screenlayout::api::state::Inner;
 use screenlayout::api::worker::spawn_worker_with_config_path;
 use screenlayout::core::config::{
-    default_config, DockConfig, DockSizeUnit, DockSlotConfig, DockTargetSpec, LaunchMode,
+    default_config, AnchorMaximizePolicy, AppAnchorConfig, AppAnchorMode, DockAnchorRef,
+    DockAnchorTargetSpec, DockConfig, DockLength, DockOffset, DockPlacement, DockSizeUnit,
+    DockSlotConfig, DockTargetSpec, EdgeAlignment, EdgeRelation, EdgeSpan, LaunchMode,
+    MakeRoomSplitPrecedence, RelativeDestination, RelativeGeometry,
 };
 use screenlayout::core::contracts::commands::{ApiError, Command, CommandPayload};
-use screenlayout::core::contracts::dto::DockSlotStatusDto;
+use screenlayout::core::contracts::dto::{DockAnchorStatusDto, DockSlotStatusDto};
 use screenlayout::core::contracts::ui::UiEvent;
 use screenlayout::core::dock::{
-    effective_work_area, solve_dock_layout, DockLayoutRequest, DockReservation, DockSide,
+    effective_work_area, solve_dock_layout, solve_make_room_group, solve_relative_slot,
+    DockLayoutRequest, DockReservation, DockSide, MakeRoomCompanionInput, MakeRoomGroupInput,
+    MonitorInfo, RelativeSlotInput, RelativeSolveEnv, ResolvedAnchorKind,
 };
 use screenlayout::core::engine_core::Rect;
 use screenlayout::platform::native::{
-    bench_clear_pending_geometry, bench_drain_location_burst,
-    bench_invoke_win_event_locationchange, bench_set_tracked_hwnds, HwndSend, NativeLoop,
-    NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle,
+    bench_clear_pending_geometry, bench_clear_pending_lifecycle, bench_drain_location_burst,
+    bench_invoke_win_event_hide, bench_invoke_win_event_locationchange, bench_set_tracked_hwnds,
+    HwndSend, NativeLoop, NativeNotifier, NativeQueue, SharedEvent, ShutdownHandle,
 };
 use screenlayout::platform::system::HotkeyFailures;
-use screenlayout::platform::win32::work_area;
+use screenlayout::platform::win32::{ensure_per_monitor_v2_awareness, work_area};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -37,7 +42,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
 use windows::core::PCWSTR;
@@ -50,7 +55,9 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenEventW, SetEvent,
     WaitForSingleObject, EVENT_ALL_ACCESS, INFINITE,
@@ -63,6 +70,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static BENCH_SEQ: AtomicU64 = AtomicU64::new(1);
+static BENCH_PMV2_ONCE: Once = Once::new();
+
+fn ensure_bench_pmv2() {
+    BENCH_PMV2_ONCE.call_once(|| {
+        let _ = ensure_per_monitor_v2_awareness();
+    });
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
@@ -93,19 +107,20 @@ fn process_cpu_time_100ns() -> u64 {
     }
 }
 
-fn working_set_bytes() -> usize {
+/// Returns `(PrivateUsage, WorkingSetSize)` in bytes via `PROCESS_MEMORY_COUNTERS_EX`.
+fn process_memory_bytes() -> (usize, usize) {
     unsafe {
-        let mut pmc = PROCESS_MEMORY_COUNTERS {
-            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
             ..Default::default()
         };
         GetProcessMemoryInfo(
             GetCurrentProcess(),
-            &mut pmc,
-            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         )
         .expect("GetProcessMemoryInfo");
-        pmc.WorkingSetSize
+        (pmc.PrivateUsage, pmc.WorkingSetSize)
     }
 }
 
@@ -148,10 +163,28 @@ fn fixture_child_entry() {
         return;
     }
 
+    let _ = ensure_per_monitor_v2_awareness();
+
     let title = std::env::var("ZONEFLOW_FIXTURE_TITLE")
         .unwrap_or_else(|_| "ZoneFlow Bench Fixture".to_string());
     let class_name = std::env::var("ZONEFLOW_FIXTURE_CLASS")
         .unwrap_or_else(|_| "ZoneFlowBenchFixtureCls".to_string());
+    let init_x: i32 = std::env::var("ZONEFLOW_FIXTURE_X")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(240);
+    let init_y: i32 = std::env::var("ZONEFLOW_FIXTURE_Y")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(140);
+    let init_w: i32 = std::env::var("ZONEFLOW_FIXTURE_W")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    let init_h: i32 = std::env::var("ZONEFLOW_FIXTURE_H")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(440);
     let freeze_event_name = std::env::var("ZONEFLOW_FIXTURE_FREEZE_EVENT").ok();
 
     unsafe {
@@ -171,10 +204,10 @@ fn fixture_child_entry() {
             PCWSTR(class_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_OVERLAPPEDWINDOW,
-            240,
-            140,
-            600,
-            440,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
             None,
             None,
             Some(hinst.into()),
@@ -257,6 +290,16 @@ impl BenchFixtureGuard {
     }
 
     fn spawn(&mut self, title: &str, class_name: &str, with_freeze: bool) -> usize {
+        self.spawn_at(title, class_name, None, with_freeze)
+    }
+
+    fn spawn_at(
+        &mut self,
+        title: &str,
+        class_name: &str,
+        initial_rect: Option<Rect>,
+        with_freeze: bool,
+    ) -> usize {
         let exe = std::env::current_exe().expect("current_exe");
         let (freeze_name, freeze_handle) = if with_freeze {
             let seq = BENCH_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -277,6 +320,12 @@ impl BenchFixtureGuard {
             .env("ZONEFLOW_FIXTURE_CLASS", class_name)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(r) = initial_rect {
+            cmd.env("ZONEFLOW_FIXTURE_X", r.x.to_string())
+                .env("ZONEFLOW_FIXTURE_Y", r.y.to_string())
+                .env("ZONEFLOW_FIXTURE_W", r.w.to_string())
+                .env("ZONEFLOW_FIXTURE_H", r.h.to_string());
+        }
         if let Some(ref name) = freeze_name {
             cmd.env("ZONEFLOW_FIXTURE_FREEZE_EVENT", name);
         }
@@ -378,6 +427,7 @@ struct BenchWorker {
 
 impl BenchWorker {
     fn spawn(cfg: screenlayout::core::config::AppConfig, config_path: PathBuf) -> Self {
+        ensure_bench_pmv2();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (sse_tx, _sse_rx) = broadcast::channel(64);
         let (to_ui_tx, mut to_ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
@@ -721,6 +771,7 @@ fn bench_01_to_04_microbenchmarks_and_coalescing() {
 #[test]
 #[ignore]
 fn bench_05_and_08_worker_latency_and_bounded_shutdown() {
+    ensure_bench_pmv2();
     let wa = work_area();
     assert!(wa.w >= 1024 && wa.h >= 768);
     let exe = std::env::current_exe()
@@ -898,6 +949,7 @@ fn bench_05_and_08_worker_latency_and_bounded_shutdown() {
 #[test]
 #[ignore]
 fn bench_06_and_07_idle_cpu_and_rss_delta() {
+    ensure_bench_pmv2();
     let wa = work_area();
     assert!(wa.w >= 1024 && wa.h >= 768);
     let logical_cpus = std::thread::available_parallelism()
@@ -908,9 +960,9 @@ fn bench_06_and_07_idle_cpu_and_rss_delta() {
         .to_string_lossy()
         .into_owned();
 
-    // --- Disabled phase: 5 s settle + 60 s idle CPU + 3 RSS snapshots @ 20 s ---
+    // --- Disabled phase: 5 s settle + 60 s idle CPU + 3 memory snapshots @ 20 s ---
     let temp_dis = TempBenchDir::new("idle-dis");
-    let rss_before_dis = working_set_bytes();
+    let (priv_before_dis, ws_before_dis) = process_memory_bytes();
     let mut cfg_dis = default_config();
     cfg_dis.dock.enabled = false;
     let w_dis = BenchWorker::spawn(cfg_dis, temp_dis.config_path());
@@ -918,11 +970,13 @@ fn bench_06_and_07_idle_cpu_and_rss_delta() {
     bench_reset_verify_wakeups();
     let cpu0 = process_cpu_time_100ns();
     let wall0 = Instant::now();
-    let mut rss_dis_deltas = Vec::with_capacity(3);
+    let mut priv_dis_deltas = Vec::with_capacity(3);
+    let mut ws_dis_deltas = Vec::with_capacity(3);
     for _ in 0..3 {
         std::thread::sleep(Duration::from_secs(20));
-        let cur = working_set_bytes();
-        rss_dis_deltas.push(cur.saturating_sub(rss_before_dis));
+        let (cur_priv, cur_ws) = process_memory_bytes();
+        priv_dis_deltas.push(cur_priv.saturating_sub(priv_before_dis));
+        ws_dis_deltas.push(cur_ws.saturating_sub(ws_before_dis));
     }
     let wall_ns = wall0.elapsed().as_nanos() as f64;
     let cpu_ns = (process_cpu_time_100ns() - cpu0) as f64 * 100.0;
@@ -930,10 +984,12 @@ fn bench_06_and_07_idle_cpu_and_rss_delta() {
     let wakeups_dis = bench_verify_wakeups();
     let _ = w_dis.shutdown_and_join();
 
-    rss_dis_deltas.sort_unstable();
-    let rss_dis_med = rss_dis_deltas[1];
+    priv_dis_deltas.sort_unstable();
+    ws_dis_deltas.sort_unstable();
+    let priv_dis_med = priv_dis_deltas[1];
+    let ws_dis_med = ws_dis_deltas[1];
     let pass6a = cpu_pct_dis <= 0.05 && wakeups_dis == 0;
-    let pass7a = rss_dis_med <= 256 * 1024;
+    let pass7a = priv_dis_med <= 256 * 1024;
     print_bench_row(
         "Idle CPU (60s, docks disabled)",
         &format!("{cpu_pct_dis:.4}%"),
@@ -943,11 +999,11 @@ fn bench_06_and_07_idle_cpu_and_rss_delta() {
         pass6a,
     );
     print_bench_row(
-        "RSS delta (docks disabled, median of 3)",
-        &format!("{:.1} KiB", rss_dis_med as f64 / 1024.0),
-        &format!("{:.1} KiB", rss_dis_deltas[2] as f64 / 1024.0),
-        &format!("{:.1} KiB", rss_dis_deltas[2] as f64 / 1024.0),
-        "<= +256 KiB",
+        "PrivateUsage delta (disabled, med3 | WS logged)",
+        &format!("{:.1} KiB", priv_dis_med as f64 / 1024.0),
+        &format!("WS:{:.1}K", ws_dis_med as f64 / 1024.0),
+        &format!("{:.1} KiB", priv_dis_deltas[2] as f64 / 1024.0),
+        "<= +256 KiB Private",
         pass7a,
     );
 
@@ -991,14 +1047,14 @@ fn bench_06_and_07_idle_cpu_and_rss_delta() {
         pass6b,
     );
 
-    // --- 4 active docks RSS delta (baseline before enabling, 5 s settle + 3 snapshots @ 20 s) ---
+    // --- 4 active docks memory delta (baseline before enabling, 5 s settle + 3 snapshots @ 20 s) ---
     let temp_4 = TempBenchDir::new("rss-4");
     let mut g4 = BenchFixtureGuard::new();
     let _f1 = g4.spawn("ZF-RSS-1", "ZFRss1", false);
     let _f2 = g4.spawn("ZF-RSS-2", "ZFRss2", false);
     let _f3 = g4.spawn("ZF-RSS-3", "ZFRss3", false);
     let _f4 = g4.spawn("ZF-RSS-4", "ZFRss4", false);
-    let rss_before_4 = working_set_bytes();
+    let (priv_before_4, ws_before_4) = process_memory_bytes();
     let mut cfg_4 = default_config();
     cfg_4.dock = DockConfig {
         enabled: true,
@@ -1015,24 +1071,28 @@ fn bench_06_and_07_idle_cpu_and_rss_delta() {
     w_4.send(CommandPayload::DockApply).unwrap();
     w_4.wait_docked(4, Duration::from_secs(5));
     std::thread::sleep(Duration::from_secs(5));
-    let mut rss_4_deltas = Vec::with_capacity(3);
+    let mut priv_4_deltas = Vec::with_capacity(3);
+    let mut ws_4_deltas = Vec::with_capacity(3);
     for _ in 0..3 {
         std::thread::sleep(Duration::from_secs(20));
-        let cur = working_set_bytes();
-        rss_4_deltas.push(cur.saturating_sub(rss_before_4));
+        let (cur_priv, cur_ws) = process_memory_bytes();
+        priv_4_deltas.push(cur_priv.saturating_sub(priv_before_4));
+        ws_4_deltas.push(cur_ws.saturating_sub(ws_before_4));
     }
     let _ = w_4.shutdown_and_join();
     drop(g4);
 
-    rss_4_deltas.sort_unstable();
-    let rss_4_med = rss_4_deltas[1];
-    let pass7b = rss_4_med <= 2 * 1024 * 1024;
+    priv_4_deltas.sort_unstable();
+    ws_4_deltas.sort_unstable();
+    let priv_4_med = priv_4_deltas[1];
+    let ws_4_med = ws_4_deltas[1];
+    let pass7b = priv_4_med <= 2 * 1024 * 1024;
     print_bench_row(
-        "RSS delta (4 active docks, median of 3)",
-        &format!("{:.1} KiB", rss_4_med as f64 / 1024.0),
-        &format!("{:.1} KiB", rss_4_deltas[2] as f64 / 1024.0),
-        &format!("{:.1} KiB", rss_4_deltas[2] as f64 / 1024.0),
-        "<= +2 MiB",
+        "PrivateUsage delta (4 ScreenEdge, med3 | WS)",
+        &format!("{:.1} KiB", priv_4_med as f64 / 1024.0),
+        &format!("WS:{:.1}K", ws_4_med as f64 / 1024.0),
+        &format!("{:.1} KiB", priv_4_deltas[2] as f64 / 1024.0),
+        "<= +2 MiB Private",
         pass7b,
     );
 
@@ -1046,7 +1106,475 @@ fn bench_06_and_07_idle_cpu_and_rss_delta() {
     );
     assert!(
         pass7a,
-        "Disabled RSS delta exceeded 256 KiB: {rss_dis_med} bytes"
+        "Disabled PrivateUsage delta exceeded 256 KiB: {priv_dis_med} bytes (WS={ws_dis_med})"
     );
-    assert!(pass7b, "4-dock RSS delta exceeded 2 MiB: {rss_4_med} bytes");
+    assert!(
+        pass7b,
+        "4-dock PrivateUsage delta exceeded 2 MiB: {priv_4_med} bytes (WS={ws_4_med})"
+    );
+}
+
+/* ===================== Stage 2 Benchmarks (M3-C, Plan §8 item 9) ==================== */
+
+/// Stage 2 microbenchmarks:
+/// (a) 8-slot relative + MakeRoom solver (< 5 us p50)
+/// (b) Untracked EVENT_OBJECT_HIDE in win_event_proc fast path (< 1 us p50)
+#[test]
+#[ignore]
+fn bench_09_stage2_relative_solver_and_hide_fast_path() {
+    let env = RelativeSolveEnv {
+        monitors: vec![MonitorInfo {
+            display_name: "\\\\.\\DISPLAY1".into(),
+            monitor_rect: Rect {
+                x: 0,
+                y: 0,
+                w: 3840,
+                h: 2160,
+            },
+            work_area: Rect {
+                x: 0,
+                y: 0,
+                w: 3840,
+                h: 2112,
+            },
+            is_primary: true,
+        }],
+        primary_effective_work_area: Some(Rect {
+            x: 0,
+            y: 0,
+            w: 3840,
+            h: 2112,
+        }),
+        occupied_regions: Vec::new(),
+    };
+
+    let mr_group = MakeRoomGroupInput {
+        anchor_id: "mr_a".into(),
+        accepted_envelope: Rect {
+            x: 100,
+            y: 100,
+            w: 1800,
+            h: 1200,
+        },
+        split_precedence: MakeRoomSplitPrecedence::TopBottomFirst,
+        min_target_width_px: 480,
+        min_target_height_px: 320,
+        companions: vec![
+            MakeRoomCompanionInput {
+                slot_id: "mr_t".into(),
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Top,
+                    relation: EdgeRelation::Inside,
+                    thickness: DockLength::Px(140),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Center,
+                    along_offset: DockOffset::Px(0),
+                    gap: DockLength::Px(4),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 120,
+                min_height_px: 120,
+            },
+            MakeRoomCompanionInput {
+                slot_id: "mr_b".into(),
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Bottom,
+                    relation: EdgeRelation::Inside,
+                    thickness: DockLength::Px(140),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Center,
+                    along_offset: DockOffset::Px(0),
+                    gap: DockLength::Px(4),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 120,
+                min_height_px: 120,
+            },
+            MakeRoomCompanionInput {
+                slot_id: "mr_l".into(),
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Left,
+                    relation: EdgeRelation::Inside,
+                    thickness: DockLength::Px(220),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Center,
+                    along_offset: DockOffset::Px(0),
+                    gap: DockLength::Px(4),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 120,
+                min_height_px: 120,
+            },
+            MakeRoomCompanionInput {
+                slot_id: "mr_r".into(),
+                geometry: RelativeGeometry::Edge {
+                    side: DockSide::Right,
+                    relation: EdgeRelation::Inside,
+                    thickness: DockLength::Px(220),
+                    span: EdgeSpan::Stretch,
+                    alignment: EdgeAlignment::Center,
+                    along_offset: DockOffset::Px(0),
+                    gap: DockLength::Px(4),
+                },
+                destination: RelativeDestination::AnchorMonitor,
+                min_width_px: 120,
+                min_height_px: 120,
+            },
+        ],
+    };
+
+    let obs_anchor = Rect {
+        x: 2200,
+        y: 300,
+        w: 900,
+        h: 700,
+    };
+    let rel_slots: Vec<RelativeSlotInput> = [
+        ("obs_l", DockSide::Left, 200),
+        ("obs_r", DockSide::Right, 200),
+        ("obs_t", DockSide::Top, 160),
+        ("obs_b", DockSide::Bottom, 160),
+    ]
+    .into_iter()
+    .map(|(id, side, thickness)| RelativeSlotInput {
+        slot_id: id.into(),
+        anchor: ResolvedAnchorKind::AppObserve {
+            anchor_id: "obs_a".into(),
+            anchor_rect: obs_anchor,
+        },
+        geometry: RelativeGeometry::Edge {
+            side,
+            relation: EdgeRelation::Outside,
+            thickness: DockLength::Px(thickness),
+            span: EdgeSpan::Stretch,
+            alignment: EdgeAlignment::Center,
+            along_offset: DockOffset::Px(0),
+            gap: DockLength::Px(4),
+        },
+        destination: RelativeDestination::AnchorMonitor,
+        min_width_px: 120,
+        min_height_px: 120,
+    })
+    .collect();
+
+    for _ in 0..1_000 {
+        let _ = solve_make_room_group(&mr_group, &env).expect("MakeRoom warmup");
+        for s in &rel_slots {
+            let _ = solve_relative_slot(s, &env).expect("Relative warmup");
+        }
+    }
+    let mut samples = Vec::with_capacity(10_000);
+    for _ in 0..10_000 {
+        let t0 = Instant::now();
+        let _ = std::hint::black_box(solve_make_room_group(&mr_group, &env).unwrap());
+        for s in &rel_slots {
+            let _ = std::hint::black_box(solve_relative_slot(s, &env).unwrap());
+        }
+        samples.push(t0.elapsed());
+    }
+    samples.sort_unstable();
+    let p50 = percentile_dur(&samples, 0.50);
+    let p95 = percentile_dur(&samples, 0.95);
+    let p99 = percentile_dur(&samples, 0.99);
+    let pass_solver = p50 < Duration::from_micros(5);
+    print_bench_row(
+        "Stage 2 solver: 4 MakeRoom + 4 Relative (8)",
+        &format!("{:.2} us", p50.as_secs_f64() * 1e6),
+        &format!("{:.2} us", p95.as_secs_f64() * 1e6),
+        &format!("{:.2} us", p99.as_secs_f64() * 1e6),
+        "< 5 us p50",
+        pass_solver,
+    );
+    assert!(
+        pass_solver,
+        "Stage 2 8-slot relative + MakeRoom solver p50 exceeded 5 us: {p50:?}"
+    );
+
+    // (b) Untracked EVENT_OBJECT_HIDE in win_event_proc store-only fast path (< 1 us p50).
+    let empty_tracked: HashMap<isize, u64> = HashMap::new();
+    bench_set_tracked_hwnds(&empty_tracked);
+    bench_clear_pending_lifecycle();
+    for _ in 0..1_000 {
+        bench_invoke_win_event_hide(0x1234);
+    }
+    samples.clear();
+    for _ in 0..10_000 {
+        let t0 = Instant::now();
+        bench_invoke_win_event_hide(0x1234);
+        samples.push(t0.elapsed());
+    }
+    samples.sort_unstable();
+    let p50 = percentile_dur(&samples, 0.50);
+    let p95 = percentile_dur(&samples, 0.95);
+    let p99 = percentile_dur(&samples, 0.99);
+    let pass_hide = p50 < Duration::from_micros(1);
+    print_bench_row(
+        "Stage 2 win_event_proc untracked HIDE fast path",
+        &format!("{:.3} us", p50.as_secs_f64() * 1e6),
+        &format!("{:.3} us", p95.as_secs_f64() * 1e6),
+        &format!("{:.3} us", p99.as_secs_f64() * 1e6),
+        "< 1 us p50",
+        pass_hide,
+    );
+    assert!(
+        pass_hide,
+        "Untracked EVENT_OBJECT_HIDE fast path p50 exceeded 1 us: {p50:?}"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage2_rel_slot(
+    id: &str,
+    anchor: DockAnchorRef,
+    side: DockSide,
+    relation: EdgeRelation,
+    thickness_px: i32,
+    exe: &str,
+    title: &str,
+    cls: &str,
+) -> DockSlotConfig {
+    DockSlotConfig {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        reserve_space: false,
+        auto_reattach: true,
+        target: DockTargetSpec {
+            exe_path: exe.into(),
+            title_contains: Some(title.into()),
+            class_name: Some(cls.into()),
+            launch_mode: LaunchMode::Attach,
+            ..DockTargetSpec::default()
+        },
+        placement: DockPlacement::Relative {
+            anchor,
+            geometry: RelativeGeometry::Edge {
+                side,
+                relation,
+                thickness: DockLength::Px(thickness_px),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 140,
+            min_height_px: 140,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    }
+}
+
+/// Stage 2 live idle CPU (60s, <= 0.10%, 0 wakeups) & PrivateUsage (<= +2 MiB, WS logged)
+/// with 4 active relative docks (2 anchors: 1 Observe + 1 MakeRoom, 2 companions each).
+#[test]
+#[ignore]
+fn bench_10_stage2_relative_idle_cpu_and_memory() {
+    ensure_bench_pmv2();
+    let wa = work_area();
+    assert!(wa.w >= 1024 && wa.h >= 768);
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(1.0);
+    let exe = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let obs_rect = Rect {
+        x: wa.x + 240,
+        y: wa.y + 40,
+        w: 440,
+        h: 300,
+    };
+    let mr_w = (wa.w - 160).clamp(760, 1040);
+    let mr_h = (wa.h / 2).clamp(320, 420);
+    let mr_rect = Rect {
+        x: wa.x + (wa.w - mr_w) / 2,
+        y: wa.y + wa.h - mr_h - 40,
+        w: mr_w,
+        h: mr_h,
+    };
+
+    let temp = TempBenchDir::new("s2-rel-idle");
+    let mut guard = BenchFixtureGuard::new();
+    let _obs_a = guard.spawn_at("ZF-B-S2-ObsA", "ZFBS2ObsA", Some(obs_rect), false);
+    let _obs_c1 = guard.spawn("ZF-B-S2-ObsC1", "ZFBS2ObsC1", false);
+    let _obs_c2 = guard.spawn("ZF-B-S2-ObsC2", "ZFBS2ObsC2", false);
+    let _mr_a = guard.spawn_at("ZF-B-S2-MrA", "ZFBS2MrA", Some(mr_rect), false);
+    let _mr_c1 = guard.spawn("ZF-B-S2-MrC1", "ZFBS2MrC1", false);
+    let _mr_c2 = guard.spawn("ZF-B-S2-MrC2", "ZFBS2MrC2", false);
+
+    let (priv_before, ws_before) = process_memory_bytes();
+
+    let mut cfg = default_config();
+    cfg.dock = DockConfig {
+        enabled: true,
+        restore_on_exit: true,
+        app_anchors: vec![
+            AppAnchorConfig {
+                id: "obs_a".into(),
+                name: "Bench Observe Anchor".into(),
+                matcher: DockAnchorTargetSpec {
+                    exe_path: exe.clone(),
+                    title_contains: Some("ZF-B-S2-ObsA".into()),
+                    class_name: Some("ZFBS2ObsA".into()),
+                },
+                mode: AppAnchorMode::Observe,
+                split_precedence: MakeRoomSplitPrecedence::TopBottomFirst,
+                min_target_width_px: 360,
+                min_target_height_px: 240,
+            },
+            AppAnchorConfig {
+                id: "mr_a".into(),
+                name: "Bench MakeRoom Anchor".into(),
+                matcher: DockAnchorTargetSpec {
+                    exe_path: exe.clone(),
+                    title_contains: Some("ZF-B-S2-MrA".into()),
+                    class_name: Some("ZFBS2MrA".into()),
+                },
+                mode: AppAnchorMode::MakeRoom,
+                split_precedence: MakeRoomSplitPrecedence::TopBottomFirst,
+                min_target_width_px: 360,
+                min_target_height_px: 240,
+            },
+        ],
+        slots: vec![
+            stage2_rel_slot(
+                "s2_o1",
+                DockAnchorRef::App {
+                    anchor_id: "obs_a".into(),
+                },
+                DockSide::Left,
+                EdgeRelation::Outside,
+                180,
+                &exe,
+                "ZF-B-S2-ObsC1",
+                "ZFBS2ObsC1",
+            ),
+            stage2_rel_slot(
+                "s2_o2",
+                DockAnchorRef::App {
+                    anchor_id: "obs_a".into(),
+                },
+                DockSide::Right,
+                EdgeRelation::Outside,
+                180,
+                &exe,
+                "ZF-B-S2-ObsC2",
+                "ZFBS2ObsC2",
+            ),
+            stage2_rel_slot(
+                "s2_m1",
+                DockAnchorRef::App {
+                    anchor_id: "mr_a".into(),
+                },
+                DockSide::Left,
+                EdgeRelation::Inside,
+                180,
+                &exe,
+                "ZF-B-S2-MrC1",
+                "ZFBS2MrC1",
+            ),
+            stage2_rel_slot(
+                "s2_m2",
+                DockAnchorRef::App {
+                    anchor_id: "mr_a".into(),
+                },
+                DockSide::Right,
+                EdgeRelation::Inside,
+                180,
+                &exe,
+                "ZF-B-S2-MrC2",
+                "ZFBS2MrC2",
+            ),
+        ],
+        ..DockConfig::default()
+    };
+
+    let worker = BenchWorker::spawn(cfg, temp.config_path());
+    worker.send(CommandPayload::DockApply).unwrap();
+
+    // Wait until all 4 relative slots attach, both anchors bind, AND topology_settling == false
+    // (strictly past the 300 ms topology debounce before starting measurement).
+    let settle_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let s = worker.state();
+        let all_anchors = s.dock.anchors.len() == 2
+            && s.dock
+                .anchors
+                .iter()
+                .all(|a| a.status == DockAnchorStatusDto::Bound);
+        let all_slots = s.dock.slots.len() == 4
+            && s.dock
+                .slots
+                .iter()
+                .all(|r| r.status == DockSlotStatusDto::Attached);
+        if all_anchors && all_slots && !s.dock.topology_settling {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "Timed out waiting for 4 active relative docks to settle; anchors={:?} slots={:?} settling={}",
+            s.dock.anchors,
+            s.dock.slots,
+            s.dock.topology_settling
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    // Extra 5 s settle beat past 300 ms topology debounce before opening the 60 s measurement window.
+    std::thread::sleep(Duration::from_secs(5));
+    bench_reset_verify_wakeups();
+    let cpu0 = process_cpu_time_100ns();
+    let wall0 = Instant::now();
+    let mut priv_deltas = Vec::with_capacity(3);
+    let mut ws_deltas = Vec::with_capacity(3);
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_secs(20));
+        let (cur_priv, cur_ws) = process_memory_bytes();
+        priv_deltas.push(cur_priv.saturating_sub(priv_before));
+        ws_deltas.push(cur_ws.saturating_sub(ws_before));
+    }
+    let wall_ns = wall0.elapsed().as_nanos() as f64;
+    let cpu_ns = (process_cpu_time_100ns() - cpu0) as f64 * 100.0;
+    let cpu_pct = (cpu_ns / (wall_ns * logical_cpus)) * 100.0;
+    let wakeups = bench_verify_wakeups();
+    let _ = worker.shutdown_and_join();
+    drop(guard);
+
+    priv_deltas.sort_unstable();
+    ws_deltas.sort_unstable();
+    let priv_med = priv_deltas[1];
+    let ws_med = ws_deltas[1];
+    let pass_cpu = cpu_pct <= 0.10 && wakeups == 0;
+    let pass_mem = priv_med <= 2 * 1024 * 1024;
+
+    print_bench_row(
+        "Stage 2 Idle CPU (60s, 4 active relative docks)",
+        &format!("{cpu_pct:.4}%"),
+        &format!("w={wakeups}"),
+        &format!("{cpu_pct:.4}%"),
+        "<=0.10%, 0 wakeups",
+        pass_cpu,
+    );
+    print_bench_row(
+        "Stage 2 PrivateUsage (4 relative, med3 | WS)",
+        &format!("{:.1} KiB", priv_med as f64 / 1024.0),
+        &format!("WS:{:.1}K", ws_med as f64 / 1024.0),
+        &format!("{:.1} KiB", priv_deltas[2] as f64 / 1024.0),
+        "<= +2 MiB Private",
+        pass_mem,
+    );
+
+    assert!(
+        pass_cpu,
+        "Stage 2 4-relative-dock idle CPU failed: {cpu_pct:.4}%, wakeups={wakeups}"
+    );
+    assert!(
+        pass_mem,
+        "Stage 2 4-relative-dock PrivateUsage delta exceeded 2 MiB: {priv_med} bytes (WS={ws_med})"
+    );
 }

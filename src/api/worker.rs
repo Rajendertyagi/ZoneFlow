@@ -2075,6 +2075,9 @@ fn run_worker_loop_with<O: DockWorkerOps>(
         .slots
         .values()
         .any(|s| s.attached_hwnd().is_some())
+        || !inner.dock_runtime.relative_bindings.is_empty()
+        || !inner.dock_runtime.visibility_tokens.is_empty()
+        || !inner.dock_ownership.is_empty()
         || inner.dock_runtime.has_pending_work()
     {
         ops.run_shutdown_release(&mut inner);

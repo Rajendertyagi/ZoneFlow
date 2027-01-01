@@ -39,9 +39,10 @@ pub use gesture::{DragSnapOptions, GestureInputs};
 use hooks::{apply_auto_snap_result, DockEventProducer, ShowDebounce};
 #[cfg(feature = "bench-counters")]
 pub use hooks::{
-    bench_clear_pending_geometry, bench_drain_location_burst,
-    bench_invoke_win_event_locationchange, bench_location_events_received,
-    bench_reset_hook_counters, bench_set_tracked_hwnds, bench_worker_commands_dispatched,
+    bench_clear_pending_geometry, bench_clear_pending_lifecycle, bench_drain_location_burst,
+    bench_invoke_win_event_hide, bench_invoke_win_event_locationchange,
+    bench_location_events_received, bench_reset_hook_counters, bench_set_tracked_hwnds,
+    bench_worker_commands_dispatched,
 };
 use hud::{hud_wndproc, HUD_CLASS};
 pub use overlay::OverlayZone;

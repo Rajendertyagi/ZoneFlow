@@ -93,11 +93,32 @@ pub fn bench_clear_pending_geometry() {
 }
 
 #[cfg(feature = "bench-counters")]
+pub fn bench_clear_pending_lifecycle() {
+    WIN_EVENT_LIFECYCLE_PENDING.with(|p| p.borrow_mut().clear());
+    WIN_EVENT_LIFECYCLE_OVERFLOW.with(|ov| ov.set(false));
+}
+
+#[cfg(feature = "bench-counters")]
 pub fn bench_invoke_win_event_locationchange(hwnd: isize) {
     unsafe {
         win_event_proc(
             HWINEVENTHOOK::default(),
             EVENT_OBJECT_LOCATIONCHANGE,
+            HWND(hwnd as *mut std::ffi::c_void),
+            OBJID_WINDOW.0,
+            0,
+            0,
+            0,
+        );
+    }
+}
+
+#[cfg(feature = "bench-counters")]
+pub fn bench_invoke_win_event_hide(hwnd: isize) {
+    unsafe {
+        win_event_proc(
+            HWINEVENTHOOK::default(),
+            EVENT_OBJECT_HIDE,
             HWND(hwnd as *mut std::ffi::c_void),
             OBJID_WINDOW.0,
             0,
@@ -1445,5 +1466,103 @@ mod lifecycle_eviction_tests {
         // Fresh geometry event captured at epoch 2 IS accepted with epoch 2.
         prod.record_geometry_with_epoch(555, 2);
         assert_eq!(prod.pending_geometry.get(&555), Some(&2));
+    }
+
+    #[test]
+    fn win_event_hide_non_window_child_control_short_circuits_without_touching_lifecycle_queue() {
+        use super::{
+            sync_thread_local_tracked_hwnds, win_event_proc, DOCK_TRACKED_HWNDS,
+            WIN_EVENT_LIFECYCLE_OVERFLOW, WIN_EVENT_LIFECYCLE_PENDING,
+        };
+        use crate::core::contracts::commands::TrackedRole;
+        use std::collections::HashMap;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EVENT_OBJECT_HIDE, OBJID_CLIENT, OBJID_WINDOW,
+        };
+
+        let tracked_hwnd: isize = 0x5150;
+        let untracked_hwnd: isize = 0x6160;
+        let mut tracked = HashMap::new();
+        tracked.insert(tracked_hwnd, (7u64, TrackedRole::AnchorObserve));
+        sync_thread_local_tracked_hwnds(&tracked);
+        WIN_EVENT_LIFECYCLE_PENDING.with(|p| p.borrow_mut().clear());
+        WIN_EVENT_LIFECYCLE_OVERFLOW.with(|ov| ov.set(false));
+
+        // 1. Non-window object (OBJID_CLIENT) on a TRACKED HWND must short-circuit in O(1).
+        unsafe {
+            win_event_proc(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_HIDE,
+                HWND(tracked_hwnd as *mut std::ffi::c_void),
+                OBJID_CLIENT.0,
+                0,
+                0,
+                0,
+            );
+        }
+        assert!(
+            WIN_EVENT_LIFECYCLE_PENDING.with(|p| p.borrow().is_empty()),
+            "OBJID_CLIENT EVENT_OBJECT_HIDE must short-circuit without touching WIN_EVENT_LIFECYCLE_PENDING"
+        );
+
+        // 2. Non-zero child ID (id_child != 0) on a TRACKED HWND must short-circuit in O(1).
+        unsafe {
+            win_event_proc(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_HIDE,
+                HWND(tracked_hwnd as *mut std::ffi::c_void),
+                OBJID_WINDOW.0,
+                1,
+                0,
+                0,
+            );
+        }
+        assert!(
+            WIN_EVENT_LIFECYCLE_PENDING.with(|p| p.borrow().is_empty()),
+            "child-control (id_child != 0) EVENT_OBJECT_HIDE must short-circuit without touching WIN_EVENT_LIFECYCLE_PENDING"
+        );
+
+        // 3. Untracked top-level window HIDE must also pre-filter without touching WIN_EVENT_LIFECYCLE_PENDING.
+        unsafe {
+            win_event_proc(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_HIDE,
+                HWND(untracked_hwnd as *mut std::ffi::c_void),
+                OBJID_WINDOW.0,
+                0,
+                0,
+                0,
+            );
+        }
+        assert!(
+            WIN_EVENT_LIFECYCLE_PENDING.with(|p| p.borrow().is_empty()),
+            "untracked EVENT_OBJECT_HIDE must not enter WIN_EVENT_LIFECYCLE_PENDING"
+        );
+
+        // 4. Tracked top-level window HIDE (OBJID_WINDOW, id_child == 0) DOES enqueue with captured epoch.
+        unsafe {
+            win_event_proc(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_HIDE,
+                HWND(tracked_hwnd as *mut std::ffi::c_void),
+                OBJID_WINDOW.0,
+                0,
+                0,
+                0,
+            );
+        }
+        WIN_EVENT_LIFECYCLE_PENDING.with(|p| {
+            let q = p.borrow();
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].0, tracked_hwnd);
+            assert_eq!(q[0].1, EVENT_OBJECT_HIDE);
+            assert_eq!(q[0].3, 7);
+        });
+
+        // Clean up thread-local state.
+        WIN_EVENT_LIFECYCLE_PENDING.with(|p| p.borrow_mut().clear());
+        DOCK_TRACKED_HWNDS.with(|t| t.borrow_mut().clear());
     }
 }
