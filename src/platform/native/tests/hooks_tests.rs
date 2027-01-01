@@ -361,7 +361,6 @@ fn dock_producer_enforces_4_fixed_global_credits_and_never_releases_on_state_gen
         watching_show: false,
         state_gen: 1,
         acks: DockProducerAcks::default(),
-        show_hook_installed_gen: 0,
     };
     producer.apply_sync(&snap);
 
@@ -530,7 +529,6 @@ fn dock_producer_caps_overflow_and_latches_dock_reconcile() {
         watching_show: false,
         state_gen: 1,
         acks: DockProducerAcks::default(),
-        show_hook_installed_gen: 0,
     });
 
     // Overflow geometry (> 64 distinct tracked HWNDs).
@@ -609,7 +607,6 @@ fn dock_producer_caps_overflow_and_latches_dock_reconcile() {
             watching_show: false,
             state_gen: 1,
             acks,
-            show_hook_installed_gen: 0,
         });
         let mut batch = Vec::new();
         producer.flush(|p| {
@@ -739,7 +736,6 @@ fn m2a_power_session_events_survive_overflow_and_pause_geometry_within_4_credits
         watching_show: false,
         state_gen: 1,
         acks: DockProducerAcks::default(),
-        show_hook_installed_gen: 0,
     });
 
     // Flood 600 non-critical lifecycle events, then inject PowerSuspend + SessionLock,
@@ -807,7 +803,6 @@ fn m2a_power_session_events_survive_overflow_and_pause_geometry_within_4_credits
             watching_show: false,
             state_gen: 1,
             acks,
-            show_hook_installed_gen: 0,
         });
         let mut next = Vec::new();
         producer.flush(|p| {
@@ -874,7 +869,6 @@ fn m2a_power_session_events_survive_overflow_and_pause_geometry_within_4_credits
         watching_show: false,
         state_gen: 1,
         acks,
-        show_hook_installed_gen: 0,
     });
     producer.record_lifecycle(DockLifecycleEvent::SessionUnlock);
     assert!(!producer.is_paused());
@@ -902,7 +896,6 @@ fn m2a_power_session_events_survive_overflow_and_pause_geometry_within_4_credits
         watching_show: false,
         state_gen: 1,
         acks,
-        show_hook_installed_gen: 0,
     });
     let mut after_unlock = Vec::new();
     producer.flush(|p| {
@@ -964,7 +957,6 @@ fn m2_self_audit_cross_domain_session_lock_survives_512_power_events() {
         watching_show: false,
         state_gen: 1,
         acks,
-        show_hook_installed_gen: 0,
     });
 
     // Saturate the 512-entry lifecycle queue with alternating power events.
@@ -1016,7 +1008,6 @@ fn m2_self_audit_cross_domain_session_lock_survives_512_power_events() {
             watching_show: false,
             state_gen: 1,
             acks,
-            show_hook_installed_gen: 0,
         });
     }
     assert!(

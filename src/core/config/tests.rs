@@ -1371,3 +1371,44 @@ fn dock_config_validate_remaps_relative_slots_on_anchor_slot_id_collision() {
     assert_eq!(reloaded.dock, snapshot);
     assert!(reloaded.dock.validate_strict().is_ok());
 }
+
+#[test]
+fn future_schema_non_u64_values_stay_readonly_and_preserve_file() {
+    for raw_ver in ["5.0", "\"5\"", "18446744073709551616"] {
+        let dir = std::env::temp_dir().join(format!(
+            "zoneflow_future_non_u64_{}_{}",
+            std::process::id(),
+            raw_ver.replace(['"', '.'], "")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("screenlayout.json");
+        let raw = format!("{{\"schema_version\":{raw_ver},\"future_only_field\":true}}");
+        std::fs::write(&path, &raw).expect("write fixture");
+
+        let loaded = load_config_from(&path);
+        assert!(
+            loaded.future_schema_readonly,
+            "raw_ver={raw_ver} must load in future_schema_readonly mode"
+        );
+        assert!(
+            !path.with_extension("json.bad").exists(),
+            "raw_ver={raw_ver} must never be renamed to .json.bad"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            raw,
+            "raw_ver={raw_ver} bytes must remain untouched on load"
+        );
+
+        let err = save_config_to(&path, &default_config())
+            .expect_err("saving over future non-u64 schema must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back after refused save"),
+            raw,
+            "raw_ver={raw_ver} bytes must remain untouched on refused save"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

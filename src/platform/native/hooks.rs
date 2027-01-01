@@ -896,14 +896,12 @@ impl NativeLoop {
             self.show_hook = show_hook;
             tracing::info!("SHOW hook installed");
             if self.dock_producer.watching_show {
-                self.queue.bump_show_hook_installed_gen();
                 self.dock_producer.record_reconcile(DockReconcileReasons {
                     startup_hook_ready: true,
                     ..Default::default()
                 });
             }
         } else if want_show && was_installed && watching_show_newly_enabled {
-            self.queue.bump_show_hook_installed_gen();
             self.dock_producer.record_reconcile(DockReconcileReasons {
                 startup_hook_ready: true,
                 ..Default::default()

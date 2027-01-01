@@ -134,6 +134,7 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
     // are NEVER dropped or double-counted.
     let mut terminals: std::collections::HashMap<isize, ShutdownTerminal> =
         std::collections::HashMap::new();
+    let mut counted_terminals: std::collections::HashSet<isize> = std::collections::HashSet::new();
 
     // Reconcile any quarantined HWNDs up front before visibility restoration or
     // building the shutdown release set so windows whose hung/out-of-band move
@@ -159,6 +160,7 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                         .insert(mv.hwnd, ShutdownTerminal::Skipped)
                         .is_none()
                     {
+                        counted_terminals.insert(mv.hwnd);
                         summary.skipped += 1;
                     }
                 }
@@ -168,6 +170,7 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                     .insert(done_hwnd, ShutdownTerminal::Restored)
                     .is_none() =>
                 {
+                    counted_terminals.insert(done_hwnd);
                     summary.restored += 1;
                 }
                 DockDispatchAction::IdentityGone {
@@ -176,6 +179,7 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
                     .insert(gone_hwnd, ShutdownTerminal::ConfirmedGone)
                     .is_none() =>
                 {
+                    counted_terminals.insert(gone_hwnd);
                     summary.confirmed_gone += 1;
                 }
                 _ => {}
@@ -520,10 +524,12 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
     for (slot_id, identity, identity_epoch, already_restoring) in targets {
         let hwnd = identity.hwnd;
         if let Some(done) = terminals.get(&hwnd).copied() {
-            match done {
-                ShutdownTerminal::Restored => summary.restored += 1,
-                ShutdownTerminal::ConfirmedGone => summary.confirmed_gone += 1,
-                ShutdownTerminal::Skipped => summary.skipped += 1,
+            if counted_terminals.insert(hwnd) {
+                match done {
+                    ShutdownTerminal::Restored => summary.restored += 1,
+                    ShutdownTerminal::ConfirmedGone => summary.confirmed_gone += 1,
+                    ShutdownTerminal::Skipped => summary.skipped += 1,
+                }
             }
             continue;
         }

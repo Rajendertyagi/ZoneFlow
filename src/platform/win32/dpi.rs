@@ -48,8 +48,8 @@ impl DpiAwarenessStatus {
     #[inline]
     pub const fn to_u8(self) -> u8 {
         match self {
-            Self::Unverified => 0,
             Self::PerMonitorV2 => 1,
+            Self::Unverified => 2,
         }
     }
 

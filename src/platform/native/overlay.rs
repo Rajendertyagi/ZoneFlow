@@ -853,13 +853,18 @@ pub(super) fn blit_rect(
     (x0, y0, x1, y1): (usize, usize, usize, usize),
     (r, g, b, a): (u8, u8, u8, u8),
 ) {
+    let a16 = a as u16;
+    let pr = ((r as u16 * a16) / 255) as u8;
+    let pg = ((g as u16 * a16) / 255) as u8;
+    let pb = ((b as u16 * a16) / 255) as u8;
     for y in y0..y1 {
         for x in x0..x1 {
             let off = (y * stride + x) * 4;
             if off + 3 < pixels.len() {
-                pixels[off] = b; // DIB byte order is BGRA.
-                pixels[off + 1] = g;
-                pixels[off + 2] = r;
+                // `UpdateLayeredWindow` with `AC_SRC_ALPHA` requires premultiplied BGRA.
+                pixels[off] = pb;
+                pixels[off + 1] = pg;
+                pixels[off + 2] = pr;
                 pixels[off + 3] = a;
             }
         }

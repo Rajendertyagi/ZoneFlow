@@ -375,9 +375,9 @@ pub(super) fn profile_apply(
         );
         return Err(not_found("profile"));
     }
-    inner.selected_profile = name.clone();
     if !inner.layout_enabled {
         // D6: tray select-only while disabled (D4 suspends automation).
+        inner.selected_profile = name.clone();
         ctx.notifier.rebuild_menu(inner.tray_menu_state());
         inner.log("info", format!("Selected profile {name} (layout disabled)"));
         inner.record_apply_inactive();
@@ -389,6 +389,7 @@ pub(super) fn profile_apply(
     // last_apply + bridge toast (Task 4.1).
     let next_dock = inner.draft.dock.clone();
     super::validate_dock_for_apply(&next_dock)?;
+    inner.selected_profile = name.clone();
     reconcile_live_docks_for_config(
         inner,
         &ctx.notifier,

@@ -575,13 +575,35 @@ fn blit_rect_clipped_paints_only_the_intersection() {
             pixels[off + 3],
         )
     };
-    // Inside both rect and clip: painted (BGRA byte order).
-    assert_eq!(px(3, 2), (30, 20, 10, 40));
-    assert_eq!(px(2, 1), (30, 20, 10, 40));
+    // Inside both rect and clip: painted in premultiplied BGRA for AC_SRC_ALPHA.
+    // (10, 20, 30, 40) -> b=30*40/255=4, g=20*40/255=3, r=10*40/255=1, a=40.
+    assert_eq!(px(3, 2), (4, 3, 1, 40));
+    assert_eq!(px(2, 1), (4, 3, 1, 40));
     // Inside rect but outside clip: untouched.
     assert_eq!(px(5, 2), (0, 0, 0, 0));
     // Inside clip but outside rect: untouched.
     assert_eq!(px(2, 0), (0, 0, 0, 0));
+    // Alpha=255 passes RGB through unchanged; alpha=0 zeroes RGB.
+    blit_rect_clipped(
+        &mut pixels,
+        8,
+        (0, 0, 1, 1),
+        (10, 20, 30, 255),
+        &[(0, 0, 8, 4)],
+    );
+    let px_at = |buf: &[u8], x: usize, y: usize| {
+        let off = (y * 8 + x) * 4;
+        (buf[off], buf[off + 1], buf[off + 2], buf[off + 3])
+    };
+    assert_eq!(px_at(&pixels, 0, 0), (30, 20, 10, 255));
+    blit_rect_clipped(
+        &mut pixels,
+        8,
+        (1, 0, 2, 1),
+        (10, 20, 30, 0),
+        &[(0, 0, 8, 4)],
+    );
+    assert_eq!(px_at(&pixels, 1, 0), (0, 0, 0, 0));
 }
 
 #[test]

@@ -337,12 +337,54 @@ impl BenchFixtureGuard {
         }
 
         let stdout = child.stdout.take().expect("stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
+        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Option<String>>>();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(Some(line))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut captured = String::new();
         let hwnd = loop {
-            line.clear();
-            let n = reader.read_line(&mut line).expect("read handshake");
-            assert!(n > 0, "bench fixture exited prematurely");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let line = match rx.recv_timeout(remaining) {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => {
+                    unsafe {
+                        let _ = TerminateJobObject(self.job, 1);
+                    }
+                    panic!("bench fixture exited prematurely; stdout={captured}");
+                }
+                Ok(Err(e)) => {
+                    unsafe {
+                        let _ = TerminateJobObject(self.job, 1);
+                    }
+                    panic!("bench fixture stdout read error: {e}; stdout={captured}");
+                }
+                Err(_) => {
+                    unsafe {
+                        let _ = TerminateJobObject(self.job, 1);
+                    }
+                    panic!("bench fixture timed out before FIXTURE_READY; stdout={captured}");
+                }
+            };
+            captured.push_str(&line);
             if let Some(rest) = line.trim().strip_prefix("FIXTURE_READY ") {
                 let mut h = 0isize;
                 for part in rest.split_whitespace() {
@@ -962,11 +1004,11 @@ fn bench_06_and_07_idle_cpu_and_rss_delta() {
 
     // --- Disabled phase: 5 s settle + 60 s idle CPU + 3 memory snapshots @ 20 s ---
     let temp_dis = TempBenchDir::new("idle-dis");
-    let (priv_before_dis, ws_before_dis) = process_memory_bytes();
     let mut cfg_dis = default_config();
     cfg_dis.dock.enabled = false;
     let w_dis = BenchWorker::spawn(cfg_dis, temp_dis.config_path());
     std::thread::sleep(Duration::from_secs(5));
+    let (priv_before_dis, ws_before_dis) = process_memory_bytes();
     bench_reset_verify_wakeups();
     let cpu0 = process_cpu_time_100ns();
     let wall0 = Instant::now();
@@ -1054,7 +1096,6 @@ fn bench_06_and_07_idle_cpu_and_rss_delta() {
     let _f2 = g4.spawn("ZF-RSS-2", "ZFRss2", false);
     let _f3 = g4.spawn("ZF-RSS-3", "ZFRss3", false);
     let _f4 = g4.spawn("ZF-RSS-4", "ZFRss4", false);
-    let (priv_before_4, ws_before_4) = process_memory_bytes();
     let mut cfg_4 = default_config();
     cfg_4.dock = DockConfig {
         enabled: true,
@@ -1071,6 +1112,7 @@ fn bench_06_and_07_idle_cpu_and_rss_delta() {
     w_4.send(CommandPayload::DockApply).unwrap();
     w_4.wait_docked(4, Duration::from_secs(5));
     std::thread::sleep(Duration::from_secs(5));
+    let (priv_before_4, ws_before_4) = process_memory_bytes();
     let mut priv_4_deltas = Vec::with_capacity(3);
     let mut ws_4_deltas = Vec::with_capacity(3);
     for _ in 0..3 {
@@ -1407,8 +1449,6 @@ fn bench_10_stage2_relative_idle_cpu_and_memory() {
     let _mr_c1 = guard.spawn("ZF-B-S2-MrC1", "ZFBS2MrC1", false);
     let _mr_c2 = guard.spawn("ZF-B-S2-MrC2", "ZFBS2MrC2", false);
 
-    let (priv_before, ws_before) = process_memory_bytes();
-
     let mut cfg = default_config();
     cfg.dock = DockConfig {
         enabled: true,
@@ -1527,6 +1567,7 @@ fn bench_10_stage2_relative_idle_cpu_and_memory() {
 
     // Extra 5 s settle beat past 300 ms topology debounce before opening the 60 s measurement window.
     std::thread::sleep(Duration::from_secs(5));
+    let (priv_before, ws_before) = process_memory_bytes();
     bench_reset_verify_wakeups();
     let cpu0 = process_cpu_time_100ns();
     let wall0 = Instant::now();

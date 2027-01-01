@@ -1832,3 +1832,105 @@ fn group_rollback_retries_when_expected_show_state_not_yet_restored() {
     assert_eq!(outcome_min, PendingMoveOutcome::Retry { next_outer: rect });
     assert_eq!(min_mv.attempt, 2);
 }
+
+#[test]
+fn zero_sized_restore_follow_quarantine_and_resume_enforce_visibility() {
+    let t0 = Instant::now();
+    let zero = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let real_rect = Rect {
+        x: 120,
+        y: 80,
+        w: 900,
+        h: 600,
+    };
+    let interval = Duration::from_millis(25);
+
+    // 1. Quarantine reconciliation succeeds for a visible, non-iconic window at a real non-zero rect.
+    let mut q = PendingMoveQueue::new();
+    let mv = PendingMove::new(21, 501, zero, zero, zero, t0, 3)
+        .with_kind(MoveKind::RestoreFollow)
+        .with_expected_state(None, Some(false), None);
+    q.enqueue(mv);
+    q.finish_active(501, 21, MoveCompletion::TimedOut, real_rect, t0);
+    let quar = q.quarantine(501).expect("must be quarantined");
+
+    // Hidden-but-not-iconic must NOT match.
+    let hidden_not_iconic =
+        ObservedWindowState::new(real_rect, false, false, false).with_visibility(false);
+    assert!(!quar.observed_state_matches(hidden_not_iconic));
+    assert!(quar.observed_state_matches(ObservedWindowState::new(real_rect, false, false, false)));
+
+    // 2. Suspend/resume settles when visible & non-iconic at a real non-zero rect.
+    let mut q2 = PendingMoveQueue::new();
+    let mv2 = PendingMove::new(22, 502, zero, zero, zero, t0, 3)
+        .with_kind(MoveKind::RestoreFollow)
+        .with_expected_state(None, Some(false), None);
+    q2.enqueue(mv2);
+    assert!(q2.suspend_active_for_verify(502, 22));
+    assert_eq!(
+        q2.resume_suspended_move(502, hidden_not_iconic, t0 + Duration::from_secs(1)),
+        SuspendedResumeOutcome::ExtendedObservation { tx_id: 22 }
+    );
+    assert!(q2.suspend_active_for_verify(502, 22));
+    assert!(matches!(
+        q2.resume_suspended_move(
+            502,
+            ObservedWindowState::new(real_rect, false, false, false),
+            t0 + Duration::from_secs(2),
+        ),
+        SuspendedResumeOutcome::AlreadySettled { tx_id: 22, .. }
+    ));
+
+    // 3. evaluate_verify also rejects hidden-but-not-iconic.
+    let mut mv3 = PendingMove::new(23, 503, zero, zero, zero, t0, 3)
+        .with_kind(MoveKind::RestoreFollow)
+        .with_expected_state(None, Some(false), None);
+    let o1 = mv3.evaluate_verify(
+        23,
+        t0 + Duration::from_millis(50),
+        hidden_not_iconic,
+        interval,
+    );
+    assert_eq!(o1, PendingMoveOutcome::Wait);
+    let o2 = mv3.evaluate_verify(
+        23,
+        t0 + Duration::from_millis(90),
+        hidden_not_iconic,
+        interval,
+    );
+    assert_eq!(o2, PendingMoveOutcome::Wait);
+}
+
+#[test]
+fn reclaiming_committed_owner_preserves_tentative_false() {
+    let mut reg = DockOwnershipRegistry::new();
+    let slot_key = DockOwnerKey::Slot("s1".into());
+    let anchor_key = DockOwnerKey::AnchorGroup("a1".into());
+
+    reg.claim_tentative_owner(100, slot_key.clone()).unwrap();
+    reg.commit_owner(&slot_key);
+    reg.claim_tentative_owner(100, slot_key.clone()).unwrap();
+    assert_eq!(
+        reg.owner(100),
+        WindowOwner::Docked {
+            slot_id: "s1".into(),
+            tentative: false,
+        }
+    );
+
+    reg.claim_tentative_owner(200, anchor_key.clone()).unwrap();
+    reg.commit_owner(&anchor_key);
+    reg.claim_tentative_owner(200, anchor_key.clone()).unwrap();
+    assert_eq!(
+        reg.owner(200),
+        WindowOwner::ManagedTarget {
+            anchor_id: "a1".into(),
+            tentative: false,
+        }
+    );
+}

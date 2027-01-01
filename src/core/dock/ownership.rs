@@ -153,14 +153,31 @@ impl DockOwnershipRegistry {
     /// is already owned in a different role (`Docked` vs `ManagedTarget`).
     pub fn claim_tentative_owner(&mut self, hwnd: isize, key: DockOwnerKey) -> Result<(), String> {
         self.check_claim_conflict(hwnd, &key)?;
+        let preserve_tentative = match (self.owners.get(&hwnd), &key) {
+            (
+                Some(WindowOwner::Docked {
+                    slot_id, tentative, ..
+                }),
+                DockOwnerKey::Slot(req_slot),
+            ) if slot_id == req_slot => *tentative,
+            (
+                Some(WindowOwner::ManagedTarget {
+                    anchor_id,
+                    tentative,
+                    ..
+                }),
+                DockOwnerKey::AnchorGroup(req_anchor),
+            ) if anchor_id == req_anchor => *tentative,
+            _ => true,
+        };
         let owner = match key {
             DockOwnerKey::Slot(slot_id) => WindowOwner::Docked {
                 slot_id,
-                tentative: true,
+                tentative: preserve_tentative,
             },
             DockOwnerKey::AnchorGroup(anchor_id) => WindowOwner::ManagedTarget {
                 anchor_id,
-                tentative: true,
+                tentative: preserve_tentative,
             },
         };
         self.owners.insert(hwnd, owner);

@@ -54,14 +54,15 @@ pub(super) fn handle_action(
                 );
                 return Err(not_found("profile"));
             }
-            inner.selected_profile = name.clone();
             if !inner.layout_enabled {
+                inner.selected_profile = name.clone();
                 ctx.notifier.rebuild_menu(inner.tray_menu_state());
                 inner.record_apply_inactive();
                 return Ok(inactive_result(inner));
             }
             let next_dock = inner.draft.dock.clone();
             super::validate_dock_for_apply(&next_dock)?;
+            inner.selected_profile = name.clone();
             reconcile_live_docks_for_config(
                 inner,
                 &ctx.notifier,

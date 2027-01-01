@@ -64,16 +64,14 @@ pub(super) fn load_config_from(path: &Path) -> AppConfig {
         }
     };
     let text_clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-    let raw_schema_version = serde_json::from_str::<serde_json::Value>(text_clean)
-        .ok()
-        .and_then(|v| v.get("schema_version").and_then(|n| n.as_u64()));
-    let is_future_schema = raw_schema_version.is_some_and(|v| v > u64::from(SCHEMA_VERSION));
+    let schema_kind = classify_schema_version_str(text_clean);
+    let is_future_schema = matches!(schema_kind, SchemaVersionKind::Future(_));
 
     let mut cfg: AppConfig = match serde_json::from_str(text_clean) {
         Ok(c) => c,
         Err(e) => {
-            if is_future_schema {
-                let ver = raw_schema_version.unwrap_or(u64::from(SCHEMA_VERSION) + 1);
+            if let SchemaVersionKind::Future(raw_ver) = schema_kind {
+                let ver = raw_ver.unwrap_or(u64::from(SCHEMA_VERSION) + 1);
                 tracing::warn!(
                     error = %e,
                     on_disk_schema_version = ver,
@@ -93,8 +91,8 @@ pub(super) fn load_config_from(path: &Path) -> AppConfig {
             return default_config();
         }
     };
-    if is_future_schema {
-        let ver = raw_schema_version.unwrap_or(u64::from(SCHEMA_VERSION) + 1);
+    if let SchemaVersionKind::Future(raw_ver) = schema_kind {
+        let ver = raw_ver.unwrap_or(u64::from(SCHEMA_VERSION) + 1);
         tracing::warn!(
             on_disk_schema_version = ver,
             supported_schema_version = SCHEMA_VERSION,
@@ -104,7 +102,73 @@ pub(super) fn load_config_from(path: &Path) -> AppConfig {
         cfg.validate();
         return cfg;
     }
+    let _ = is_future_schema;
     migrate(cfg)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchemaVersionKind {
+    Known(u32),
+    Future(Option<u64>),
+    Unknown,
+}
+
+fn classify_schema_version_value(value: Option<&serde_json::Value>) -> SchemaVersionKind {
+    match value {
+        None => SchemaVersionKind::Unknown,
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                if u > u64::from(SCHEMA_VERSION) {
+                    SchemaVersionKind::Future(Some(u))
+                } else {
+                    SchemaVersionKind::Known(u as u32)
+                }
+            } else if let Some(f) = n.as_f64() {
+                if f > f64::from(SCHEMA_VERSION) {
+                    SchemaVersionKind::Future(None)
+                } else if f >= 0.0 {
+                    SchemaVersionKind::Known(f as u32)
+                } else {
+                    SchemaVersionKind::Unknown
+                }
+            } else {
+                SchemaVersionKind::Future(None)
+            }
+        }
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if let Ok(u) = trimmed.parse::<u128>() {
+                if u > u128::from(SCHEMA_VERSION) {
+                    SchemaVersionKind::Future(u64::try_from(u).ok())
+                } else {
+                    SchemaVersionKind::Known(u as u32)
+                }
+            } else if let Ok(f) = trimmed.parse::<f64>() {
+                if f > f64::from(SCHEMA_VERSION) {
+                    SchemaVersionKind::Future(None)
+                } else {
+                    SchemaVersionKind::Unknown
+                }
+            } else {
+                SchemaVersionKind::Unknown
+            }
+        }
+        Some(_) => SchemaVersionKind::Unknown,
+    }
+}
+
+fn classify_schema_version_str(text: &str) -> SchemaVersionKind {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) => classify_schema_version_value(v.get("schema_version")),
+        Err(_) => SchemaVersionKind::Unknown,
+    }
+}
+
+fn classify_schema_version_bytes(bytes: &[u8]) -> SchemaVersionKind {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(v) => classify_schema_version_value(v.get("schema_version")),
+        Err(_) => SchemaVersionKind::Unknown,
+    }
 }
 
 /// Write `cfg` to an explicit `path` via temp file + atomic rename. On Windows
@@ -178,19 +242,19 @@ fn guard_and_backup_before_write(path: &Path, cfg: &AppConfig) -> std::io::Resul
     let existing_clean = existing_bytes
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(&existing_bytes);
-    let existing_version = serde_json::from_slice::<serde_json::Value>(existing_clean)
-        .ok()
-        .and_then(|v| v.get("schema_version").and_then(|n| n.as_u64()))
-        .unwrap_or(0);
-    if existing_version > u64::from(SCHEMA_VERSION) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing to overwrite on-disk future-schema config (on_disk_schema_version={}, supported={})",
-                existing_version, SCHEMA_VERSION
-            ),
-        ));
-    }
+    let existing_version = match classify_schema_version_bytes(existing_clean) {
+        SchemaVersionKind::Future(raw_ver) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to overwrite on-disk future-schema config (on_disk_schema_version={:?}, supported={})",
+                    raw_ver, SCHEMA_VERSION
+                ),
+            ));
+        }
+        SchemaVersionKind::Known(v) => u64::from(v),
+        SchemaVersionKind::Unknown => 0,
+    };
     if cfg.schema_version >= 3 && existing_version < 3 {
         write_atomic_backup_once(&v2_backup_path(path), &existing_bytes)?;
     } else if cfg.schema_version >= 4 && existing_version == 3 {

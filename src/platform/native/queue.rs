@@ -207,14 +207,13 @@ impl DockProducerAcks {
 }
 
 /// Overflow-safe out-of-band snapshot shared from `zoneflow-worker` to
-/// `zoneflow-native` (and `show_hook_installed_gen` published back).
+/// `zoneflow-native`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DockNativeSyncSnapshot {
     pub tracked_hwnds: HashMap<isize, (u64, TrackedRole)>,
     pub watching_show: bool,
     pub hooks_needed: bool,
     pub state_gen: u64,
-    pub show_hook_installed_gen: u64,
     pub acks: DockProducerAcks,
 }
 
@@ -277,19 +276,15 @@ impl NativeQueue {
 
     /// Record the effective DPI awareness status verified on `zoneflow-native`.
     pub fn record_native_dpi_status(&self, status: DpiAwarenessStatus) {
-        let code = match status {
-            DpiAwarenessStatus::PerMonitorV2 => 1,
-            DpiAwarenessStatus::Unverified => 2,
-        };
-        self.native_dpi_status.store(code, Ordering::Release);
+        self.native_dpi_status
+            .store(status.to_u8(), Ordering::Release);
     }
 
     /// Read the effective DPI awareness status verified on `zoneflow-native`, if reported.
     pub fn native_dpi_status(&self) -> Option<DpiAwarenessStatus> {
         match self.native_dpi_status.load(Ordering::Acquire) {
-            1 => Some(DpiAwarenessStatus::PerMonitorV2),
-            2 => Some(DpiAwarenessStatus::Unverified),
-            _ => None,
+            0 => None,
+            code => Some(DpiAwarenessStatus::from_u8(code)),
         }
     }
 
@@ -325,14 +320,6 @@ impl NativeQueue {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .acks
-    }
-
-    /// Increment `show_hook_installed_gen` when `EVENT_OBJECT_SHOW` transitions
-    /// from uninstalled → installed on `zoneflow-native`.
-    pub fn bump_show_hook_installed_gen(&self) -> u64 {
-        let mut g = self.dock_sync.lock().unwrap_or_else(|e| e.into_inner());
-        g.show_hook_installed_gen = g.show_hook_installed_gen.saturating_add(1);
-        g.show_hook_installed_gen
     }
 
     /// Replace the authoritative dock-protected HWND set synchronously.

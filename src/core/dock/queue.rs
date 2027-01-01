@@ -164,6 +164,24 @@ impl MoveKind {
     }
 }
 
+/// Shared predicate for moves verified solely on visibility/iconic state rather
+/// than frame geometry (`MinimizeFollow`, and shutdown `RestoreFollow` with a
+/// zero-sized `desired_visible` sentinel).
+pub(crate) const fn is_visibility_only_verify(kind: MoveKind, desired_visible: Rect) -> bool {
+    kind.is_visibility_only()
+        || (matches!(kind, MoveKind::RestoreFollow)
+            && desired_visible.w == 0
+            && desired_visible.h == 0)
+}
+
+const fn visibility_only_state_ok(kind: MoveKind, observed: ObservedWindowState) -> bool {
+    if matches!(kind, MoveKind::MinimizeFollow) {
+        observed.is_iconic
+    } else {
+        !observed.is_iconic && observed.is_visible
+    }
+}
+
 /// Pure non-blocking verification state for one asynchronous window placement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingMove {
@@ -369,20 +387,12 @@ impl PendingMove {
             self.next_verify_at = now + verify_interval;
             return PendingMoveOutcome::Wait;
         }
-        if self.kind.is_visibility_only()
-            || (self.kind == MoveKind::RestoreFollow
-                && self.desired_visible.w == 0
-                && self.desired_visible.h == 0)
-        {
+        if is_visibility_only_verify(self.kind, self.desired_visible) {
             // Visibility-only verification: MinimizeFollow verifies `observed.is_iconic == true`
             // (minimized windows report `-32000, -32000`), and shutdown visibility-only
-            // RestoreFollow (`desired_visible == 0x0`) verifies `observed.is_iconic == false`
+            // RestoreFollow (`desired_visible == 0x0`) verifies `!observed.is_iconic && observed.is_visible`
             // without forcing a geometry reposition.
-            let state_ok = if self.kind == MoveKind::MinimizeFollow {
-                observed.is_iconic
-            } else {
-                !observed.is_iconic
-            };
+            let state_ok = visibility_only_state_ok(self.kind, observed);
             if state_ok {
                 self.stable_hits = self.stable_hits.saturating_add(1);
                 if self.stable_hits >= 2 {
@@ -473,13 +483,13 @@ pub struct QuarantinedMove {
 
 impl QuarantinedMove {
     /// Whether `observed` satisfies the full expected post-move state
-    /// (visible frame within ±1 px unless visibility-only `MinimizeFollow` +
-    /// show-state + z-order topmost).
+    /// (visible frame within ±1 px unless `ClearTopmost` or visibility-only
+    /// `MinimizeFollow`/zero-sized `RestoreFollow` + show-state + z-order topmost).
     pub fn observed_state_matches(&self, observed: ObservedWindowState) -> bool {
         let rect_or_iconic_ok = if self.kind == MoveKind::ClearTopmost {
             true
-        } else if self.kind.is_visibility_only() {
-            observed.is_iconic
+        } else if is_visibility_only_verify(self.kind, self.desired_visible) {
+            visibility_only_state_ok(self.kind, observed)
         } else {
             rect_within_tolerance(observed.visible, self.desired_visible, 1)
         };
@@ -856,8 +866,8 @@ impl PendingMoveQueue {
         let state_ok = pm.observed_state_matches(observed)
             && if pm.kind == MoveKind::ClearTopmost {
                 true
-            } else if pm.kind.is_visibility_only() {
-                observed.is_iconic
+            } else if is_visibility_only_verify(pm.kind, pm.desired_visible) {
+                visibility_only_state_ok(pm.kind, observed)
             } else {
                 rect_within_tolerance(observed.visible, pm.desired_visible, 1)
             };
