@@ -16,28 +16,32 @@ Zones and Docks share the target choices, labels, status messages, and inspector
 
 ## 2. Single-executable requirement
 
-The shipped ZoneFlow application remains **one `screenlayout.exe`**. Do not add a ZoneFlow helper executable, local server, service, extension, or second worker process.
+The release contains **one ZoneFlow executable file: `screenlayout.exe`**. Use that same executable in two modes: the normal ZoneFlow application and a `--web-panel-host` child mode. The child mode is a separate process instance, but it is not a second binary. It must skip the main app's single-instance lock and must not start GPUI, tray, hotkeys, or the main command worker.
 
-WebView2 itself uses Microsoft-managed browser child processes. That is required by WebView2 and does not create another ZoneFlow application executable. Explain this distinction in release notes.
+Run one Web-panel host child process for all Web panels. This gives WebView2 its own STA message loop, outside `zoneflow-native`, while all panels share one WebView2 environment and user-data folder. The main ZoneFlow process can then see and manage the child-owned windows through the same Win32 observation and placement path it uses for other applications.
 
-Use the **Evergreen WebView2 Runtime** already installed on the PC. The runtime is a separate Microsoft prerequisite and cannot honestly be packed into one small self-contained EXE. At startup, detect runtime availability and show a clear Microsoft install link if missing; never silently fall back to a different target. Do not bundle Fixed Version runtime files in the one-EXE release.
+WebView2 also starts Microsoft-managed browser child processes. That is required and separate from ZoneFlow's one-EXE release. Explain both facts in release notes.
+
+Use the **Evergreen WebView2 Runtime** already installed on the PC. The runtime is a separate Microsoft prerequisite and is not part of the one-`screenlayout.exe` deliverable. Check for it and show a clear Microsoft install link if missing; never silently fall back to a different target. Do not bundle Fixed Version runtime files in the one-EXE release.
 
 ## 3. Architecture based on the existing code
 
-The current application has one GUI binary, a GPUI main thread, one authoritative command worker, and a `zoneflow-native` thread that owns Win32 windows and pumps messages. Keep those boundaries:
+The current application has one GUI binary, a GPUI main thread, one authoritative command worker, and a `zoneflow-native` thread that owns the main app's Win32 windows and pumps messages. Keep those boundaries:
 
-- Keep GPUI on the existing main thread. It sends user intent through the existing command dispatcher.
-- Host WebView2 on the existing `zoneflow-native` thread, which already owns ZoneFlow's Win32 windows and message loop. Initialize COM as STA on that thread before creating WebView2; uninitialize it after all WebView2 controllers and host windows are closed.
-- Add a focused `src/platform/native/webview2.rs` module. It owns WebView2 COM interfaces and unsafe calls. The core, API state, and GUI must not call WebView2 COM directly.
-- Extend the existing native message queue for create, navigate, reload, close, and status events. Keep the worker as the authority for application state. Do not add another worker or polling loop.
-- Create one ordinary top-level host HWND per panel. Give each panel a stable configuration ID, but never persist HWND, PID, or process creation time. Recreate the HWND after restart and let the existing identity/attachment flow bind the new handle.
-- Pass the host HWND through the existing window observation, identity verification, pending-move queue, and dock/tiling paths. Do not special-case WebView2 geometry in the solver and do not reparent foreign windows.
+- Keep GPUI and the authoritative worker in the normal parent process. They send panel intents through the existing command dispatcher.
+- Start the same `screenlayout.exe --web-panel-host` as one supervised child process when a Web panel is first needed. Dispatch this mode in `src/bin/screenlayout.rs` **before** `acquire_single_instance()`; it must not initialize the normal app, GPUI, tray, hotkeys, or a second worker.
+- The child process owns a dedicated Web-panel STA thread/message loop and all Web-panel host HWNDs. Initialize COM as STA before WebView2 creation and uninitialize after all controllers and HWNDs close. Do not put WebView2 on the parent's `zoneflow-native` thread.
+- This separation is required by the current source: parent WinEvent hooks use `WINEVENT_SKIPOWNPROCESS`, and window discovery/attachment rejects `pid == current_pid`. An in-process WebView window would be skipped. A child process has a distinct PID, so the parent can observe its HWND using the existing app-window path without weakening those exclusions.
+- Give each panel a stable configuration ID and a unique, stable title/class marker. Never persist HWND, PID, or process creation time. The child reports live HWNDs to the parent; the parent captures and verifies the full five-field `WindowIdentity` before binding.
+- Add a focused `src/platform/web_panel/` module for the child's host and WebView2 COM lifetime. Keep unsafe COM and Win32 hosting calls in `src/platform/`.
+- Use one bounded, versioned local IPC channel between parent and child for create/navigate/reload/close and lifecycle results. Prove request timeouts, child crash handling, and shutdown ordering in the spike; do not block the parent's native hotkey/message loop waiting on WebView2.
+- Route verified child HWNDs through existing observation, identity verification, pending-move queue, and dock/tiling paths. Do not special-case WebView2 geometry in the solver or reparent foreign windows.
 
 ### WebView2 calls and threading contract
 
 Use the documented WebView2 COM sequence: create/share an environment with `CreateCoreWebView2EnvironmentWithOptions`, create a controller for the host HWND with `CreateCoreWebView2Controller`, then navigate through `ICoreWebView2`. Set controller bounds from the host client rectangle on `WM_SIZE`, and release the controller before destroying the HWND. Keep all WebView2 interface calls and callbacks on the owning STA/message-pump thread. Never block that thread waiting for an async WebView2 callback.
 
-The WebView2 COM API is Microsoft's API. Rust does not have a Microsoft-maintained first-party WebView2 SDK today. For the Rust projection, evaluate the small `webview2-com` binding against this repository's existing `windows = 0.62` toolchain before adding it. Confirm its license, MSVC link behavior, and current API coverage in the spike. Use only the official Microsoft WebView2 COM interfaces. Do not hand-roll COM vtables. The binding must not require shipping a separate loader DLL in the MSVC one-EXE build; if that check fails, stop and revise the dependency decision before implementation. The Evergreen Runtime remains separately installed.
+The WebView2 COM API is Microsoft's API. Rust does not have a Microsoft-maintained first-party WebView2 SDK today. Use the `webview2-com` Rust projection (`0.39.1` candidate) over Microsoft's COM API; its current `windows-core 0.62` basis matches ZoneFlow's `windows = 0.62` generation. It is a community binding, not a Microsoft product. Before accepting it, verify the exact locked crate graph, license, MSVC release link, and generated API coverage. Its MSVC path should statically link `WebView2LoaderStatic.lib`, so no `WebView2Loader.dll` is shipped. Prove that from the actual release artifact. Do not hand-roll COM vtables. Keep the Evergreen Runtime separately installed.
 
 ## 4. Data and lifecycle contract
 
@@ -46,23 +50,25 @@ Keep three concepts separate: **launch choice**, **window identity**, and **plac
 - Add a shared target choice for Zones and Dock slots: desktop app, browser URL, or Web panel ID. Preserve each feature's existing placement and behavior fields.
 - Keep app matching separate from launch configuration. Desktop apps can be launched or attached using the existing match rules. Browser URLs use the existing URL launch path and do not claim precise tab identity. A Web panel is resolved by its stable panel ID to the currently live, fully verified ZoneFlow host window.
 - Add a Web panel definition with stable ID, user-visible name, URL, enabled state, and profile key. Do not store runtime COM objects, HWNDs, PIDs, or cookies in config.
-- Use one app-owned persistent WebView2 user data folder under the existing per-user ZoneFlow data directory. Start with one default profile shared by ZoneFlow Web panels, so login state persists and panels can share the same runtime/profile. Do not create one folder/environment per panel. Add named profiles only if a real account-separation requirement is confirmed; WebView2 supports profiles within one user data folder.
+- Use one app-owned persistent WebView2 user data folder under the existing per-user ZoneFlow data directory. The single child host owns one `CoreWebView2Environment` shared by all panels, with one default persistent profile. Do not create one environment or user-data folder per panel. Add named profiles only if a real account-separation requirement is confirmed; WebView2 supports multiple profiles under one user-data folder.
 - Config migration must preserve all existing Zone and Dock behavior. If this adds persisted target fields, bump the current schema once and add an idempotent migration with a backup and future-schema write protection, following the existing config rules. Old configs must open and behave identically.
 - Runtime states exposed to the UI: `Stopped`, `Starting`, `Ready`, `Navigating`, `Failed`, and `Closing`. Every async create/navigation completion must include the panel ID and generation so a late callback cannot revive a closed or replaced panel.
-- Clean shutdown closes controllers, then host HWNDs, then the shared environment/UDF handles before the native thread exits. Startup failures must not strand the worker/native shutdown barrier.
+- Clean shutdown closes controllers, then host HWNDs, then the shared environment/UDF handles before the child host exits. The parent supervises child startup, unexpected exit, and bounded shutdown; failures must not strand the main worker/native shutdown barrier.
 
 ## 5. Work packages
 
 ### WP-3A — Native host proof (no UI redesign)
 
-Build the smallest real Windows 11 prototype behind a test-only or developer command. It creates a host HWND, initializes the WebView2 environment/controller asynchronously, loads a local test page, and exposes lifecycle status. Prove:
+Build the smallest real Windows 11 prototype by adding a child mode to the existing `screenlayout.exe`. It creates one Web-panel host process with a dedicated STA/message loop, one shared WebView2 environment, and one or more ordinary top-level panel HWNDs. Load a local test page and expose lifecycle status. Prove:
 
-- WebView2 stays on the existing native thread and message pump without blocking GPUI or worker commands.
-- The host has a stable, verified five-field `WindowIdentity` and is movable through the unchanged Stage 1/2 path.
+- The main app's existing `WINEVENT_SKIPOWNPROCESS` and `pid == current_pid` filters still exclude its own windows while discovering the panel child HWNDs; no production guard is weakened.
+- WebView2's async callbacks and slow page loads do not stall the parent's `zoneflow-native` hotkeys, tray, or WinEvent processing.
+- Each panel has a stable ID and a full five-field identity that the parent freshly captures and verifies; its HWND moves through unchanged Stage 1/2 code.
+- Parent/child IPC is versioned and bounded, handles launch races and child crashes, and cannot leave stale panel identities after restart.
 - Move, resize, minimize, restore, close, app shutdown, and process restart leave no orphan host or controller.
-- The same configured UDF preserves a test cookie across restart.
+- The shared UDF preserves a test cookie across restart and multiple panels use the same environment/profile.
 - Missing runtime and environment/controller failures produce clear errors.
-- Release output is one ZoneFlow EXE; report WebView2 child processes separately.
+- Release output contains one ZoneFlow `screenlayout.exe` and no WebView2 loader DLL; report the required Evergreen Runtime and Microsoft runtime child processes separately.
 
 Do not lock the shared target schema or begin the large UI pass until these checks pass.
 
@@ -105,4 +111,4 @@ Run the repository CI matrix plus focused Windows tests. Record cold creation ti
 5. WP-3C headless GUI regressions.
 6. WP-3D CI and Windows evidence review before release.
 
-A failed gate pauses the next package. Do not silently change the one-EXE contract, add another ZoneFlow process, or weaken existing docking identity/settlement guarantees.
+A failed gate pauses the next package. Keep one distributable `screenlayout.exe`; the supervised child mode must use that same file. Do not add a second ZoneFlow binary, or weaken existing docking identity/settlement guarantees.
