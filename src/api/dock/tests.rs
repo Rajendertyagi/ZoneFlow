@@ -15653,4 +15653,49 @@ fn m3b_round3_cross_kind_slot_anchor_id_collision_rejected() {
     )
     .expect_err("must reject slot colliding with applied anchor id");
     assert!(format!("{applied_slot_err:?}").contains("already exists"));
+
+    // Pending-apply slot and pending-apply removal IDs must also block cross-kind creation.
+    inner.dock_runtime.pending_apply_slots.insert(
+        "pending-slot".into(),
+        crate::api::dock::PendingApplySlot {
+            apply_epoch: 1,
+            originating_tx_id: 0,
+            config: DockSlotConfig {
+                id: "pending-slot".into(),
+                ..DockSlotConfig::default()
+            },
+        },
+    );
+    inner.dock_runtime.pending_apply_removals.insert(
+        "removing-slot".into(),
+        crate::api::dock::PendingApplyRemoval {
+            apply_epoch: 1,
+            originating_tx_id: 0,
+        },
+    );
+    let pending_anchor_err = handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(AppAnchorConfig {
+                id: "pending-slot".into(),
+                ..AppAnchorConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect_err("must reject anchor colliding with pending_apply_slots id");
+    assert!(format!("{pending_anchor_err:?}").contains("already exists"));
+
+    let removing_anchor_err = handle(
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(AppAnchorConfig {
+                id: "removing-slot".into(),
+                ..AppAnchorConfig::default()
+            }),
+        },
+        &mut inner,
+        &mut ctx,
+    )
+    .expect_err("must reject anchor colliding with pending_apply_removals id");
+    assert!(format!("{removing_anchor_err:?}").contains("already exists"));
 }

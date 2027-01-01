@@ -83,6 +83,8 @@ fn all_used_dock_ids(inner: &Inner) -> HashSet<String> {
             .iter()
             .map(|a| a.id.clone()),
     );
+    used.extend(inner.dock_runtime.pending_apply_slots.keys().cloned());
+    used.extend(inner.dock_runtime.pending_apply_removals.keys().cloned());
     used.extend(inner.dock_runtime.pending_apply_anchors.keys().cloned());
     used.extend(
         inner
