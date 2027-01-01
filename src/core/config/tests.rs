@@ -1222,3 +1222,152 @@ fn utf8_bom_future_schema_and_v3_backup_guards_hold() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dock_config_validate_remaps_relative_slots_on_anchor_slot_id_collision() {
+    let mut cfg = AppConfig::default();
+    cfg.schema_version = SCHEMA_VERSION;
+
+    // Anchor #1 collides with slot ID "dock-1"; Anchor #2 already owns "anchor-1";
+    // Anchor #3 is a duplicate of the colliding ID "dock-1".
+    cfg.dock.app_anchors.push(AppAnchorConfig {
+        id: "dock-1".into(),
+        name: "Colliding Anchor".into(),
+        mode: AppAnchorMode::Observe,
+        ..AppAnchorConfig::default()
+    });
+    cfg.dock.app_anchors.push(AppAnchorConfig {
+        id: "anchor-1".into(),
+        name: "Existing Anchor 1".into(),
+        mode: AppAnchorMode::Observe,
+        ..AppAnchorConfig::default()
+    });
+    cfg.dock.app_anchors.push(AppAnchorConfig {
+        id: "dock-1".into(),
+        name: "Duplicate Colliding Anchor".into(),
+        mode: AppAnchorMode::Observe,
+        ..AppAnchorConfig::default()
+    });
+
+    // Slot #1 owns "dock-1" (ScreenEdge), causing the cross-kind collision.
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "dock-1".into(),
+        name: "Edge Slot".into(),
+        ..DockSlotConfig::default()
+    });
+    // Slot #2 references the colliding anchor "dock-1".
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "dock-2".into(),
+        name: "Relative To Colliding".into(),
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "dock-1".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: crate::core::dock::DockSide::Right,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(320),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+    // Slot #3 references the colliding anchor with surrounding whitespace.
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "dock-3".into(),
+        name: "Relative With Whitespace".into(),
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "  dock-1  ".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: crate::core::dock::DockSide::Left,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(280),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+    // Slot #4 references existing "anchor-1" and must remain bound to "anchor-1".
+    cfg.dock.slots.push(DockSlotConfig {
+        id: "dock-4".into(),
+        name: "Relative To Anchor 1".into(),
+        placement: DockPlacement::Relative {
+            anchor: DockAnchorRef::App {
+                anchor_id: "anchor-1".into(),
+            },
+            geometry: RelativeGeometry::Edge {
+                side: crate::core::dock::DockSide::Bottom,
+                relation: EdgeRelation::Outside,
+                thickness: DockLength::Px(240),
+                span: EdgeSpan::Stretch,
+                alignment: EdgeAlignment::Center,
+                along_offset: DockOffset::Px(0),
+                gap: DockLength::Px(0),
+            },
+            destination: RelativeDestination::AnchorMonitor,
+            min_width_px: 120,
+            min_height_px: 120,
+            hide_with_target: false,
+            on_anchor_maximize: AnchorMaximizePolicy::YieldWhileMaximized,
+        },
+        ..DockSlotConfig::default()
+    });
+
+    // Before repair, strict validation rejects the cross-kind collision.
+    assert!(cfg.dock.validate_strict().is_err());
+
+    // Load-time repair renames the colliding anchor without stealing "anchor-1"
+    // and updates every relative slot referencing the renamed anchor.
+    cfg.validate();
+    assert_eq!(cfg.dock.app_anchors[0].id, "anchor-2");
+    assert_eq!(cfg.dock.app_anchors[1].id, "anchor-1");
+    assert_eq!(cfg.dock.app_anchors[2].id, "anchor-3");
+
+    let slot_anchor_id = |idx: usize| -> String {
+        match &cfg.dock.slots[idx].placement {
+            DockPlacement::Relative {
+                anchor: DockAnchorRef::App { anchor_id },
+                ..
+            } => anchor_id.clone(),
+            other => panic!("expected App relative placement, got {other:?}"),
+        }
+    };
+    assert_eq!(slot_anchor_id(1), "anchor-2");
+    assert_eq!(slot_anchor_id(2), "anchor-2");
+    assert_eq!(slot_anchor_id(3), "anchor-1");
+    assert!(
+        cfg.dock.validate_strict().is_ok(),
+        "repaired config must pass strict validation: {:?}",
+        cfg.dock.validate_strict()
+    );
+
+    // Idempotence: validating a second time must be a no-op.
+    let snapshot = cfg.dock.clone();
+    cfg.validate();
+    assert_eq!(cfg.dock, snapshot);
+
+    // Persisting and reloading the repaired config stays valid.
+    let json = serde_json::to_string_pretty(&cfg).unwrap();
+    let mut reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+    reloaded.validate();
+    assert_eq!(reloaded.dock, snapshot);
+    assert!(reloaded.dock.validate_strict().is_ok());
+}

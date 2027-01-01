@@ -659,10 +659,26 @@ impl DockConfig {
             slot.validate();
         }
 
+        // Reserve all slot IDs and existing non-empty anchor IDs so a renamed
+        // colliding/duplicate anchor never steals another existing anchor's ID.
+        let mut reserved_ids = seen.clone();
+        for anchor in &self.app_anchors {
+            let trimmed = anchor.id.trim();
+            if !trimmed.is_empty() {
+                reserved_ids.insert(trimmed.to_string());
+            }
+        }
+
         let mut seen_anchors = HashSet::with_capacity(self.app_anchors.len());
+        let mut renamed_anchors: HashMap<String, String> = HashMap::new();
         let mut next_anchor_seq = 1usize;
         for anchor in &mut self.app_anchors {
-            anchor.id = anchor.id.trim().to_string();
+            let original_id = anchor.id.trim().to_string();
+            anchor.id = original_id.clone();
+            let collided_with_slot = !original_id.is_empty()
+                && seen.contains(&original_id)
+                && !seen_anchors.contains(&original_id)
+                && !renamed_anchors.contains_key(&original_id);
             if anchor.id.is_empty()
                 || seen.contains(&anchor.id)
                 || !seen_anchors.insert(anchor.id.clone())
@@ -670,13 +686,32 @@ impl DockConfig {
                 loop {
                     let candidate = format!("anchor-{next_anchor_seq}");
                     next_anchor_seq += 1;
-                    if !seen.contains(&candidate) && seen_anchors.insert(candidate.clone()) {
+                    if !reserved_ids.contains(&candidate) && seen_anchors.insert(candidate.clone())
+                    {
+                        reserved_ids.insert(candidate.clone());
+                        if collided_with_slot {
+                            renamed_anchors.insert(original_id, candidate.clone());
+                        }
                         anchor.id = candidate;
                         break;
                     }
                 }
             }
             anchor.validate();
+        }
+
+        if !renamed_anchors.is_empty() {
+            for slot in &mut self.slots {
+                if let DockPlacement::Relative {
+                    anchor: DockAnchorRef::App { anchor_id },
+                    ..
+                } = &mut slot.placement
+                {
+                    if let Some(new_id) = renamed_anchors.get(anchor_id.trim()) {
+                        *anchor_id = new_id.clone();
+                    }
+                }
+            }
         }
     }
 
