@@ -1906,6 +1906,74 @@ impl Inner {
         }
     }
 
+    /// Shared partial-save helper for learned dock geometry/floating/relative
+    /// fields: patches `Saved` baseline first, updates `Applied` and matching
+    /// `Draft` slots, bumps `draft_rev` if `Draft` changed, and rolls back
+    /// `Applied`/`Draft`/`draft_rev` if disk persistence fails.
+    fn save_dock_slot_field_only(
+        &mut self,
+        slot_id: &str,
+        patch_saved: impl FnOnce(&mut crate::core::config::DockSlotConfig) -> bool,
+        patch_applied: impl FnOnce(&mut crate::core::config::DockSlotConfig),
+        patch_draft: impl FnOnce(
+            &mut crate::core::config::DockSlotConfig,
+            Option<&crate::core::config::DockSlotConfig>,
+        ) -> bool,
+    ) -> Result<DockGeometrySaveOutcome, String> {
+        let pre_applied = self.dock_runtime.applied_dock_slots.get(slot_id).cloned();
+        let pre_draft = self
+            .draft
+            .dock
+            .slots
+            .iter()
+            .find(|s| s.id == slot_id)
+            .cloned();
+        let pre_draft_rev = self.draft_rev();
+
+        let mut saved = self.saved_baseline_config()?;
+        let Some(saved_slot) = saved.dock.slots.iter_mut().find(|s| s.id == slot_id) else {
+            return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
+        };
+        if !patch_saved(saved_slot) {
+            return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
+        }
+
+        if let Some(applied_slot) = self.dock_runtime.applied_dock_slots.get_mut(slot_id) {
+            patch_applied(applied_slot);
+        }
+
+        let updated_draft = self
+            .draft
+            .dock
+            .slots
+            .iter_mut()
+            .find(|s| s.id == slot_id)
+            .is_some_and(|draft_slot| patch_draft(draft_slot, pre_applied.as_ref()));
+        if updated_draft {
+            self.bump_draft_rev();
+        }
+
+        if let Err(e) = self.persist_patched_saved(&saved) {
+            if let (Some(prev), Some(applied_slot)) = (
+                pre_applied,
+                self.dock_runtime.applied_dock_slots.get_mut(slot_id),
+            ) {
+                *applied_slot = prev;
+            }
+            if updated_draft {
+                if let (Some(prev), Some(draft_slot)) = (
+                    pre_draft,
+                    self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id),
+                ) {
+                    *draft_slot = prev;
+                }
+                self.draft_rev = pre_draft_rev;
+            }
+            return Err(e);
+        }
+        Ok(DockGeometrySaveOutcome::Saved)
+    }
+
     /// Persist ONLY the learned drag geometry for `slot_id`, preserving each
     /// config's (`Saved`, `Applied`, `Draft`) own `size_unit` (`Px` vs `Percent`)
     /// independently and never clobbering newer unsaved `Draft` edits (§7.2).
@@ -1915,85 +1983,36 @@ impl Inner {
         landed_px: i32,
         axis_extent_px: i32,
     ) -> Result<DockGeometrySaveOutcome, String> {
-        let pre_drag_applied = self.dock_runtime.applied_dock_slots.get(slot_id).cloned();
-        let pre_drag_draft_size = self
-            .draft
-            .dock
-            .slots
-            .iter()
-            .find(|s| s.id == slot_id)
-            .map(|s| s.size_value);
-        let pre_draft_rev = self.draft_rev();
-
-        // 1. Reconstruct Saved from baseline first (never saving full Draft) so
-        //    we never mutate Applied/Draft for unsaved slots or load errors.
-        let mut saved = self.saved_baseline_config()?;
-        let Some(saved_slot) = saved.dock.slots.iter_mut().find(|s| s.id == slot_id) else {
-            return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
-        };
-        saved_slot.size_value = crate::core::config::size_value_for_unit(
-            landed_px,
-            saved_slot.size_unit,
-            axis_extent_px,
-            saved_slot.min_size_px,
-            saved_slot.max_size_px,
-        );
-
-        // 2. Update Applied in Applied's own size_unit.
-        if let Some(applied_slot) = self.dock_runtime.applied_dock_slots.get_mut(slot_id) {
-            applied_slot.size_value = crate::core::config::size_value_for_unit(
+        let apply_size = |slot: &mut crate::core::config::DockSlotConfig| {
+            slot.size_value = crate::core::config::size_value_for_unit(
                 landed_px,
-                applied_slot.size_unit,
+                slot.size_unit,
                 axis_extent_px,
-                applied_slot.min_size_px,
-                applied_slot.max_size_px,
+                slot.min_size_px,
+                slot.max_size_px,
             );
-        }
-
-        // 3. Update Draft ONLY if Draft's side/unit/size still matches pre-drag Applied
-        //    (preserving any newer unsaved Draft edits untouched).
-        let mut updated_draft = false;
-        if let Some(draft_slot) = self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id) {
-            let matches_pre_drag = pre_drag_applied.as_ref().is_some_and(|pre| {
-                draft_slot.side == pre.side
-                    && draft_slot.size_unit == pre.size_unit
-                    && (draft_slot.size_value - pre.size_value).abs() < 0.05
-            });
-            if matches_pre_drag {
-                draft_slot.size_value = crate::core::config::size_value_for_unit(
-                    landed_px,
-                    draft_slot.size_unit,
-                    axis_extent_px,
-                    draft_slot.min_size_px,
-                    draft_slot.max_size_px,
-                );
-                updated_draft = true;
-            }
-        }
-        if updated_draft {
-            self.bump_draft_rev();
-        }
-
-        // 4. Persist Saved baseline; roll back Applied/Draft if disk write fails.
-        if let Err(e) = self.persist_patched_saved(&saved) {
-            if let (Some(pre), Some(applied_slot)) = (
-                pre_drag_applied.as_ref(),
-                self.dock_runtime.applied_dock_slots.get_mut(slot_id),
-            ) {
-                applied_slot.size_value = pre.size_value;
-            }
-            if updated_draft {
-                if let (Some(prev), Some(draft_slot)) = (
-                    pre_drag_draft_size,
-                    self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id),
-                ) {
-                    draft_slot.size_value = prev;
+        };
+        self.save_dock_slot_field_only(
+            slot_id,
+            |saved_slot| {
+                apply_size(saved_slot);
+                true
+            },
+            apply_size,
+            |draft_slot, pre_applied| {
+                let matches_pre_drag = pre_applied.is_some_and(|pre| {
+                    draft_slot.side == pre.side
+                        && draft_slot.size_unit == pre.size_unit
+                        && (draft_slot.size_value - pre.size_value).abs() < 0.05
+                });
+                if matches_pre_drag {
+                    apply_size(draft_slot);
+                    true
+                } else {
+                    false
                 }
-                self.draft_rev = pre_draft_rev;
-            }
-            return Err(e);
-        }
-        Ok(DockGeometrySaveOutcome::Saved)
+            },
+        )
     }
 
     /// Persist ONLY the learned floating rect for `slot_id` when
@@ -2005,65 +2024,34 @@ impl Inner {
         slot_id: &str,
         floating_rect: crate::core::engine_core::Rect,
     ) -> Result<DockGeometrySaveOutcome, String> {
-        let dto = RectDto::from(&floating_rect);
-        let pre_applied = self
-            .dock_runtime
-            .applied_dock_slots
-            .get(slot_id)
-            .and_then(|s| s.saved_floating_rect);
-        let pre_draft_rect = self
-            .draft
-            .dock
-            .slots
-            .iter()
-            .find(|s| s.id == slot_id)
-            .and_then(|s| s.saved_floating_rect);
-        let pre_draft_rev = self.draft_rev();
-
         if let Some(applied_slot) = self.dock_runtime.applied_dock_slots.get(slot_id) {
             if !applied_slot.remember_floating_rect {
                 return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
             }
         }
-
-        let mut saved = self.saved_baseline_config()?;
-        let Some(saved_slot) = saved.dock.slots.iter_mut().find(|s| s.id == slot_id) else {
-            return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
-        };
-        if !saved_slot.remember_floating_rect {
-            return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
-        }
-        saved_slot.saved_floating_rect = Some(dto);
-
-        if let Some(applied_slot) = self.dock_runtime.applied_dock_slots.get_mut(slot_id) {
-            applied_slot.saved_floating_rect = Some(dto);
-        }
-
-        let mut updated_draft = false;
-        if let Some(draft_slot) = self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id) {
-            if draft_slot.remember_floating_rect && draft_slot.saved_floating_rect == pre_applied {
-                draft_slot.saved_floating_rect = Some(dto);
-                updated_draft = true;
-            }
-        }
-        if updated_draft {
-            self.bump_draft_rev();
-        }
-
-        if let Err(e) = self.persist_patched_saved(&saved) {
-            if let Some(applied_slot) = self.dock_runtime.applied_dock_slots.get_mut(slot_id) {
-                applied_slot.saved_floating_rect = pre_applied;
-            }
-            if updated_draft {
-                if let Some(draft_slot) = self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id)
-                {
-                    draft_slot.saved_floating_rect = pre_draft_rect;
+        let dto = RectDto::from(&floating_rect);
+        self.save_dock_slot_field_only(
+            slot_id,
+            |saved_slot| {
+                if !saved_slot.remember_floating_rect {
+                    return false;
                 }
-                self.draft_rev = pre_draft_rev;
-            }
-            return Err(e);
-        }
-        Ok(DockGeometrySaveOutcome::Saved)
+                saved_slot.saved_floating_rect = Some(dto);
+                true
+            },
+            |applied_slot| {
+                applied_slot.saved_floating_rect = Some(dto);
+            },
+            |draft_slot, pre_applied| {
+                let pre_rect = pre_applied.and_then(|s| s.saved_floating_rect);
+                if draft_slot.remember_floating_rect && draft_slot.saved_floating_rect == pre_rect {
+                    draft_slot.saved_floating_rect = Some(dto);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
     }
 
     /// Persist ONLY the learned `RelativeGeometry` for a Stage 2 `Relative` slot,
@@ -2074,86 +2062,41 @@ impl Inner {
         slot_id: &str,
         learned: crate::core::config::RelativeGeometry,
     ) -> Result<DockGeometrySaveOutcome, String> {
-        let pre_applied_placement = self
-            .dock_runtime
-            .applied_dock_slots
-            .get(slot_id)
-            .map(|s| s.placement.clone());
-        let pre_draft_placement = self
-            .draft
-            .dock
-            .slots
-            .iter()
-            .find(|s| s.id == slot_id)
-            .map(|s| s.placement.clone());
-        let pre_draft_rev = self.draft_rev();
-
-        // 1. Reconstruct Saved baseline first so we never mutate Applied/Draft for unsaved slots.
-        let mut saved = self.saved_baseline_config()?;
-        let Some(saved_slot) = saved.dock.slots.iter_mut().find(|s| s.id == slot_id) else {
-            return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
-        };
-        match &mut saved_slot.placement {
-            crate::core::config::DockPlacement::Relative {
-                ref mut geometry, ..
-            } => {
-                *geometry = learned;
-            }
-            crate::core::config::DockPlacement::ScreenEdge => {
-                return Ok(DockGeometrySaveOutcome::SkippedUnsavedSlot);
-            }
-        }
-
-        // 2. Update Applied geometry.
-        if let Some(applied_slot) = self.dock_runtime.applied_dock_slots.get_mut(slot_id) {
-            if let crate::core::config::DockPlacement::Relative {
-                ref mut geometry, ..
-            } = applied_slot.placement
-            {
-                *geometry = learned;
-            }
-        }
-
-        // 3. Update Draft ONLY if Draft's placement still matches pre-drag Applied
-        //    (preserving any newer unsaved Draft edits untouched).
-        let mut updated_draft = false;
-        if let Some(pre_applied) = pre_applied_placement.as_ref() {
-            if let Some(draft_slot) = self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id) {
-                if &draft_slot.placement == pre_applied {
+        self.save_dock_slot_field_only(
+            slot_id,
+            |saved_slot| match &mut saved_slot.placement {
+                crate::core::config::DockPlacement::Relative {
+                    ref mut geometry, ..
+                } => {
+                    *geometry = learned;
+                    true
+                }
+                crate::core::config::DockPlacement::ScreenEdge => false,
+            },
+            |applied_slot| {
+                if let crate::core::config::DockPlacement::Relative {
+                    ref mut geometry, ..
+                } = applied_slot.placement
+                {
+                    *geometry = learned;
+                }
+            },
+            |draft_slot, pre_applied| {
+                let Some(pre) = pre_applied else {
+                    return false;
+                };
+                if draft_slot.placement == pre.placement {
                     if let crate::core::config::DockPlacement::Relative {
                         ref mut geometry, ..
                     } = draft_slot.placement
                     {
                         *geometry = learned;
-                        updated_draft = true;
+                        return true;
                     }
                 }
-            }
-        }
-        if updated_draft {
-            self.bump_draft_rev();
-        }
-
-        // 4. Persist Saved baseline; roll back Applied/Draft if disk write fails.
-        if let Err(e) = self.persist_patched_saved(&saved) {
-            if let (Some(prev), Some(applied_slot)) = (
-                pre_applied_placement,
-                self.dock_runtime.applied_dock_slots.get_mut(slot_id),
-            ) {
-                applied_slot.placement = prev;
-            }
-            if updated_draft {
-                if let (Some(prev), Some(draft_slot)) = (
-                    pre_draft_placement,
-                    self.draft.dock.slots.iter_mut().find(|s| s.id == slot_id),
-                ) {
-                    draft_slot.placement = prev;
-                }
-                self.draft_rev = pre_draft_rev;
-            }
-            return Err(e);
-        }
-        Ok(DockGeometrySaveOutcome::Saved)
+                false
+            },
+        )
     }
 
     /// Build the full `GET /api/state` snapshot. `work_area`, the shared

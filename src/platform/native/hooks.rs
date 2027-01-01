@@ -869,8 +869,7 @@ impl NativeLoop {
     /// Reconcile `EVENT_OBJECT_SHOW` hook lifetime against
     /// `self.auto_snap_enabled || self.dock_producer.watching_show`.
     /// When transitioning uninstalled → installed while `watching_show == true`,
-    /// bumps out-of-band `show_hook_installed_gen` and triggers
-    /// `DockReconcile(startup_hook_ready)`.
+    /// triggers `DockReconcile(startup_hook_ready)`.
     pub(super) fn reconcile_show_hook(&mut self, watching_show_newly_enabled: bool) {
         let want_show = self.auto_snap_enabled || self.dock_producer.watching_show;
         let was_installed = !self.show_hook.0.is_null();

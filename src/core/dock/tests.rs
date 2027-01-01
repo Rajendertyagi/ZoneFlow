@@ -121,28 +121,16 @@ fn ownership_registry_protects_docked_and_managed_targets() {
     reg.mark_synced();
     assert!(!reg.is_dirty());
 
-    reg.commit_slot("slot_a");
     assert_eq!(
         reg.owner(100),
         WindowOwner::Docked {
             slot_id: "slot_a".to_string(),
-            tentative: false,
         }
     );
-    // Typed separation: committing Slot("slot_a") does NOT commit AnchorGroup("slot_a").
     assert_eq!(
         reg.owner(200),
         WindowOwner::ManagedTarget {
             anchor_id: "slot_a".to_string(),
-            tentative: true,
-        }
-    );
-    reg.commit_anchor("slot_a");
-    assert_eq!(
-        reg.owner(200),
-        WindowOwner::ManagedTarget {
-            anchor_id: "slot_a".to_string(),
-            tentative: false,
         }
     );
 
@@ -1503,13 +1491,10 @@ fn ownership_registry_typed_owner_keys_and_atomic_group_claim() {
         .claim_tentative_owner(100, DockOwnerKey::AnchorGroup("g1".into()))
         .is_err());
 
-    reg.commit_owner(&DockOwnerKey::Slot("s1".into()));
-    reg.commit_anchor("g1");
     assert_eq!(
         reg.owner(200),
         WindowOwner::ManagedTarget {
             anchor_id: "g1".into(),
-            tentative: false,
         }
     );
 
@@ -1904,33 +1889,4 @@ fn zero_sized_restore_follow_quarantine_and_resume_enforce_visibility() {
         interval,
     );
     assert_eq!(o2, PendingMoveOutcome::Wait);
-}
-
-#[test]
-fn reclaiming_committed_owner_preserves_tentative_false() {
-    let mut reg = DockOwnershipRegistry::new();
-    let slot_key = DockOwnerKey::Slot("s1".into());
-    let anchor_key = DockOwnerKey::AnchorGroup("a1".into());
-
-    reg.claim_tentative_owner(100, slot_key.clone()).unwrap();
-    reg.commit_owner(&slot_key);
-    reg.claim_tentative_owner(100, slot_key.clone()).unwrap();
-    assert_eq!(
-        reg.owner(100),
-        WindowOwner::Docked {
-            slot_id: "s1".into(),
-            tentative: false,
-        }
-    );
-
-    reg.claim_tentative_owner(200, anchor_key.clone()).unwrap();
-    reg.commit_owner(&anchor_key);
-    reg.claim_tentative_owner(200, anchor_key.clone()).unwrap();
-    assert_eq!(
-        reg.owner(200),
-        WindowOwner::ManagedTarget {
-            anchor_id: "a1".into(),
-            tentative: false,
-        }
-    );
 }

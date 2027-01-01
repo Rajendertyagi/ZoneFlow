@@ -1249,7 +1249,6 @@ fn dock_protected_window_is_skipped_by_auto_snap_move_and_restore_unsnap() {
         .dock_ownership
         .claim_tentative(hwnd, "slot-1", false)
         .unwrap();
-    inner.dock_ownership.commit_slot("slot-1");
     inner.unsnap_cache.insert_first_seen(
         hwnd,
         windows::Win32::Foundation::RECT {

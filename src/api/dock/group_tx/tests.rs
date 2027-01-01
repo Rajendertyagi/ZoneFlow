@@ -1302,7 +1302,6 @@ fn rollback_uses_observed_origin_reverts_occupancy_and_releases_tentative_claims
 
     own.claim_tentative_owner(901, DockOwnerKey::AnchorGroup("ide".into()))
         .unwrap();
-    own.commit_owner(&DockOwnerKey::AnchorGroup("ide".into()));
 
     let pre_target = rect(0, 0, 1200, 900);
     let new_target = rect(300, 0, 900, 900);
@@ -2909,9 +2908,6 @@ fn relative_target_change_restores_previous_window_before_rebinding() {
         .dock_ownership
         .claim_tentative_owner(8801, DockOwnerKey::Slot("comp_swap".into()))
         .unwrap();
-    inner
-        .dock_ownership
-        .commit_owner(&DockOwnerKey::Slot("comp_swap".into()));
     inner.dock_runtime.relative_bindings.insert(
         "comp_swap".into(),
         RelativeBinding {
@@ -3318,15 +3314,9 @@ fn m3a_reaudit_p1_makeroom_hidden_minimized_unverifiable_companion_does_not_rest
     let _ = inner
         .dock_ownership
         .claim_tentative(anc_id.hwnd, "anc_mr", true);
-    inner
-        .dock_ownership
-        .commit_owner(&DockOwnerKey::AnchorGroup("anc_mr".into()));
     let _ = inner
         .dock_ownership
         .claim_tentative(comp_id.hwnd, "comp_mr", false);
-    inner
-        .dock_ownership
-        .commit_owner(&DockOwnerKey::Slot("comp_mr".into()));
 
     let resolve_anchor = |_: &AppAnchorConfig| {
         Some(ResolvedRelativeWindow {

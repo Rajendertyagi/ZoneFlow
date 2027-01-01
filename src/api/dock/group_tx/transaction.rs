@@ -995,8 +995,6 @@ impl ActiveGroupTransaction {
                     // atomically promote ownership, live bindings, committed occupancy, and
                     // pending Apply configs (including `Observe` anchors).
                     for p in &self.participants {
-                        ownership.commit_owner(&p.role.owner_key());
-
                         runtime.relative_bindings.insert(
                             p.id.clone(),
                             RelativeBinding {

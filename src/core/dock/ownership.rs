@@ -30,8 +30,8 @@ impl DockOwnerKey {
 pub enum WindowOwner {
     Unmanaged,
     Tiled,
-    Docked { slot_id: String, tentative: bool },
-    ManagedTarget { anchor_id: String, tentative: bool },
+    Docked { slot_id: String },
+    ManagedTarget { anchor_id: String },
 }
 
 impl WindowOwner {
@@ -153,32 +153,9 @@ impl DockOwnershipRegistry {
     /// is already owned in a different role (`Docked` vs `ManagedTarget`).
     pub fn claim_tentative_owner(&mut self, hwnd: isize, key: DockOwnerKey) -> Result<(), String> {
         self.check_claim_conflict(hwnd, &key)?;
-        let preserve_tentative = match (self.owners.get(&hwnd), &key) {
-            (
-                Some(WindowOwner::Docked {
-                    slot_id, tentative, ..
-                }),
-                DockOwnerKey::Slot(req_slot),
-            ) if slot_id == req_slot => *tentative,
-            (
-                Some(WindowOwner::ManagedTarget {
-                    anchor_id,
-                    tentative,
-                    ..
-                }),
-                DockOwnerKey::AnchorGroup(req_anchor),
-            ) if anchor_id == req_anchor => *tentative,
-            _ => true,
-        };
         let owner = match key {
-            DockOwnerKey::Slot(slot_id) => WindowOwner::Docked {
-                slot_id,
-                tentative: preserve_tentative,
-            },
-            DockOwnerKey::AnchorGroup(anchor_id) => WindowOwner::ManagedTarget {
-                anchor_id,
-                tentative: preserve_tentative,
-            },
+            DockOwnerKey::Slot(slot_id) => WindowOwner::Docked { slot_id },
+            DockOwnerKey::AnchorGroup(anchor_id) => WindowOwner::ManagedTarget { anchor_id },
         };
         self.owners.insert(hwnd, owner);
         if self.protected_cache.insert(hwnd) {
@@ -221,39 +198,6 @@ impl DockOwnershipRegistry {
             DockOwnerKey::Slot(id.to_string())
         };
         self.claim_tentative_owner(hwnd, key)
-    }
-
-    /// Commit all tentative claims belonging to `owner`.
-    pub fn commit_owner(&mut self, owner_key: &DockOwnerKey) {
-        for owner in self.owners.values_mut() {
-            match (owner, owner_key) {
-                (WindowOwner::Docked { slot_id, tentative }, DockOwnerKey::Slot(id))
-                    if slot_id == id =>
-                {
-                    *tentative = false;
-                }
-                (
-                    WindowOwner::ManagedTarget {
-                        anchor_id,
-                        tentative,
-                    },
-                    DockOwnerKey::AnchorGroup(id),
-                ) if anchor_id == id => {
-                    *tentative = false;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Commit all tentative companion claims belonging to `slot_id`.
-    pub fn commit_slot(&mut self, slot_id: &str) {
-        self.commit_owner(&DockOwnerKey::Slot(slot_id.to_string()));
-    }
-
-    /// Commit all tentative `MakeRoom` target claims belonging to `anchor_id`.
-    pub fn commit_anchor(&mut self, anchor_id: &str) {
-        self.commit_owner(&DockOwnerKey::AnchorGroup(anchor_id.to_string()));
     }
 
     /// Release all ownership entries belonging to `owner_key`.

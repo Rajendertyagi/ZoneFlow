@@ -8274,9 +8274,6 @@ mod tests {
             .dock_ownership
             .claim_tentative_owner(9101, DockOwnerKey::Slot("comp_swap".into()))
             .unwrap();
-        inner
-            .dock_ownership
-            .commit_owner(&DockOwnerKey::Slot("comp_swap".into()));
         inner.dock_runtime.relative_bindings.insert(
             "comp_swap".into(),
             RelativeBinding {
@@ -8965,9 +8962,6 @@ mod tests {
             .dock_ownership
             .claim_tentative_owner(9301, DockOwnerKey::Slot("comp_res".into()))
             .unwrap();
-        inner
-            .dock_ownership
-            .commit_owner(&DockOwnerKey::Slot("comp_res".into()));
         inner.dock_runtime.relative_bindings.insert(
             "comp_res".into(),
             RelativeBinding {

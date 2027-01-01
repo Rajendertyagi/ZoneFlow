@@ -964,7 +964,6 @@ fn effective_work_area_and_dock_ownership_foundation() {
         .dock_ownership
         .claim_tentative(202, "right-1", true)
         .is_ok());
-    s.dock_ownership.commit_slot("right-1");
     let protected = s.dock_protected_hwnds();
     assert!(protected.contains(&101));
     assert!(protected.contains(&202));
