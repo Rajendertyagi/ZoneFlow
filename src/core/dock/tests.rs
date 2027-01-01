@@ -1743,3 +1743,92 @@ fn clear_suspended_if_gone_rejects_mismatched_identity_epoch() {
     assert!(q.clear_suspended_if_gone(55, 2));
     assert!(!q.is_suspended_pending_verify(55));
 }
+
+#[test]
+fn resume_suspended_clear_topmost_settles_even_if_window_moved_while_asleep() {
+    let t0 = Instant::now();
+    let old_rect = Rect {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 800,
+    };
+    let moved_rect = Rect {
+        x: 640,
+        y: 120,
+        w: 520,
+        h: 700,
+    };
+    let mut q = PendingMoveQueue::new();
+    let mv = PendingMove::new(1, 77, old_rect, old_rect, old_rect, t0, 3)
+        .with_kind(MoveKind::ClearTopmost)
+        .with_expected_state(None, None, Some(false));
+    assert!(q.enqueue(mv).is_some());
+    assert!(q.suspend_active_for_verify(77, 1));
+
+    // Still topmost after wake -> must NOT settle yet (extends observation).
+    let ext = q.resume_suspended_move(
+        77,
+        ObservedWindowState::new(moved_rect, false, false, true),
+        t0 + Duration::from_secs(1),
+    );
+    assert_eq!(
+        ext,
+        SuspendedResumeOutcome::ExtendedObservation { tx_id: 1 }
+    );
+
+    // Suspend again; now topmost is cleared even though window moved while asleep -> AlreadySettled.
+    assert!(q.suspend_active_for_verify(77, 1));
+    let settled = q.resume_suspended_move(
+        77,
+        ObservedWindowState::new(moved_rect, false, false, false),
+        t0 + Duration::from_secs(2),
+    );
+    assert_eq!(
+        settled,
+        SuspendedResumeOutcome::AlreadySettled {
+            tx_id: 1,
+            promoted: None,
+        }
+    );
+    assert!(!q.is_suspended_pending_verify(77));
+    assert!(!q.is_quarantined(77));
+}
+
+#[test]
+fn group_rollback_retries_when_expected_show_state_not_yet_restored() {
+    let t0 = Instant::now();
+    let rect = Rect {
+        x: 100,
+        y: 100,
+        w: 600,
+        h: 400,
+    };
+    let interval = Duration::from_millis(25);
+
+    // Maximized rollback: attempt 1 did not maximize yet -> Retry.
+    let mut max_mv = PendingMove::new(10, 88, rect, rect, rect, t0, 3)
+        .with_kind(MoveKind::GroupRollback)
+        .with_expected_state(Some(true), Some(false), Some(false));
+    let outcome_max = max_mv.evaluate_verify(
+        10,
+        t0 + Duration::from_millis(50),
+        ObservedWindowState::new(rect, false, false, false),
+        interval,
+    );
+    assert_eq!(outcome_max, PendingMoveOutcome::Retry { next_outer: rect });
+    assert_eq!(max_mv.attempt, 2);
+
+    // Minimized rollback: attempt 1 did not minimize yet -> Retry.
+    let mut min_mv = PendingMove::new(11, 89, rect, rect, rect, t0, 3)
+        .with_kind(MoveKind::GroupRollback)
+        .with_expected_state(Some(false), Some(true), Some(false));
+    let outcome_min = min_mv.evaluate_verify(
+        11,
+        t0 + Duration::from_millis(50),
+        ObservedWindowState::new(rect, false, false, false),
+        interval,
+    );
+    assert_eq!(outcome_min, PendingMoveOutcome::Retry { next_outer: rect });
+    assert_eq!(min_mv.attempt, 2);
+}

@@ -16,7 +16,10 @@ fn main() {
             // Apply only to non-GUI binary targets: `gpui.lib` already embeds a
             // MANIFEST resource (ID 24/1/1033), so adding `/MANIFEST:EMBED` under
             // `--features gui` / `gui-test` causes a duplicate-resource link error.
-            // GUI builds still verify/ensure PMv2 at startup via `dpi.rs`.
+            // Because the shipped `screenlayout` binary has `required-features = ["gui"]`,
+            // it does not embed `assets/screenlayout.manifest`; instead,
+            // `src/bin/screenlayout.rs` calls `ensure_per_monitor_v2_awareness()` at
+            // startup before creating any windows or spawning worker/native/GPUI threads.
             println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
             println!(
                 "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",

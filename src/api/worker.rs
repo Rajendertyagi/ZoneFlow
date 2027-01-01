@@ -103,6 +103,13 @@ trait DockWorkerOps {
         kind: crate::core::dock::MoveKind,
         original_state: Option<&crate::platform::win32::OriginalWindowState>,
     );
+    fn retry_group_rollback_show_state(
+        &mut self,
+        _hwnd: isize,
+        _expected_zoomed: Option<bool>,
+        _expected_iconic: Option<bool>,
+    ) {
+    }
     fn run_deferred_tiling(
         &mut self,
         inner: &mut Inner,
@@ -181,6 +188,21 @@ trait DockWorkerOps {
     }
 }
 
+/// Select the Win32 `ShowWindowAsync` command needed to restore a `GroupRollback`
+/// participant's pre-transaction minimized/maximized state without activating minimized windows.
+fn group_rollback_show_cmd(
+    expected_zoomed: Option<bool>,
+    expected_iconic: Option<bool>,
+) -> Option<windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD> {
+    if expected_zoomed == Some(true) {
+        Some(windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED)
+    } else if expected_iconic == Some(true) {
+        Some(windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE)
+    } else {
+        None
+    }
+}
+
 struct ProdDockWorkerOps;
 
 impl DockWorkerOps for ProdDockWorkerOps {
@@ -252,17 +274,21 @@ impl DockWorkerOps for ProdDockWorkerOps {
         let _ =
             crate::platform::win32::place_window_once(h, mv.last_outer, mv.expected_topmost, true);
         if mv.kind == crate::core::dock::MoveKind::GroupRollback {
-            if mv.expected_zoomed == Some(true) {
-                let _ = crate::platform::win32::show_window_async(
-                    h,
-                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
-                );
-            } else if mv.expected_iconic == Some(true) {
-                let _ = crate::platform::win32::show_window_async(
-                    h,
-                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE,
-                );
+            if let Some(cmd) = group_rollback_show_cmd(mv.expected_zoomed, mv.expected_iconic) {
+                let _ = crate::platform::win32::show_window_async(h, cmd);
             }
+        }
+    }
+
+    fn retry_group_rollback_show_state(
+        &mut self,
+        hwnd: isize,
+        expected_zoomed: Option<bool>,
+        expected_iconic: Option<bool>,
+    ) {
+        if let Some(cmd) = group_rollback_show_cmd(expected_zoomed, expected_iconic) {
+            let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+            let _ = crate::platform::win32::show_window_async(h, cmd);
         }
     }
 
@@ -1012,12 +1038,26 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
             DockDispatchAction::RetryMove {
                 hwnd, next_outer, ..
             } => {
-                let (topmost, kind, identity_epoch) = inner
+                let (topmost, kind, identity_epoch, expected_zoomed, expected_iconic) = inner
                     .dock_runtime
                     .queue
                     .active(hwnd)
-                    .map(|m| (m.expected_topmost, m.kind, m.identity_epoch))
-                    .unwrap_or((None, crate::core::dock::MoveKind::AttachOrRelayout, 0));
+                    .map(|m| {
+                        (
+                            m.expected_topmost,
+                            m.kind,
+                            m.identity_epoch,
+                            m.expected_zoomed,
+                            m.expected_iconic,
+                        )
+                    })
+                    .unwrap_or((
+                        None,
+                        crate::core::dock::MoveKind::AttachOrRelayout,
+                        0,
+                        None,
+                        None,
+                    ));
                 let orig = if kind.is_group_rollback() {
                     None
                 } else {
@@ -1027,6 +1067,9 @@ fn run_dock_verification_tick_with<O: DockWorkerOps>(
                         .copied()
                 };
                 ops.retry_move(hwnd, next_outer, topmost, kind, orig.as_ref());
+                if kind == crate::core::dock::MoveKind::GroupRollback {
+                    ops.retry_group_rollback_show_state(hwnd, expected_zoomed, expected_iconic);
+                }
             }
             DockDispatchAction::MoveSettled {
                 slot_id: _,
@@ -10970,5 +11013,189 @@ mod tests {
             ops.launched_slots.is_empty(),
             "suppressed/released Relative slot must NEVER be auto-launched"
         );
+    }
+
+    #[test]
+    fn group_rollback_retry_repeats_show_state_for_minimized_and_maximized_windows() {
+        use crate::core::config::AppConfig;
+        use crate::core::dock::{MoveKind, ObservedWindowState, PendingMove};
+        use crate::core::engine_core::Rect;
+        use crate::platform::win32::{IdentityVerification, OriginalWindowState, WindowIdentity};
+        use std::collections::HashMap;
+        use std::sync::OnceLock;
+        use std::time::Duration;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE};
+
+        // Verify the Win32 command helper preserves non-activating minimize and maximized restore.
+        assert_eq!(
+            group_rollback_show_cmd(Some(true), Some(false)),
+            Some(SW_SHOWMAXIMIZED)
+        );
+        assert_eq!(
+            group_rollback_show_cmd(Some(false), Some(true)),
+            Some(SW_SHOWMINNOACTIVE)
+        );
+        assert_eq!(group_rollback_show_cmd(Some(false), Some(false)), None);
+
+        struct RollbackRetryOps {
+            observed: HashMap<isize, ObservedWindowState>,
+            retry_moves: Vec<(isize, Rect, MoveKind)>,
+            retry_show_states: Vec<(isize, Option<bool>, Option<bool>)>,
+        }
+
+        impl DockWorkerOps for RollbackRetryOps {
+            fn observe(&self, hwnd: isize) -> Option<ObservedWindowState> {
+                self.observed.get(&hwnd).copied()
+            }
+            fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+                IdentityVerification::Match
+            }
+            fn dispatch_move(
+                &mut self,
+                _mv: &PendingMove,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+            }
+            fn retry_move(
+                &mut self,
+                hwnd: isize,
+                next_outer: Rect,
+                _topmost: Option<bool>,
+                kind: MoveKind,
+                _original_state: Option<&OriginalWindowState>,
+            ) {
+                self.retry_moves.push((hwnd, next_outer, kind));
+            }
+            fn retry_group_rollback_show_state(
+                &mut self,
+                hwnd: isize,
+                expected_zoomed: Option<bool>,
+                expected_iconic: Option<bool>,
+            ) {
+                self.retry_show_states
+                    .push((hwnd, expected_zoomed, expected_iconic));
+                if let Some(obs) = self.observed.get_mut(&hwnd) {
+                    if expected_zoomed == Some(true) {
+                        obs.is_zoomed = true;
+                        obs.is_iconic = false;
+                    } else if expected_iconic == Some(true) {
+                        obs.is_iconic = true;
+                        obs.is_zoomed = false;
+                    }
+                }
+            }
+            fn run_deferred_tiling(
+                &mut self,
+                _inner: &mut Inner,
+                _notifier: &NativeNotifier,
+                _op: crate::api::dock::DeferredTilingOp,
+                _area: Rect,
+            ) {
+            }
+        }
+
+        let rect = Rect {
+            x: 100,
+            y: 100,
+            w: 600,
+            h: 400,
+        };
+        let t0 = Instant::now();
+        let mut inner = Inner::new(AppConfig::default());
+        let queue = Arc::new(NativeQueue::new());
+        let hwnd_lock = Arc::new(OnceLock::new());
+        let notifier = Arc::new(NativeNotifier::new(queue.clone(), hwnd_lock.clone()));
+        let shutdown = ShutdownHandle::new(
+            queue,
+            SharedEvent::new_test(),
+            hwnd_lock,
+            tokio::sync::watch::Sender::new(false),
+        );
+        let (sse_tx, _sse_rx) = broadcast::channel::<String>(16);
+        let mut last_zones = Vec::new();
+
+        for &(hwnd, slot_id, exp_zoomed, exp_iconic) in &[
+            (9851_isize, "rb_max", true, false),
+            (9852_isize, "rb_min", false, true),
+        ] {
+            let ep = inner.dock_runtime.next_identity_epoch();
+            inner.dock_runtime.record_transaction_identity(
+                hwnd,
+                ep,
+                slot_id.into(),
+                WindowIdentity {
+                    hwnd,
+                    pid: hwnd as u32,
+                    process_creation_time: 100,
+                    exe_path_normalized: format!("{slot_id}.exe"),
+                    class_name: "TestWnd".into(),
+                },
+            );
+            let tx_id = inner.dock_runtime.next_tx_id();
+            let mv = PendingMove::new(tx_id, hwnd, rect, rect, rect, t0, 3)
+                .with_kind(MoveKind::GroupRollback)
+                .with_expected_state(Some(exp_zoomed), Some(exp_iconic), Some(false))
+                .with_identity_epoch(ep);
+            assert!(inner.dock_runtime.queue.enqueue(mv).is_some());
+        }
+
+        // Attempt 1 did NOT restore minimized/maximized state yet (both still normal).
+        let mut ops = RollbackRetryOps {
+            observed: HashMap::from([
+                (9851, ObservedWindowState::new(rect, false, false, false)),
+                (9852, ObservedWindowState::new(rect, false, false, false)),
+            ]),
+            retry_moves: Vec::new(),
+            retry_show_states: Vec::new(),
+        };
+
+        // Tick 1: both emit RetryMove -> both retry_move AND retry_group_rollback_show_state run.
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(50),
+            &mut ops,
+        );
+        assert!(ops
+            .retry_moves
+            .iter()
+            .any(|&(h, r, k)| h == 9851 && r == rect && k == MoveKind::GroupRollback));
+        assert!(ops
+            .retry_moves
+            .iter()
+            .any(|&(h, r, k)| h == 9852 && r == rect && k == MoveKind::GroupRollback));
+        assert!(ops
+            .retry_show_states
+            .contains(&(9851, Some(true), Some(false))));
+        assert!(ops
+            .retry_show_states
+            .contains(&(9852, Some(false), Some(true))));
+
+        // Ticks 2 & 3: with show-state now restored by the retry, both settle cleanly.
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(90),
+            &mut ops,
+        );
+        run_dock_verification_tick_with(
+            &mut inner,
+            &notifier,
+            &shutdown,
+            &sse_tx,
+            &mut last_zones,
+            t0 + Duration::from_millis(130),
+            &mut ops,
+        );
+        assert!(inner.dock_runtime.queue.active(9851).is_none());
+        assert!(inner.dock_runtime.queue.active(9852).is_none());
+        assert!(!inner.dock_runtime.queue.is_quarantined(9851));
+        assert!(!inner.dock_runtime.queue.is_quarantined(9852));
     }
 }

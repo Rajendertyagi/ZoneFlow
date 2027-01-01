@@ -1087,6 +1087,7 @@ fn visibility_follow_token_lifecycle_cancelling_minimize_and_manual_override() {
     let restore_tx = match on_companion_visibility_winevent(
         &mut rt,
         "c1",
+        Some("a1"),
         701,
         1,
         ObservedWindowState::new(iconic_rect, false, true, false),
@@ -1165,6 +1166,7 @@ fn visibility_follow_token_lifecycle_cancelling_minimize_and_manual_override() {
         on_companion_visibility_winevent(
             &mut rt,
             "c1",
+            Some("a1"),
             701,
             1,
             ObservedWindowState::new(visible_rect, false, false, false),
@@ -1175,6 +1177,52 @@ fn visibility_follow_token_lifecycle_cancelling_minimize_and_manual_override() {
         VisibilityFollowAction::Cleared
     );
     assert_eq!(rt.manual_visibility_overrides.get("c1"), Some(&3));
+}
+
+#[test]
+fn manual_companion_minimize_records_anchor_visibility_gen_and_blocks_minimize_follow() {
+    let t0 = Instant::now();
+    let mut rt = DockRuntime::new();
+    let visible_rect = rect(700, 0, 300, 800);
+    let iconic_rect = rect(-32000, -32000, 160, 28);
+
+    // Anchor visibility generation is keyed by anchor_id ("anchor_ide"), NOT slot_id ("slot_term").
+    rt.anchor_visibility_gens.insert("anchor_ide".into(), 5);
+
+    let act = on_companion_visibility_winevent(
+        &mut rt,
+        "slot_term",
+        Some("anchor_ide"),
+        702,
+        1,
+        ObservedWindowState::new(iconic_rect, false, true, false),
+        visible_rect,
+        None,
+        t0,
+    );
+    assert_eq!(act, VisibilityFollowAction::Cleared);
+    assert_eq!(
+        rt.manual_visibility_overrides.get("slot_term"),
+        Some(&5),
+        "manual minimize must record the anchor's visibility generation, not 0 from slot_id lookup"
+    );
+
+    // Even if observed visible later within the same anchor visibility generation,
+    // plan_minimize_follow must honor the manual override and never mint a token.
+    let follow = plan_minimize_follow(
+        &mut rt,
+        "slot_term",
+        "anchor_ide",
+        5,
+        702,
+        1,
+        visible_rect,
+        false,
+        true,
+        t0 + Duration::from_millis(20),
+    );
+    assert_eq!(follow, VisibilityFollowAction::Ignored);
+    assert!(!rt.visibility_tokens.contains_key("slot_term"));
 }
 
 #[test]

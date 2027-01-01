@@ -1225,3 +1225,118 @@ fn m3b_round3_force_refresh_monitors_bypasses_same_gen_guard(cx: &mut gpui_kit::
         assert_eq!(st.monitors_fetched_gen, Some(3));
     });
 }
+
+#[gpui_kit::test]
+fn preview_refresh_monitors_button_dispatches_forced_refresh(cx: &mut gpui_kit::TestAppContext) {
+    use crate::api::dto::RectDto;
+    use crate::core::contracts::commands::CommandPayload;
+    use crate::gui::bridge::CommandRequest;
+    use crate::gui::dock::{DockViewState, MonitorsListResponseDto};
+    use crate::gui::services::AppServices;
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<CommandRequest>();
+    let (to_ui_tx, _to_ui_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::core::contracts::ui::UiEvent>();
+    cx.update(|app| {
+        let shutdown = crate::core::contracts::shutdown::AtomicShutdownSignal::arc();
+        let dialog_service = app.new(|_| crate::gui::state::DialogService::new());
+        let app_store = app.new(|_| crate::gui::state::AppStore::new());
+        let editor_store = app.new(|_| crate::gui::state::EditorStore::new());
+        let canvas_store = app.new(|cx| crate::gui::state::CanvasStore::new(cx));
+        let apply_results = app.new(|_| crate::gui::state::ApplyResultsStore::default());
+        let resizable_state = app.new(|_| gpui_kit::component::ResizableState::default());
+        app.set_global(AppServices {
+            app_store,
+            editor_store,
+            dialog_service,
+            canvas_store,
+            apply_results,
+            resizable_state,
+            cmd_requests_tx: cmd_tx,
+            to_ui_tx,
+            shutdown,
+            startup_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bridge_task: None,
+            shutdown_task: None,
+            exit_task: None,
+            quit_subscription: None,
+            window_closed_sub: None,
+            appearance_sub: None,
+            window_open: true,
+            window_handle: None,
+            close_in_progress: false,
+            exiting: false,
+            last_window_bounds: None,
+            settings_form: None,
+            window_opening: false,
+            open_generation: 0,
+            open_task: None,
+            open_waiters: Vec::new(),
+        });
+    });
+
+    let (_host, window) = cx.add_window_view(|window, cx| {
+        gpui_kit::init(cx);
+        let app_store = cx.new(|_| AppStore::new());
+        let editor_store = cx.new(|_| EditorStore::new());
+        let picker = cx.new(|cx| {
+            PickerState::new(
+                window,
+                cx,
+                PickerStores {
+                    app_store: app_store.clone(),
+                    editor_store: editor_store.clone(),
+                },
+            )
+        });
+        let dock = cx.new(|_| {
+            let mut st = DockViewState::new();
+            // Pre-populate cache at topology_gen = 3 so a non-forced fetch would be cached/suppressed.
+            st.apply_monitors_response(MonitorsListResponseDto {
+                topology_gen: 3,
+                monitors: Vec::new(),
+            });
+            st
+        });
+        let mut inner = crate::api::state::Inner::new(AppConfig::default());
+        inner.dock_runtime.topology_gen = 3;
+        let snap = inner.state_snapshot(
+            RectDto {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            false,
+        );
+        DockTestHost {
+            dock,
+            picker,
+            editor_store,
+            snapshot: snap,
+        }
+    });
+
+    window.update(|window, cx| window.render_frame(cx));
+    let btn_bounds = window
+        .debug_bounds("dock-refresh-monitors")
+        .expect("preview Refresh Monitors button must render");
+    window.simulate_click(
+        gpui_kit::point(
+            btn_bounds.origin.x + btn_bounds.size.width / 2.0,
+            btn_bounds.origin.y + btn_bounds.size.height / 2.0,
+        ),
+        gpui_kit::Modifiers::default(),
+    );
+    window.run_until_parked();
+
+    let req = cmd_rx
+        .try_recv()
+        .expect("clicking preview Refresh Monitors button must dispatch MonitorsList");
+    assert!(
+        matches!(req.payload, CommandPayload::MonitorsList { force: true }),
+        "preview Refresh Monitors button must request force: true, got {:?}",
+        req.payload
+    );
+}

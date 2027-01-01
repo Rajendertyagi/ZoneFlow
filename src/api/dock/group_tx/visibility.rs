@@ -351,6 +351,7 @@ pub fn on_visibility_move_settled(
 pub fn on_companion_visibility_winevent(
     runtime: &mut DockRuntime,
     slot_id: &str,
+    anchor_id: Option<&str>,
     hwnd: isize,
     identity_epoch: u64,
     observed: ObservedWindowState,
@@ -447,10 +448,20 @@ pub fn on_companion_visibility_winevent(
     // No token present: if no programmatic visibility tx is in-flight and user manually
     // minimized/hid the companion, record manual override so future anchor hides don't mint a token.
     if !has_inflight_vis_move && observed.is_iconic {
-        let gen = runtime
-            .anchor_visibility_gens
-            .get(slot_id)
-            .copied()
+        let resolved_anchor_id = anchor_id.or_else(|| {
+            runtime
+                .applied_dock_slots
+                .get(slot_id)
+                .and_then(|slot| match &slot.placement {
+                    crate::core::config::DockPlacement::Relative {
+                        anchor: crate::core::config::DockAnchorRef::App { anchor_id },
+                        ..
+                    } => Some(anchor_id.as_str()),
+                    _ => None,
+                })
+        });
+        let gen = resolved_anchor_id
+            .and_then(|aid| runtime.anchor_visibility_gens.get(aid).copied())
             .unwrap_or(0);
         runtime
             .manual_visibility_overrides

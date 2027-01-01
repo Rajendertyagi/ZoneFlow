@@ -359,6 +359,13 @@ impl PendingMove {
         }
         if !self.observed_state_matches(observed) {
             self.stable_hits = 0;
+            if self.kind == MoveKind::GroupRollback && self.attempt < self.max_attempts {
+                self.attempt = self.attempt.saturating_add(1);
+                self.next_verify_at = now + verify_interval;
+                return PendingMoveOutcome::Retry {
+                    next_outer: self.last_outer,
+                };
+            }
             self.next_verify_at = now + verify_interval;
             return PendingMoveOutcome::Wait;
         }
@@ -847,7 +854,9 @@ impl PendingMoveQueue {
         };
         let tx_id = pm.tx_id;
         let state_ok = pm.observed_state_matches(observed)
-            && if pm.kind.is_visibility_only() {
+            && if pm.kind == MoveKind::ClearTopmost {
+                true
+            } else if pm.kind.is_visibility_only() {
                 observed.is_iconic
             } else {
                 rect_within_tolerance(observed.visible, pm.desired_visible, 1)

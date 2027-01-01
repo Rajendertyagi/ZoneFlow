@@ -503,6 +503,7 @@ where
                                     let _ = handle_companion_visibility_event(
                                         runtime,
                                         ownership,
+                                        dock_cfg,
                                         raw_work_area,
                                         sid,
                                         hwnd,
@@ -555,6 +556,7 @@ where
                                     let _ = handle_companion_visibility_event(
                                         runtime,
                                         ownership,
+                                        dock_cfg,
                                         raw_work_area,
                                         sid,
                                         hwnd,
@@ -669,6 +671,7 @@ where
                                 if handle_companion_visibility_event(
                                     runtime,
                                     ownership,
+                                    dock_cfg,
                                     raw_work_area,
                                     sid,
                                     hwnd,
@@ -747,6 +750,7 @@ where
                                             if handle_companion_visibility_event(
                                                 runtime,
                                                 ownership,
+                                                dock_cfg,
                                                 raw_work_area,
                                                 sid,
                                                 hwnd,
@@ -1887,6 +1891,7 @@ where
 fn handle_companion_visibility_event<FObs, FId>(
     runtime: &mut DockRuntime,
     ownership: &mut DockOwnershipRegistry,
+    dock_cfg: &crate::core::config::DockConfig,
     raw_work_area: Rect,
     slot_id: &str,
     hwnd: isize,
@@ -1924,9 +1929,21 @@ where
         .get(slot_id)
         .and_then(|o| o.committed_rect)
         .unwrap_or(obs.visible);
+    let anchor_id = dock_cfg
+        .slots
+        .iter()
+        .find(|s| s.id == slot_id)
+        .and_then(|slot| match &slot.placement {
+            crate::core::config::DockPlacement::Relative {
+                anchor: crate::core::config::DockAnchorRef::App { anchor_id },
+                ..
+            } => Some(anchor_id.as_str()),
+            _ => None,
+        });
     let action = super::group_tx::visibility::on_companion_visibility_winevent(
         runtime,
         slot_id,
+        anchor_id,
         hwnd,
         if binding_epoch > 0 {
             binding_epoch

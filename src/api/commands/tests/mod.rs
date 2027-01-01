@@ -67,11 +67,24 @@ fn setup() -> (
     (inner, queue, shutdown, None)
 }
 
-/// Every variant is listed exactly once so this test is exhaustive: if a
-/// new `CommandPayload` variant is added, the exhaustive match in
-/// `emits_state_change` fails to compile until it is classified here too.
+/// Every variant is listed exactly once and matched exhaustively below: if a
+/// new `CommandPayload` variant is added, the exhaustive match inside this
+/// test fails to compile until the new variant is classified here too.
 #[test]
 fn emits_state_change_classifies_every_variant() {
+    use crate::core::config::{AppAnchorConfig, DockSlotConfig};
+    use crate::core::contracts::commands::DockReconcileReasons;
+    use crate::core::contracts::dto::{DockSlotPatchDto, WindowIdentityDto};
+    use std::collections::HashSet;
+
+    let dummy_identity = WindowIdentityDto {
+        hwnd: 1,
+        pid: 1,
+        process_creation_time: 1,
+        exe_path_normalized: "app.exe".into(),
+        class_name: "Wnd".into(),
+    };
+
     let read_only: Vec<CommandPayload> = vec![
         CommandPayload::StateGet,
         CommandPayload::StatusGet,
@@ -83,9 +96,29 @@ fn emits_state_change_classifies_every_variant() {
         CommandPayload::Preview,
         CommandPayload::SettingsGet,
         CommandPayload::HotkeysGet,
+        CommandPayload::HotkeysSuspend,
+        CommandPayload::HotkeysResume,
         CommandPayload::RestoreUnsnap { hwnd: 1 },
         CommandPayload::UnsnapConsumed { hwnd: 1 },
         CommandPayload::AutoSnapWindow { hwnd: 1 },
+        CommandPayload::DockGeometryBatch {
+            gen: 1,
+            updates: vec![],
+        },
+        CommandPayload::DockLifecycleBatch {
+            gen: 1,
+            events: vec![],
+        },
+        CommandPayload::DockWorkAreaChanged { gen: 1 },
+        CommandPayload::DockReconcile {
+            gen: 1,
+            reasons: DockReconcileReasons::default(),
+        },
+        CommandPayload::DockListWindows {
+            slot_id: None,
+            anchor_id: None,
+        },
+        CommandPayload::MonitorsList { force: false },
         CommandPayload::LogsGet { since: 0 },
     ];
     let mutating: Vec<CommandPayload> = vec![
@@ -122,7 +155,12 @@ fn emits_state_change_classifies_every_variant() {
             id: 1,
             zone: ZoneDto::default(),
         },
+        CommandPayload::ZoneGapSetAll { gap: 8 },
         CommandPayload::ZonesBatchUpdate { updates: vec![] },
+        CommandPayload::WizardApply {
+            zones: vec![],
+            replace: false,
+        },
         CommandPayload::ZoneDelete { id: 1 },
         CommandPayload::ZoneClear,
         CommandPayload::ZoneSplit {
@@ -174,6 +212,13 @@ fn emits_state_change_classifies_every_variant() {
         CommandPayload::HotkeysSet {
             hotkeys: BTreeMap::new(),
         },
+        CommandPayload::CustomAppAdd {
+            name: "App".into(),
+            path: r"C:\Apps\App.exe".into(),
+        },
+        CommandPayload::CustomAppRemove {
+            path: r"C:\Apps\App.exe".into(),
+        },
         CommandPayload::Action(crate::platform::system::Action::Retile),
         CommandPayload::MoveWindow {
             hwnd: 1,
@@ -194,9 +239,154 @@ fn emits_state_change_classifies_every_variant() {
             binding: "Ctrl+Alt+F9".into(),
         },
         CommandPayload::HotkeyRegistrationFinished,
+        CommandPayload::DockSettingsSet {
+            enabled: true,
+            auto_retile_on_dock_change: true,
+            restore_on_exit: true,
+            drag_undock_threshold_px: 24,
+        },
+        CommandPayload::DockSlotCreate {
+            slot: Box::new(DockSlotConfig::default()),
+        },
+        CommandPayload::DockSlotPatch {
+            id: "s1".into(),
+            expected_draft_rev: None,
+            patch: Box::new(DockSlotPatchDto::default()),
+        },
+        CommandPayload::DockSlotDelete { id: "s1".into() },
+        CommandPayload::DockSlotReorder {
+            ordered_ids: vec![],
+            expected_draft_rev: None,
+        },
+        CommandPayload::SetDockSlotHotkey {
+            slot_id: "s1".into(),
+            binding: "Ctrl+Alt+D".into(),
+        },
+        CommandPayload::DockApply,
+        CommandPayload::DockToggleAll,
+        CommandPayload::DockToggleSlot {
+            slot_id: "s1".into(),
+        },
+        CommandPayload::DockRetrySlot {
+            slot_id: "s1".into(),
+        },
+        CommandPayload::DockReleaseSlot {
+            slot_id: "s1".into(),
+        },
+        CommandPayload::DockAttachWindow {
+            slot_id: "s1".into(),
+            identity: dummy_identity.clone(),
+        },
+        CommandPayload::DockAttachAnchor {
+            anchor_id: "a1".into(),
+            identity: dummy_identity.clone(),
+        },
+        CommandPayload::DockAnchorCreate {
+            anchor: Box::new(AppAnchorConfig::default()),
+        },
+        CommandPayload::DockAnchorUpdate {
+            anchor: Box::new(AppAnchorConfig::default()),
+            expected_draft_rev: None,
+        },
+        CommandPayload::DockAnchorDelete {
+            anchor_id: "a1".into(),
+            reassign_to_anchor_id: None,
+            expected_draft_rev: None,
+        },
+        CommandPayload::DockCaptureCurrentPosition {
+            slot_id: "s1".into(),
+            expected_draft_rev: None,
+            identity: dummy_identity,
+        },
     ];
 
+    // Exhaustive variant tagger: forces a compile error if any CommandPayload variant is added.
+    let variant_tag = |p: &CommandPayload| -> &'static str {
+        match p {
+            CommandPayload::StateGet => "StateGet",
+            CommandPayload::StatusGet => "StatusGet",
+            CommandPayload::ProfilesList => "ProfilesList",
+            CommandPayload::ZonesList => "ZonesList",
+            CommandPayload::AppsList { .. } => "AppsList",
+            CommandPayload::Preview => "Preview",
+            CommandPayload::SettingsGet => "SettingsGet",
+            CommandPayload::HotkeysGet => "HotkeysGet",
+            CommandPayload::HotkeysSuspend => "HotkeysSuspend",
+            CommandPayload::HotkeysResume => "HotkeysResume",
+            CommandPayload::RestoreUnsnap { .. } => "RestoreUnsnap",
+            CommandPayload::UnsnapConsumed { .. } => "UnsnapConsumed",
+            CommandPayload::AutoSnapWindow { .. } => "AutoSnapWindow",
+            CommandPayload::DockGeometryBatch { .. } => "DockGeometryBatch",
+            CommandPayload::DockLifecycleBatch { .. } => "DockLifecycleBatch",
+            CommandPayload::DockWorkAreaChanged { .. } => "DockWorkAreaChanged",
+            CommandPayload::DockReconcile { .. } => "DockReconcile",
+            CommandPayload::DockListWindows { .. } => "DockListWindows",
+            CommandPayload::MonitorsList { .. } => "MonitorsList",
+            CommandPayload::LogsGet { .. } => "LogsGet",
+            CommandPayload::Shutdown => "Shutdown",
+            CommandPayload::ProfileCreate { .. } => "ProfileCreate",
+            CommandPayload::ProfileRename { .. } => "ProfileRename",
+            CommandPayload::ProfileDelete { .. } => "ProfileDelete",
+            CommandPayload::ProfileDuplicate { .. } => "ProfileDuplicate",
+            CommandPayload::ProfileLoad { .. } => "ProfileLoad",
+            CommandPayload::ProfileSelect { .. } => "ProfileSelect",
+            CommandPayload::ProfileApply { .. } => "ProfileApply",
+            CommandPayload::ZoneCreate { .. } => "ZoneCreate",
+            CommandPayload::ZoneUpdate { .. } => "ZoneUpdate",
+            CommandPayload::ZoneGapSetAll { .. } => "ZoneGapSetAll",
+            CommandPayload::ZonesBatchUpdate { .. } => "ZonesBatchUpdate",
+            CommandPayload::WizardApply { .. } => "WizardApply",
+            CommandPayload::ZoneDelete { .. } => "ZoneDelete",
+            CommandPayload::ZoneClear => "ZoneClear",
+            CommandPayload::ZoneSplit { .. } => "ZoneSplit",
+            CommandPayload::ZoneMerge { .. } => "ZoneMerge",
+            CommandPayload::ZoneAssign { .. } => "ZoneAssign",
+            CommandPayload::ZoneUnassign { .. } => "ZoneUnassign",
+            CommandPayload::Undo => "Undo",
+            CommandPayload::Redo => "Redo",
+            CommandPayload::Save => "Save",
+            CommandPayload::Apply { .. } => "Apply",
+            CommandPayload::LaunchArrange { .. } => "LaunchArrange",
+            CommandPayload::Revert => "Revert",
+            CommandPayload::Disable => "Disable",
+            CommandPayload::Enable => "Enable",
+            CommandPayload::SettingsSet { .. } => "SettingsSet",
+            CommandPayload::AppOptionsSet { .. } => "AppOptionsSet",
+            CommandPayload::SettingsApply { .. } => "SettingsApply",
+            CommandPayload::HotkeysSet { .. } => "HotkeysSet",
+            CommandPayload::CustomAppAdd { .. } => "CustomAppAdd",
+            CommandPayload::CustomAppRemove { .. } => "CustomAppRemove",
+            CommandPayload::Action(_) => "Action",
+            CommandPayload::MoveWindow { .. } => "MoveWindow",
+            CommandPayload::MoveWindowUnion { .. } => "MoveWindowUnion",
+            CommandPayload::SetProfileHotkey { .. } => "SetProfileHotkey",
+            CommandPayload::HotkeyRegistrationFinished => "HotkeyRegistrationFinished",
+            CommandPayload::DockSettingsSet { .. } => "DockSettingsSet",
+            CommandPayload::DockSlotCreate { .. } => "DockSlotCreate",
+            CommandPayload::DockSlotPatch { .. } => "DockSlotPatch",
+            CommandPayload::DockSlotDelete { .. } => "DockSlotDelete",
+            CommandPayload::DockSlotReorder { .. } => "DockSlotReorder",
+            CommandPayload::SetDockSlotHotkey { .. } => "SetDockSlotHotkey",
+            CommandPayload::DockApply => "DockApply",
+            CommandPayload::DockToggleAll => "DockToggleAll",
+            CommandPayload::DockToggleSlot { .. } => "DockToggleSlot",
+            CommandPayload::DockRetrySlot { .. } => "DockRetrySlot",
+            CommandPayload::DockReleaseSlot { .. } => "DockReleaseSlot",
+            CommandPayload::DockAttachWindow { .. } => "DockAttachWindow",
+            CommandPayload::DockAttachAnchor { .. } => "DockAttachAnchor",
+            CommandPayload::DockAnchorCreate { .. } => "DockAnchorCreate",
+            CommandPayload::DockAnchorUpdate { .. } => "DockAnchorUpdate",
+            CommandPayload::DockAnchorDelete { .. } => "DockAnchorDelete",
+            CommandPayload::DockCaptureCurrentPosition { .. } => "DockCaptureCurrentPosition",
+        }
+    };
+
+    let mut seen = HashSet::new();
     for payload in &read_only {
+        assert!(
+            seen.insert(variant_tag(payload)),
+            "duplicate variant in read_only: {payload:?}"
+        );
         assert!(
             !payload.emits_state_change(),
             "read-only command must not emit state-changed: {payload:?}"
@@ -204,14 +394,18 @@ fn emits_state_change_classifies_every_variant() {
     }
     for payload in &mutating {
         assert!(
+            seen.insert(variant_tag(payload)),
+            "duplicate variant in mutating: {payload:?}"
+        );
+        assert!(
             payload.emits_state_change(),
             "mutation must emit state-changed: {payload:?}"
         );
     }
-    // 12 read-only + 34 mutations = all 46 variants listed here. Guards
-    // against a new variant being added to the match but forgotten in
-    // this test.
-    assert_eq!(read_only.len() + mutating.len(), 46);
+    // 20 read-only + 55 mutations = all 75 variants listed here.
+    assert_eq!(read_only.len(), 20);
+    assert_eq!(mutating.len(), 55);
+    assert_eq!(seen.len(), 75);
 }
 
 /// The native completion ack must be classified as emitting so the worker

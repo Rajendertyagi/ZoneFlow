@@ -519,7 +519,6 @@ pub(super) fn render_preview_card(
         );
     }
 
-    let topo_gen = snap.dock.topology_gen;
     let refresh_btn = Button::new("dock-refresh-monitors")
         .label(if state.monitors_loading {
             "Refreshing…"
@@ -530,9 +529,7 @@ pub(super) fn render_preview_card(
         .disabled(state.monitors_loading)
         .on_click(move |_, _, cx| {
             this.update(cx, |s, cx| {
-                s.monitors_fetched_gen = None;
-                s.monitors_failed_gen = None;
-                s.maybe_fetch_monitors(topo_gen, cx);
+                s.force_refresh_monitors(cx);
             });
         });
 
@@ -543,7 +540,11 @@ pub(super) fn render_preview_card(
             .justify_between()
             .gap_2()
             .child(Label::new("Live Layout Preview (Pure Solver)").font_semibold())
-            .child(refresh_btn)
+            .child(
+                div()
+                    .debug_selector(|| "dock-refresh-monitors".to_string())
+                    .child(refresh_btn),
+            )
             .into_any_element(),
         div()
             .relative()
