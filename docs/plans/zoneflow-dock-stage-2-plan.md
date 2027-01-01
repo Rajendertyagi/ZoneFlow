@@ -1,6 +1,6 @@
 # ZoneFlow — Stage 2: Generic Window and Monitor Docking
 
-**Status:** M1 (`c10da8d`), M2 (`368e322`), M3-A (`1b61afa`, CI green), M3-B (`7b9f4f3`, approved & CI green), and M3-C (live Windows 11 E2E 9/9 + live Windows 11 Benchmarks 6/6 / 15/15 metrics passing; multi-monitor & mixed-DPI hardware gate explicitly recorded as `PENDING_HARDWARE` on single-monitor 96 DPI host) implemented and verified.
+**Status:** Stage 2 code approved (`M1` `c10da8d`, `M2` `368e322`, `M3-A` `1b61afa`, `M3-B` `7b9f4f3`, `M3-C` `e355343`; CI [#53124092202](https://github.com/Rajendertyagi/ZoneFlow/actions/runs/53124092202) green). Live Windows 11 E2E (`9/9`) and Benchmarks (`6/6` suites, `15/15` metrics) preserved below; full hardware closure remains **conditional** on re-running `e2e_stage2_multimonitor_and_mixed_dpi_hardware_gate` (`PENDING_HARDWARE` on the single-monitor 96 DPI dev host) on a 2+ monitor mixed-DPI setup.
 **Baseline:** `Rajendertyagi/ZoneFlow`, `66d84a3f45fab35231b0c966be267cc9bba51416` (Stage 1 closed & verified: CI [#52739924240](https://github.com/Rajendertyagi/ZoneFlow/actions/runs/52739924240), live Windows 11 E2E 4/4, live Windows 11 Benchmarks 11/11).
 **Goal:** Dock any eligible desktop application to any eligible window or monitor at a user-defined position, with optional coordinated resizing (`MakeRoom`) and visibility following (`hide_with_target`). Zero application-specific recipes in the engine, zero forced screen-edge placement, zero new external crates.
 
@@ -382,6 +382,68 @@ Live Windows 11 ignored suites (`--release --no-default-features`, `--test-threa
 
 No threshold may be loosened to pass; any material regression in RSS, idle CPU, binary size, or startup vs. `66d84a3` must be optimized or explicitly justified before approval.
 
+### Preserved Stage 2 M3-C Live Windows 11 Verification Report (`e355343`)
+
+- **Commit / CI:** `e355343` — GitHub Actions CI [#53124092202](https://github.com/Rajendertyagi/ZoneFlow/actions/runs/53124092202) (`Format, lint, test and build` passed in 9m 3s; release `screenlayout.exe` uploaded).
+- **Local Host Environment:** Windows 11 desktop, `work_area=(0, 0) 3840x2112`, `monitors=1`, `window_dpi=[("\\\\.\\DISPLAY2", Some(96))]`.
+- **Multi-Monitor & Mixed-DPI Hardware Gate:** Explicitly **`PENDING_HARDWARE`** (host exposes 1 active monitor at 96 DPI; requires `>= 2` active monitors and `>= 2` distinct `GetDpiForWindow` DPI values).
+
+#### Live Windows 11 E2E (`dock_e2e_win32`, 9/9 passed in 9.28s)
+
+Command: `cargo test --release --no-default-features --test dock_e2e_win32 -- --ignored --test-threads=1 --nocapture`
+
+```text
+running 9 tests
+test e2e_ambiguity_manual_attach_and_runtime_toggle_isolation ... [E2E Pre-flight] e2e_ambiguity_manual_attach_and_runtime_toggle_isolation | work_area=(0, 0) 3840x2112 | pid=12336
+ok
+test e2e_frozen_hung_window_bounded_shutdown_restores_healthy_sibling ... [E2E Pre-flight] e2e_frozen_hung_window_bounded_shutdown_restores_healthy_sibling | work_area=(0, 0) 3840x2112 | pid=12336
+[E2E] Bounded shutdown with frozen window completed in 355 ms
+ok
+test e2e_multi_dock_attach_reserve_and_clean_shutdown_restore ... [E2E Pre-flight] e2e_multi_dock_attach_reserve_and_clean_shutdown_restore | work_area=(0, 0) 3840x2112 | pid=12336
+[E2E] Clean shutdown completed in 206 ms
+ok
+test e2e_stage2_anchor_ambiguity_retained_identity_and_capture_roundtrip ... [E2E Pre-flight] e2e_stage2_anchor_ambiguity_retained_identity_and_capture_roundtrip | work_area=(0, 0) 3840x2112 | pid=12336
+[E2E Stage 2] Ambiguity + retained identity + Capture roundtrip shutdown in 27 ms
+ok
+test e2e_stage2_hide_with_target_bidirectional_occupancy_and_anchor_epoch_isolation ... [E2E Pre-flight] e2e_stage2_hide_with_target_bidirectional_occupancy_and_anchor_epoch_isolation | work_area=(0, 0) 3840x2112 | pid=12336
+[E2E Stage 2] hide_with_target + occupancy + anchor epoch isolation shutdown in 207 ms
+ok
+test e2e_stage2_hung_relative_anchor_quarantine_and_bounded_shutdown ... [E2E Pre-flight] e2e_stage2_hung_relative_anchor_quarantine_and_bounded_shutdown | work_area=(0, 0) 3840x2112 | pid=12336
+[E2E Stage 2] Bounded shutdown with hung MakeRoom anchor completed in 335 ms
+ok
+test e2e_stage2_multimonitor_and_mixed_dpi_hardware_gate ... [E2E Pre-flight] e2e_stage2_multimonitor_and_mixed_dpi_hardware_gate | work_area=(0, 0) 3840x2112 | pid=12336
+[E2E Stage 2] PENDING_HARDWARE: multi-monitor & mixed-DPI hardware gate requires >= 2 active monitors (observed monitors=1, window_dpi=[("\\\\.\\DISPLAY2", Some(96))])
+ok
+test e2e_stage2_observe_and_makeroom_waves_release_and_shutdown ... [E2E Pre-flight] e2e_stage2_observe_and_makeroom_waves_release_and_shutdown | work_area=(0, 0) 3840x2112 | pid=12336
+[E2E Stage 2] Observe+MakeRoom waves & release shutdown in 321 ms
+ok
+test fixture_child_entry ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 9.28s
+```
+
+#### Live Windows 11 Benchmarks (`dock_benchmarks`, 6/6 suites / 15/15 metrics passed in 271.35s)
+
+Command: `cargo test --release --no-default-features --features bench-counters --test dock_benchmarks -- --ignored --test-threads=1 --nocapture`
+
+| # | Metric | Stage 2 M3-C (`e355343`) | Stage 1 Baseline (`66d84a3`) | Hard Gate | Status |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `effective_work_area + solve_dock_layout (8)` | `0.70 µs p50 / 0.80 µs p95 / 1.00 µs p99` | `0.80 / 1.50 / 1.90 µs` | `< 5 µs p50` | PASS |
+| 2 | `win_event_proc` store-only fast path | `0.000 µs p50 / 0.100 µs p95 / 0.100 µs p99` | `0.000 / 0.100 µs` | `< 1 µs p50` | PASS |
+| 3 | Untracked `LOCATIONCHANGE` drain (1,000 ev) | `2.80 µs p50 / 3.80 µs p95 / 3.80 µs p99 (0 cmds)` | `3.00 µs p50` | `< 200 µs p50, 0 cmds` | PASS |
+| 4 | Tracked `LOCATIONCHANGE` coalescing (500→1) | `17.30 µs p50 / 18.00 µs p95 / 21.40 µs p99` | `18.00 / 44.10 µs` | `1 cmd (>= 99% coal.)` | PASS |
+| 5 | Worker cmd latency (2 active docks) | `0.130 ms p50 / 0.163 ms p95 / 0.196 ms p99` | `0.123 / 0.269 ms` | `p50 <= 0.5 ms, p99 <= 5 ms` | PASS |
+| 6 | Worker cmd latency (with hung dock target) | `0.133 ms p50 / 0.199 ms p95 / 0.282 ms p99` | `0.131 / 0.412 ms` | `p99 <= 10 ms` | PASS |
+| 7 | Bounded shutdown (2 active + 1 hung, 5x) | `459.4 ms p50 / 460.1 ms max` | `457.2 / 458.2 ms` | `<= 1,500 ms max` | PASS |
+| 8 | Idle CPU (60s, docks disabled) | `0.0000%, w=0` | `0.0033%, w=0` | `<= 0.05%, 0 wakeups` | PASS |
+| 9 | `PrivateUsage` delta (disabled, med3 \| `WS` logged) | `+68.0 KiB` (`WS: +96.0 KiB`) | `+112.0 KiB` (WS) | `<= +256 KiB Private` | PASS |
+| 10 | Idle CPU (60s, 2 settled docks) | `0.0033%, w=0` | `0.0033%, w=0` | `<= 0.10%, 0 wakeups` | PASS |
+| 11 | `PrivateUsage` delta (4 ScreenEdge, med3 \| `WS`) | `+472.0 KiB` (`WS: +380.0 KiB`) | `+180.0 KiB` (WS) | `<= +2 MiB Private` | PASS |
+| 12 | **Stage 2:** Solver (4 MakeRoom + 4 Relative, 8 slots) | `1.20 µs p50 / 2.00 µs p95 / 2.70 µs p99` | New | `< 5 µs p50` (target `<= 5 µs p95`) | PASS |
+| 13 | **Stage 2:** `win_event_proc` untracked `HIDE` fast path | `0.000 µs p50 / 0.100 µs p95 / 0.100 µs p99` | New | `< 1 µs p50` | PASS |
+| 14 | **Stage 2:** Idle CPU (60s, 4 active relative docks) | `0.0033%, w=0` | New | `<= 0.10%, 0 wakeups` | PASS |
+| 15 | **Stage 2:** `PrivateUsage` (4 active relative, med3 \| `WS`) | `+320.0 KiB` (`WS: +588.0 KiB`) | New | `<= +2 MiB Private` | PASS |
+
 ## 11. Official Win32, `windows = 0.62`, & `gpui-kit = "=1.0.0"` API Authority
 
 - **Monitors, topology & friendly names (`Win32_Graphics_Gdi` + `Win32_Devices_Display` feature flag, zero new crates):** `MonitorFromWindow` (`MONITOR_DEFAULTTONULL`), `GetMonitorInfoW` with `MONITORINFOEXW` (`cbSize` initialized), `EnumDisplayMonitors`, `MONITORINFOF_PRIMARY` (kept strictly GDI-only on the hot solver/relayout path). For display-only monitor labels in on-demand `MonitorsList` (cold path only, cached by `topology_gen`), enrich `MONITORINFOEXW::szDevice` via CCD (`GetDisplayConfigBufferSizes` + `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE, ..., currentTopologyId = None)` with bounded `ERROR_INSUFFICIENT_BUFFER` retry + truncation to returned path count + `DisplayConfigGetDeviceInfo` `DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME` / `GET_TARGET_NAME` to read `monitorFriendlyDeviceName`); deduplicate/join distinct names on cloned paths sharing `viewGdiDeviceName`, never use `QDC_ALL_PATHS` (expensive per Microsoft Learn), and gracefully fall back to resolution + `szDevice` on empty names, `ERROR_ACCESS_DENIED` (RDP / non-console / locked desktop), `ERROR_NOT_SUPPORTED` (non-WDDM), or `ERROR_GEN_FAILURE`.
@@ -392,11 +454,11 @@ No threshold may be loosened to pass; any material regression in RSS, idle CPU, 
 
 ## 12. Agreed Post-Stage-2 Direction (Stage 3 Sequencing, WebView2 Prototype, & Homogeneous UI)
 
-Stage 3 remains **paused** until M3-B (`4a5d934`) passes re-audit and M3-C closes Stage 2. When Stage 3 begins, follow this locked sequence and architectural contract:
+Stage 2 code (`M1`–`M3-C`, `e355343`) is **approved** with live single-monitor Windows 11 E2E and benchmark evidence preserved in §10; full Stage 2 hardware closure remains conditional only on re-running `e2e_stage2_multimonitor_and_mixed_dpi_hardware_gate` (`PENDING_HARDWARE`) when a 2+ monitor mixed-DPI setup is available. Stage 3 remains **paused** until explicitly kicked off; when Stage 3 begins, follow this locked sequence and architectural contract:
 
 1. **Execution Order (No Premature Optimization):**
-   1. Re-audit latest M3-B fix (`4a5d934`, CI green).
-   2. Complete **M3-C** (live Windows 11 E2E & benchmark acceptance) to close Stage 2.
+   1. ~~Re-audit M3-B (`7b9f4f3`, CI green).~~ *(Completed & approved.)*
+   2. ~~Complete **M3-C** (`e355343`, CI `#53124092202`, live Windows 11 E2E `9/9` & Benchmarks `15/15` preserved in §10; multi-monitor/mixed-DPI remains `PENDING_HARDWARE`).~~ *(Code approved; hardware pass pending 2+ monitor mixed-DPI display.)*
    3. Build a **small Native WebView2 host prototype** first — proving real Win32 host window creation, stable 5-field window identity, docking / `MakeRoom` / hide-restore, clean shutdown/restart, and persistent profile storage before locking config schemas or redesigning UI screens.
    4. Settle the separated launch / window-management / placement contract and execute the **homogeneous UI pass** across Zones and Docks.
    5. Skip standalone "optimization" phases unless live measurements or real daily usage expose a concrete CPU, memory, or latency bottleneck.
