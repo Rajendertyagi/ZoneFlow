@@ -49,6 +49,7 @@ pub struct ShutdownOutcome {
 
 #[derive(Default)]
 struct SharedState {
+    host_generation: u64,
     registry: WebPanelRuntimeRegistry,
     verified_identities: BTreeMap<String, WindowIdentity>,
     panel_controls: BTreeMap<String, (isize, isize)>,
@@ -161,22 +162,30 @@ impl WebPanelSupervisor {
             .unwrap_or_default()
     }
 
+    /// Close pipes/Job Object, wait briefly if needed, clear active PID, and join IPC threads
+    /// so no old reader/writer thread can outlive child teardown.
+    fn finish_old_child(mut running: RunningChild, wait_ms: u32) {
+        drop(running.cmd_tx.take());
+        drop(running.job.take());
+        if wait_ms > 0 {
+            // SAFETY: `running.process.raw()` is a valid owned process handle.
+            let _ = unsafe { WaitForSingleObject(running.process.raw(), wait_ms) };
+        }
+        clear_active_web_panel_child_pid(running.pid);
+        if let Some(w) = running.writer_thread.take() {
+            let _ = w.join();
+        }
+        if let Some(r) = running.reader_thread.take() {
+            let _ = r.join();
+        }
+        drop(running.process);
+    }
+
     /// Tear down an unready or dead child process (closing its Job Object and joining IPC threads).
     fn teardown_unready_child(&self) {
         let old = self.child.lock().ok().and_then(|mut g| g.take());
-        if let Some(mut running) = old {
-            drop(running.cmd_tx.take());
-            drop(running.job.take());
-            // SAFETY: `running.process.raw()` is a valid owned process handle.
-            let _ = unsafe { WaitForSingleObject(running.process.raw(), 1_000) };
-            clear_active_web_panel_child_pid(running.pid);
-            if let Some(w) = running.writer_thread.take() {
-                let _ = w.join();
-            }
-            if let Some(r) = running.reader_thread.take() {
-                let _ = r.join();
-            }
-            drop(running.process);
+        if let Some(running) = old {
+            Self::finish_old_child(running, 1_000);
         }
     }
 
@@ -206,22 +215,29 @@ impl WebPanelSupervisor {
                         return Ok(pid);
                     }
                 } else if let Some(old) = guard.take() {
-                    // Dead child: clean up stale state before respawn.
-                    clear_active_web_panel_child_pid(old.pid);
-                    drop(old);
+                    // Dead child: close handles and join old IPC threads BEFORE spawning a new
+                    // host so lagging events/disconnects cannot race with fresh state.
+                    Self::finish_old_child(old, 0);
                 }
             }
 
             if guard.is_none() {
-                // Reset shared readiness state for fresh child.
-                if let Ok(mut st) = self.shared.0.lock() {
+                // Bump `host_generation` and reset shared readiness state for the fresh child.
+                let host_gen = {
+                    let mut st = self
+                        .shared
+                        .0
+                        .lock()
+                        .map_err(|_| "WebPanelSupervisor shared lock poisoned".to_string())?;
+                    st.host_generation = st.host_generation.wrapping_add(1);
                     st.host_ready = None;
                     st.shutdown_complete = None;
                     st.shutting_down = false;
                     st.child_exited = false;
                     st.verified_identities.clear();
                     st.panel_controls.clear();
-                }
+                    st.host_generation
+                };
 
                 let exe_path = match &self.exe_override {
                     Some(p) => p.clone(),
@@ -237,6 +253,7 @@ impl WebPanelSupervisor {
                 }
 
                 let running = spawn_child_process(
+                    host_gen,
                     &exe_path,
                     self.udf_override.as_deref(),
                     &self.extra_args,
@@ -584,6 +601,7 @@ impl Drop for WebPanelSupervisor {
 }
 
 fn spawn_child_process(
+    host_gen: u64,
     exe_path: &std::path::Path,
     udf_override: Option<&std::path::Path>,
     extra_args: &[String],
@@ -803,14 +821,14 @@ fn spawn_child_process(
             loop {
                 match reader.read_line() {
                     Ok(Some(line)) => match decode_ipc_line::<HostEvent>(&line) {
-                        Ok(event) => handle_child_event(child_pid, event, &reader_shared),
+                        Ok(event) => handle_child_event(host_gen, child_pid, event, &reader_shared),
                         Err(e) => {
                             tracing::warn!(error = %e, "ignoring malformed web-panel IPC event");
                         }
                     },
                     Ok(None) => {
                         // Pipe EOF: child exited.
-                        handle_reader_disconnect(child_pid, &reader_shared);
+                        handle_reader_disconnect(host_gen, child_pid, &reader_shared);
                         break;
                     }
                     Err(e @ crate::core::web_panel::IpcFrameError::FrameTooLarge { .. }) => {
@@ -820,7 +838,7 @@ fn spawn_child_process(
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "web-panel-ipc-reader error; stopping");
-                        handle_reader_disconnect(child_pid, &reader_shared);
+                        handle_reader_disconnect(host_gen, child_pid, &reader_shared);
                         break;
                     }
                 }
@@ -841,9 +859,18 @@ fn spawn_child_process(
     })
 }
 
-fn handle_reader_disconnect(child_pid: u32, shared: &Arc<(Mutex<SharedState>, Condvar)>) {
+fn handle_reader_disconnect(
+    host_gen: u64,
+    child_pid: u32,
+    shared: &Arc<(Mutex<SharedState>, Condvar)>,
+) {
     let (lock, cv) = &**shared;
     if let Ok(mut st) = lock.lock() {
+        if st.host_generation != host_gen {
+            // Stale reader from a superseded child generation: never corrupt the new host's state.
+            clear_active_web_panel_child_pid(child_pid);
+            return;
+        }
         st.child_exited = true;
         if !st.shutting_down {
             st.registry
@@ -857,6 +884,7 @@ fn handle_reader_disconnect(child_pid: u32, shared: &Arc<(Mutex<SharedState>, Co
 }
 
 fn handle_child_event(
+    host_gen: u64,
     child_pid: u32,
     event: HostEvent,
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
@@ -873,6 +901,10 @@ fn handle_child_event(
 
     let (lock, cv) = &**shared;
     if let Ok(mut st) = lock.lock() {
+        if st.host_generation != host_gen {
+            // Ignore late IPC events from a previous host generation.
+            return;
+        }
         if st.recent_events.len() >= 256 {
             st.recent_events.pop_front();
         }
@@ -1073,6 +1105,7 @@ mod tests {
         };
         // Pass a bogus HWND (0x1234) that cannot verify against child_pid=999999.
         handle_child_event(
+            0,
             999_999,
             HostEvent::PanelWindowCreated {
                 panel_id: "p1".into(),
@@ -1112,12 +1145,74 @@ mod tests {
                 },
             );
         }
-        handle_reader_disconnect(4242, &shared);
+        handle_reader_disconnect(0, 4242, &shared);
         let st = shared.0.lock().unwrap();
         assert!(st.child_exited);
         assert!(st.verified_identities.is_empty());
         assert!(st.panel_controls.is_empty());
         let rec = st.registry.get("p1").expect("panel record exists");
         assert_eq!(rec.state, crate::core::web_panel::WebPanelState::Failed);
+    }
+
+    #[test]
+    fn stale_host_generation_events_and_disconnect_do_not_corrupt_new_host_state() {
+        let shared = Arc::new((Mutex::new(SharedState::default()), Condvar::new()));
+        let gen = {
+            let mut st = shared.0.lock().unwrap();
+            st.host_generation = 2;
+            st.host_ready = Some((2002, Some("130.0.0.0".into()), true));
+            let g = st
+                .registry
+                .begin_open("p1", "Panel 1", "https://example.com", false);
+            st.panel_controls.insert("p1".into(), (11, 22));
+            st.verified_identities.insert(
+                "p1".into(),
+                WindowIdentity {
+                    hwnd: 1,
+                    pid: 2002,
+                    process_creation_time: 200,
+                    exe_path_normalized: "c:/screenlayout.exe".into(),
+                    class_name: WEB_PANEL_HOST_CLASS.into(),
+                },
+            );
+            g
+        };
+
+        // Late event from superseded host generation 1 must be completely ignored.
+        handle_child_event(
+            1,
+            1001,
+            HostEvent::HostReady {
+                pid: 1001,
+                runtime_version: Some("120.0.0.0".into()),
+                comctl_v6: false,
+            },
+            &shared,
+        );
+        handle_child_event(
+            1,
+            1001,
+            HostEvent::PanelStateChanged {
+                panel_id: "p1".into(),
+                generation: gen,
+                state: crate::core::web_panel::WebPanelState::Failed,
+                current_url: None,
+                error_kind: Some(crate::core::web_panel::WebPanelErrorKind::HostError),
+                error: Some("stale crash".into()),
+            },
+            &shared,
+        );
+        // Late reader disconnect from superseded host generation 1 must not mark gen 2 exited.
+        handle_reader_disconnect(1, 1001, &shared);
+
+        let st = shared.0.lock().unwrap();
+        assert_eq!(st.host_generation, 2);
+        assert!(!st.child_exited);
+        assert_eq!(st.host_ready.as_ref().map(|(pid, _, _)| *pid), Some(2002));
+        assert!(st.verified_identities.contains_key("p1"));
+        assert!(st.panel_controls.contains_key("p1"));
+        assert!(st.recent_events.is_empty());
+        let rec = st.registry.get("p1").expect("panel record exists");
+        assert_eq!(rec.state, crate::core::web_panel::WebPanelState::Starting);
     }
 }

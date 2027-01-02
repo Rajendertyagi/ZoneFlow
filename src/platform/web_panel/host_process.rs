@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
-    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller3,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Controller3,
     ICoreWebView2ControllerOptions3, ICoreWebView2Environment, ICoreWebView2Environment10,
     ICoreWebView2Environment5, ICoreWebView2EnvironmentOptions, ICoreWebView2EnvironmentOptions7,
     COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS, COREWEBVIEW2_COLOR,
@@ -59,14 +59,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowTextLengthW, GetWindowTextW, KillTimer, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, BN_CLICKED, CW_USEDEFAULT, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS,
-    ES_AUTOHSCROLL, HMENU, HWND_MESSAGE, MSG, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN, WM_MOVE, WM_MOVING, WM_NCDESTROY, WM_SETFONT,
-    WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, KillTimer, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetTimer, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, BN_CLICKED, CW_USEDEFAULT, EN_CHANGE,
+    EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, HMENU, HWND_MESSAGE, MSG, SIZE_MINIMIZED,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN, WM_MOVE,
+    WM_MOVING, WM_NCDESTROY, WM_SETFONT, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSW, WS_BORDER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 
 const WM_APP_IPC_CMD: u32 = WM_APP + 1;
@@ -313,11 +313,27 @@ struct PanelHostEntry {
     initial_url: String,
     address_bar: AddressBarEditState,
     last_webview_bounds: Rect,
+    active_navigation_id: Option<u64>,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     tokens: EventTokens,
     controller_creating: bool,
     closing: bool,
+}
+
+/// Pure helper for `NavigationStarting` -> `NavigationCompleted` overlap tracking.
+///
+/// WebView2 navigation events can overlap when a new navigation supersedes an in-flight one.
+/// Only the latest `NavigationId` may settle panel state (`Ready` / `Failed`).
+fn record_navigation_starting(active_navigation_id: &mut Option<u64>, nav_id: u64) {
+    *active_navigation_id = Some(nav_id);
+}
+
+fn should_apply_navigation_completed(active_navigation_id: Option<u64>, nav_id: u64) -> bool {
+    match active_navigation_id {
+        Some(current) => current == nav_id,
+        None => true,
+    }
 }
 
 struct DetachedController {
@@ -408,6 +424,7 @@ fn apply_bounds_outside_sta(ctrl_bounds: Option<(ICoreWebView2Controller, RECT)>
 impl PanelHostEntry {
     /// Pure Rust extraction of COM pointers and event tokens; never calls COM.
     fn take_controller_for_close(&mut self) -> DetachedController {
+        self.active_navigation_id = None;
         DetachedController {
             controller: self.controller.take(),
             webview: self.webview.take(),
@@ -769,7 +786,7 @@ fn run_sta_loop(
 
     // Spawn dedicated non-blocking IPC writer thread (child -> parent events).
     let (evt_tx, evt_rx) = mpsc::channel::<HostEvent>();
-    let writer_thread = std::thread::Builder::new()
+    let writer_thread = match std::thread::Builder::new()
         .name("web-panel-child-writer".into())
         .spawn(move || {
             let out_handle = out_handle;
@@ -787,8 +804,17 @@ fn run_sta_loop(
                 }
             }
             drop(out_handle);
-        })
-        .ok();
+        }) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to spawn web-panel-child-writer thread");
+            unsafe {
+                let _ = DestroyWindow(msg_hwnd);
+                let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+            }
+            return 5;
+        }
+    };
 
     let cmd_queue = Arc::new(Mutex::new(VecDeque::<HostCommand>::new()));
 
@@ -816,7 +842,7 @@ fn run_sta_loop(
     // Spawn dedicated non-blocking IPC reader thread (parent -> child commands).
     let reader_queue = cmd_queue.clone();
     let msg_hwnd_raw = msg_hwnd.0 as isize;
-    let _reader_thread = std::thread::Builder::new()
+    let _reader_thread = match std::thread::Builder::new()
         .name("web-panel-child-reader".into())
         .spawn(move || {
             let mut reader = BoundedPipeLineReader::new(in_handle);
@@ -860,7 +886,21 @@ fn run_sta_loop(
                     }
                 }
             }
-        });
+        }) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to spawn web-panel-child-reader thread");
+            let old_state = STA_STATE.with(|cell| cell.borrow_mut().take());
+            drop(old_state);
+            drop(evt_tx);
+            let _ = writer_thread.join();
+            unsafe {
+                let _ = DestroyWindow(msg_hwnd);
+                let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+            }
+            return 6;
+        }
+    };
 
     // Emit HostReady to parent.
     let _ = evt_tx.send(HostEvent::HostReady {
@@ -892,9 +932,7 @@ fn run_sta_loop(
         }
     }
     drop(evt_tx);
-    if let Some(w) = writer_thread {
-        let _ = w.join();
-    }
+    let _ = writer_thread.join();
     0
 }
 
@@ -1069,8 +1107,22 @@ fn create_panel_on_sta(
             Some(hinst),
             None,
         );
-        let Ok(hwnd) = hwnd else {
-            return;
+        let hwnd = match hwnd {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::error!(panel_id = %panel_id, error = %e, "CreateWindowExW failed for Web panel host window");
+                with_sta(|st| {
+                    st.emit(HostEvent::PanelStateChanged {
+                        panel_id: panel_id.clone(),
+                        generation,
+                        state: WebPanelState::Failed,
+                        current_url: None,
+                        error_kind: Some(WebPanelErrorKind::HostError),
+                        error: Some(format!("Failed to create Web panel host window: {e}")),
+                    });
+                });
+                return;
+            }
         };
         let edit_hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1129,6 +1181,7 @@ fn create_panel_on_sta(
         initial_url: normalized_url.clone(),
         address_bar: AddressBarEditState::new(&normalized_url, show_address_bar),
         last_webview_bounds: Rect::default(),
+        active_navigation_id: None,
         controller: None,
         webview: None,
         tokens: EventTokens::default(),
@@ -1173,6 +1226,29 @@ fn create_panel_on_sta(
     }
 }
 
+fn fail_environment_creation(kind: WebPanelErrorKind, msg: String, reset_live_env: bool) {
+    tracing::error!(error = %msg, "environment creation failed");
+    with_sta(|st| {
+        st.env_creating = false;
+        if reset_live_env {
+            st.env_lifecycle.has_live_env = false;
+        }
+        let pending = std::mem::take(&mut st.pending_panels_for_env);
+        for panel_id in pending {
+            if let Some(p) = st.panels.get(&panel_id) {
+                st.emit(HostEvent::PanelStateChanged {
+                    panel_id: panel_id.clone(),
+                    generation: p.generation,
+                    state: WebPanelState::Failed,
+                    current_url: None,
+                    error_kind: Some(kind),
+                    error: Some(msg.clone()),
+                });
+            }
+        }
+    });
+}
+
 fn start_shared_environment_creation() {
     let Some(udf) = with_sta(|st| st.udf.clone()) else {
         return;
@@ -1183,11 +1259,27 @@ fn start_shared_environment_creation() {
     let opts = CoreWebView2EnvironmentOptions::default();
     let opts_iface: ICoreWebView2EnvironmentOptions = opts.into();
     // Explicitly restrict channel search to Evergreen STABLE only per plan §2 & §3.
-    if let Ok(opts7) = opts_iface.cast::<ICoreWebView2EnvironmentOptions7>() {
-        // SAFETY: Setting `ReleaseChannels = COREWEBVIEW2_RELEASE_CHANNELS_STABLE` on STA thread.
-        if let Err(e) = unsafe { opts7.SetReleaseChannels(COREWEBVIEW2_RELEASE_CHANNELS_STABLE) } {
-            tracing::warn!(error = %e, "ICoreWebView2EnvironmentOptions7::SetReleaseChannels failed");
+    // Fail fast if the Stable-only restriction cannot be applied rather than silently
+    // falling back to Insider channels.
+    let opts7 = match opts_iface.cast::<ICoreWebView2EnvironmentOptions7>() {
+        Ok(o) => o,
+        Err(e) => {
+            fail_environment_creation(
+                WebPanelErrorKind::HostError,
+                format!("ICoreWebView2EnvironmentOptions7 unavailable; cannot enforce Evergreen Stable channel: {e}"),
+                false,
+            );
+            return;
         }
+    };
+    // SAFETY: Setting `ReleaseChannels = COREWEBVIEW2_RELEASE_CHANNELS_STABLE` on STA thread.
+    if let Err(e) = unsafe { opts7.SetReleaseChannels(COREWEBVIEW2_RELEASE_CHANNELS_STABLE) } {
+        fail_environment_creation(
+            WebPanelErrorKind::HostError,
+            format!("Failed to enforce Evergreen Stable WebView2 channel: {e}"),
+            false,
+        );
+        return;
     }
 
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
@@ -1231,20 +1323,39 @@ fn on_environment_created(
                 return;
             };
 
-            // Subscribe to `ICoreWebView2Environment5::add_BrowserProcessExited` OUTSIDE `STA_STATE`.
-            let mut browser_exited_token = None;
-            if let Ok(env5) = env.cast::<ICoreWebView2Environment5>() {
-                let handler =
-                    BrowserProcessExitedEventHandler::create(Box::new(move |_sender, _args| {
-                        on_browser_process_exited(env_gen);
-                        Ok(())
-                    }));
-                let mut token = 0i64;
-                // SAFETY: Registering BrowserProcessExited on STA thread outside RefCell borrow.
-                if unsafe { env5.add_BrowserProcessExited(&handler, &mut token) }.is_ok() {
-                    browser_exited_token = Some(token);
+            // `ICoreWebView2Environment5::add_BrowserProcessExited` is REQUIRED for crash
+            // recovery and bounded shutdown wait; fail environment init safely if it cannot
+            // be registered (run OUTSIDE `STA_STATE`).
+            let env5 = match env.cast::<ICoreWebView2Environment5>() {
+                Ok(e) => e,
+                Err(e) => {
+                    drop(env);
+                    fail_environment_creation(
+                        WebPanelErrorKind::HostError,
+                        format!("ICoreWebView2Environment5 unavailable; cannot subscribe to BrowserProcessExited: {e}"),
+                        true,
+                    );
+                    return;
                 }
+            };
+            let handler =
+                BrowserProcessExitedEventHandler::create(Box::new(move |_sender, _args| {
+                    on_browser_process_exited(env_gen);
+                    Ok(())
+                }));
+            let mut token = 0i64;
+            // SAFETY: Registering BrowserProcessExited on STA thread outside RefCell borrow.
+            if let Err(e) = unsafe { env5.add_BrowserProcessExited(&handler, &mut token) } {
+                drop(env5);
+                drop(env);
+                fail_environment_creation(
+                    WebPanelErrorKind::HostError,
+                    format!("Failed to register BrowserProcessExited handler: {e}"),
+                    true,
+                );
+                return;
             }
+            let browser_exited_token = Some(token);
 
             let commit = with_sta(|st| {
                 if st.shutting_down {
@@ -1288,23 +1399,7 @@ fn on_environment_created(
         )
     };
     tracing::error!(hresult = format_args!("{hr:#010x}"), error = %msg, "environment creation failed");
-
-    with_sta(|st| {
-        st.env_creating = false;
-        let pending = std::mem::take(&mut st.pending_panels_for_env);
-        for panel_id in pending {
-            if let Some(p) = st.panels.get(&panel_id) {
-                st.emit(HostEvent::PanelStateChanged {
-                    panel_id: panel_id.clone(),
-                    generation: p.generation,
-                    state: WebPanelState::Failed,
-                    current_url: None,
-                    error_kind: Some(kind),
-                    error: Some(msg.clone()),
-                });
-            }
-        }
-    });
+    fail_environment_creation(kind, msg, false);
 }
 
 fn clear_controller_creating(panel_id: &str, generation: u64) {
@@ -1504,18 +1599,41 @@ fn on_controller_created(
             Ok(())
         }));
         let mut tok = 0i64;
-        if unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut tok) }.is_ok() {
-            tokens.accel_key = Some(tok);
+        match unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut tok) } {
+            Ok(()) => tokens.accel_key = Some(tok),
+            Err(e) => {
+                clear_controller_creating(panel_id, generation);
+                DetachedController {
+                    controller: Some(controller),
+                    webview: Some(webview),
+                    tokens,
+                }
+                .close_outside_sta();
+                emit_panel_error(
+                    panel_id,
+                    generation,
+                    WebPanelErrorKind::HostError,
+                    format!("Failed to register AcceleratorKeyPressed handler: {e}"),
+                );
+                return;
+            }
         }
     }
 
-    // 2. `NavigationStarting`: transition to Navigating, clear transient error.
+    // 2. `NavigationStarting`: capture `NavigationId`, transition to Navigating, clear transient error.
     {
         let pid_clone = panel_id.to_string();
-        let handler = NavigationStartingEventHandler::create(Box::new(move |_wv, _args| {
+        let handler = NavigationStartingEventHandler::create(Box::new(move |_wv, args| {
+            let mut nav_id = 0u64;
+            let has_nav_id = args
+                .as_ref()
+                .is_some_and(|a| unsafe { a.NavigationId(&mut nav_id) }.is_ok());
             with_sta(|st| {
-                if let Some(p) = st.panels.get(&pid_clone) {
+                if let Some(p) = st.panels.get_mut(&pid_clone) {
                     if p.generation == generation && !p.closing {
+                        if has_nav_id {
+                            record_navigation_starting(&mut p.active_navigation_id, nav_id);
+                        }
                         st.emit(HostEvent::PanelStateChanged {
                             panel_id: pid_clone.clone(),
                             generation,
@@ -1530,8 +1648,24 @@ fn on_controller_created(
             Ok(())
         }));
         let mut tok = 0i64;
-        if unsafe { webview.add_NavigationStarting(&handler, &mut tok) }.is_ok() {
-            tokens.nav_starting = Some(tok);
+        match unsafe { webview.add_NavigationStarting(&handler, &mut tok) } {
+            Ok(()) => tokens.nav_starting = Some(tok),
+            Err(e) => {
+                clear_controller_creating(panel_id, generation);
+                DetachedController {
+                    controller: Some(controller),
+                    webview: Some(webview),
+                    tokens,
+                }
+                .close_outside_sta();
+                emit_panel_error(
+                    panel_id,
+                    generation,
+                    WebPanelErrorKind::HostError,
+                    format!("Failed to register NavigationStarting handler: {e}"),
+                );
+                return;
+            }
         }
     }
 
@@ -1545,8 +1679,24 @@ fn on_controller_created(
             Ok(())
         }));
         let mut tok = 0i64;
-        if unsafe { webview.add_SourceChanged(&handler, &mut tok) }.is_ok() {
-            tokens.source_changed = Some(tok);
+        match unsafe { webview.add_SourceChanged(&handler, &mut tok) } {
+            Ok(()) => tokens.source_changed = Some(tok),
+            Err(e) => {
+                clear_controller_creating(panel_id, generation);
+                DetachedController {
+                    controller: Some(controller),
+                    webview: Some(webview),
+                    tokens,
+                }
+                .close_outside_sta();
+                emit_panel_error(
+                    panel_id,
+                    generation,
+                    WebPanelErrorKind::HostError,
+                    format!("Failed to register SourceChanged handler: {e}"),
+                );
+                return;
+            }
         }
     }
 
@@ -1560,12 +1710,28 @@ fn on_controller_created(
             Ok(())
         }));
         let mut tok = 0i64;
-        if unsafe { webview.add_HistoryChanged(&handler, &mut tok) }.is_ok() {
-            tokens.history_changed = Some(tok);
+        match unsafe { webview.add_HistoryChanged(&handler, &mut tok) } {
+            Ok(()) => tokens.history_changed = Some(tok),
+            Err(e) => {
+                clear_controller_creating(panel_id, generation);
+                DetachedController {
+                    controller: Some(controller),
+                    webview: Some(webview),
+                    tokens,
+                }
+                .close_outside_sta();
+                emit_panel_error(
+                    panel_id,
+                    generation,
+                    WebPanelErrorKind::HostError,
+                    format!("Failed to register HistoryChanged handler: {e}"),
+                );
+                return;
+            }
         }
     }
 
-    // 5. `NavigationCompleted`: finalize Ready vs Failed, distinguishing OPERATION_CANCELED.
+    // 5. `NavigationCompleted`: ignore superseded `NavigationId`s, then finalize Ready vs Failed.
     {
         let pid_clone = panel_id.to_string();
         let handler = NavigationCompletedEventHandler::create(Box::new(move |wv, args| {
@@ -1573,11 +1739,30 @@ fn on_controller_created(
                 return Ok(());
             };
             let source = wv.as_ref().and_then(read_webview_source);
+            let mut nav_id = 0u64;
             let mut is_success = windows::core::BOOL(0);
             let mut web_err = Default::default();
+            let has_nav_id = unsafe { args.NavigationId(&mut nav_id) }.is_ok();
             unsafe {
                 let _ = args.IsSuccess(&mut is_success);
                 let _ = args.WebErrorStatus(&mut web_err);
+            }
+            let should_apply = with_sta(|st| {
+                let Some(p) = st.panels.get(&pid_clone) else {
+                    return false;
+                };
+                if p.generation != generation || p.closing {
+                    return false;
+                }
+                if has_nav_id && !should_apply_navigation_completed(p.active_navigation_id, nav_id)
+                {
+                    return false;
+                }
+                true
+            })
+            .unwrap_or(false);
+            if !should_apply {
+                return Ok(());
             }
             if let Some(ref src) = source {
                 update_panel_url_state(&pid_clone, generation, src);
@@ -1585,6 +1770,11 @@ fn on_controller_created(
             with_sta(|st| {
                 if let Some(p) = st.panels.get(&pid_clone) {
                     if p.generation != generation || p.closing {
+                        return;
+                    }
+                    if has_nav_id
+                        && !should_apply_navigation_completed(p.active_navigation_id, nav_id)
+                    {
                         return;
                     }
                     if is_success.as_bool()
@@ -1616,8 +1806,24 @@ fn on_controller_created(
             Ok(())
         }));
         let mut tok = 0i64;
-        if unsafe { webview.add_NavigationCompleted(&handler, &mut tok) }.is_ok() {
-            tokens.nav_completed = Some(tok);
+        match unsafe { webview.add_NavigationCompleted(&handler, &mut tok) } {
+            Ok(()) => tokens.nav_completed = Some(tok),
+            Err(e) => {
+                clear_controller_creating(panel_id, generation);
+                DetachedController {
+                    controller: Some(controller),
+                    webview: Some(webview),
+                    tokens,
+                }
+                .close_outside_sta();
+                emit_panel_error(
+                    panel_id,
+                    generation,
+                    WebPanelErrorKind::HostError,
+                    format!("Failed to register NavigationCompleted handler: {e}"),
+                );
+                return;
+            }
         }
     }
 
@@ -1658,8 +1864,24 @@ fn on_controller_created(
             Ok(())
         }));
         let mut tok = 0i64;
-        if unsafe { webview.add_NewWindowRequested(&handler, &mut tok) }.is_ok() {
-            tokens.new_window = Some(tok);
+        match unsafe { webview.add_NewWindowRequested(&handler, &mut tok) } {
+            Ok(()) => tokens.new_window = Some(tok),
+            Err(e) => {
+                clear_controller_creating(panel_id, generation);
+                DetachedController {
+                    controller: Some(controller),
+                    webview: Some(webview),
+                    tokens,
+                }
+                .close_outside_sta();
+                emit_panel_error(
+                    panel_id,
+                    generation,
+                    WebPanelErrorKind::HostError,
+                    format!("Failed to register NewWindowRequested handler: {e}"),
+                );
+                return;
+            }
         }
     }
 
@@ -1699,8 +1921,24 @@ fn on_controller_created(
             Ok(())
         }));
         let mut tok = 0i64;
-        if unsafe { webview.add_ProcessFailed(&handler, &mut tok) }.is_ok() {
-            tokens.process_failed = Some(tok);
+        match unsafe { webview.add_ProcessFailed(&handler, &mut tok) } {
+            Ok(()) => tokens.process_failed = Some(tok),
+            Err(e) => {
+                clear_controller_creating(panel_id, generation);
+                DetachedController {
+                    controller: Some(controller),
+                    webview: Some(webview),
+                    tokens,
+                }
+                .close_outside_sta();
+                emit_panel_error(
+                    panel_id,
+                    generation,
+                    WebPanelErrorKind::HostError,
+                    format!("Failed to register ProcessFailed handler: {e}"),
+                );
+                return;
+            }
         }
     }
 
@@ -1708,6 +1946,7 @@ fn on_controller_created(
     // `active_controllers` so close/reopen-while-starting never leaks `active_controllers`.
     enum ControllerCommit {
         Committed {
+            hwnd: HWND,
             ctrl_bounds: Option<(ICoreWebView2Controller, RECT)>,
             nav_url: String,
         },
@@ -1739,6 +1978,7 @@ fn on_controller_created(
         p.tokens = tokens;
         let ctrl_bounds = p.compute_and_apply_win32_layout();
         ControllerCommit::Committed {
+            hwnd: p.hwnd,
             ctrl_bounds,
             nav_url: p.initial_url.clone(),
         }
@@ -1746,12 +1986,17 @@ fn on_controller_created(
 
     match commit {
         Some(ControllerCommit::Committed {
+            hwnd,
             ctrl_bounds,
             nav_url,
         }) => {
-            // SAFETY: All out-of-process COM calls run outside `STA_STATE` borrow.
+            // Respect current Win32 window visibility/minimized state rather than forcing
+            // `SetIsVisible(true)` when the window was minimized during async creation.
+            // SAFETY: All Win32/out-of-process COM calls run outside `STA_STATE` borrow.
+            let should_be_visible =
+                unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
             unsafe {
-                let _ = controller.SetIsVisible(true);
+                let _ = controller.SetIsVisible(should_be_visible);
             }
             apply_bounds_outside_sta(ctrl_bounds);
             let w = to_wide(&nav_url);
@@ -2162,13 +2407,20 @@ fn begin_ordered_shutdown() {
     if should_wait {
         // Keep `ICoreWebView2Environment` alive while pumping STA messages for
         // `BrowserProcessExited` up to `WEB_PANEL_CHILD_BROWSER_EXIT_WAIT_MS` (2.4 s).
-        unsafe {
-            let _ = SetTimer(
+        // If `SetTimer` fails (returns 0), finish shutdown immediately rather than hanging.
+        let timer_id = unsafe {
+            SetTimer(
                 Some(msg_hwnd),
                 TIMER_ID_SHUTDOWN_WAIT,
                 WEB_PANEL_CHILD_BROWSER_EXIT_WAIT_MS as u32,
                 None,
+            )
+        };
+        if timer_id == 0 {
+            tracing::warn!(
+                "SetTimer(TIMER_ID_SHUTDOWN_WAIT) failed; finishing shutdown immediately"
             );
+            finish_shutdown_and_quit();
         }
     } else {
         finish_shutdown_and_quit();
@@ -2214,8 +2466,16 @@ fn query_panel_diagnostics_on_sta(panel_id: &str, generation: u64) {
     // Execute all out-of-process COM and Win32 queries OUTSIDE `STA_STATE` borrow.
     let mut bounds_mode_raw_pixels = false;
     let mut should_detect_monitor_scale_changes = false;
+    let mut default_bg_alpha = 0u8;
     let mut browser_pid = 0u32;
     if let Some(ref ctrl) = snap.controller {
+        if let Ok(ctrl2) = ctrl.cast::<ICoreWebView2Controller2>() {
+            let mut color = COREWEBVIEW2_COLOR::default();
+            // SAFETY: Out-of-process COM query on STA thread outside `STA_STATE` borrow.
+            if unsafe { ctrl2.DefaultBackgroundColor(&mut color) }.is_ok() {
+                default_bg_alpha = color.A;
+            }
+        }
         if let Ok(ctrl3) = ctrl.cast::<ICoreWebView2Controller3>() {
             let mut bm = Default::default();
             let mut detect = windows::core::BOOL(0);
@@ -2260,7 +2520,7 @@ fn query_panel_diagnostics_on_sta(panel_id: &str, generation: u64) {
             generation,
             bounds_mode_raw_pixels,
             should_detect_monitor_scale_changes,
-            default_bg_alpha: DEFAULT_BG_COLOR.A,
+            default_bg_alpha,
             address_bar_visible: snap.address_bar_visible,
             address_bar_height: layout.bar_height,
             address_bar_text,
@@ -2639,6 +2899,7 @@ mod tests {
             initial_url: "https://example.com/".to_string(),
             address_bar: AddressBarEditState::new("https://example.com/", false),
             last_webview_bounds: Rect::default(),
+            active_navigation_id: None,
             controller: None,
             webview: None,
             tokens: EventTokens::default(),
@@ -2773,5 +3034,28 @@ mod tests {
             true,
         ));
         assert_eq!(st.env_lifecycle.active_controllers, 1);
+    }
+
+    #[test]
+    fn overlapping_navigation_id_ignores_superseded_completions() {
+        let mut active: Option<u64> = None;
+
+        // Nav 1 starts.
+        record_navigation_starting(&mut active, 101);
+        assert!(should_apply_navigation_completed(active, 101));
+
+        // Nav 2 starts before Nav 1 completes (overlapping navigation).
+        record_navigation_starting(&mut active, 102);
+        assert!(
+            !should_apply_navigation_completed(active, 101),
+            "superseded NavigationId 101 must be ignored"
+        );
+        assert!(
+            should_apply_navigation_completed(active, 102),
+            "latest NavigationId 102 must apply"
+        );
+
+        // Even after Nav 2 finishes, a still-late completion for 101 remains ignored.
+        assert!(!should_apply_navigation_completed(active, 101));
     }
 }
