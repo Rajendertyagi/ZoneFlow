@@ -4,7 +4,7 @@ use crate::core::config::{Profile, Zone};
 pub const DEFAULT_SNAP_POINTS: [f32; 3] = [25.0, 50.0, 75.0];
 
 /// An axis-aligned rectangle in screen pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,

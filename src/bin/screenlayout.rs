@@ -56,6 +56,14 @@ fn create_shutdown_event() -> Result<HANDLE, String> {
 }
 
 fn main() {
+    // Dispatch `--web-panel-host` child mode BEFORE `acquire_single_instance()` so
+    // the supervised WebView2 host shares the single `screenlayout.exe` binary
+    // without touching the main single-instance mutex, GPUI, tray, hotkeys, or
+    // `zoneflow.log`. Zero new `unsafe` in `src/bin/screenlayout.rs`.
+    if let Some(code) = screenlayout::platform::web_panel::maybe_run_host_process_from_env() {
+        std::process::exit(code);
+    }
+
     // Single instance first (before any thread spawn): a second instance
     // must never briefly create a tray icon or hotkeys.
     let _single = match host::acquire_single_instance() {
@@ -140,6 +148,10 @@ fn main() {
     };
     let hotkey_failures: screenlayout::platform::system::HotkeyFailures =
         Arc::new(Mutex::new(Vec::new()));
+    // Owned by `main()` so Step 3 of the 4-step shutdown barrier runs bounded
+    // 3 s IPC shutdown + Job Object close strictly after `worker` join and before
+    // `native_handle` join (shared with `worker` via `Arc` as needed).
+    let web_panels = Arc::new(screenlayout::platform::web_panel::WebPanelSupervisor::new());
     let hwnd_slot = Arc::new(OnceLock::<HwndSend>::new());
     let notifier = NativeNotifier::new(queue.clone(), hwnd_slot.clone());
     let shutdown = ShutdownHandle::new(
@@ -299,7 +311,9 @@ fn main() {
         startup_failed.store(true, Ordering::SeqCst);
     }
 
-    // --- ordered shutdown (barrier release after joins) ---
+    // --- ordered 4-step shutdown barrier ---
+    // Step 1: trigger shutdown so `worker` runs `run_shutdown_release` (skipping
+    //         floating-rect restore for ZoneFlow-owned Web panel HWNDs).
     shutdown.trigger();
     // Release the bridge sender unconditionally (idempotent with the
     // on_app_quit release): on startup-failure paths the app may never
@@ -308,7 +322,11 @@ fn main() {
         let _released = slot.take();
     }
     drop(cmd_tx);
+    // Step 2: join `worker` (15 s budget).
     let _worker_ok = host::join_with_timeout(worker, Duration::from_secs(15), "worker");
+    // Step 3: bounded 3 s IPC shutdown of `--web-panel-host` + Job Object close.
+    let _web_panel_shutdown = web_panels.shutdown(Duration::from_secs(3));
+    // Step 4: release `finish_tx` and join `native_handle` (5 s budget).
     let _ = finish_tx.send(());
     if let Some(handle) = native_handle {
         let _native_ok = host::join_with_timeout(handle, Duration::from_secs(5), "native");

@@ -15699,3 +15699,133 @@ fn m3b_round3_cross_kind_slot_anchor_id_collision_rejected() {
     .expect_err("must reject anchor colliding with pending_apply_removals id");
     assert!(format!("{removing_anchor_err:?}").contains("already exists"));
 }
+
+#[test]
+fn wp3a_shutdown_skips_floating_rect_restore_for_web_panel_hwnd_and_restores_sibling() {
+    use super::shutdown::{run_shutdown_dock_release_with, ShutdownRestoreOps};
+    use crate::core::web_panel::WEB_PANEL_HOST_CLASS;
+
+    let mut runtime = DockRuntime::new();
+    let mut ownership = DockOwnershipRegistry::new();
+    let t0 = Instant::now();
+
+    let web_hwnd: isize = 88001;
+    let app_hwnd: isize = 88002;
+    let web_id = WindowIdentity {
+        hwnd: web_hwnd,
+        pid: 42001,
+        process_creation_time: 1001,
+        class_name: WEB_PANEL_HOST_CLASS.to_string(),
+        exe_path_normalized: r"c:\apps\zoneflow\screenlayout.exe".to_string(),
+    };
+    let app_id = WindowIdentity {
+        hwnd: app_hwnd,
+        pid: 42002,
+        process_creation_time: 1002,
+        class_name: "Notepad".to_string(),
+        exe_path_normalized: r"c:\windows\system32\notepad.exe".to_string(),
+    };
+    let web_orig_rect = Rect {
+        x: 100,
+        y: 100,
+        w: 500,
+        h: 500,
+    };
+    let app_orig_rect = Rect {
+        x: 300,
+        y: 120,
+        w: 640,
+        h: 480,
+    };
+
+    let e1 = runtime.next_identity_epoch();
+    let mut web_slot = ManagedSlotRuntime::new("web_slot", DockSide::Left, true);
+    web_slot.status = DockSlotStatus::Attached;
+    web_slot.identity_epoch = e1;
+    web_slot.attached_identity = Some(web_id);
+    runtime.slots.insert("web_slot".into(), web_slot);
+    runtime.capture_original_state_once(
+        web_hwnd,
+        e1,
+        OriginalWindowState::from_visible_rect(web_orig_rect, false, false, false),
+    );
+    ownership
+        .claim_tentative(web_hwnd, "web_slot", false)
+        .unwrap();
+
+    let e2 = runtime.next_identity_epoch();
+    let mut app_slot = ManagedSlotRuntime::new("app_slot", DockSide::Right, true);
+    app_slot.status = DockSlotStatus::Attached;
+    app_slot.identity_epoch = e2;
+    app_slot.attached_identity = Some(app_id);
+    runtime.slots.insert("app_slot".into(), app_slot);
+    runtime.capture_original_state_once(
+        app_hwnd,
+        e2,
+        OriginalWindowState::from_visible_rect(app_orig_rect, false, false, false),
+    );
+    ownership
+        .claim_tentative(app_hwnd, "app_slot", false)
+        .unwrap();
+
+    struct TrackingOps {
+        now: Instant,
+        dispatched: Vec<isize>,
+        app_orig: Rect,
+    }
+    impl ShutdownRestoreOps for TrackingOps {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, dur: Duration) {
+            self.now += dur;
+        }
+        fn observe(&self, hwnd: isize) -> Option<ObservedWindowState> {
+            let rect = if self.dispatched.contains(&hwnd) {
+                self.app_orig
+            } else {
+                Rect {
+                    x: 1520,
+                    y: 0,
+                    w: 400,
+                    h: 1040,
+                }
+            };
+            Some(ObservedWindowState::new(rect, false, false, false))
+        }
+        fn verify_identity(&self, _id: &WindowIdentity) -> IdentityVerification {
+            IdentityVerification::Match
+        }
+        fn dispatch_restore(
+            &mut self,
+            hwnd: isize,
+            _original: Option<&OriginalWindowState>,
+            _target: Rect,
+        ) {
+            self.dispatched.push(hwnd);
+        }
+    }
+
+    let mut ops = TrackingOps {
+        now: t0,
+        dispatched: Vec::new(),
+        app_orig: app_orig_rect,
+    };
+    let summary = run_shutdown_dock_release_with(&mut runtime, &mut ownership, RAW_1080P, &mut ops);
+
+    assert_eq!(
+        ops.dispatched,
+        vec![app_hwnd],
+        "ZoneFlow-owned Web panel HWND must skip floating-rect restore on shutdown while sibling desktop app restores"
+    );
+    assert!(
+        !ownership.is_dock_protected(web_hwnd),
+        "Web panel dock ownership must be released cleanly on shutdown"
+    );
+    assert!(
+        !ownership.is_dock_protected(app_hwnd),
+        "Restored desktop app dock ownership must be released cleanly on shutdown"
+    );
+    assert_eq!(summary.restored, 1);
+    assert_eq!(summary.skipped, 1);
+}

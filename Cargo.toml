@@ -13,7 +13,7 @@ edition = "2021"
 # produces the desktop executable; use --no-default-features for the
 # headless library/tests without the GPU stack.
 default = ["gui"]
-gui = ["dep:gpui-kit", "dep:tracing-log", "dep:tracing-subscriber"]
+gui = ["dep:gpui-kit", "dep:tracing-log", "dep:tracing-subscriber", "dep:webview2-com"]
 # GPUI view tests (headless interaction tests via TestAppContext).
 gui-test = ["gui", "gpui-kit/test-support"]
 # Opt-in AtomicU64 benchmark instrumentation counters (zero overhead in default builds).
@@ -79,7 +79,15 @@ windows = { version = "0.62", features = [
     "Win32_System_RemoteDesktop",
     # Required by cold-path QueryDisplayConfig / DisplayConfigGetDeviceInfo friendly monitor names (monitors.rs). Feature flag only.
     "Win32_Devices_Display",
+    # Required by WP-3A Web panel child host (anonymous pipes + Common Controls v6 / SetWindowSubclass).
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_UI_Controls",
 ] }
+# Community Rust projection over Microsoft's WebView2 COM API (Windows + GUI only;
+# `--no-default-features` remains 100% WebView2-free). Statically links
+# `WebView2LoaderStatic.lib` on MSVC so `screenlayout.exe` stays a single EXE.
+webview2-com = { version = "0.39.1", optional = true }
 
 [profile.dev]
 # Line tables only: full file/line backtraces without variable debug info.

@@ -498,3 +498,10 @@ Found by user running the app — harness/UIA gates had missed all four. Each fi
 - **F12 Two-pane Settings:** the Settings view now uses gpui-kit `Settings` (sidebar pages + detail pane + search): Appearance, Editor, Startup & close, Overlay, Advanced. Hotkeys stays its own top-level tab. Draft/validation/dirty semantics and the fixed Apply/Reload footer are unchanged; appearance controls moved verbatim into the Appearance page and still apply immediately. Startup & close improved on request: XSmall autostart switch with description and a vertical close-action choice whose options explain themselves (Ask/Minimize/Exit). iceman-free APPROVE WITH CHANGES (unused import + misleading test name, both fixed).
 
 Final exe after F1–F11: 27,754,496 bytes; portable rebuilt; UIA audit 0/0 on final exe. Remaining manual (8.4): IME, live gestures feel, tray/hotkey/overlay end-to-end, DPI on real panel, visual theme switching, real divider-drag persistence check, custom-exe add→assign→launch on idle machine.
+
+## Post-GPUI-upgrade residuals (2026-12-28, HEAD 98234dc)
+
+- Code complete and pushed (`d8027bb` GPUI 1.0.0, `77dbe87` foreground-grant + origin helpers, `98234dc` stale-open_task guard + minimized-launcher attribution). Portable refreshed.
+- Automated gates green (545 headless / 647 gui-test x2, clippy clean). Live smokes passed: second-instance foreground, canvas text pixel-compare unchanged, minimized GUI launcher attributed+restored+snapped pixel-exact.
+- Pending manual: see `docs/manual-verification-checklist.md` "Post-GPUI-upgrade residuals" (drag feel, real-login autostart, IME, tray/hotkeys physical, DPI 150/200, theme visual pass, real-mouse divider-drag persistence, custom-exe add/assign/launch).
+- Accepted/environment-blocked: cloaked-minimized end-to-end needs a second virtual desktop (pure predicate covered; synthetic desktop-move chords blocked on active machine). Launcher attribution for packaged/stub out-of-job or console-class windows remains by design (EXE override path).

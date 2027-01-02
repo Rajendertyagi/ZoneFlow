@@ -1309,3 +1309,108 @@ fn dock_protected_window_is_skipped_by_auto_snap_move_and_restore_unsnap() {
 // (existing pattern: a non-empty memory is preserved by
 // `ensure_last_zones_loaded`) and write that seed to the seam
 // sidecar explicitly, so "disk unchanged" assertions are meaningful.
+
+#[test]
+fn wp3a_web_panel_excluded_from_auto_snap_last_zones_and_desktop_matchers() {
+    use crate::api::commands::{app_anchor_matches_window, dock_slot_matches_window};
+    use crate::core::config::{AppAnchorConfig, DockSlotConfig};
+    use crate::core::web_panel::WEB_PANEL_HOST_CLASS;
+
+    let _guard = crate::platform::win32::REAL_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let exe_path = std::env::current_exe()
+        .expect("current_exe")
+        .to_string_lossy()
+        .to_string();
+    let exe_norm = crate::api::commands::settings::normalize_path_key(&exe_path);
+
+    let mut slot = DockSlotConfig {
+        id: "slot-1".into(),
+        ..Default::default()
+    };
+    slot.target.exe_path = exe_path.clone();
+
+    let mut anchor = AppAnchorConfig {
+        id: "anc-1".into(),
+        ..Default::default()
+    };
+    anchor.matcher.exe_path = exe_path.clone();
+
+    assert!(
+        !dock_slot_matches_window(
+            &slot,
+            &exe_norm,
+            "screenlayout.exe",
+            "Panel Alpha",
+            WEB_PANEL_HOST_CLASS,
+        ),
+        "DesktopApp DockSlotConfig must never match ZoneFlowWebPanelHost even with matching exe_path"
+    );
+    assert!(
+        !app_anchor_matches_window(
+            &anchor,
+            &exe_norm,
+            "screenlayout.exe",
+            "Panel Alpha",
+            WEB_PANEL_HOST_CLASS,
+        ),
+        "AppAnchorConfig must never match ZoneFlowWebPanelHost even with matching exe_path"
+    );
+
+    // Verify auto_snap_window + record_last_zone skip any HWND owned by the active Web panel child PID.
+    let (mut inner, queue, shutdown, mut cache) = setup();
+    reset_last_zones(&mut inner);
+    seed_auto_snap_zone(&mut inner, "zoneflow-no-such-app-xyz.exe", "");
+    inner.draft.settings.auto_snap_new_windows = true;
+    inner.draft.settings.last_known_zone_snap = true;
+    inner.last_zones.record("Website", &test_exe_key(), &[1]);
+    let mut ctx = test_context(&queue, &shutdown, &mut cache);
+
+    struct ActivePidGuard(u32);
+    impl Drop for ActivePidGuard {
+        fn drop(&mut self) {
+            crate::platform::web_panel::clear_active_web_panel_child_pid(self.0);
+        }
+    }
+
+    let hwnd_h = create_worker_test_window(200, 200, 420, 320);
+    let hwnd = hwnd_h.0 as isize;
+    let current_pid = std::process::id();
+    crate::platform::web_panel::set_active_web_panel_child_pid(current_pid);
+    let _pid_guard = ActivePidGuard(current_pid);
+
+    handle(
+        CommandPayload::AutoSnapWindow { hwnd },
+        &mut inner,
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        drain_auto_snap_result(&queue),
+        Some((hwnd, false)),
+        "auto_snap_window must skip any HWND owned by active web-panel-host PID even with last_zones seeded"
+    );
+
+    // Clear last_zones and verify MoveWindow never records an active web-panel-host HWND in last_zones.
+    reset_last_zones(&mut inner);
+    let before = inner.last_zones.total_entries();
+    let _ = handle(
+        CommandPayload::MoveWindow {
+            hwnd,
+            zone_id: 1,
+            from_assist: false,
+        },
+        &mut inner,
+        &mut ctx,
+    );
+    assert_eq!(
+        inner.last_zones.total_entries(),
+        before,
+        "Snapping a Web panel HWND must never record screenlayout.exe in last_zones"
+    );
+
+    drop(_pid_guard);
+    destroy_worker_test_window(hwnd_h);
+}

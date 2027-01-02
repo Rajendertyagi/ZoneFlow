@@ -387,6 +387,22 @@ fn running_list_filters_when_window_pids_available() {
     assert_eq!(kept, vec!["explorer.exe"]);
 }
 
+#[test]
+fn running_list_excludes_active_web_panel_child_pid_only() {
+    // Only the active `--web-panel-host` child PID is excluded; a parent
+    // `screenlayout.exe` with a different PID is preserved (never filtered by exe path).
+    let entries = vec![
+        (100u32, "screenlayout.exe"),
+        (200u32, "screenlayout.exe"),
+        (300u32, "chrome.exe"),
+    ];
+    let filtered = exclude_web_panel_child_pid(entries, Some(200));
+    assert_eq!(
+        filtered,
+        vec![(100u32, "screenlayout.exe"), (300u32, "chrome.exe")]
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn lnk_target_resolves_via_shell_link() {

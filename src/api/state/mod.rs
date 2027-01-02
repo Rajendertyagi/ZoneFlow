@@ -515,12 +515,16 @@ impl Inner {
         if zone_ids.is_empty() {
             return;
         }
-        self.ensure_last_zones_loaded();
         let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
         let pid = crate::platform::win32::window_pid(h);
         if pid == 0 {
             return;
         }
+        let class_name = crate::platform::win32::window_class_name(h);
+        if crate::platform::web_panel::is_web_panel_host_window(pid, &class_name) {
+            return;
+        }
+        self.ensure_last_zones_loaded();
         let Some(exe_path) = crate::platform::win32::process_path(pid) else {
             return;
         };

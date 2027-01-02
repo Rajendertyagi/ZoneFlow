@@ -55,6 +55,12 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let mut class_buf = [0u16; 257];
+    let cn = GetClassNameW(hwnd, &mut class_buf);
+    let class_name = String::from_utf16_lossy(&class_buf[..(cn as usize).min(class_buf.len())]);
+    if crate::platform::web_panel::is_web_panel_host_window(pid, &class_name) {
+        return BOOL(1);
+    }
     let Some(path) = process_path(pid) else {
         return BOOL(1);
     };
@@ -165,6 +171,9 @@ unsafe extern "system" fn enum_job_window_proc(hwnd: HWND, lparam: LPARAM) -> BO
     let mut class_buf = [0u16; 256];
     let n = GetClassNameW(hwnd, &mut class_buf);
     let class = String::from_utf16_lossy(&class_buf[..(n as usize).min(class_buf.len())]);
+    if crate::platform::web_panel::is_web_panel_host_window(pid, &class) {
+        return BOOL(1);
+    }
     let process_path = process_path(pid).unwrap_or_default();
 
     // F3: capture the outer rect so zone-stack membership can be decided
@@ -674,6 +683,9 @@ unsafe extern "system" fn enum_dock_candidates_proc(hwnd: HWND, lparam: LPARAM) 
     let Some(identity) = capture_window_identity(hwnd) else {
         return BOOL(1);
     };
+    if crate::platform::web_panel::is_web_panel_host_window(pid, &identity.class_name) {
+        return BOOL(1);
+    }
     let exe_path = process_path(pid).unwrap_or_else(|| identity.exe_path_normalized.clone());
     let title = window_title(hwnd);
     let is_elevated = super::window::elevation_blocks(hwnd);

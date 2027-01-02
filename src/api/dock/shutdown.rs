@@ -523,6 +523,31 @@ pub fn run_shutdown_dock_release_with<O: ShutdownRestoreOps>(
 
     for (slot_id, identity, identity_epoch, already_restoring) in targets {
         let hwnd = identity.hwnd;
+        // ZoneFlow-owned Web panel HWNDs (`--web-panel-host` / `ZoneFlowWebPanelHost`)
+        // are torn down immediately in shutdown step 3: release dock ownership cleanly
+        // without restoring them to a floating rect (avoids visible jump and wasted budget).
+        if crate::platform::web_panel::is_web_panel_host_window(identity.pid, &identity.class_name)
+        {
+            ownership.release_hwnd(hwnd);
+            if let Some(slot) = runtime.slots.get_mut(&slot_id) {
+                slot.attached_identity = None;
+                slot.bound_target = None;
+                slot.last_landed_rect = None;
+                slot.last_landed_generation = None;
+                slot.status = super::DockSlotStatus::Disabled;
+            }
+            runtime
+                .committed_reservations
+                .retain(|r| r.slot_id != slot_id);
+            runtime.occupied_exclusions.remove(&slot_id);
+            runtime.relative_bindings.remove(&slot_id);
+            runtime.mark_native_sync_dirty();
+            if terminals.insert(hwnd, ShutdownTerminal::Skipped).is_none() {
+                counted_terminals.insert(hwnd);
+                summary.skipped += 1;
+            }
+            continue;
+        }
         if let Some(done) = terminals.get(&hwnd).copied() {
             if counted_terminals.insert(hwnd) {
                 match done {

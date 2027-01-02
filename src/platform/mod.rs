@@ -8,4 +8,5 @@ pub mod host;
 pub mod launcher;
 pub mod native;
 pub mod system;
+pub mod web_panel;
 pub mod win32;

@@ -472,20 +472,37 @@ fn apply_window_filter<T>(entries: Vec<(u32, T)>, window_pids: Option<&HashSet<u
     }
 }
 
+/// Exclude the active `--web-panel-host` child process by PID only (never by
+/// executable path, so the parent `screenlayout.exe` is not filtered by path).
+pub(crate) fn exclude_web_panel_child_pid<T>(
+    entries: Vec<(u32, T)>,
+    child_pid: Option<u32>,
+) -> Vec<(u32, T)> {
+    match child_pid {
+        Some(excluded) => entries
+            .into_iter()
+            .filter(|(pid, _)| *pid != excluded)
+            .collect(),
+        None => entries,
+    }
+}
+
 /// Enumerate currently running processes via `tasklist /FO CSV /NH`, filtered
 /// to those owning at least one real window when that information is available
 /// (U-06). If window enumeration fails, the list is returned unfiltered.
+/// Always excludes the active `--web-panel-host` child PID (never by exe path).
 pub fn enumerate_running_apps() -> Vec<AppEntry> {
     #[cfg(windows)]
     {
         let window_pids = pids_with_real_windows();
-        let processes = apply_window_filter(
+        let processes_with_pids = exclude_web_panel_child_pid(
             enumerate_running_processes()
                 .into_iter()
                 .map(|p| (p.pid, p))
                 .collect(),
-            window_pids.as_ref(),
+            crate::platform::web_panel::active_web_panel_child_pid(),
         );
+        let processes = apply_window_filter(processes_with_pids, window_pids.as_ref());
         let mut candidates: Vec<AppCandidate> = Vec::new();
         for p in processes {
             let (exe, path) = if p.path.is_empty() {

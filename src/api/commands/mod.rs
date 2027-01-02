@@ -914,6 +914,9 @@ pub(crate) fn dock_slot_matches_window(
     title: &str,
     class_name: &str,
 ) -> bool {
+    if class_name.eq_ignore_ascii_case(crate::core::web_panel::WEB_PANEL_HOST_CLASS) {
+        return false;
+    }
     if slot_cfg.target.exe_path.trim().is_empty() || exe_base.is_empty() {
         return false;
     }
@@ -943,6 +946,9 @@ pub(crate) fn app_anchor_matches_window(
     title: &str,
     class_name: &str,
 ) -> bool {
+    if class_name.eq_ignore_ascii_case(crate::core::web_panel::WEB_PANEL_HOST_CLASS) {
+        return false;
+    }
     if anchor_cfg.matcher.exe_path.trim().is_empty() || exe_base.is_empty() {
         return false;
     }
@@ -2316,6 +2322,12 @@ fn handle_dock_lifecycle_cmd(
             .to_string();
         let title = crate::platform::win32::window_title(h);
         let class_name = crate::platform::win32::window_class_name(h);
+        if crate::platform::web_panel::is_web_panel_host_window(pid, &class_name) {
+            if auto_snap_eligible {
+                ctx.notifier.auto_snap_result(hwnd, false);
+            }
+            continue;
+        }
 
         let decision = crate::api::dock::events::evaluate_window_shown_for_dock_with_anchors(
             &mut inner.dock_runtime,

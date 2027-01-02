@@ -1,4 +1,4 @@
-# Manual verification checklist — native GPUI editor
+﻿# Manual verification checklist — native GPUI editor
 
 **Status: NOT YET PERFORMED.** The automated suites cover the headless logic and the GPUI
 interaction harness, but the items below need a real Windows desktop session with the release
@@ -40,7 +40,7 @@ target\release\screenlayout.exe
       delete (discard or cancel paths).
 - [ ] Canvas: select a zone, move it, resize an outer edge, resize a shared divider (one undo
       step for the whole drag), draw a new zone, toggle Gap, snap guides + HUD show.
-- [ ] Split ↔/↕ with the ratio field; Merge source → target; Remove zone.
+- [ ] Split ↕/↔ with the ratio field; Merge source → target; Remove zone.
 - [ ] App library: installed/running tabs, search, click-assign to the selected zone,
       drag an app onto a zone (D3 confirmation when the zone has custom rules).
 - [ ] Picker: installed/running/browse, launcher `.bat/.cmd` selection, EXE override, label,
@@ -82,3 +82,44 @@ target\release\screenlayout.exe
 - Primary monitor only; display changes require a restart.
 - Windows 11 Snap Layouts are unavailable with the in-app header (server-decorated window).
 - No installer or code signing yet.
+
+## Post-GPUI-upgrade residuals (2026-12-28, HEAD 98234dc)
+
+Automated gates green (cargo test 545 pass / gui-test 647 pass x2, clippy clean, release built).
+Live smokes passed this cycle: second-instance foreground grant (foreground hwnd == ZoneFlow hwnd),
+canvas text pixel positions unchanged vs baseline, minimized GUI launcher attribution restored+snapped
+pixel-exact (`8,8 1268x2096`, WinForms sleeper via .bat). The items below remain.
+
+### Still to verify manually (real desktop, idle machine)
+
+- [ ] Physical drag feel: F1 modes / F6 span / F4 drag-out (synthetic input fights real mouse).
+- [ ] F2 startup at real login (autostart entry is written; real logon not exercised).
+- [ ] IME composition in text fields.
+- [ ] Tray/hotkey/overlay end-to-end with a physical keyboard/mouse.
+- [ ] DPI 150% / 200% on a real panel.
+- [ ] Visual theme switching in every view.
+- [ ] Real divider-drag persistence with a real mouse (synthetic covered by harness).
+- [ ] Custom-exe add -> assign -> launch on an idle machine.
+
+### Environment-blocked / accepted residuals (no code change pending)
+
+- **Cloaked-minimized live proof (accepted, environment-blocked).** `iconic_rect_eligible` rejects
+  cloaked iconic windows (pure-tested). A real end-to-end proof needs a second virtual desktop;
+  three synthetic desktop-move methods (`keybd_event`, batched `SendInput`, slow `SendInput` with
+  extended-key flags, + `AttachThreadInput` foreground steal which did achieve foreground) could not
+  trigger Win+Ctrl+Shift+Arrow on the active machine. Manual proof: move Helium to desktop 2,
+  minimize it, switch to desktop 1, Apply -> it must stay untouched (not restored/snapped).
+- **Launcher attribution edge (accepted, by design).** A script-launched window that starts
+  minimized is now attributed when it is a real GUI window owned by a PID in the launcher job
+  (fixed+live-verified, commit `98234dc`). Packaged/stub apps that escape the job (e.g. Notepad
+  stub forwarding to an AppX host outside the cmd job) and console-class windows remain
+  non-attributable by PID; use an EXE override for those, or launch a window that stays in-job.
+- **AHK / Windows-reserved hotkeys.** `Ctrl+Shift+1..4/0`, `Ctrl+Alt+R` may be held by AHK; Windows
+  reserves `Win+Up/Down` — failures are surfaced correctly (defaults now `Ctrl+Alt+Home/End`).
+
+### Future (no action now)
+
+- GPUI kit 1.1+ minors: each gets its own audit cycle when landed (TextLayout prepaint
+  restructure already considered+deferred with evidence, crate renames, accesskit 0.25 — all
+  grep-verified no exposure today; `activate_window` Alt-removal already mitigated via
+  `AllowSetForegroundWindow`, commit `77dbe87`).
