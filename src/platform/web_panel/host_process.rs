@@ -325,7 +325,12 @@ struct PanelHostEntry {
 enum NavigationTracker {
     #[default]
     Idle,
-    Active(u64),
+    /// An identified navigation is currently in flight (`Navigating`).
+    InProgress(u64),
+    /// The latest identified navigation has already settled (`Ready` / `Failed`).
+    /// Retaining the ID continues rejecting late/stale completions, while late unreadable
+    /// completions (`None`) are ignored instead of overwriting the settled panel state.
+    Settled(u64),
     /// Most recent navigation failed to report a `NavigationId`;
     /// prior IDs are invalidated and `Failed` has already been emitted so the panel cannot stall.
     Unidentified,
@@ -335,9 +340,9 @@ enum NavigationTracker {
 enum NavigationCompletionAction {
     /// Matching `NavigationId` (or idle): apply normal `Ready` / `Failed` completion.
     Apply,
-    /// Superseded or already-failed navigation: ignore without touching panel state.
+    /// Superseded, already-settled, or already-failed navigation: ignore without touching panel state.
     Ignore,
-    /// Active navigation completed without a readable `NavigationId`: invalidate tracking and
+    /// In-flight navigation completed without a readable `NavigationId`: invalidate tracking and
     /// transition out of `Navigating` to `Failed` so the panel cannot stall.
     FailUnidentified,
 }
@@ -349,12 +354,13 @@ enum NavigationCompletionAction {
 /// Failed `NavigationId` reads are handled fail-closed without stalling in `Navigating`:
 /// - `record_navigation_starting` returns `false` on `None`, invalidating prior IDs so the caller
 ///   emits `Failed` instead of `Navigating`.
-/// - `navigation_completion_action` returns `FailUnidentified` when an active navigation completes
-///   without a readable `NavigationId`, so the caller transitions out of `Navigating` to `Failed`.
+/// - `navigation_completion_action` returns `FailUnidentified` only when an `InProgress`
+///   navigation completes without a readable `NavigationId`, so the caller transitions out of
+///   `Navigating` to `Failed` without letting late unreadable completions overwrite a `Settled` panel.
 fn record_navigation_starting(tracker: &mut NavigationTracker, nav_id: Option<u64>) -> bool {
     match nav_id {
         Some(id) => {
-            *tracker = NavigationTracker::Active(id);
+            *tracker = NavigationTracker::InProgress(id);
             true
         }
         None => {
@@ -364,17 +370,24 @@ fn record_navigation_starting(tracker: &mut NavigationTracker, nav_id: Option<u6
     }
 }
 
+fn record_navigation_completed(tracker: &mut NavigationTracker, nav_id: Option<u64>) {
+    if let Some(id) = nav_id {
+        *tracker = NavigationTracker::Settled(id);
+    }
+}
+
 fn navigation_completion_action(
     tracker: NavigationTracker,
     nav_id: Option<u64>,
 ) -> NavigationCompletionAction {
     match (tracker, nav_id) {
-        (NavigationTracker::Active(current), Some(id)) if current == id => {
+        (NavigationTracker::InProgress(current), Some(id)) if current == id => {
             NavigationCompletionAction::Apply
         }
         (NavigationTracker::Idle, Some(_)) => NavigationCompletionAction::Apply,
-        (NavigationTracker::Active(_), None) => NavigationCompletionAction::FailUnidentified,
-        (NavigationTracker::Active(_), Some(_))
+        (NavigationTracker::InProgress(_), None) => NavigationCompletionAction::FailUnidentified,
+        (NavigationTracker::InProgress(_), Some(_))
+        | (NavigationTracker::Settled(_), _)
         | (NavigationTracker::Idle, None)
         | (NavigationTracker::Unidentified, _) => NavigationCompletionAction::Ignore,
     }
@@ -1962,7 +1975,7 @@ fn on_controller_created(
                 update_panel_url_state(&pid_clone, generation, src);
             }
             with_sta(|st| {
-                if let Some(p) = st.panels.get(&pid_clone) {
+                if let Some(p) = st.panels.get_mut(&pid_clone) {
                     if p.generation != generation || p.closing {
                         return;
                     }
@@ -1971,6 +1984,7 @@ fn on_controller_created(
                     {
                         return;
                     }
+                    record_navigation_completed(&mut p.navigation_tracker, nav_id);
                     if is_success.as_bool()
                         || web_err == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
                     {
@@ -3254,7 +3268,9 @@ mod tests {
             "latest NavigationId 102 must apply"
         );
 
-        // Even after Nav 2 finishes, a still-late completion for 101 remains ignored.
+        // Nav 2 settles; a still-late completion for 101 remains ignored.
+        record_navigation_completed(&mut tracker, Some(102));
+        assert_eq!(tracker, NavigationTracker::Settled(102));
         assert_eq!(
             navigation_completion_action(tracker, Some(101)),
             NavigationCompletionAction::Ignore
@@ -3271,9 +3287,10 @@ mod tests {
             NavigationCompletionAction::Ignore
         );
 
-        // When an active navigation completes with an unreadable NavigationId, report Failed
+        // When an in-progress navigation completes with an unreadable NavigationId, report Failed
         // instead of leaving the panel stuck in Navigating.
         assert!(record_navigation_starting(&mut tracker, Some(201)));
+        assert_eq!(tracker, NavigationTracker::InProgress(201));
         assert_eq!(
             navigation_completion_action(tracker, None),
             NavigationCompletionAction::FailUnidentified
@@ -3301,6 +3318,44 @@ mod tests {
         );
         assert_eq!(
             navigation_completion_action(tracker, Some(202)),
+            NavigationCompletionAction::Apply
+        );
+    }
+
+    #[test]
+    fn late_unreadable_or_stale_completion_after_settled_navigation_is_ignored() {
+        let mut tracker = NavigationTracker::Idle;
+
+        // Nav 301 starts, then Nav 302 supersedes it and settles successfully.
+        assert!(record_navigation_starting(&mut tracker, Some(301)));
+        assert!(record_navigation_starting(&mut tracker, Some(302)));
+        assert_eq!(
+            navigation_completion_action(tracker, Some(302)),
+            NavigationCompletionAction::Apply
+        );
+        record_navigation_completed(&mut tracker, Some(302));
+        assert_eq!(tracker, NavigationTracker::Settled(302));
+
+        // Late unreadable completion after success must be ignored (never overwrite Ready with Failed).
+        assert_eq!(
+            navigation_completion_action(tracker, None),
+            NavigationCompletionAction::Ignore
+        );
+        // Late stale or duplicate completions remain ignored.
+        assert_eq!(
+            navigation_completion_action(tracker, Some(301)),
+            NavigationCompletionAction::Ignore
+        );
+        assert_eq!(
+            navigation_completion_action(tracker, Some(302)),
+            NavigationCompletionAction::Ignore
+        );
+
+        // A new navigation transitions back to InProgress and settles normally.
+        assert!(record_navigation_starting(&mut tracker, Some(303)));
+        assert_eq!(tracker, NavigationTracker::InProgress(303));
+        assert_eq!(
+            navigation_completion_action(tracker, Some(303)),
             NavigationCompletionAction::Apply
         );
     }
