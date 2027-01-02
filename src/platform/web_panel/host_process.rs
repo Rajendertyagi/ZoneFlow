@@ -326,30 +326,57 @@ enum NavigationTracker {
     #[default]
     Idle,
     Active(u64),
-    /// Most recent `NavigationStarting` failed to report a `NavigationId`;
-    /// prior IDs are invalidated so stale completions cannot settle state.
+    /// Most recent navigation failed to report a `NavigationId`;
+    /// prior IDs are invalidated and `Failed` has already been emitted so the panel cannot stall.
     Unidentified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavigationCompletionAction {
+    /// Matching `NavigationId` (or idle): apply normal `Ready` / `Failed` completion.
+    Apply,
+    /// Superseded or already-failed navigation: ignore without touching panel state.
+    Ignore,
+    /// Active navigation completed without a readable `NavigationId`: invalidate tracking and
+    /// transition out of `Navigating` to `Failed` so the panel cannot stall.
+    FailUnidentified,
 }
 
 /// Pure helper for `NavigationStarting` -> `NavigationCompleted` overlap tracking.
 ///
 /// WebView2 navigation events can overlap when a new navigation supersedes an in-flight one.
 /// Only the latest `NavigationId` may settle panel state (`Ready` / `Failed`).
-/// Failed `NavigationId` reads are handled fail-closed: a failed read on `NavigationStarting`
-/// invalidates prior IDs (`Unidentified`), and a failed read on `NavigationCompleted` never
-/// bypasses stale-navigation protection.
-fn record_navigation_starting(tracker: &mut NavigationTracker, nav_id: Option<u64>) {
-    *tracker = match nav_id {
-        Some(id) => NavigationTracker::Active(id),
-        None => NavigationTracker::Unidentified,
-    };
+/// Failed `NavigationId` reads are handled fail-closed without stalling in `Navigating`:
+/// - `record_navigation_starting` returns `false` on `None`, invalidating prior IDs so the caller
+///   emits `Failed` instead of `Navigating`.
+/// - `navigation_completion_action` returns `FailUnidentified` when an active navigation completes
+///   without a readable `NavigationId`, so the caller transitions out of `Navigating` to `Failed`.
+fn record_navigation_starting(tracker: &mut NavigationTracker, nav_id: Option<u64>) -> bool {
+    match nav_id {
+        Some(id) => {
+            *tracker = NavigationTracker::Active(id);
+            true
+        }
+        None => {
+            *tracker = NavigationTracker::Unidentified;
+            false
+        }
+    }
 }
 
-fn should_apply_navigation_completed(tracker: NavigationTracker, nav_id: Option<u64>) -> bool {
+fn navigation_completion_action(
+    tracker: NavigationTracker,
+    nav_id: Option<u64>,
+) -> NavigationCompletionAction {
     match (tracker, nav_id) {
-        (NavigationTracker::Active(current), Some(id)) => current == id,
-        (NavigationTracker::Idle, Some(_)) => true,
-        (_, None) | (NavigationTracker::Unidentified, _) => false,
+        (NavigationTracker::Active(current), Some(id)) if current == id => {
+            NavigationCompletionAction::Apply
+        }
+        (NavigationTracker::Idle, Some(_)) => NavigationCompletionAction::Apply,
+        (NavigationTracker::Active(_), None) => NavigationCompletionAction::FailUnidentified,
+        (NavigationTracker::Active(_), Some(_))
+        | (NavigationTracker::Idle, None)
+        | (NavigationTracker::Unidentified, _) => NavigationCompletionAction::Ignore,
     }
 }
 
@@ -1550,11 +1577,29 @@ fn start_controller_creation(panel_id: &str) {
             return;
         }
     };
-    if let Ok(opts3) = ctrl_opts.cast::<ICoreWebView2ControllerOptions3>() {
-        // SAFETY: Setting opaque dark background color (`A = 255`) on STA thread.
-        if let Err(e) = unsafe { opts3.SetDefaultBackgroundColor(DEFAULT_BG_COLOR) } {
-            tracing::warn!(error = %e, "SetDefaultBackgroundColor failed");
+    let opts3: ICoreWebView2ControllerOptions3 = match ctrl_opts.cast() {
+        Ok(o) => o,
+        Err(e) => {
+            clear_controller_creating(panel_id, generation);
+            emit_panel_error(
+                panel_id,
+                generation,
+                WebPanelErrorKind::HostError,
+                format!("ICoreWebView2ControllerOptions3 unavailable: {e}"),
+            );
+            return;
         }
+    };
+    // SAFETY: Setting opaque dark background color (`A = 255`) on STA thread.
+    if let Err(e) = unsafe { opts3.SetDefaultBackgroundColor(DEFAULT_BG_COLOR) } {
+        clear_controller_creating(panel_id, generation);
+        emit_panel_error(
+            panel_id,
+            generation,
+            WebPanelErrorKind::HostError,
+            format!("SetDefaultBackgroundColor failed: {e}"),
+        );
+        return;
     }
 
     let pid_owned = panel_id.to_string();
@@ -1748,21 +1793,33 @@ fn on_controller_created(
             if nav_id.is_none() {
                 tracing::warn!(
                     panel_id = %pid_clone,
-                    "NavigationStarting failed to read NavigationId; invalidating prior navigation IDs"
+                    "NavigationStarting failed to read NavigationId; failing navigation instead of entering Navigating"
                 );
             }
             with_sta(|st| {
                 if let Some(p) = st.panels.get_mut(&pid_clone) {
                     if p.generation == generation && !p.closing {
-                        record_navigation_starting(&mut p.navigation_tracker, nav_id);
-                        st.emit(HostEvent::PanelStateChanged {
-                            panel_id: pid_clone.clone(),
-                            generation,
-                            state: WebPanelState::Navigating,
-                            current_url: None,
-                            error_kind: None,
-                            error: None,
-                        });
+                        if record_navigation_starting(&mut p.navigation_tracker, nav_id) {
+                            st.emit(HostEvent::PanelStateChanged {
+                                panel_id: pid_clone.clone(),
+                                generation,
+                                state: WebPanelState::Navigating,
+                                current_url: None,
+                                error_kind: None,
+                                error: None,
+                            });
+                        } else {
+                            st.emit(HostEvent::PanelStateChanged {
+                                panel_id: pid_clone.clone(),
+                                generation,
+                                state: WebPanelState::Failed,
+                                current_url: None,
+                                error_kind: Some(WebPanelErrorKind::HostError),
+                                error: Some(
+                                    "NavigationStarting failed to read NavigationId".to_string(),
+                                ),
+                            });
+                        }
                     }
                 }
             });
@@ -1856,39 +1913,50 @@ fn on_controller_created(
     {
         let pid_clone = panel_id.to_string();
         let handler = NavigationCompletedEventHandler::create(Box::new(move |wv, args| {
+            let source = wv.as_ref().and_then(read_webview_source);
+            let mut nav_id_raw = 0u64;
+            let nav_id = args.as_ref().and_then(|a| {
+                unsafe { a.NavigationId(&mut nav_id_raw) }
+                    .ok()
+                    .map(|()| nav_id_raw)
+            });
+            let action = with_sta(|st| {
+                let Some(p) = st.panels.get_mut(&pid_clone) else {
+                    return NavigationCompletionAction::Ignore;
+                };
+                if p.generation != generation || p.closing {
+                    return NavigationCompletionAction::Ignore;
+                }
+                let action = navigation_completion_action(p.navigation_tracker, nav_id);
+                if action == NavigationCompletionAction::FailUnidentified {
+                    tracing::warn!(
+                        panel_id = %pid_clone,
+                        "NavigationCompleted failed to read NavigationId while navigating; reporting Failed"
+                    );
+                    p.navigation_tracker = NavigationTracker::Unidentified;
+                    st.emit(HostEvent::PanelStateChanged {
+                        panel_id: pid_clone.clone(),
+                        generation,
+                        state: WebPanelState::Failed,
+                        current_url: source.clone(),
+                        error_kind: Some(WebPanelErrorKind::HostError),
+                        error: Some("NavigationCompleted failed to read NavigationId".to_string()),
+                    });
+                }
+                action
+            })
+            .unwrap_or(NavigationCompletionAction::Ignore);
+            if action != NavigationCompletionAction::Apply {
+                return Ok(());
+            }
             let Some(args) = args else {
                 return Ok(());
             };
-            let source = wv.as_ref().and_then(read_webview_source);
-            let mut nav_id_raw = 0u64;
             let mut is_success = windows::core::BOOL(0);
             let mut web_err = Default::default();
-            let nav_id = unsafe { args.NavigationId(&mut nav_id_raw) }
-                .ok()
-                .map(|()| nav_id_raw);
-            if nav_id.is_none() {
-                tracing::warn!(
-                    panel_id = %pid_clone,
-                    "NavigationCompleted failed to read NavigationId; ignoring completion fail-closed"
-                );
-                return Ok(());
-            }
             unsafe {
                 let _ = args.IsSuccess(&mut is_success);
                 let _ = args.WebErrorStatus(&mut web_err);
-            }
-            let should_apply = with_sta(|st| {
-                let Some(p) = st.panels.get(&pid_clone) else {
-                    return false;
-                };
-                if p.generation != generation || p.closing {
-                    return false;
-                }
-                should_apply_navigation_completed(p.navigation_tracker, nav_id)
-            })
-            .unwrap_or(false);
-            if !should_apply {
-                return Ok(());
             }
             if let Some(ref src) = source {
                 update_panel_url_state(&pid_clone, generation, src);
@@ -1898,7 +1966,9 @@ fn on_controller_created(
                     if p.generation != generation || p.closing {
                         return;
                     }
-                    if !should_apply_navigation_completed(p.navigation_tracker, nav_id) {
+                    if navigation_completion_action(p.navigation_tracker, nav_id)
+                        != NavigationCompletionAction::Apply
+                    {
                         return;
                     }
                     if is_success.as_bool()
@@ -3165,46 +3235,73 @@ mod tests {
         let mut tracker = NavigationTracker::Idle;
 
         // Nav 1 starts.
-        record_navigation_starting(&mut tracker, Some(101));
-        assert!(should_apply_navigation_completed(tracker, Some(101)));
+        assert!(record_navigation_starting(&mut tracker, Some(101)));
+        assert_eq!(
+            navigation_completion_action(tracker, Some(101)),
+            NavigationCompletionAction::Apply
+        );
 
         // Nav 2 starts before Nav 1 completes (overlapping navigation).
-        record_navigation_starting(&mut tracker, Some(102));
-        assert!(
-            !should_apply_navigation_completed(tracker, Some(101)),
+        assert!(record_navigation_starting(&mut tracker, Some(102)));
+        assert_eq!(
+            navigation_completion_action(tracker, Some(101)),
+            NavigationCompletionAction::Ignore,
             "superseded NavigationId 101 must be ignored"
         );
-        assert!(
-            should_apply_navigation_completed(tracker, Some(102)),
+        assert_eq!(
+            navigation_completion_action(tracker, Some(102)),
+            NavigationCompletionAction::Apply,
             "latest NavigationId 102 must apply"
         );
 
         // Even after Nav 2 finishes, a still-late completion for 101 remains ignored.
-        assert!(!should_apply_navigation_completed(tracker, Some(101)));
+        assert_eq!(
+            navigation_completion_action(tracker, Some(101)),
+            NavigationCompletionAction::Ignore
+        );
     }
 
     #[test]
-    fn navigation_id_read_failures_are_fail_closed() {
+    fn navigation_id_read_failures_are_fail_closed_without_stalling() {
         let mut tracker = NavigationTracker::Idle;
 
-        // Failed NavigationId read on NavigationCompleted must never apply.
-        assert!(!should_apply_navigation_completed(tracker, None));
+        // When idle, a completion with unreadable NavigationId is ignored fail-closed.
+        assert_eq!(
+            navigation_completion_action(tracker, None),
+            NavigationCompletionAction::Ignore
+        );
 
-        record_navigation_starting(&mut tracker, Some(201));
-        assert!(!should_apply_navigation_completed(tracker, None));
+        // When an active navigation completes with an unreadable NavigationId, report Failed
+        // instead of leaving the panel stuck in Navigating.
+        assert!(record_navigation_starting(&mut tracker, Some(201)));
+        assert_eq!(
+            navigation_completion_action(tracker, None),
+            NavigationCompletionAction::FailUnidentified
+        );
 
-        // Failed NavigationId read on a newer NavigationStarting invalidates prior IDs.
-        record_navigation_starting(&mut tracker, None);
+        // Failed NavigationId read on NavigationStarting returns false (caller emits Failed
+        // instead of Navigating) and invalidates prior IDs.
+        assert!(!record_navigation_starting(&mut tracker, None));
         assert_eq!(tracker, NavigationTracker::Unidentified);
-        assert!(
-            !should_apply_navigation_completed(tracker, Some(201)),
+        assert_eq!(
+            navigation_completion_action(tracker, Some(201)),
+            NavigationCompletionAction::Ignore,
             "prior NavigationId 201 must not apply after an unidentified newer navigation started"
         );
-        assert!(!should_apply_navigation_completed(tracker, None));
+        assert_eq!(
+            navigation_completion_action(tracker, None),
+            NavigationCompletionAction::Ignore
+        );
 
         // A subsequent identified navigation recovers cleanly.
-        record_navigation_starting(&mut tracker, Some(202));
-        assert!(!should_apply_navigation_completed(tracker, Some(201)));
-        assert!(should_apply_navigation_completed(tracker, Some(202)));
+        assert!(record_navigation_starting(&mut tracker, Some(202)));
+        assert_eq!(
+            navigation_completion_action(tracker, Some(201)),
+            NavigationCompletionAction::Ignore
+        );
+        assert_eq!(
+            navigation_completion_action(tracker, Some(202)),
+            NavigationCompletionAction::Apply
+        );
     }
 }
