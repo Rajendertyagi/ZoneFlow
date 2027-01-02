@@ -62,12 +62,28 @@ struct SharedState {
 }
 
 struct RunningChild {
+    host_generation: u64,
     pid: u32,
     job: Option<OwnedHandle>,
     process: OwnedHandle,
     cmd_tx: Option<mpsc::Sender<HostCommand>>,
     writer_thread: Option<JoinHandle<()>>,
     reader_thread: Option<JoinHandle<()>>,
+}
+
+/// Pure policy check deciding whether a timed-out/failed `ensure_started` caller for
+/// `expected_host_gen` may tear down the currently stored child process.
+///
+/// Never tears down a newer host generation or a host that has already reported `HostReady`.
+fn should_teardown_child_for_generation(
+    current_child_gen: Option<u64>,
+    shared_host_gen: u64,
+    host_ready_present: bool,
+    expected_host_gen: u64,
+) -> bool {
+    current_child_gen == Some(expected_host_gen)
+        && shared_host_gen == expected_host_gen
+        && !host_ready_present
 }
 
 /// Parent-owned supervisor for the single `--web-panel-host` child process.
@@ -181,9 +197,29 @@ impl WebPanelSupervisor {
         drop(running.process);
     }
 
-    /// Tear down an unready or dead child process (closing its Job Object and joining IPC threads).
-    fn teardown_unready_child(&self) {
-        let old = self.child.lock().ok().and_then(|mut g| g.take());
+    /// Tear down an unready or dead child process ONLY if it still belongs to `expected_host_gen`
+    /// and has not yet reported `HostReady`.
+    fn teardown_unready_child(&self, expected_host_gen: u64) {
+        let old = self.child.lock().ok().and_then(|mut g| {
+            let current_child_gen = g.as_ref().map(|c| c.host_generation);
+            let (shared_host_gen, host_ready_present) = self
+                .shared
+                .0
+                .lock()
+                .ok()
+                .map(|s| (s.host_generation, s.host_ready.is_some()))
+                .unwrap_or((0, true));
+            if should_teardown_child_for_generation(
+                current_child_gen,
+                shared_host_gen,
+                host_ready_present,
+                expected_host_gen,
+            ) {
+                g.take()
+            } else {
+                None
+            }
+        });
         if let Some(running) = old {
             Self::finish_old_child(running, 1_000);
         }
@@ -191,89 +227,92 @@ impl WebPanelSupervisor {
 
     /// Lazily start `--web-panel-host` if not running and wait up to `timeout` for `HostReady`.
     pub fn ensure_started(&self, timeout: Duration) -> Result<u32, String> {
-        {
-            let mut guard = self
-                .child
-                .lock()
-                .map_err(|_| "WebPanelSupervisor lock poisoned".to_string())?;
-            if let Some(ref existing) = *guard {
-                // Check if still alive.
-                // SAFETY: `existing.process.raw()` is a valid process handle.
-                let exited =
-                    unsafe { WaitForSingleObject(existing.process.raw(), 0) == WAIT_OBJECT_0 };
-                if !exited {
-                    // Only return early if `HostReady` has already been received; otherwise
-                    // fall through to wait on `cv` so concurrent/retried callers never observe
-                    // an unready child as started.
-                    let ready_pid = self
-                        .shared
-                        .0
-                        .lock()
-                        .ok()
-                        .and_then(|s| s.host_ready.as_ref().map(|(pid, _, _)| *pid));
-                    if let Some(pid) = ready_pid {
-                        return Ok(pid);
+        let target_host_gen =
+            {
+                let mut guard = self
+                    .child
+                    .lock()
+                    .map_err(|_| "WebPanelSupervisor lock poisoned".to_string())?;
+                let mut existing_gen = None;
+                if let Some(ref existing) = *guard {
+                    // Check if still alive.
+                    // SAFETY: `existing.process.raw()` is a valid process handle.
+                    let exited =
+                        unsafe { WaitForSingleObject(existing.process.raw(), 0) == WAIT_OBJECT_0 };
+                    if !exited {
+                        // Only return early if `HostReady` has already been received for this
+                        // generation; otherwise fall through to wait on `cv` so concurrent/retried
+                        // callers never observe an unready child as started.
+                        let ready_pid = self.shared.0.lock().ok().and_then(|s| {
+                            (s.host_generation == existing.host_generation)
+                                .then(|| s.host_ready.as_ref().map(|(pid, _, _)| *pid))
+                                .flatten()
+                        });
+                        if let Some(pid) = ready_pid {
+                            return Ok(pid);
+                        }
+                        existing_gen = Some(existing.host_generation);
+                    } else if let Some(old) = guard.take() {
+                        // Dead child: close handles and join old IPC threads BEFORE spawning a new
+                        // host so lagging events/disconnects cannot race with fresh state.
+                        Self::finish_old_child(old, 0);
                     }
-                } else if let Some(old) = guard.take() {
-                    // Dead child: close handles and join old IPC threads BEFORE spawning a new
-                    // host so lagging events/disconnects cannot race with fresh state.
-                    Self::finish_old_child(old, 0);
-                }
-            }
-
-            if guard.is_none() {
-                // Bump `host_generation` and reset shared readiness state for the fresh child.
-                let host_gen = {
-                    let mut st = self
-                        .shared
-                        .0
-                        .lock()
-                        .map_err(|_| "WebPanelSupervisor shared lock poisoned".to_string())?;
-                    st.host_generation = st.host_generation.wrapping_add(1);
-                    st.host_ready = None;
-                    st.shutdown_complete = None;
-                    st.shutting_down = false;
-                    st.child_exited = false;
-                    st.verified_identities.clear();
-                    st.panel_controls.clear();
-                    st.host_generation
-                };
-
-                let exe_path = match &self.exe_override {
-                    Some(p) => p.clone(),
-                    None => {
-                        std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?
-                    }
-                };
-                if !exe_path.is_file() {
-                    return Err(format!(
-                        "web-panel-host executable not found: {}",
-                        exe_path.display()
-                    ));
                 }
 
-                let running = spawn_child_process(
-                    host_gen,
-                    &exe_path,
-                    self.udf_override.as_deref(),
-                    &self.extra_args,
-                    self.shared.clone(),
-                )?;
-                *guard = Some(running);
-            }
-        }
+                if let Some(gen) = existing_gen {
+                    gen
+                } else {
+                    // Bump `host_generation` and reset shared readiness state for the fresh child.
+                    let host_gen = {
+                        let mut st =
+                            self.shared.0.lock().map_err(|_| {
+                                "WebPanelSupervisor shared lock poisoned".to_string()
+                            })?;
+                        st.host_generation = st.host_generation.wrapping_add(1);
+                        st.host_ready = None;
+                        st.shutdown_complete = None;
+                        st.shutting_down = false;
+                        st.child_exited = false;
+                        st.verified_identities.clear();
+                        st.panel_controls.clear();
+                        st.host_generation
+                    };
 
-        // Wait for `HostReady` (or unexpected child exit) up to `timeout`.
+                    let exe_path = match &self.exe_override {
+                        Some(p) => p.clone(),
+                        None => std::env::current_exe()
+                            .map_err(|e| format!("current_exe failed: {e}"))?,
+                    };
+                    if !exe_path.is_file() {
+                        return Err(format!(
+                            "web-panel-host executable not found: {}",
+                            exe_path.display()
+                        ));
+                    }
+
+                    let running = spawn_child_process(
+                        host_gen,
+                        &exe_path,
+                        self.udf_override.as_deref(),
+                        &self.extra_args,
+                        self.shared.clone(),
+                    )?;
+                    *guard = Some(running);
+                    host_gen
+                }
+            };
+
+        // Wait for `HostReady` (or unexpected child exit) for `target_host_gen` up to `timeout`.
         let deadline = Instant::now() + timeout;
         let (lock, cv) = &*self.shared;
         let mut st = lock
             .lock()
             .map_err(|_| "WebPanelSupervisor shared lock poisoned".to_string())?;
-        while st.host_ready.is_none() && !st.child_exited {
+        while st.host_generation == target_host_gen && st.host_ready.is_none() && !st.child_exited {
             let now = Instant::now();
             if now >= deadline {
                 drop(st);
-                self.teardown_unready_child();
+                self.teardown_unready_child(target_host_gen);
                 return Err(format!(
                     "timed out after {}ms waiting for --web-panel-host HostReady",
                     timeout.as_millis()
@@ -284,11 +323,17 @@ impl WebPanelSupervisor {
                 .map_err(|_| "WebPanelSupervisor condvar poisoned".to_string())?;
             st = next_st;
         }
+        if st.host_generation != target_host_gen {
+            if let Some((pid, _, _)) = st.host_ready {
+                return Ok(pid);
+            }
+            return Err("--web-panel-host was superseded by a newer startup attempt".to_string());
+        }
         if let Some((pid, _, _)) = st.host_ready {
             Ok(pid)
         } else {
             drop(st);
-            self.teardown_unready_child();
+            self.teardown_unready_child(target_host_gen);
             Err("--web-panel-host exited before reporting HostReady".to_string())
         }
     }
@@ -850,6 +895,7 @@ fn spawn_child_process(
         })?;
 
     Ok(RunningChild {
+        host_generation: host_gen,
         pid: child_pid,
         job: Some(job),
         process,
@@ -1214,5 +1260,20 @@ mod tests {
         assert!(st.recent_events.is_empty());
         let rec = st.registry.get("p1").expect("panel record exists");
         assert_eq!(rec.state, crate::core::web_panel::WebPanelState::Starting);
+    }
+
+    #[test]
+    fn teardown_unready_child_policy_never_kills_newer_or_ready_host() {
+        // Matching generation, not ready -> allowed to tear down.
+        assert!(should_teardown_child_for_generation(Some(1), 1, false, 1));
+        // Older caller (gen 1) timing out after gen 2 already started -> must NOT tear down.
+        assert!(!should_teardown_child_for_generation(Some(2), 2, false, 1));
+        assert!(!should_teardown_child_for_generation(Some(2), 2, true, 1));
+        // Shared generation already bumped ahead of child slot -> must NOT tear down.
+        assert!(!should_teardown_child_for_generation(Some(1), 2, false, 1));
+        // Host just became ready before teardown lock acquired -> must NOT tear down.
+        assert!(!should_teardown_child_for_generation(Some(1), 1, true, 1));
+        // No child present -> nothing to tear down.
+        assert!(!should_teardown_child_for_generation(None, 1, false, 1));
     }
 }

@@ -313,7 +313,7 @@ struct PanelHostEntry {
     initial_url: String,
     address_bar: AddressBarEditState,
     last_webview_bounds: Rect,
-    active_navigation_id: Option<u64>,
+    navigation_tracker: NavigationTracker,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     tokens: EventTokens,
@@ -321,18 +321,35 @@ struct PanelHostEntry {
     closing: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NavigationTracker {
+    #[default]
+    Idle,
+    Active(u64),
+    /// Most recent `NavigationStarting` failed to report a `NavigationId`;
+    /// prior IDs are invalidated so stale completions cannot settle state.
+    Unidentified,
+}
+
 /// Pure helper for `NavigationStarting` -> `NavigationCompleted` overlap tracking.
 ///
 /// WebView2 navigation events can overlap when a new navigation supersedes an in-flight one.
 /// Only the latest `NavigationId` may settle panel state (`Ready` / `Failed`).
-fn record_navigation_starting(active_navigation_id: &mut Option<u64>, nav_id: u64) {
-    *active_navigation_id = Some(nav_id);
+/// Failed `NavigationId` reads are handled fail-closed: a failed read on `NavigationStarting`
+/// invalidates prior IDs (`Unidentified`), and a failed read on `NavigationCompleted` never
+/// bypasses stale-navigation protection.
+fn record_navigation_starting(tracker: &mut NavigationTracker, nav_id: Option<u64>) {
+    *tracker = match nav_id {
+        Some(id) => NavigationTracker::Active(id),
+        None => NavigationTracker::Unidentified,
+    };
 }
 
-fn should_apply_navigation_completed(active_navigation_id: Option<u64>, nav_id: u64) -> bool {
-    match active_navigation_id {
-        Some(current) => current == nav_id,
-        None => true,
+fn should_apply_navigation_completed(tracker: NavigationTracker, nav_id: Option<u64>) -> bool {
+    match (tracker, nav_id) {
+        (NavigationTracker::Active(current), Some(id)) => current == id,
+        (NavigationTracker::Idle, Some(_)) => true,
+        (_, None) | (NavigationTracker::Unidentified, _) => false,
     }
 }
 
@@ -424,7 +441,7 @@ fn apply_bounds_outside_sta(ctrl_bounds: Option<(ICoreWebView2Controller, RECT)>
 impl PanelHostEntry {
     /// Pure Rust extraction of COM pointers and event tokens; never calls COM.
     fn take_controller_for_close(&mut self) -> DetachedController {
-        self.active_navigation_id = None;
+        self.navigation_tracker = NavigationTracker::Idle;
         DetachedController {
             controller: self.controller.take(),
             webview: self.webview.take(),
@@ -1124,7 +1141,7 @@ fn create_panel_on_sta(
                 return;
             }
         };
-        let edit_hwnd = CreateWindowExW(
+        let edit_hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(edit_cls.as_ptr()),
             PCWSTR::null(),
@@ -1137,9 +1154,40 @@ fn create_panel_on_sta(
             Some(HMENU(CTRL_ID_EDIT as *mut _)),
             Some(hinst),
             None,
-        )
-        .unwrap_or_default();
-        let go_button_hwnd = CreateWindowExW(
+        ) {
+            Ok(h) if !h.0.is_null() => h,
+            Ok(_) => {
+                let _ = DestroyWindow(hwnd);
+                with_sta(|st| {
+                    st.emit(HostEvent::PanelStateChanged {
+                        panel_id: panel_id.clone(),
+                        generation,
+                        state: WebPanelState::Failed,
+                        current_url: None,
+                        error_kind: Some(WebPanelErrorKind::HostError),
+                        error: Some(
+                            "Failed to create address-bar EDIT control: null HWND".to_string(),
+                        ),
+                    });
+                });
+                return;
+            }
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                with_sta(|st| {
+                    st.emit(HostEvent::PanelStateChanged {
+                        panel_id: panel_id.clone(),
+                        generation,
+                        state: WebPanelState::Failed,
+                        current_url: None,
+                        error_kind: Some(WebPanelErrorKind::HostError),
+                        error: Some(format!("Failed to create address-bar EDIT control: {e}")),
+                    });
+                });
+                return;
+            }
+        };
+        let go_button_hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(btn_cls.as_ptr()),
             PCWSTR(go_w.as_ptr()),
@@ -1152,16 +1200,60 @@ fn create_panel_on_sta(
             Some(HMENU(CTRL_ID_GO_BTN as *mut _)),
             Some(hinst),
             None,
-        )
-        .unwrap_or_default();
+        ) {
+            Ok(h) if !h.0.is_null() => h,
+            Ok(_) => {
+                let _ = DestroyWindow(hwnd);
+                with_sta(|st| {
+                    st.emit(HostEvent::PanelStateChanged {
+                        panel_id: panel_id.clone(),
+                        generation,
+                        state: WebPanelState::Failed,
+                        current_url: None,
+                        error_kind: Some(WebPanelErrorKind::HostError),
+                        error: Some(
+                            "Failed to create address-bar Go button: null HWND".to_string(),
+                        ),
+                    });
+                });
+                return;
+            }
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                with_sta(|st| {
+                    st.emit(HostEvent::PanelStateChanged {
+                        panel_id: panel_id.clone(),
+                        generation,
+                        state: WebPanelState::Failed,
+                        current_url: None,
+                        error_kind: Some(WebPanelErrorKind::HostError),
+                        error: Some(format!("Failed to create address-bar Go button: {e}")),
+                    });
+                });
+                return;
+            }
+        };
 
-        if !edit_hwnd.0.is_null() {
-            let _ = SetWindowSubclass(
-                edit_hwnd,
-                Some(edit_subclass_proc),
-                EDIT_SUBCLASS_ID,
-                hwnd.0 as usize,
-            );
+        if !SetWindowSubclass(
+            edit_hwnd,
+            Some(edit_subclass_proc),
+            EDIT_SUBCLASS_ID,
+            hwnd.0 as usize,
+        )
+        .as_bool()
+        {
+            let _ = DestroyWindow(hwnd);
+            with_sta(|st| {
+                st.emit(HostEvent::PanelStateChanged {
+                    panel_id: panel_id.clone(),
+                    generation,
+                    state: WebPanelState::Failed,
+                    current_url: None,
+                    error_kind: Some(WebPanelErrorKind::HostError),
+                    error: Some("Failed to install address-bar EDIT keyboard subclass".to_string()),
+                });
+            });
+            return;
         }
 
         let dpi = GetDpiForWindow(hwnd).max(96);
@@ -1181,7 +1273,7 @@ fn create_panel_on_sta(
         initial_url: normalized_url.clone(),
         address_bar: AddressBarEditState::new(&normalized_url, show_address_bar),
         last_webview_bounds: Rect::default(),
-        active_navigation_id: None,
+        navigation_tracker: NavigationTracker::Idle,
         controller: None,
         webview: None,
         tokens: EventTokens::default(),
@@ -1534,12 +1626,35 @@ fn on_controller_created(
     }
 
     // Configure automatic DPI detection as the sole path (no manual `SetRasterizationScale`).
-    if let Ok(ctrl3) = controller.cast::<ICoreWebView2Controller3>() {
-        // SAFETY: Setting raw-pixel bounds mode + automatic monitor scale detection on STA thread.
+    // Require `ICoreWebView2Controller3` + raw-pixel bounds + monitor scale detection to succeed.
+    let dpi_config_result: Result<(), String> = controller
+        .cast::<ICoreWebView2Controller3>()
+        .map_err(|e| format!("ICoreWebView2Controller3 cast failed: {e}"))
+        .and_then(|ctrl3| {
+            // SAFETY: Setting raw-pixel bounds mode + automatic monitor scale detection on STA thread.
+            unsafe {
+                ctrl3
+                    .SetBoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS)
+                    .map_err(|e| format!("SetBoundsMode(USE_RAW_PIXELS) failed: {e}"))?;
+                ctrl3
+                    .SetShouldDetectMonitorScaleChanges(true)
+                    .map_err(|e| format!("SetShouldDetectMonitorScaleChanges(true) failed: {e}"))?;
+            }
+            Ok(())
+        });
+    if let Err(err) = dpi_config_result {
+        clear_controller_creating(panel_id, generation);
+        // SAFETY: Closing controller outside `STA_STATE` after required DPI configuration failed.
         unsafe {
-            let _ = ctrl3.SetBoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS);
-            let _ = ctrl3.SetShouldDetectMonitorScaleChanges(true);
+            let _ = controller.Close();
         }
+        emit_panel_error(
+            panel_id,
+            generation,
+            WebPanelErrorKind::HostError,
+            format!("Failed to configure WebView2 DPI settings: {err}"),
+        );
+        return;
     }
 
     let webview = match unsafe { controller.CoreWebView2() } {
@@ -1624,16 +1739,22 @@ fn on_controller_created(
     {
         let pid_clone = panel_id.to_string();
         let handler = NavigationStartingEventHandler::create(Box::new(move |_wv, args| {
-            let mut nav_id = 0u64;
-            let has_nav_id = args
-                .as_ref()
-                .is_some_and(|a| unsafe { a.NavigationId(&mut nav_id) }.is_ok());
+            let mut nav_id_raw = 0u64;
+            let nav_id = args.as_ref().and_then(|a| {
+                unsafe { a.NavigationId(&mut nav_id_raw) }
+                    .ok()
+                    .map(|()| nav_id_raw)
+            });
+            if nav_id.is_none() {
+                tracing::warn!(
+                    panel_id = %pid_clone,
+                    "NavigationStarting failed to read NavigationId; invalidating prior navigation IDs"
+                );
+            }
             with_sta(|st| {
                 if let Some(p) = st.panels.get_mut(&pid_clone) {
                     if p.generation == generation && !p.closing {
-                        if has_nav_id {
-                            record_navigation_starting(&mut p.active_navigation_id, nav_id);
-                        }
+                        record_navigation_starting(&mut p.navigation_tracker, nav_id);
                         st.emit(HostEvent::PanelStateChanged {
                             panel_id: pid_clone.clone(),
                             generation,
@@ -1739,10 +1860,19 @@ fn on_controller_created(
                 return Ok(());
             };
             let source = wv.as_ref().and_then(read_webview_source);
-            let mut nav_id = 0u64;
+            let mut nav_id_raw = 0u64;
             let mut is_success = windows::core::BOOL(0);
             let mut web_err = Default::default();
-            let has_nav_id = unsafe { args.NavigationId(&mut nav_id) }.is_ok();
+            let nav_id = unsafe { args.NavigationId(&mut nav_id_raw) }
+                .ok()
+                .map(|()| nav_id_raw);
+            if nav_id.is_none() {
+                tracing::warn!(
+                    panel_id = %pid_clone,
+                    "NavigationCompleted failed to read NavigationId; ignoring completion fail-closed"
+                );
+                return Ok(());
+            }
             unsafe {
                 let _ = args.IsSuccess(&mut is_success);
                 let _ = args.WebErrorStatus(&mut web_err);
@@ -1754,11 +1884,7 @@ fn on_controller_created(
                 if p.generation != generation || p.closing {
                     return false;
                 }
-                if has_nav_id && !should_apply_navigation_completed(p.active_navigation_id, nav_id)
-                {
-                    return false;
-                }
-                true
+                should_apply_navigation_completed(p.navigation_tracker, nav_id)
             })
             .unwrap_or(false);
             if !should_apply {
@@ -1772,9 +1898,7 @@ fn on_controller_created(
                     if p.generation != generation || p.closing {
                         return;
                     }
-                    if has_nav_id
-                        && !should_apply_navigation_completed(p.active_navigation_id, nav_id)
-                    {
+                    if !should_apply_navigation_completed(p.navigation_tracker, nav_id) {
                         return;
                     }
                     if is_success.as_bool()
@@ -2466,14 +2590,14 @@ fn query_panel_diagnostics_on_sta(panel_id: &str, generation: u64) {
     // Execute all out-of-process COM and Win32 queries OUTSIDE `STA_STATE` borrow.
     let mut bounds_mode_raw_pixels = false;
     let mut should_detect_monitor_scale_changes = false;
-    let mut default_bg_alpha = 0u8;
+    let mut default_bg_rgba = [0u8; 4];
     let mut browser_pid = 0u32;
     if let Some(ref ctrl) = snap.controller {
         if let Ok(ctrl2) = ctrl.cast::<ICoreWebView2Controller2>() {
             let mut color = COREWEBVIEW2_COLOR::default();
             // SAFETY: Out-of-process COM query on STA thread outside `STA_STATE` borrow.
             if unsafe { ctrl2.DefaultBackgroundColor(&mut color) }.is_ok() {
-                default_bg_alpha = color.A;
+                default_bg_rgba = [color.R, color.G, color.B, color.A];
             }
         }
         if let Ok(ctrl3) = ctrl.cast::<ICoreWebView2Controller3>() {
@@ -2520,7 +2644,7 @@ fn query_panel_diagnostics_on_sta(panel_id: &str, generation: u64) {
             generation,
             bounds_mode_raw_pixels,
             should_detect_monitor_scale_changes,
-            default_bg_alpha,
+            default_bg_rgba,
             address_bar_visible: snap.address_bar_visible,
             address_bar_height: layout.bar_height,
             address_bar_text,
@@ -2899,7 +3023,7 @@ mod tests {
             initial_url: "https://example.com/".to_string(),
             address_bar: AddressBarEditState::new("https://example.com/", false),
             last_webview_bounds: Rect::default(),
-            active_navigation_id: None,
+            navigation_tracker: NavigationTracker::Idle,
             controller: None,
             webview: None,
             tokens: EventTokens::default(),
@@ -3038,24 +3162,49 @@ mod tests {
 
     #[test]
     fn overlapping_navigation_id_ignores_superseded_completions() {
-        let mut active: Option<u64> = None;
+        let mut tracker = NavigationTracker::Idle;
 
         // Nav 1 starts.
-        record_navigation_starting(&mut active, 101);
-        assert!(should_apply_navigation_completed(active, 101));
+        record_navigation_starting(&mut tracker, Some(101));
+        assert!(should_apply_navigation_completed(tracker, Some(101)));
 
         // Nav 2 starts before Nav 1 completes (overlapping navigation).
-        record_navigation_starting(&mut active, 102);
+        record_navigation_starting(&mut tracker, Some(102));
         assert!(
-            !should_apply_navigation_completed(active, 101),
+            !should_apply_navigation_completed(tracker, Some(101)),
             "superseded NavigationId 101 must be ignored"
         );
         assert!(
-            should_apply_navigation_completed(active, 102),
+            should_apply_navigation_completed(tracker, Some(102)),
             "latest NavigationId 102 must apply"
         );
 
         // Even after Nav 2 finishes, a still-late completion for 101 remains ignored.
-        assert!(!should_apply_navigation_completed(active, 101));
+        assert!(!should_apply_navigation_completed(tracker, Some(101)));
+    }
+
+    #[test]
+    fn navigation_id_read_failures_are_fail_closed() {
+        let mut tracker = NavigationTracker::Idle;
+
+        // Failed NavigationId read on NavigationCompleted must never apply.
+        assert!(!should_apply_navigation_completed(tracker, None));
+
+        record_navigation_starting(&mut tracker, Some(201));
+        assert!(!should_apply_navigation_completed(tracker, None));
+
+        // Failed NavigationId read on a newer NavigationStarting invalidates prior IDs.
+        record_navigation_starting(&mut tracker, None);
+        assert_eq!(tracker, NavigationTracker::Unidentified);
+        assert!(
+            !should_apply_navigation_completed(tracker, Some(201)),
+            "prior NavigationId 201 must not apply after an unidentified newer navigation started"
+        );
+        assert!(!should_apply_navigation_completed(tracker, None));
+
+        // A subsequent identified navigation recovers cleanly.
+        record_navigation_starting(&mut tracker, Some(202));
+        assert!(!should_apply_navigation_completed(tracker, Some(201)));
+        assert!(should_apply_navigation_completed(tracker, Some(202)));
     }
 }

@@ -295,7 +295,7 @@ pub enum HostEvent {
         generation: u64,
         bounds_mode_raw_pixels: bool,
         should_detect_monitor_scale_changes: bool,
-        default_bg_alpha: u8,
+        default_bg_rgba: [u8; 4],
         address_bar_visible: bool,
         address_bar_height: i32,
         address_bar_text: String,

@@ -31,7 +31,7 @@ static TEST_SERIAL: Mutex<()> = Mutex::new(());
 struct Diag {
     bounds_mode_raw_pixels: bool,
     should_detect_monitor_scale_changes: bool,
-    default_bg_alpha: u8,
+    default_bg_rgba: [u8; 4],
     address_bar_visible: bool,
     address_bar_height: i32,
     address_bar_text: String,
@@ -50,7 +50,7 @@ fn query_diag(sup: &WebPanelSupervisor, panel_id: &str) -> Diag {
         HostEvent::PanelDiagnostics {
             bounds_mode_raw_pixels,
             should_detect_monitor_scale_changes,
-            default_bg_alpha,
+            default_bg_rgba,
             address_bar_visible,
             address_bar_height,
             address_bar_text,
@@ -63,7 +63,7 @@ fn query_diag(sup: &WebPanelSupervisor, panel_id: &str) -> Diag {
         } => Diag {
             bounds_mode_raw_pixels,
             should_detect_monitor_scale_changes,
-            default_bg_alpha,
+            default_bg_rgba,
             address_bar_visible,
             address_bar_height,
             address_bar_text,
@@ -416,7 +416,7 @@ fn wp3a_host_lifecycle_dpi_address_bar_navigation_and_exclusions() {
     let diag_off = query_diag(&sup, "panel-a");
     assert!(diag_off.bounds_mode_raw_pixels);
     assert!(diag_off.should_detect_monitor_scale_changes);
-    assert_eq!(diag_off.default_bg_alpha, 255);
+    assert_eq!(diag_off.default_bg_rgba, [20, 20, 24, 255]);
     assert!(!diag_off.address_bar_visible);
     assert_eq!(diag_off.address_bar_height, 0);
     assert_eq!(diag_off.webview_bounds, diag_off.client_rect);
